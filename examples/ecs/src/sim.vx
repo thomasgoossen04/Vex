@@ -1,0 +1,117 @@
+/// The game simulation: components, the world, systems and the two phases of a frame.
+/// Nothing here knows about the GPU.
+module sim;
+
+import std.collections.list;
+import std.collections.list.List;
+import std.math.vec.Vec3;
+import std.math.vec.vec3;
+import std.rand;
+import std.rand.Xoshiro256pp;
+import ecs;
+import ecs.Entity;
+import ecs.Table;
+
+pub struct Transform {
+    pub Vec3 pos;
+    pub f32 angle;
+}
+
+pub struct Velocity { pub Vec3 linear; }
+pub struct Spin { pub f32 speed; }
+pub struct Lifetime { pub f32 left; }
+
+pub struct Cube {
+    pub Vec3 color;
+    pub f32 size;
+}
+
+/// Tag for cubes that fall.
+pub struct Heavy;
+
+pub struct World {
+    pub ecs.Entities entities;
+    pub Table<Transform> transforms;
+    pub Table<Velocity> velocities;
+    pub Table<Spin> spins;
+    pub Table<Lifetime> lifetimes;
+    pub Table<Cube> cubes;
+    pub Table<Heavy> heavy;
+}
+
+/// Throws one cube up from the origin.
+pub void launch(mut World* w, mut Xoshiro256pp* rng) {
+    Entity e = w.entities.create();
+    Vec3 velocity = vec3(
+        rand.range_f32(rng, -2.0, 2.0),
+        rand.range_f32(rng, 5.0, 8.0),
+        rand.range_f32(rng, -2.0, 2.0),
+    );
+    Vec3 color = vec3(
+        rand.range_f32(rng, 0.25, 1.0),
+        rand.range_f32(rng, 0.25, 1.0),
+        rand.range_f32(rng, 0.25, 1.0),
+    );
+    w.transforms.add(e, Transform {});
+    w.velocities.add(e, Velocity { linear: velocity });
+    w.spins.add(e, Spin { speed: rand.range_f32(rng, -4.0, 4.0) });
+    w.lifetimes.add(e, Lifetime { left: rand.range_f32(rng, 1.5, 2.5) });
+    w.cubes.add(e, Cube { color: color, size: rand.range_f32(rng, 0.15, 0.4) });
+    w.heavy.add(e, Heavy {});
+}
+
+void gravity(mut Table<Velocity>* velocities, Table<Heavy>* heavy, f32 dt) {
+    Entity[] ids = velocities.ids();
+    mut Velocity[] mut rows = velocities.rows_mut();
+    for (i, mut v* in rows) {
+        if (heavy.has(ids[i])) v.linear.y -= 9.81 * dt;
+    }
+}
+
+void age(mut Table<Lifetime>* lifetimes, mut List<Entity>* dead, f32 dt) {
+    Entity[] ids = lifetimes.ids();
+    mut Lifetime[] mut rows = lifetimes.rows_mut();
+    for (i, mut l* in rows) {
+        l.left -= dt;
+        if (l.left <= 0) dead.push(ids[i]).expect("out of memory");
+    }
+}
+
+void movement(mut Table<Transform>* transforms, Table<Velocity>* velocities, Table<Spin>* spins, f32 dt) {
+    Entity[] ids = transforms.ids();
+    mut Transform[] mut rows = transforms.rows_mut();
+    parallel for (i, mut t* in rows) {
+        if (Velocity* v = velocities.get(ids[i])) { t.pos = t.pos.add(v.linear.scale(dt)); }
+        if (Spin* s = spins.get(ids[i])) { t.angle += s.speed * dt; }
+    }
+}
+
+/// Advances the world by `dt` seconds. `dead` is scratch space for entities that expired.
+pub void update(mut World* w, mut List<Entity>* dead, f32 dt) {
+    scope { // phase 1
+        spawn gravity(&mut w.velocities, &w.heavy, dt);
+        spawn age(&mut w.lifetimes, dead, dt);
+    }
+    // Phase 2 has a single system, so it needs no `scope`.
+    movement(&mut w.transforms, &w.velocities, &w.spins, dt);
+
+    // Structural changes happen between phases.
+    for (e in dead.items()) { _ = ecs.despawn(w, e); }
+    dead.clear();
+}
+
+test "expired cubes are despawned from every table" {
+    mut World w = ecs.create_world<World>(ctx.allocator);
+    defer ecs.destroy_world(&mut w);
+    mut List<Entity> dead = list.create<Entity>(ctx.allocator);
+    defer dead.destroy();
+    mut Xoshiro256pp rng = rand.seeded(1);
+
+    for (_ in 0..100) { launch(&mut w, &mut rng); }
+    update(&mut w, &mut dead, 1.0);
+    assert_eq(w.entities.len(), 100 as usize);
+    update(&mut w, &mut dead, 2.0);
+    assert_eq(w.entities.len(), 0 as usize);
+    assert_eq(w.transforms.len(), 0 as usize);
+    assert_eq(w.heavy.len(), 0 as usize);
+}

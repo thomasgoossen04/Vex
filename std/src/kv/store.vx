@@ -1,0 +1,135 @@
+/// Page storage for `std.kv` (internal): a file accessed with positional reads and writes, or an
+/// in-memory page array with the same interface (`kv.open_memory`).
+module std.kv.store;
+
+import std.bytes;
+import std.core.*;
+import std.fs;
+import std.fs.File;
+import std.fs.Mode;
+import std.io;
+import std.io.IoError;
+import std.mem;
+import std.mem.Allocator;
+
+@c_import("vx_sys.h") as sys;
+
+/// A file or memory page store.
+pub struct Store {
+    bool memory;
+    File file;
+    mut Allocator alloc;
+    /// Memory backend: the whole "file" (grown on write).
+    mut u8[] mem;
+    /// Memory backend: bytes in use.
+    u64 mem_len;
+}
+
+/// Opens (or, with `create`, creates) the file at `path` for reading and writing.
+pub Result<Store, IoError> open_file(mut Allocator alloc, string path, bool create) {
+    mut Result<File, IoError> f = fs.open(path, Mode.ReadWrite);
+    if (f.is_err() && f.unwrap_err() == IoError.NotFound && create) f = fs.open(path, Mode.CreateReadWrite);
+    if (f.is_err()) return err(f.unwrap_err());
+    return ok(Store { file: f.unwrap(), alloc: alloc });
+}
+
+/// Creates an empty in-memory store.
+pub Store open_memory(mut Allocator alloc) {
+    return Store { memory: true, alloc: alloc };
+}
+
+/// Returns `true` for the in-memory backend.
+pub bool is_memory(Store* self) {
+    return self.memory;
+}
+
+/// Takes an exclusive advisory lock on the file (`false` if another process holds it). Memory stores
+/// always succeed.
+pub Result<bool, IoError> try_lock(mut Store* self) {
+    if (self.memory) return ok(true);
+    return self.file.try_lock_exclusive();
+}
+
+/// Size of the store in bytes.
+pub Result<u64, IoError> size(mut Store* self) {
+    if (self.memory) return ok(self.mem_len);
+    return self.file.size();
+}
+
+/// Reads `out.len` bytes at byte offset `off`; bytes past the end read as zero. Returns the number of
+/// bytes that existed.
+pub Result<usize, IoError> read_at(mut Store* self, u64 off, mut u8[] out) {
+    if (out.len == 0) return ok(0 as usize);
+    if (self.memory) {
+        mut usize n = 0;
+        if (off < self.mem_len) n = min((self.mem_len - off) as usize, out.len);
+        if (n > 0) _ = bytes.copy(out, self.mem[(off as usize)..((off as usize) + n)]);
+        if (n < out.len) bytes.fill(@slice(&mut out[n], out.len - n), 0);
+        return ok(n);
+    }
+    if (mut sys.FILE* f = self.file.handle) {
+        sys.vx_sys_set_errno(0);
+        i64 got = sys.vx_file_pread(f, out.ptr, out.len, off as i64);
+        if (got < 0) return err(io.last_os_error());
+        usize n = got as usize;
+        if (n < out.len) bytes.fill(@slice(&mut out[n], out.len - n), 0);
+        return ok(n);
+    }
+    return err(IoError.InvalidInput);
+}
+
+/// Writes all of `data` at byte offset `off`, growing the store as needed.
+pub Status<IoError> write_at(mut Store* self, u64 off, u8[] data) {
+    if (data.len == 0) return Status.Ok;
+    if (self.memory) {
+        u64 end = off + (data.len as u64);
+        if (end > self.mem.len as u64) {
+            try self.grow(end as usize);
+        }
+        _ = bytes.copy(@slice(&mut self.mem[off as usize], data.len), data);
+        if (end > self.mem_len) self.mem_len = end;
+        return Status.Ok;
+    }
+    if (mut sys.FILE* f = self.file.handle) {
+        sys.vx_sys_set_errno(0);
+        if (sys.vx_file_pwrite(f, data.ptr, data.len, off as i64) != 0) return Status.Err { error: io.last_os_error() };
+        return Status.Ok;
+    }
+    return Status.Err { error: IoError.InvalidInput };
+}
+
+/// Grows the memory buffer to at least `need` bytes (doubling).
+Status<IoError> grow(mut Store* self, usize need) {
+    mut usize cap = self.mem.len;
+    if (cap == 0) cap = 65536;
+    while (cap < need) { cap *= 2; }
+    if (self.mem.len == 0) {
+        self.mem = mem.alloc_slice<u8>(self.alloc, cap) catch return Status.Err { error: IoError.NoSpace };
+    } else {
+        self.mem = mem.realloc_slice<u8>(self.alloc, self.mem, cap) catch return Status.Err { error: IoError.NoSpace };
+    }
+    return Status.Ok;
+}
+
+/// Makes everything written so far durable (`fsync`; `F_FULLFSYNC` on macOS). No-op in memory.
+pub Status<IoError> sync(mut Store* self) {
+    if (self.memory) return Status.Ok;
+    if (mut sys.FILE* f = self.file.handle) {
+        sys.vx_sys_set_errno(0);
+        if (sys.vx_file_fsync_only(f) != 0) return Status.Err { error: io.last_os_error() };
+        return Status.Ok;
+    }
+    return Status.Err { error: IoError.InvalidInput };
+}
+
+/// Closes the file (releasing its lock) or frees the memory buffer.
+pub void close(mut Store* self) {
+    if (self.memory) {
+        if (self.mem.len > 0) mem.free_slice<u8>(self.alloc, self.mem);
+        self.mem = @slice(self.mem.ptr, 0);
+        self.mem_len = 0;
+        return;
+    }
+    _ = self.file.unlock();
+    self.file.close();
+}

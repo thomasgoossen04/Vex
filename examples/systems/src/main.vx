@@ -1,0 +1,144 @@
+module systems;
+
+import engine.core;
+import engine.core.Drawable;
+@c_import("stdio.h") as c;
+
+// ---------------------------------------------------------------- interfaces
+interface Shape {
+    f32 area(self);
+    void scale(mut self, f32 k);
+}
+
+struct Circle : Shape { pub f32 r; }
+struct Rect : Shape { pub f32 w; pub f32 h; }
+
+f32 area(Circle* self) { return 3.0 * self.r * self.r; }
+void scale(mut Circle* self, f32 k) { self.r *= k; }
+f32 area(Rect self) { return self.w * self.h; }
+void scale(mut Rect* self, f32 k) { self.w *= k; self.h *= k; }
+
+struct Sprite : Drawable { int id; }
+int draw(Sprite* self, int depth) { return self.id * 10 + depth; }
+
+struct Label : core.Drawable { int len; }
+int draw(Label* self, int depth) { return self.len + depth; }
+
+struct Scene { Drawable[2] items; Drawable? focus; }
+
+int draw_all(Drawable[] xs) {
+    mut int sum = 0;
+    for (d in xs) { sum += d.draw(1); }
+    return sum;
+}
+
+// ---------------------------------------------------------------- generics
+f32 total_area<T: Shape>(T[] shapes) {
+    mut f32 sum = 0;
+    for (s in shapes) { sum += s.area(); }
+    return sum;
+}
+
+void grow<T: Shape>(mut T* x) { x.scale(2); }
+
+T choose<T>(bool first, T a, T b) {
+    if (first) { return a; }
+    return b;
+}
+
+struct Stack<T> { T[8] items; usize len; }
+
+void push<T>(mut Stack<T>* self, T v) { self.items[self.len] = v; self.len += 1; }
+T top<T>(Stack<T>* self) { return self.items[self.len - 1]; }
+
+// ---------------------------------------------------------------- function pointers
+int add(int a, int b) { return a + b; }
+int mul(int a, int b) { return a * b; }
+
+struct Button { string label; fn(int, int) -> int on_click; }
+
+// ---------------------------------------------------------------- attributes & reflection
+attribute Route for fn(int) -> int { string path; int weight; }
+attribute Component for struct { string tag; }
+attribute Serialize { string key; }
+
+@Route("/double") int double_it(int x) { return x * 2; }
+@Route(path: "/square", weight: 3) int square(int x) { return x * x; }
+
+@core.Cmd("inc") int inc(int x) { return x + 1; }
+@core.Cmd(name: "neg") int neg(int x) { return -x; }
+
+@Component("pos") struct Pos { @Serialize("px") pub f32 x; pub f32 y; @Serialize("pz") pub f32 z; }
+
+void main() {
+    c.printf("=== M6: interfaces, generics, fn pointers, reflection ===\n");
+
+    mut Circle ci = Circle { r: 1 };
+    Rect re = Rect { w: 2, h: 3 };
+    Shape s = &ci;
+    mut Shape ms = &mut ci;
+    ms.scale(2);
+    c.printf("circle area %.1f (after scale through `mut Shape`)\n", s.area() as f64);
+    Shape? none = null;
+    Shape pick = none ?? &re;
+    c.printf("fallback shape area %.1f\n", pick.area() as f64);
+
+    Sprite sp = Sprite { id: 3 };
+    Label lb = Label { len: 5 };
+    Scene scene = Scene { items: [&sp, &lb], focus: &lb };
+    c.printf("draw_all %d\n", draw_all(scene.items));
+    if (Drawable f = scene.focus) { c.printf("focus %d\n", f.draw(0)); }
+    c.printf("render %d\n", core.render(&sp, 1));
+
+    Circle[2] circles = [Circle { r: 1 }, Circle { r: 2 }];
+    c.printf("total_area %.1f\n", total_area(circles) as f64);
+    grow(&mut ci);
+    c.printf("grown radius %.1f\n", ci.r as f64);
+    c.printf("choose %d %.1f %d\n", choose(false, 3, 7), choose(true, 1.5, 0.5), choose<i64>(true, 5, 9) as int);
+
+    mut Stack<int> st = Stack<int> {};
+    st.push(10);
+    st.push(20);
+    c.printf("stack top %d len %d\n", st.top(), st.len as int);
+
+    mut core.Box<core.Maybe<int>> box = core.Box<core.Maybe<int>> { value: core.Maybe.Nothing };
+    c.printf("box empty -> %d\n", core.or_else(box.get(), -1));
+    box.set(core.Maybe.Just { v: 9 });
+    c.printf("box full -> %d\n", core.or_else(box.get(), -1));
+
+    fn(int, int) -> int op = add;
+    Button b = Button { label: "x", on_click: mul };
+    (fn(int, int) -> int)? missing = null;
+    fn(int, int) -> int fallback = missing ?? add;
+    c.printf("fn pointers %d %d %d\n", op(2, 3), b.on_click(4, 5), fallback(1, 1));
+
+    for (r in @collect(Route)) {
+        c.printf("route %.*s weight=%d f(7)=%d\n", r.attr.path.len as int, r.attr.path.ptr, r.attr.weight, r.func(7));
+    }
+    core.Cmd.Entry[] cmds = @collect(core.Cmd);
+    for (cmd in cmds) {
+        c.printf("cmd %.*s(41) = %d\n", cmd.attr.name.len as int, cmd.attr.name.ptr, core.apply(cmd.func, 41));
+    }
+    for (comp in @collect(Component)) {
+        c.printf("component %.*s tag=%.*s size=%d\n", comp.name.len as int, comp.name.ptr, comp.attr.tag.len as int, comp.attr.tag.ptr, comp.size as int);
+    }
+    for (fi in @fields(Pos)) {
+        c.printf("field %.*s offset=%d type=%.*s\n", fi.name.len as int, fi.name.ptr, fi.offset as int, fi.type_name.len as int, fi.type_name.ptr);
+    }
+    for (sf in @fields(Pos, Serialize)) {
+        c.printf("serialize %.*s as \"%.*s\"\n", sf.name.len as int, sf.name.ptr, sf.attr.key.len as int, sf.attr.key.ptr);
+    }
+}
+
+test "generics inside tests" {
+    core.Box<int> bx = core.Box { value: 4 };
+    assert_eq(bx.get(), 4);
+    Sprite s = Sprite { id: 1 };
+    assert_eq(core.render(&s, 0), 30);
+}
+
+test "interface dispatch" {
+    Rect r = Rect { w: 2, h: 2 };
+    Shape s = &r;
+    assert_eq(s.area(), 4.0);
+}

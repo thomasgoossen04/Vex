@@ -1,0 +1,9 @@
+// torture: expect_fail
+// torture: expect_error: E0381
+// Declaring a non-null pointer without initializing it.
+
+module memsafety_uninit_nonnull;
+int main() {
+    mut int* p;
+    return *p;
+}

@@ -1,0 +1,52 @@
+module main;
+
+import std.core.*;
+import std.fmt;
+import std.math.vec.vec3;
+import std.math.vec.vec4;
+import std.math.mat;
+import gpu;
+import gpu.backend.*;
+import gpu.window;
+import shaders;
+
+int main() {
+    mut gpu.Device dev = gpu.open().expect("failed to open GPU device");
+    defer dev.destroy();
+
+    Capabilities caps = dev.capabilities();
+    fmt.println("GPU Device: {} (compute={}, ray_query={}, rt_pipeline={})", [
+        fmt.s(caps.device_name),
+        fmt.b(caps.compute),
+        fmt.b(caps.ray_query),
+        fmt.b(caps.raytracing_pipeline),
+    ]);
+
+    mut window.Window win = window.open_headless(640, 480).expect("failed to open window");
+    defer win.destroy();
+
+    shaders.Vertex[3] triangle = [
+        shaders.Vertex { pos: vec3( 0.0,  0.5, 0.0), color: vec3(1.0, 0.2, 0.2) },
+        shaders.Vertex { pos: vec3(-0.5, -0.5, 0.0), color: vec3(0.2, 1.0, 0.2) },
+        shaders.Vertex { pos: vec3( 0.5, -0.5, 0.0), color: vec3(0.2, 0.4, 1.0) },
+    ];
+    mut gpu.Buffer<shaders.Vertex> vbuf = dev.create_buffer_from<shaders.Vertex>(
+        triangle, USAGE_VERTEX, MemoryLocation.CpuToGpu
+    ).expect("vertex buffer");
+    defer vbuf.destroy();
+
+    ShaderEntry vs = gpu.shader("shaders", "vs_main");
+    ShaderEntry fs = gpu.shader("shaders", "fs_main");
+    fmt.println("Compiled shaders: vs ({} SPIR-V words), fs ({} SPIR-V words)", [
+        fmt.u(vs.spirv.len as u64),
+        fmt.u(fs.spirv.len as u64),
+    ]);
+
+    shaders.FrameUniforms uniforms = shaders.FrameUniforms {
+        mvp: mat.identity(),
+        tint: vec4(1.0, 1.0, 1.0, 1.0),
+        time: 0.0,
+    };
+    _ = uniforms;
+    return 0;
+}

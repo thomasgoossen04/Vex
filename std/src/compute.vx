@@ -1,0 +1,318 @@
+/// GPU compute runtime and kernel intrinsics behind `compute module` files ([compute modules](spec:module-kinds/compute-modules)).
+///
+/// Every `compute module` imports this module implicitly (as `compute`). Inside a `compute module`,
+/// `@compute.kernel` marks GPU entry points and `compute.global_id`, `compute.atomic_add_i64`, etc.
+/// lower to OpenCL C or CUDA C depending on `[compute] backend` in `vmm.toml` (or `-D COMPUTE_BACKEND=cuda`).
+///
+/// On the CPU side, import `std.compute` and your `compute module` to share struct layouts, allocate
+/// device buffers, load the embedded module program, and dispatch kernels.
+module std.compute;
+
+import std.core.*;
+import std.string;
+@c_import("vx_compute.h") as rt;
+
+/// Marks a `pub` function in a `compute module` as a GPU kernel entry point.
+pub attribute kernel;
+
+// ----- GPU kernel intrinsics (lowered by the `compute` emitter; never called on CPU) -----
+
+/// Global work-item index along dimension `dim` (0, 1, or 2).
+pub usize global_id(u32 dim) { _ = dim; return 0; }
+/// Total number of global work-items along dimension `dim`.
+pub usize global_size(u32 dim) { _ = dim; return 0; }
+/// Local work-item index within its work-group along dimension `dim`.
+pub usize local_id(u32 dim) { _ = dim; return 0; }
+/// Work-group size along dimension `dim`.
+pub usize local_size(u32 dim) { _ = dim; return 0; }
+/// Work-group index along dimension `dim`.
+pub usize group_id(u32 dim) { _ = dim; return 0; }
+/// Number of work-groups along dimension `dim`.
+pub usize num_groups(u32 dim) { _ = dim; return 0; }
+/// Work-group memory barrier.
+pub void barrier() {}
+
+/// Atomic fetch-add on a global `i32` pointer; returns the previous value.
+pub i32 atomic_add_i32(mut i32* p, i32 v) { _ = p; _ = v; return 0; }
+/// Atomic fetch-add on a global `u32` pointer; returns the previous value.
+pub u32 atomic_add_u32(mut u32* p, u32 v) { _ = p; _ = v; return 0; }
+/// Atomic fetch-add on a global `i64` pointer; returns the previous value.
+pub i64 atomic_add_i64(mut i64* p, i64 v) { _ = p; _ = v; return 0; }
+/// Atomic fetch-add on a global `u64` pointer; returns the previous value.
+pub u64 atomic_add_u64(mut u64* p, u64 v) { _ = p; _ = v; return 0; }
+
+/// Atomic fetch-min on a global `i32` pointer; returns the previous value.
+pub i32 atomic_min_i32(mut i32* p, i32 v) { _ = p; _ = v; return 0; }
+/// Atomic fetch-min on a global `i64` pointer; returns the previous value.
+pub i64 atomic_min_i64(mut i64* p, i64 v) { _ = p; _ = v; return 0; }
+/// Atomic fetch-max on a global `i32` pointer; returns the previous value.
+pub i32 atomic_max_i32(mut i32* p, i32 v) { _ = p; _ = v; return 0; }
+/// Atomic fetch-max on a global `i64` pointer; returns the previous value.
+pub i64 atomic_max_i64(mut i64* p, i64 v) { _ = p; _ = v; return 0; }
+
+/// Atomic compare-and-swap on a global `u32` pointer; returns the previous value.
+pub u32 atomic_cas_u32(mut u32* p, u32 expected, u32 desired) { _ = p; _ = expected; _ = desired; return 0; }
+/// Atomic compare-and-swap on a global `u64` pointer; returns the previous value.
+pub u64 atomic_cas_u64(mut u64* p, u64 expected, u64 desired) { _ = p; _ = expected; _ = desired; return 0; }
+/// Atomic compare-and-swap on a global `i32` pointer; returns the previous value.
+pub i32 atomic_cas_i32(mut i32* p, i32 expected, i32 desired) { _ = p; _ = expected; _ = desired; return 0; }
+/// Atomic compare-and-swap on a global `i64` pointer; returns the previous value.
+pub i64 atomic_cas_i64(mut i64* p, i64 expected, i64 desired) { _ = p; _ = expected; _ = desired; return 0; }
+
+// ----- Host runtime API -----
+
+/// Compute backend selection.
+pub enum Backend {
+    /// Picks CUDA if a compute module was compiled for CUDA, otherwise OpenCL (with fallback).
+    Auto,
+    /// OpenCL runtime (`libOpenCL`).
+    OpenCL,
+    /// NVIDIA CUDA runtime (`libcuda` + `libnvrtc`).
+    Cuda
+}
+
+string cstr_view(char? raw) {
+    if (char* p = raw) {
+        usize n = rt.strlen(p);
+        return string.from_bytes(@slice(p as u8*, n));
+    }
+    return "";
+}
+
+string last_err() {
+    return cstr_view(rt.vx_compute_last_error());
+}
+
+/// A GPU (or accelerator) compute device.
+pub struct Device {
+    mut rt.vx_compute_device? raw;
+}
+
+/// Opens the default compute device (matching the compiled compute modules' backend).
+pub Result<Device, string> create_device(Backend backend) {
+    mut int pref = 0;
+    match (backend) {
+        Backend.Auto => pref = 0,
+        Backend.OpenCL => pref = 1,
+        Backend.Cuda => pref = 2,
+    }
+    mut rt.vx_compute_device? raw = rt.vx_compute_device_create(pref);
+    if (raw == null) return err(last_err());
+    return ok(Device { raw: raw });
+}
+
+/// Convenience for `create_device(Backend.Auto)`.
+pub Result<Device, string> open() {
+    return create_device(Backend.Auto);
+}
+
+pub void destroy(mut Device* self) {
+    if (mut rt.vx_compute_device* d = self.raw) {
+        rt.vx_compute_device_destroy(d);
+        self.raw = null;
+    }
+}
+
+/// Device name reported by the driver (e.g. `"NVIDIA GeForce RTX 5070 Ti"`).
+@view
+pub string name(Device* self) {
+    if (rt.vx_compute_device* d = self.raw) {
+        return cstr_view(rt.vx_compute_device_name(d));
+    }
+    return "";
+}
+
+/// Active backend name (`"opencl"` or `"cuda"`).
+@view
+pub string backend_name(Device* self) {
+    if (rt.vx_compute_device* d = self.raw) {
+        return cstr_view(rt.vx_compute_device_backend_name(d));
+    }
+    return "none";
+}
+
+/// Returns `true` if the device supports 64-bit floating-point (`f64`) kernels.
+pub bool supports_f64(Device* self) {
+    if (rt.vx_compute_device* d = self.raw) {
+        return rt.vx_compute_device_supports_f64(d);
+    }
+    return false;
+}
+
+/// Waits for all queued GPU operations on this device to complete.
+pub bool finish(mut Device* self) {
+    if (mut rt.vx_compute_device* d = self.raw) {
+        return rt.vx_compute_finish(d);
+    }
+    return false;
+}
+
+/// A compiled compute program (from a `compute module` or raw source).
+pub struct Program {
+    mut rt.vx_compute_program? raw;
+}
+
+/// Loads and JIT-compiles a `compute module` by its dotted module name (e.g. `"brc_gpu"`).
+pub Result<Program, string> load(mut Device* self, string module_name) {
+    if (mut rt.vx_compute_device* d = self.raw) {
+        mut u8[256] name_buf = [];
+        if (module_name.len >= 255) return err("module name too long");
+        for (i, b in module_name) name_buf[i] = b;
+        name_buf[module_name.len] = 0;
+        mut rt.vx_compute_program? p = rt.vx_compute_program_load(d, &name_buf[0] as char*);
+        if (p == null) return err(last_err());
+        return ok(Program { raw: p });
+    }
+    return err("device is closed");
+}
+
+/// Compiles raw backend source (OpenCL C or CUDA C) directly.
+pub Result<Program, string> compile_source(mut Device* self, string src) {
+    if (mut rt.vx_compute_device* d = self.raw) {
+        mut rt.vx_compute_program? p = rt.vx_compute_program_compile(d, src.ptr as char*, src.len);
+        if (p == null) return err(last_err());
+        return ok(Program { raw: p });
+    }
+    return err("device is closed");
+}
+
+pub void destroy(mut Program* self) {
+    if (mut rt.vx_compute_program* p = self.raw) {
+        rt.vx_compute_program_destroy(p);
+        self.raw = null;
+    }
+}
+
+/// A typed device memory buffer holding `len` elements of `T`.
+pub struct Buffer<T> {
+    mut rt.vx_compute_buffer? raw;
+    pub usize len;
+}
+
+/// Allocates an uninitialized device buffer for `n` elements of `T`.
+pub Result<Buffer<T>, string> alloc<T>(mut Device* self, usize n) {
+    if (mut rt.vx_compute_device* d = self.raw) {
+        usize bytes = n * @sizeof(T);
+        mut rt.vx_compute_buffer? b = rt.vx_compute_buffer_alloc(d, bytes, n as u64);
+        if (b == null) return err(last_err());
+        return ok(Buffer<T> { raw: b, len: n });
+    }
+    return err("device is closed");
+}
+
+/// Allocates a device buffer and uploads `data` into it.
+pub Result<Buffer<T>, string> alloc_from<T>(mut Device* self, T[] data) {
+    mut Buffer<T> buf = try self.alloc<T>(data.len);
+    errdefer buf.destroy();
+    _ = try buf.write(data);
+    return ok(buf);
+}
+
+pub void destroy<T>(mut Buffer<T>* self) {
+    if (mut rt.vx_compute_buffer* b = self.raw) {
+        rt.vx_compute_buffer_destroy(b);
+        self.raw = null;
+        self.len = 0;
+    }
+}
+
+/// Uploads `src` into the device buffer.
+pub Result<bool, string> write<T>(mut Buffer<T>* self, T[] src) {
+    if (mut rt.vx_compute_buffer* b = self.raw) {
+        if (src.len == 0) return ok(true);
+        usize bytes = src.len * @sizeof(T);
+        if (!rt.vx_compute_buffer_write(b, &src[0] as void*, bytes)) return err(last_err());
+        return ok(true);
+    }
+    return err("buffer is closed");
+}
+
+/// Downloads the device buffer into `dst`.
+pub Result<bool, string> read_into<T>(Buffer<T>* self, mut T[] dst) {
+    if (rt.vx_compute_buffer* b = self.raw) {
+        if (dst.len == 0) return ok(true);
+        usize bytes = dst.len * @sizeof(T);
+        if (!rt.vx_compute_buffer_read(b, &mut dst[0] as mut void*, bytes)) return err(last_err());
+        return ok(true);
+    }
+    return err("buffer is closed");
+}
+
+/// A compiled GPU kernel entry point.
+pub struct Kernel {
+    mut rt.vx_compute_kernel? raw;
+}
+
+/// Looks up a `@compute.kernel` function by name in `self`.
+pub Result<Kernel, string> get_kernel(mut Program* self, string name) {
+    if (mut rt.vx_compute_program* p = self.raw) {
+        mut u8[256] name_buf = [];
+        if (name.len >= 255) return err("kernel name too long");
+        for (i, b in name) name_buf[i] = b;
+        name_buf[name.len] = 0;
+        mut rt.vx_compute_kernel? k = rt.vx_compute_kernel_create(p, &name_buf[0] as char*);
+        if (k == null) return err(last_err());
+        return ok(Kernel { raw: k });
+    }
+    return err("program is closed");
+}
+
+pub void destroy(mut Kernel* self) {
+    if (mut rt.vx_compute_kernel* k = self.raw) {
+        rt.vx_compute_kernel_destroy(k);
+        self.raw = null;
+    }
+}
+
+/// Resets the argument cursor to 0 before pushing arguments for a dispatch.
+pub void reset_args(mut Kernel* self) {
+    if (mut rt.vx_compute_kernel* k = self.raw) {
+        rt.vx_compute_kernel_reset_args(k);
+    }
+}
+
+/// Pushes a `Buffer<T>` argument (passes both device pointer and element count, matching a `T[]` / `mut T[]` kernel parameter).
+pub void push_buf<T>(mut Kernel* self, Buffer<T>* buf) {
+    if (mut rt.vx_compute_kernel* k = self.raw) {
+        if (rt.vx_compute_buffer* b = buf.raw) {
+            _ = rt.vx_compute_kernel_push_buf(k, b);
+        }
+    }
+}
+
+pub void push_i32(mut Kernel* self, i32 v) {
+    if (mut rt.vx_compute_kernel* k = self.raw) _ = rt.vx_compute_kernel_push_i32(k, v);
+}
+
+pub void push_u32(mut Kernel* self, u32 v) {
+    if (mut rt.vx_compute_kernel* k = self.raw) _ = rt.vx_compute_kernel_push_u32(k, v);
+}
+
+pub void push_i64(mut Kernel* self, i64 v) {
+    if (mut rt.vx_compute_kernel* k = self.raw) _ = rt.vx_compute_kernel_push_i64(k, v);
+}
+
+pub void push_u64(mut Kernel* self, u64 v) {
+    if (mut rt.vx_compute_kernel* k = self.raw) _ = rt.vx_compute_kernel_push_u64(k, v);
+}
+
+pub void push_usize(mut Kernel* self, usize v) {
+    self.push_u64(v as u64);
+}
+
+pub void push_f32(mut Kernel* self, f32 v) {
+    if (mut rt.vx_compute_kernel* k = self.raw) _ = rt.vx_compute_kernel_push_f32(k, v);
+}
+
+pub void push_f64(mut Kernel* self, f64 v) {
+    if (mut rt.vx_compute_kernel* k = self.raw) _ = rt.vx_compute_kernel_push_f64(k, v);
+}
+
+/// Launches the kernel with `global_x` work-items and work-group size `local_x` (0 uses default 256), and waits for completion.
+pub Result<bool, string> dispatch(mut Kernel* self, usize global_x, usize local_x) {
+    if (mut rt.vx_compute_kernel* k = self.raw) {
+        if (!rt.vx_compute_kernel_dispatch(k, global_x, local_x)) return err(last_err());
+        return ok(true);
+    }
+    return err("kernel is closed");
+}

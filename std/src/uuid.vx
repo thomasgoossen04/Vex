@@ -1,0 +1,303 @@
+/// Universally Unique Identifiers (RFC 9562): version 4 (random) and version 7 (Unix-timestamp
+/// ordered), parsing, formatting (`fmt.Formattable`), comparison and byte conversion.
+///
+/// ```vex
+/// import std.uuid;
+/// import std.uuid.Uuid;
+/// import std.fmt;
+///
+/// Uuid id = uuid.v4().unwrap();
+/// assert_eq(id.version(), 4 as u8);
+/// assert_eq(id.variant(), 2 as u8);
+///
+/// mut u8[36] buf = [];
+/// string text = id.to_string(&mut buf);
+/// Uuid parsed = uuid.parse(text).unwrap();
+/// assert(id.eq(parsed));
+/// ```
+module std.uuid;
+
+import std.core.Option;
+import std.core.Ordering;
+import std.core.Result;
+import std.core.Status;
+import std.core.err;
+import std.core.none;
+import std.core.ok;
+import std.core.some;
+import std.crypto;
+import std.encoding.hex;
+import std.fmt;
+import std.io;
+import std.io.IoError;
+import std.rand;
+import std.string;
+import std.time;
+
+/// Length of a canonical hyphenated UUID string (`xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx`).
+pub usize STR_LEN = 36;
+
+/// Error returned by `parse` when the input is not a valid UUID string.
+pub enum ParseError {
+    /// Input length does not match any supported UUID representation.
+    InvalidLength,
+    /// Input contains a non-hexadecimal character where a hex digit was expected.
+    InvalidChar,
+    /// Hyphens, braces, or `urn:uuid:` prefix are misplaced.
+    InvalidFormat,
+}
+
+/// A 128-bit Universally Unique Identifier stored in big-endian (network) byte order.
+/// Implements `fmt.Formattable` (lowercase hex by default, uppercase with `{:X}`).
+pub struct Uuid : fmt.Formattable {
+    pub u8[16] bytes;
+}
+
+/// Returns the all-zero nil UUID (`00000000-0000-0000-0000-000000000000`).
+pub Uuid nil() {
+    return Uuid { bytes: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] };
+}
+
+/// Returns the all-ones max UUID (`ffffffff-ffff-ffff-ffff-ffffffffffff`).
+pub Uuid max() {
+    return Uuid {
+        bytes: [
+            0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+            0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+        ],
+    };
+}
+
+/// Constructs a `Uuid` directly from 16 raw bytes.
+pub Uuid from_bytes(u8[16] bytes) {
+    return Uuid { bytes: bytes };
+}
+
+/// Constructs a `Uuid` from a 16-byte slice. Returns `none` if `src.len != 16`.
+pub Option<Uuid> from_slice(u8[] src) {
+    if (src.len != 16) return none();
+    mut u8[16] b = [];
+    for (i in 0..16 as usize) {
+        b[i] = src[i];
+    }
+    return some(Uuid { bytes: b });
+}
+
+/// Sets the RFC 9562 version nibble (high 4 bits of byte 6) and variant bits (`10xx` in byte 8).
+void set_version_and_variant(mut u8[16]* b, u8 ver) {
+    assert(ver <= 15, "uuid: version must fit in 4 bits");
+    (*b)[6] = ((*b)[6] & 0x0F) | ((ver & 0x0F) << 4);
+    (*b)[8] = ((*b)[8] & 0x3F) | 0x80;
+}
+
+/// Generates a random version 4 UUID using the OS cryptographic random source (`std.crypto`).
+pub Result<Uuid, IoError> v4() {
+    mut u8[16] b = [];
+    try crypto.fill_random(&mut b);
+    set_version_and_variant(&mut b, 4);
+    return ok(Uuid { bytes: b });
+}
+
+/// Generates a version 4 UUID using a caller-provided `rand.Rng` (useful for deterministic tests).
+pub Uuid v4_with_rng(mut rand.Rng rng) {
+    mut u8[16] b = [];
+    u64 hi = rng.next_u64();
+    u64 lo = rng.next_u64();
+    for (i in 0..8 as usize) {
+        b[i] = ((hi >> ((7 - i) * 8)) & 0xFF) as u8;
+        b[8 + i] = ((lo >> ((7 - i) * 8)) & 0xFF) as u8;
+    }
+    set_version_and_variant(&mut b, 4);
+    return Uuid { bytes: b };
+}
+
+/// Generates a time-ordered version 7 UUID using the current UTC Unix timestamp in milliseconds
+/// and OS cryptographic randomness for the remaining 74 bits.
+pub Result<Uuid, IoError> v7() {
+    mut u8[16] b = [];
+    try crypto.fill_random(&mut b);
+    i64 ns = time.unix_time().as_ns();
+    mut u64 ms = 0;
+    if (ns > 0) ms = (ns / 1_000_000) as u64;
+    b[0] = ((ms >> 40) & 0xFF) as u8;
+    b[1] = ((ms >> 32) & 0xFF) as u8;
+    b[2] = ((ms >> 24) & 0xFF) as u8;
+    b[3] = ((ms >> 16) & 0xFF) as u8;
+    b[4] = ((ms >> 8) & 0xFF) as u8;
+    b[5] = (ms & 0xFF) as u8;
+    set_version_and_variant(&mut b, 7);
+    return ok(Uuid { bytes: b });
+}
+
+/// Generates a version 7 UUID with an explicit 48-bit Unix millisecond timestamp and `rand.Rng`.
+pub Uuid v7_at(u64 unix_ms, mut rand.Rng rng) {
+    mut u8[16] b = [];
+    u64 r1 = rng.next_u64();
+    u64 r2 = rng.next_u64();
+    b[0] = ((unix_ms >> 40) & 0xFF) as u8;
+    b[1] = ((unix_ms >> 32) & 0xFF) as u8;
+    b[2] = ((unix_ms >> 24) & 0xFF) as u8;
+    b[3] = ((unix_ms >> 16) & 0xFF) as u8;
+    b[4] = ((unix_ms >> 8) & 0xFF) as u8;
+    b[5] = (unix_ms & 0xFF) as u8;
+    b[6] = ((r1 >> 8) & 0xFF) as u8;
+    b[7] = (r1 & 0xFF) as u8;
+    for (i in 0..8 as usize) {
+        b[8 + i] = ((r2 >> ((7 - i) * 8)) & 0xFF) as u8;
+    }
+    set_version_and_variant(&mut b, 7);
+    return Uuid { bytes: b };
+}
+
+/// Parses a UUID string in canonical hyphenated (`36` chars), compact hex (`32` chars),
+/// braced (`{...}`), or URN (`urn:uuid:...`) form. Case-insensitive.
+pub Result<Uuid, ParseError> parse(string text) {
+    mut string s = text;
+    if (s.len == 45) {
+        if (string.starts_with(s, "urn:uuid:") || string.starts_with(s, "URN:UUID:")) {
+            s = string.slice(s, 9, 45);
+        } else {
+            return err(ParseError.InvalidFormat);
+        }
+    } else if (s.len == 38) {
+        if (s[0] == '{' && s[37] == '}') {
+            s = string.slice(s, 1, 37);
+        } else {
+            return err(ParseError.InvalidFormat);
+        }
+    }
+
+    if (s.len == 32) {
+        return parse_hex32(s);
+    }
+    if (s.len == 36) {
+        if (s[8] != '-' || s[13] != '-' || s[18] != '-' || s[23] != '-') {
+            return err(ParseError.InvalidFormat);
+        }
+        mut u8[16] b = [];
+        mut usize si = 0;
+        for (bi in 0..16 as usize) {
+            if (si == 8 || si == 13 || si == 18 || si == 23) si += 1;
+            u8 hi = hex.digit_value(s[si]);
+            u8 lo = hex.digit_value(s[si + 1]);
+            if (hi == 255 || lo == 255) return err(ParseError.InvalidChar);
+            b[bi] = (hi << 4) | lo;
+            si += 2;
+        }
+        return ok(Uuid { bytes: b });
+    }
+    return err(ParseError.InvalidLength);
+}
+
+Result<Uuid, ParseError> parse_hex32(string s) {
+    assert(s.len == 32, "uuid: expected 32 hex chars");
+    mut u8[16] b = [];
+    for (bi in 0..16 as usize) {
+        u8 hi = hex.digit_value(s[bi * 2]);
+        u8 lo = hex.digit_value(s[bi * 2 + 1]);
+        if (hi == 255 || lo == 255) return err(ParseError.InvalidChar);
+        b[bi] = (hi << 4) | lo;
+    }
+    return ok(Uuid { bytes: b });
+}
+
+/// Writes the canonical 36-byte lowercase hyphenated UUID into `out` and returns a `string` view.
+///
+/// # Panics
+///
+/// Panics if `out.len < STR_LEN` (36).
+pub string to_string(Uuid* self, mut u8[] out) {
+    assert(out.len >= STR_LEN, "uuid.to_string: output buffer must be at least 36 bytes");
+    write_hex_chars(self, out, false);
+    return string.from_bytes(out[0..STR_LEN]);
+}
+
+/// Writes the canonical 36-byte uppercase hyphenated UUID into `out` and returns a `string` view.
+///
+/// # Panics
+///
+/// Panics if `out.len < STR_LEN` (36).
+pub string to_string_upper(Uuid* self, mut u8[] out) {
+    assert(out.len >= STR_LEN, "uuid.to_string_upper: output buffer must be at least 36 bytes");
+    write_hex_chars(self, out, true);
+    return string.from_bytes(out[0..STR_LEN]);
+}
+
+void write_hex_chars(Uuid* self, mut u8[] out, bool upper) {
+    string digits = if_digits(upper);
+    mut usize pos = 0;
+    for (i in 0..16 as usize) {
+        if (i == 4 || i == 6 || i == 8 || i == 10) {
+            out[pos] = '-';
+            pos += 1;
+        }
+        u8 v = self.bytes[i];
+        out[pos] = digits[(v >> 4) as usize];
+        out[pos + 1] = digits[(v & 0x0F) as usize];
+        pos += 2;
+    }
+    assert(pos == STR_LEN, "uuid: formatted length mismatch");
+}
+
+string if_digits(bool upper) {
+    if (upper) return "0123456789ABCDEF";
+    return "0123456789abcdef";
+}
+
+/// Formats the UUID for `std.fmt`. Uses uppercase hex when the format type is `X`, lowercase otherwise.
+pub Status<IoError> format(Uuid* self, mut io.Writer w, fmt.Spec spec) {
+    mut u8[36] buf = [];
+    bool upper = spec.ty == 'X';
+    write_hex_chars(self, &mut buf, upper);
+    return io.write_all(w, buf);
+}
+
+/// Returns the version nibble (1..15) stored in byte 6.
+pub u8 version(Uuid* self) {
+    return (self.bytes[6] >> 4) & 0x0F;
+}
+
+/// Returns the variant code: `0` (NCS), `2` (RFC 9562 / DCE), `6` (Microsoft), or `7` (reserved).
+pub u8 variant(Uuid* self) {
+    u8 b = self.bytes[8];
+    if ((b & 0x80) == 0) return 0;
+    if ((b & 0xC0) == 0x80) return 2;
+    if ((b & 0xE0) == 0xC0) return 6;
+    return 7;
+}
+
+/// Returns `true` if all 16 bytes are zero.
+pub bool is_nil(Uuid* self) {
+    for (b in self.bytes) {
+        if (b != 0) return false;
+    }
+    return true;
+}
+
+/// Extracts the 48-bit Unix millisecond timestamp if this is a version 7 UUID, or `none` otherwise.
+pub Option<u64> timestamp_ms(Uuid* self) {
+    if (self.version() != 7) return none();
+    mut u64 ms = 0;
+    for (i in 0..6 as usize) {
+        ms = (ms << 8) | (self.bytes[i] as u64);
+    }
+    return some(ms);
+}
+
+/// Returns `true` if `self` and `other` have identical bytes.
+pub bool eq(Uuid* self, Uuid other) {
+    for (i in 0..16 as usize) {
+        if (self.bytes[i] != other.bytes[i]) return false;
+    }
+    return true;
+}
+
+/// Lexicographically compares two UUIDs by their 16-byte big-endian representation.
+/// For version 7 UUIDs, this orders chronologically by timestamp.
+pub Ordering cmp(Uuid* self, Uuid other) {
+    for (i in 0..16 as usize) {
+        if (self.bytes[i] < other.bytes[i]) return Ordering.Less;
+        if (self.bytes[i] > other.bytes[i]) return Ordering.Greater;
+    }
+    return Ordering.Equal;
+}

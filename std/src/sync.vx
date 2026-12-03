@@ -1,0 +1,574 @@
+/// Blocking synchronization primitives for OS threads: `Lock`, `CondVar`, `RwLock<T>`, `WaitGroup`
+/// and the bounded multi-producer / multi-consumer `Channel<T>`.
+///
+/// Every primitive allocates its OS object from an `Allocator` (`create_*`) and must be released
+/// with `destroy()` once no thread uses it any more. All methods take a read-only `self`, so threads
+/// share a primitive through a plain pointer (`Channel<int>*`). Primitives must not be copied after
+/// creation except by copying the handle struct itself (all copies refer to the same OS object).
+///
+/// The built-in `Mutex<T>` and `atomic<T>` (see [Concurrency](spec:concurrency)) are lighter and
+/// need no allocation; use `std.sync` when a thread has to **sleep** until something happens
+/// (`CondVar`, `Channel`, `WaitGroup`) or when many readers share data (`RwLock<T>`).
+///
+/// ```vex
+/// import std.sync;
+/// import std.thread;
+///
+/// void produce(mut void* arg) {
+///     sync.Channel<int>* ch = arg as sync.Channel<int>*;
+///     for (i in 0..10) { ch.send(i).unwrap(); }
+///     ch.close();
+/// }
+///
+/// mut sync.Channel<int> ch = sync.create_channel<int>(ctx.allocator, 4).unwrap();
+/// defer ch.destroy();
+/// mut thread.Thread t = thread.spawn(ctx.allocator, produce, &mut ch).unwrap();
+/// mut int total = 0;
+/// for (_ in 0..10) { total += ch.recv().unwrap(); }
+/// t.join();
+/// assert_eq(total, 45);
+/// ```
+module std.sync;
+
+import std.core.*;
+import std.mem;
+import std.mem.Allocator;
+import std.time;
+import std.time.Duration;
+import std.time.Instant;
+
+@c_import("vx_thread.h") as sys;
+
+/// Why a synchronization primitive could not be created.
+pub enum SyncError {
+    /// The allocator could not provide memory for the primitive.
+    OutOfMemory,
+    /// The operating system failed to initialize the primitive.
+    SystemError,
+}
+
+/// Why a `Channel` operation did not transfer a value.
+pub enum ChannelError {
+    /// The channel was closed (`send`), or closed and drained (`recv`).
+    Closed,
+    /// `try_send` found the channel full.
+    Full,
+    /// `try_recv` found the channel empty.
+    Empty,
+    /// `recv_timeout` / `send_timeout` gave up after the timeout.
+    Timeout,
+}
+
+/// Human-readable name for a `SyncError`.
+pub string error_name(SyncError e) {
+    match (e) {
+        SyncError.OutOfMemory => return "OutOfMemory";
+        SyncError.SystemError => return "SystemError";
+    }
+}
+
+/// Human-readable name for a `ChannelError`.
+pub string channel_error_name(ChannelError e) {
+    match (e) {
+        ChannelError.Closed => return "Closed";
+        ChannelError.Full => return "Full";
+        ChannelError.Empty => return "Empty";
+        ChannelError.Timeout => return "Timeout";
+    }
+}
+
+/// Allocates 8-byte aligned storage for an OS object of `size` bytes.
+Result<mut u64[], SyncError> alloc_os(mut Allocator alloc, usize size) {
+    assert(size > 0, "OS object has a size");
+    usize words = (size + 7) / 8;
+    mut u64[] block = mem.alloc_slice<u64>(alloc, words) catch return err(SyncError.OutOfMemory);
+    for (mut w* in block) { *w = 0; }
+    return ok(block);
+}
+
+// ----- Lock -----
+
+/// A blocking mutual-exclusion lock (an OS mutex: `pthread_mutex_t` / `SRWLOCK`). It protects no
+/// data by itself; pair it with a `CondVar`, or prefer the built-in `Mutex<T>` to guard a value.
+///
+/// Not reentrant: locking it twice from one thread deadlocks.
+pub struct Lock {
+    mut Allocator alloc;
+    mut u64[] os;
+}
+
+/// Creates an unlocked `Lock`. Release it with `destroy`.
+pub Result<Lock, SyncError> create_lock(mut Allocator alloc) {
+    mut u64[] os = try alloc_os(alloc, sys.vx_mutex_size());
+    errdefer mem.free_slice<u64>(alloc, os);
+    if (!sys.vx_mutex_init(os.ptr)) return err(SyncError.SystemError);
+    return ok(Lock { alloc: alloc, os: os });
+}
+
+/// Destroys the lock and frees its memory. It must be unlocked and unused by other threads.
+pub void destroy(mut Lock* self) {
+    if (self.os.len == 0) return;
+    sys.vx_mutex_destroy(self.os.ptr);
+    mem.free_slice<u64>(self.alloc, self.os);
+    self.os = @slice(self.os.ptr, 0);
+}
+
+/// Blocks until the calling thread holds the lock.
+pub void lock(Lock* self) {
+    assert(self.os.len > 0, "Lock.lock on a destroyed lock");
+    sys.vx_mutex_lock(self.os.ptr);
+}
+
+/// Takes the lock if it is free and returns `true`; returns `false` without blocking otherwise.
+pub bool try_lock(Lock* self) {
+    assert(self.os.len > 0, "Lock.try_lock on a destroyed lock");
+    return sys.vx_mutex_trylock(self.os.ptr);
+}
+
+/// Releases the lock. The calling thread must hold it.
+pub void unlock(Lock* self) {
+    assert(self.os.len > 0, "Lock.unlock on a destroyed lock");
+    sys.vx_mutex_unlock(self.os.ptr);
+}
+
+// ----- CondVar -----
+
+/// A condition variable: threads sleep in `wait` until another thread calls `notify_one` /
+/// `notify_all`. Always wait in a loop that re-checks the condition, since wake-ups may be spurious:
+///
+/// ```vex
+/// import std.sync;
+///
+/// mut sync.Lock l = sync.create_lock(ctx.allocator).unwrap();
+/// defer l.destroy();
+/// mut sync.CondVar cv = sync.create_cond_var(ctx.allocator).unwrap();
+/// defer cv.destroy();
+/// bool ready = true;
+/// l.lock();
+/// while (!ready) { cv.wait(&l); }
+/// l.unlock();
+/// ```
+pub struct CondVar {
+    mut Allocator alloc;
+    mut u64[] os;
+}
+
+/// Creates a `CondVar`. Release it with `destroy`.
+pub Result<CondVar, SyncError> create_cond_var(mut Allocator alloc) {
+    mut u64[] os = try alloc_os(alloc, sys.vx_cond_size());
+    errdefer mem.free_slice<u64>(alloc, os);
+    if (!sys.vx_cond_init(os.ptr)) return err(SyncError.SystemError);
+    return ok(CondVar { alloc: alloc, os: os });
+}
+
+/// Destroys the condition variable. No thread may be waiting on it.
+pub void destroy(mut CondVar* self) {
+    if (self.os.len == 0) return;
+    sys.vx_cond_destroy(self.os.ptr);
+    mem.free_slice<u64>(self.alloc, self.os);
+    self.os = @slice(self.os.ptr, 0);
+}
+
+/// Atomically releases `lock` (which the caller must hold), sleeps until notified, and re-acquires
+/// `lock` before returning.
+pub void wait(CondVar* self, Lock* lock) {
+    assert(self.os.len > 0, "CondVar.wait on a destroyed condition variable");
+    assert(lock.os.len > 0, "CondVar.wait with a destroyed lock");
+    sys.vx_cond_wait(self.os.ptr, lock.os.ptr);
+}
+
+/// Like `wait`, but gives up after `timeout`. Returns `false` if the timeout elapsed, `true` if the
+/// thread was woken (the condition must still be re-checked).
+pub bool wait_timeout(CondVar* self, Lock* lock, Duration timeout) {
+    assert(self.os.len > 0, "CondVar.wait_timeout on a destroyed condition variable");
+    assert(lock.os.len > 0, "CondVar.wait_timeout with a destroyed lock");
+    return sys.vx_cond_timedwait(self.os.ptr, lock.os.ptr, timeout.ns);
+}
+
+/// Wakes one waiting thread, if any.
+pub void notify_one(CondVar* self) {
+    assert(self.os.len > 0, "CondVar.notify_one on a destroyed condition variable");
+    sys.vx_cond_signal(self.os.ptr);
+}
+
+/// Wakes every waiting thread.
+pub void notify_all(CondVar* self) {
+    assert(self.os.len > 0, "CondVar.notify_all on a destroyed condition variable");
+    sys.vx_cond_broadcast(self.os.ptr);
+}
+
+// ----- RwLock<T> -----
+
+/// A reader-writer lock owning a `T`: any number of readers (`read`) or one writer (`write`) at a
+/// time. Each `read` must be paired with `read_unlock`, each `write` with `write_unlock`.
+///
+/// ```vex
+/// import std.sync;
+///
+/// struct Config { int volume; }
+///
+/// mut sync.RwLock<Config> cfg = sync.create_rw_lock<Config>(ctx.allocator, Config { volume: 3 }).unwrap();
+/// defer cfg.destroy();
+/// mut Config* w = cfg.write();
+/// w.volume = 7;
+/// cfg.write_unlock();
+/// Config* r = cfg.read();
+/// assert_eq(r.volume, 7);
+/// cfg.read_unlock();
+/// ```
+pub struct RwLock<T> {
+    mut Allocator alloc;
+    mut u64[] os;
+    mut T* value;
+}
+
+/// Creates a `RwLock<T>` holding `initial`. Release it with `destroy`.
+pub Result<RwLock<T>, SyncError> create_rw_lock<T>(mut Allocator alloc, T initial) {
+    mut T* value = mem.create<T>(alloc) catch return err(SyncError.OutOfMemory);
+    errdefer mem.destroy<T>(alloc, value);
+    *value = initial;
+    mut u64[] os = try alloc_os(alloc, sys.vx_rwlock_size());
+    errdefer mem.free_slice<u64>(alloc, os);
+    if (!sys.vx_rwlock_init(os.ptr)) return err(SyncError.SystemError);
+    return ok(RwLock<T> { alloc: alloc, os: os, value: value });
+}
+
+/// Destroys the lock and frees the guarded value. No thread may hold or wait for it.
+pub void destroy<T>(mut RwLock<T>* self) {
+    if (self.os.len == 0) return;
+    sys.vx_rwlock_destroy(self.os.ptr);
+    mem.free_slice<u64>(self.alloc, self.os);
+    mem.destroy<T>(self.alloc, self.value);
+    self.os = @slice(self.os.ptr, 0);
+}
+
+/// Blocks until no writer holds the lock, then returns a read-only pointer to the value. Release it
+/// with `read_unlock`; do not use the pointer afterwards.
+@view
+pub T* read<T>(RwLock<T>* self) {
+    assert(self.os.len > 0, "RwLock.read on a destroyed lock");
+    sys.vx_rwlock_read(self.os.ptr);
+    return self.value;
+}
+
+/// Like `read`, but returns `null` instead of blocking when a writer holds the lock.
+@view
+pub T? try_read<T>(RwLock<T>* self) {
+    assert(self.os.len > 0, "RwLock.try_read on a destroyed lock");
+    if (sys.vx_rwlock_try_read(self.os.ptr)) return self.value;
+    return null;
+}
+
+/// Releases a read lock taken with `read` / `try_read`.
+pub void read_unlock<T>(RwLock<T>* self) {
+    assert(self.os.len > 0, "RwLock.read_unlock on a destroyed lock");
+    sys.vx_rwlock_read_unlock(self.os.ptr);
+}
+
+/// Blocks until the calling thread holds the lock exclusively, then returns a writable pointer to
+/// the value. Release it with `write_unlock`; do not use the pointer afterwards.
+@view
+pub mut T* write<T>(RwLock<T>* self) {
+    assert(self.os.len > 0, "RwLock.write on a destroyed lock");
+    sys.vx_rwlock_write(self.os.ptr);
+    return self.value;
+}
+
+/// Like `write`, but returns `null` instead of blocking when the lock is held.
+@view
+pub mut T? try_write<T>(RwLock<T>* self) {
+    assert(self.os.len > 0, "RwLock.try_write on a destroyed lock");
+    if (sys.vx_rwlock_try_write(self.os.ptr)) return self.value;
+    return null;
+}
+
+/// Releases a write lock taken with `write` / `try_write`.
+pub void write_unlock<T>(RwLock<T>* self) {
+    assert(self.os.len > 0, "RwLock.write_unlock on a destroyed lock");
+    sys.vx_rwlock_write_unlock(self.os.ptr);
+}
+
+// ----- WaitGroup -----
+
+struct WaitState {
+    Lock lock;
+    CondVar cv;
+    usize count;
+}
+
+/// Waits for a set of tasks to finish: `add(n)` before starting them, `done()` from each task when
+/// it finishes, `wait()` blocks until the count is back to zero.
+pub struct WaitGroup {
+    mut Allocator alloc;
+    mut WaitState? st;
+}
+
+/// Creates a `WaitGroup` with a count of zero. Release it with `destroy`.
+pub Result<WaitGroup, SyncError> create_wait_group(mut Allocator alloc) {
+    mut WaitState* st = mem.create<WaitState>(alloc) catch return err(SyncError.OutOfMemory);
+    errdefer mem.destroy<WaitState>(alloc, st);
+    mut Lock l = try create_lock(alloc);
+    errdefer l.destroy();
+    CondVar cv = try create_cond_var(alloc);
+    *st = WaitState { lock: l, cv: cv, count: 0 };
+    return ok(WaitGroup { alloc: alloc, st: st });
+}
+
+/// Destroys the wait group. No thread may be waiting on it.
+pub void destroy(mut WaitGroup* self) {
+    if (mut WaitState* st = self.st) {
+        st.cv.destroy();
+        st.lock.destroy();
+        mem.destroy<WaitState>(self.alloc, st);
+    }
+    self.st = null;
+}
+
+/// Adds `n` outstanding tasks.
+pub void add(WaitGroup* self, usize n) {
+    if (mut WaitState* st = self.st) {
+        st.lock.lock();
+        st.count += n;
+        st.lock.unlock();
+        return;
+    }
+    panic("WaitGroup.add on a destroyed wait group");
+}
+
+/// Marks one task finished, waking the waiters when the count reaches zero.
+///
+/// # Panics
+///
+/// Panics if the count is already zero.
+pub void done(WaitGroup* self) {
+    if (mut WaitState* st = self.st) {
+        st.lock.lock();
+        if (st.count == 0) {
+            st.lock.unlock();
+            panic("WaitGroup.done called more often than add");
+        }
+        st.count -= 1;
+        if (st.count == 0) st.cv.notify_all();
+        st.lock.unlock();
+        return;
+    }
+    panic("WaitGroup.done on a destroyed wait group");
+}
+
+/// Returns the number of outstanding tasks (a snapshot).
+pub usize count(WaitGroup* self) {
+    if (mut WaitState* st = self.st) {
+        st.lock.lock();
+        usize n = st.count;
+        st.lock.unlock();
+        return n;
+    }
+    panic("WaitGroup.count on a destroyed wait group");
+}
+
+/// Blocks until the count is zero.
+pub void wait(WaitGroup* self) {
+    if (mut WaitState* st = self.st) {
+        st.lock.lock();
+        while (st.count > 0) { st.cv.wait(&st.lock); }
+        st.lock.unlock();
+        return;
+    }
+    panic("WaitGroup.wait on a destroyed wait group");
+}
+
+// ----- Channel<T> -----
+
+struct ChanState {
+    Lock lock;
+    CondVar not_empty;
+    CondVar not_full;
+    usize head;
+    usize len;
+    bool closed;
+}
+
+/// A bounded first-in first-out queue for passing values between threads. `send` blocks while the
+/// channel is full, `recv` while it is empty. After `close`, sends fail and receivers drain the
+/// remaining values, then get `none` / `ChannelError.Closed`.
+pub struct Channel<T> {
+    mut Allocator alloc;
+    mut ChanState? st;
+    mut T[] buf;
+}
+
+/// Creates a channel buffering up to `capacity` values. Release it with `destroy`.
+///
+/// # Panics
+///
+/// Panics if `capacity` is zero.
+pub Result<Channel<T>, SyncError> create_channel<T>(mut Allocator alloc, usize capacity) {
+    assert(capacity > 0, "create_channel: capacity must be > 0");
+    mut T[] buf = mem.alloc_slice<T>(alloc, capacity) catch return err(SyncError.OutOfMemory);
+    errdefer mem.free_slice<T>(alloc, buf);
+    mut ChanState* st = mem.create<ChanState>(alloc) catch return err(SyncError.OutOfMemory);
+    errdefer mem.destroy<ChanState>(alloc, st);
+    try create_chan_parts(alloc, st);
+    return ok(Channel<T> { alloc: alloc, st: st, buf: buf });
+}
+
+/// Initializes the lock and condition variables of `st`, cleaning up on failure.
+Status<SyncError> create_chan_parts(mut Allocator alloc, mut ChanState* st) {
+    mut Lock l = try create_lock(alloc);
+    errdefer l.destroy();
+    mut CondVar ne = try create_cond_var(alloc);
+    errdefer ne.destroy();
+    CondVar nf = try create_cond_var(alloc);
+    *st = ChanState { lock: l, not_empty: ne, not_full: nf };
+    return Status.Ok;
+}
+
+/// Destroys the channel and drops any buffered values. No thread may be blocked on it.
+pub void destroy<T>(mut Channel<T>* self) {
+    if (mut ChanState* st = self.st) {
+        st.not_full.destroy();
+        st.not_empty.destroy();
+        st.lock.destroy();
+        mem.destroy<ChanState>(self.alloc, st);
+        mem.free_slice<T>(self.alloc, self.buf);
+    }
+    self.st = null;
+}
+
+/// Returns the shared state, panicking if the channel was destroyed.
+mut ChanState* state<T>(Channel<T>* self) {
+    if (mut ChanState* st = self.st) return st;
+    panic("Channel used after destroy");
+}
+
+/// Appends `v`; the caller holds the lock and has checked that there is room.
+void push_locked<T>(Channel<T>* self, mut ChanState* st, T v) {
+    assert(st.len < self.buf.len, "channel push with room");
+    usize tail = (st.head + st.len) % self.buf.len;
+    mut T[] buf = self.buf;
+    buf[tail] = v;
+    st.len += 1;
+    st.not_empty.notify_one();
+}
+
+/// Removes the oldest value; the caller holds the lock and has checked that one exists.
+T pop_locked<T>(Channel<T>* self, mut ChanState* st) {
+    assert(st.len > 0, "channel pop from a non-empty buffer");
+    T v = self.buf[st.head];
+    st.head = (st.head + 1) % self.buf.len;
+    st.len -= 1;
+    st.not_full.notify_one();
+    return v;
+}
+
+/// Sends `v`, blocking while the channel is full. Fails with `ChannelError.Closed` if the channel
+/// is (or becomes) closed.
+pub Status<ChannelError> send<T>(Channel<T>* self, T v) {
+    mut ChanState* st = self.state();
+    st.lock.lock();
+    defer st.lock.unlock();
+    while (st.len == self.buf.len && !st.closed) { st.not_full.wait(&st.lock); }
+    if (st.closed) return Status.Err { error: ChannelError.Closed };
+    self.push_locked(st, v);
+    return Status.Ok;
+}
+
+/// Sends `v` without blocking: `ChannelError.Full` if there is no room, `Closed` if closed.
+pub Status<ChannelError> try_send<T>(Channel<T>* self, T v) {
+    mut ChanState* st = self.state();
+    st.lock.lock();
+    defer st.lock.unlock();
+    if (st.closed) return Status.Err { error: ChannelError.Closed };
+    if (st.len == self.buf.len) return Status.Err { error: ChannelError.Full };
+    self.push_locked(st, v);
+    return Status.Ok;
+}
+
+/// Sends `v`, waiting at most `timeout` for room (`ChannelError.Timeout` / `Closed` on failure).
+pub Status<ChannelError> send_timeout<T>(Channel<T>* self, T v, Duration timeout) {
+    mut ChanState* st = self.state();
+    Instant start = time.now();
+    st.lock.lock();
+    defer st.lock.unlock();
+    while (st.len == self.buf.len && !st.closed) {
+        i64 left = timeout.ns - start.elapsed().ns;
+        if (left <= 0) return Status.Err { error: ChannelError.Timeout };
+        _ = st.not_full.wait_timeout(&st.lock, time.from_ns(left));
+    }
+    if (st.closed) return Status.Err { error: ChannelError.Closed };
+    self.push_locked(st, v);
+    return Status.Ok;
+}
+
+/// Receives the oldest value, blocking while the channel is empty. Returns `none` once the channel
+/// is closed and drained.
+pub Option<T> recv<T>(Channel<T>* self) {
+    mut ChanState* st = self.state();
+    st.lock.lock();
+    defer st.lock.unlock();
+    while (st.len == 0 && !st.closed) { st.not_empty.wait(&st.lock); }
+    if (st.len == 0) return none();
+    return some(self.pop_locked(st));
+}
+
+/// Receives without blocking: `ChannelError.Empty` if nothing is buffered, `Closed` if the channel
+/// is closed and drained.
+pub Result<T, ChannelError> try_recv<T>(Channel<T>* self) {
+    mut ChanState* st = self.state();
+    st.lock.lock();
+    defer st.lock.unlock();
+    if (st.len == 0) {
+        if (st.closed) return err(ChannelError.Closed);
+        return err(ChannelError.Empty);
+    }
+    return ok(self.pop_locked(st));
+}
+
+/// Receives, waiting at most `timeout` for a value (`ChannelError.Timeout` / `Closed` on failure).
+pub Result<T, ChannelError> recv_timeout<T>(Channel<T>* self, Duration timeout) {
+    mut ChanState* st = self.state();
+    Instant start = time.now();
+    st.lock.lock();
+    defer st.lock.unlock();
+    while (st.len == 0 && !st.closed) {
+        i64 left = timeout.ns - start.elapsed().ns;
+        if (left <= 0) return err(ChannelError.Timeout);
+        _ = st.not_empty.wait_timeout(&st.lock, time.from_ns(left));
+    }
+    if (st.len == 0) return err(ChannelError.Closed);
+    return ok(self.pop_locked(st));
+}
+
+/// Closes the channel: pending and future `send`s fail, receivers drain what is buffered.
+/// Closing twice is allowed.
+pub void close<T>(Channel<T>* self) {
+    mut ChanState* st = self.state();
+    st.lock.lock();
+    st.closed = true;
+    st.not_empty.notify_all();
+    st.not_full.notify_all();
+    st.lock.unlock();
+}
+
+/// Returns `true` once `close` has been called.
+pub bool is_closed<T>(Channel<T>* self) {
+    mut ChanState* st = self.state();
+    st.lock.lock();
+    bool c = st.closed;
+    st.lock.unlock();
+    return c;
+}
+
+/// Returns the number of buffered values (a snapshot).
+pub usize len<T>(Channel<T>* self) {
+    mut ChanState* st = self.state();
+    st.lock.lock();
+    usize n = st.len;
+    st.lock.unlock();
+    return n;
+}
+
+/// Returns the maximum number of buffered values.
+pub usize capacity<T>(Channel<T>* self) {
+    return self.buf.len;
+}

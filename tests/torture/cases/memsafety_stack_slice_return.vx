@@ -1,0 +1,10 @@
+// torture: expect_fail
+// torture: expect_error: E0515
+// Returning a slice of a local array.
+
+module memsafety_stack_slice_return;
+int[] leak() {
+    int[4] a = [1, 2, 3, 4];
+    return a[0..2];
+}
+int main() { return leak()[0]; }

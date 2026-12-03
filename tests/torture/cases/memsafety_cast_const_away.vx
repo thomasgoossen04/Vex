@@ -1,0 +1,10 @@
+// torture: known_unsound
+// Pointer casts can drop read-only-ness: writing to a string literal segfaults.
+
+module memsafety_cast_const_away;
+string MSG = "hello";
+int main() {
+    mut u8* p = MSG.ptr as mut u8*;
+    *p = 'j' as u8;
+    return 0;
+}

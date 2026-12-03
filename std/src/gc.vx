@@ -1,0 +1,88 @@
+/// Garbage-collected memory: the runtime behind `gc module` files ([gc modules](spec:module-kinds/gc-modules)).
+///
+/// Every `gc module` imports this module implicitly (as `gc`). Memory from `gc.new` / `gc.new_slice`,
+/// and in a program with a `gc module` also every `HeapAllocator` allocation (and so the default
+/// `ctx.allocator`), lives on a conservative mark-and-sweep heap: it is zeroed, never freed by hand,
+/// and reclaimed once nothing on the stack, in globals or in other heap blocks points to it.
+///
+/// ```vex
+/// gc module app;
+///
+/// struct Node { int value; Node? next; }
+///
+/// Node? push(Node? head, int v) { return gc.new(Node { value: v, next: head }); }
+/// ```
+module std.gc;
+
+@c_import("vx_gc.h") as rt;
+
+/// Allocates a `T` on the garbage-collected heap, initialized to `value`.
+///
+/// # Panics
+///
+/// Panics when the system is out of memory.
+pub mut T* new<T>(T value) {
+    mut void? raw = rt.vx_gc_alloc(@sizeof(T), @alignof(T));
+    if (mut void* p = raw) {
+        mut T* t = p as mut T*;
+        *t = value;
+        return t;
+    }
+    panic("gc.new: out of memory");
+}
+
+/// Allocates `n` zeroed `T`s on the garbage-collected heap.
+///
+/// # Panics
+///
+/// Panics when `n * @sizeof(T)` overflows or the system is out of memory.
+pub mut T[] new_slice<T>(usize n) {
+    usize size = @sizeof(T);
+    if (size != 0 && n > (0 as usize - 1) / size) panic("gc.new_slice: size overflow");
+    mut void? raw = rt.vx_gc_alloc(n * size, @alignof(T));
+    if (mut void* p = raw) return @slice(p as mut T*, n);
+    panic("gc.new_slice: out of memory");
+}
+
+/// Allocates `size` zeroed bytes aligned to `align` (a power of two); `null` when out of memory.
+/// Used by `HeapAllocator` in programs with a `gc module`.
+pub mut u8? alloc_bytes(usize size, usize align) {
+    mut void? raw = rt.vx_gc_alloc(size, align);
+    if (mut void* p = raw) return p as mut u8*;
+    return null;
+}
+
+/// Runs a full collection now.
+pub void collect() {
+    rt.vx_gc_collect();
+}
+
+/// Turns automatic collections (triggered by allocation) on or off; `collect()` always runs.
+pub void set_enabled(bool on) {
+    rt.vx_gc_set_enabled(on);
+}
+
+/// Statistics about the collector.
+pub struct Stats {
+    /// Bytes in blocks that survived the last collection.
+    pub usize live_bytes;
+    /// Bytes in all blocks currently on the heap (live or not yet collected).
+    pub usize heap_bytes;
+    /// Blocks currently on the heap.
+    pub usize blocks;
+    /// Collections run so far.
+    pub usize collections;
+    /// Bytes ever allocated.
+    pub usize total_allocated;
+}
+
+/// Current collector statistics.
+pub Stats stats() {
+    return Stats {
+        live_bytes: rt.vx_gc_live_bytes(),
+        heap_bytes: rt.vx_gc_heap_bytes(),
+        blocks: rt.vx_gc_block_count(),
+        collections: rt.vx_gc_collections(),
+        total_allocated: rt.vx_gc_total_allocated(),
+    };
+}

@@ -1,0 +1,681 @@
+/// Shared layout calculation, reflection types, and C registry codegen for the `gpu` emitter.
+module reflect;
+
+import std.core.*;
+import std.emit.*;
+import std.string;
+import std.string.builder;
+import std.string.builder.StringBuilder;
+import std.collections.list;
+import std.collections.list.List;
+
+/// Numeric stage ID matching `VX_GPU_STAGE_*` in `vx_gpu_registry.h`.
+pub u32 STAGE_NONE        = 99;
+pub u32 STAGE_VERTEX      = 0;
+pub u32 STAGE_FRAGMENT    = 1;
+pub u32 STAGE_COMPUTE     = 2;
+pub u32 STAGE_RAY_GEN     = 3;
+pub u32 STAGE_MISS        = 4;
+pub u32 STAGE_CLOSEST_HIT = 5;
+pub u32 STAGE_ANY_HIT     = 6;
+
+/// Binding kind ID matching `VX_GPU_BINDING_*` in `vx_gpu_registry.h`.
+pub u32 BIND_BUFFER  = 0;
+pub u32 BIND_TEXTURE = 1;
+pub u32 BIND_SAMPLER = 2;
+pub u32 BIND_TLAS    = 3;
+
+pub struct BindingInfo {
+    pub string field_name;
+    pub u32 offset;
+    pub u32 kind;
+    pub u32 slot;
+}
+
+pub struct VertexAttrInfo {
+    pub string field_name;
+    pub u32 location;
+    pub u32 offset;
+    pub u32 components;
+    /// 0 = f32, 1 = i32, 2 = u32
+    pub u32 format;
+}
+
+pub struct LayoutInfo {
+    pub u32 size;
+    pub u32 align;
+}
+
+/// Returns `true` if `attrs` contains an attribute named `name`.
+pub bool has_attr(AttrIR[] attrs, string name) {
+    for (a in attrs) {
+        if (a.name == name) return true;
+    }
+    return false;
+}
+
+/// Returns the string value of an attribute's field, if present.
+pub Option<string> get_attr_arg(AttrIR[] attrs, string attr_name, string field_name) {
+    for (a in attrs) {
+        if (a.name == attr_name) {
+            for (arg in a.args) {
+                if (arg.field == field_name) return some(arg.value);
+            }
+        }
+    }
+    return none();
+}
+
+/// Parses an unsigned integer from a decimal string, returning `fallback` on failure.
+pub u32 parse_u32_or(string s, u32 fallback) {
+    var r = string.parse_u64(s, 10);
+    if (r.is_ok()) return r.unwrap() as u32;
+    return fallback;
+}
+
+/// Determines the shader stage of a function from its `@gpu.*` attributes.
+pub u32 func_stage(FuncIR* f) {
+    if (has_attr(f.attrs, "vertex")) return STAGE_VERTEX;
+    if (has_attr(f.attrs, "fragment")) return STAGE_FRAGMENT;
+    if (has_attr(f.attrs, "compute")) return STAGE_COMPUTE;
+    if (has_attr(f.attrs, "ray_gen")) return STAGE_RAY_GEN;
+    if (has_attr(f.attrs, "miss")) return STAGE_MISS;
+    if (has_attr(f.attrs, "closest_hit")) return STAGE_CLOSEST_HIT;
+    if (has_attr(f.attrs, "any_hit")) return STAGE_ANY_HIT;
+    return STAGE_NONE;
+}
+
+/// Returns true if `ty` is a `gpu.shader` resource handle struct and sets `kind_out`.
+pub bool is_handle_type(TypeIR* ty, mut u32* kind_out) {
+    if (ty.kind != TypeKind.Struct || ty.owner != "gpu.shader") return false;
+    if (ty.name == "BufferHandle") { *kind_out = BIND_BUFFER; return true; }
+    if (ty.name == "TextureHandle") { *kind_out = BIND_TEXTURE; return true; }
+    if (ty.name == "SamplerHandle") { *kind_out = BIND_SAMPLER; return true; }
+    if (ty.name == "TlasHandle") { *kind_out = BIND_TLAS; return true; }
+    return false;
+}
+
+/// Returns true if `ty` is a `std.math.vec.Vec*` type (returns 2, 3, or 4; 0 otherwise).
+pub u32 vec_lanes(TypeIR* ty) {
+    if (ty.kind != TypeKind.Struct || ty.owner != "std.math.vec") return 0;
+    if (ty.name == "Vec2") return 2;
+    if (ty.name == "Vec3") return 3;
+    if (ty.name == "Vec4") return 4;
+    return 0;
+}
+
+/// Returns true if `ty` is a `std.math.mat.Mat*` type (returns 3 or 4; 0 otherwise).
+pub u32 mat_dim(TypeIR* ty) {
+    if (ty.kind != TypeKind.Struct || ty.owner != "std.math.mat") return 0;
+    if (ty.name == "Mat3") return 3;
+    if (ty.name == "Mat4") return 4;
+    return 0;
+}
+
+pub u32 align_up(u32 v, u32 a) {
+    if (a <= 1) return v;
+    return (v + a - 1) & ~(a - 1);
+}
+
+/// Indices into `m.funcs` of the non-entry functions of this module reachable from statement `sid`,
+/// appended to `out` in discovery order.
+pub void collect_helpers(ModuleIR* m, i64 sid, mut List<usize>* out) {
+    if (sid < 0) return;
+    StmtIR* s = m.stmt_at(sid as u32);
+    match (s.kind) {
+        StmtKindIR.Block => {
+            for (sub in s.stmts) collect_helpers(m, sub as i64, out);
+        },
+        StmtKindIR.Var => collect_expr_helpers(m, s.expr, out),
+        StmtKindIR.Expr => collect_expr_helpers(m, s.expr, out),
+        StmtKindIR.Discard => collect_expr_helpers(m, s.expr, out),
+        StmtKindIR.Return => collect_expr_helpers(m, s.expr, out),
+        StmtKindIR.Match => {
+            collect_expr_helpers(m, s.expr, out);
+            for (a in s.arms) collect_helpers(m, a.body as i64, out);
+        },
+        else => {
+            collect_expr_helpers(m, s.expr, out);
+            collect_expr_helpers(m, s.expr2, out);
+            collect_helpers(m, s.body, out);
+            collect_helpers(m, s.other_stmt, out);
+        },
+    }
+}
+
+void add_helper(ModuleIR* m, string c_name, mut List<usize>* out) {
+    for (fi, f in m.funcs) {
+        if (f.c_name != c_name || func_stage(&f) != STAGE_NONE) continue;
+        for (seen in out.items()) {
+            if (seen == fi) return;
+        }
+        _ = out.push(fi);
+        collect_helpers(m, f.body, out);
+        return;
+    }
+}
+
+void collect_expr_helpers(ModuleIR* m, i64 eid, mut List<usize>* out) {
+    if (eid < 0) return;
+    ExprIR* e = m.expr_at(eid as u32);
+    match (e.kind) {
+        ExprKindIR.Func => {
+            if (e.owner == m.path) add_helper(m, e.c_name, out);
+        },
+        ExprKindIR.Call => {
+            if (e.text.len > 0 && e.owner == m.path) add_helper(m, e.c_name, out);
+            collect_expr_helpers(m, e.lhs as i64, out);
+            for (a in e.args) collect_expr_helpers(m, a as i64, out);
+        },
+        ExprKindIR.StructLit => {
+            for (a in e.args) collect_expr_helpers(m, a as i64, out);
+        },
+        ExprKindIR.ArrayLit => {
+            for (a in e.args) collect_expr_helpers(m, a as i64, out);
+        },
+        ExprKindIR.Binary => {
+            collect_expr_helpers(m, e.lhs as i64, out);
+            collect_expr_helpers(m, e.rhs as i64, out);
+        },
+        ExprKindIR.Assign => {
+            collect_expr_helpers(m, e.lhs as i64, out);
+            collect_expr_helpers(m, e.rhs as i64, out);
+        },
+        ExprKindIR.Index => {
+            collect_expr_helpers(m, e.lhs as i64, out);
+            collect_expr_helpers(m, e.rhs as i64, out);
+        },
+        ExprKindIR.Unary => collect_expr_helpers(m, e.lhs as i64, out),
+        ExprKindIR.AddrOf => collect_expr_helpers(m, e.lhs as i64, out),
+        ExprKindIR.Cast => collect_expr_helpers(m, e.lhs as i64, out),
+        ExprKindIR.Field => collect_expr_helpers(m, e.lhs as i64, out),
+        else => {},
+    }
+}
+
+/// The `TypeIR` index of `T` in a `gpu.buffer_len<T>(buf)` call, or -1.
+pub i64 buffer_len_elem(ModuleIR* m, ExprIR* call) {
+    ExprIR* callee = m.expr_at(call.lhs);
+    if (callee.args.len != 1) return -1;
+    return callee.args[0] as i64;
+}
+
+/// Computes C23 size and alignment of a GPU-compatible type.
+pub LayoutInfo c_layout(ModuleIR* m, u32 tid) {
+    TypeIR* ty = m.type_at(tid);
+    if (ty.kind == TypeKind.Prim) {
+        if (ty.name == "bool" || ty.name == "i8" || ty.name == "u8" || ty.name == "char") return LayoutInfo { size: 1, align: 1 };
+        if (ty.name == "i16" || ty.name == "u16") return LayoutInfo { size: 2, align: 2 };
+        if (ty.name == "i32" || ty.name == "u32" || ty.name == "f32") return LayoutInfo { size: 4, align: 4 };
+        if (ty.name == "i64" || ty.name == "u64" || ty.name == "f64" || ty.name == "usize" || ty.name == "isize") return LayoutInfo { size: 8, align: 8 };
+        return LayoutInfo { size: 4, align: 4 };
+    }
+    if (ty.kind == TypeKind.Enum) return LayoutInfo { size: 4, align: 4 };
+    if (ty.kind == TypeKind.Array) {
+        LayoutInfo el = c_layout(m, ty.elem);
+        return LayoutInfo { size: el.size * (ty.len as u32), align: el.align };
+    }
+    if (ty.kind == TypeKind.Struct) {
+        u32 vl = vec_lanes(ty);
+        if (vl > 0) return LayoutInfo { size: vl * 4, align: 4 };
+        u32 md = mat_dim(ty);
+        if (md == 3) return LayoutInfo { size: 36, align: 4 };
+        if (md == 4) return LayoutInfo { size: 64, align: 4 };
+        mut u32 hk = 0;
+        if (is_handle_type(ty, &mut hk)) return LayoutInfo { size: 4, align: 4 };
+        if (ty.owner == "gpu.shader" && ty.name == "BlasHandle") return LayoutInfo { size: 4, align: 4 };
+        if (ty.owner == "std.math.geom" && ty.name == "Ray") return LayoutInfo { size: 24, align: 4 };
+        if (ty.local >= 0) {
+            StructIR* s = &m.structs[ty.local as usize];
+            mut u32 off = 0;
+            mut u32 max_a = 1;
+            for (fl in s.fields) {
+                LayoutInfo fl_l = c_layout(m, fl.ty);
+                if (fl_l.align > max_a) max_a = fl_l.align;
+                off = align_up(off, fl_l.align) + fl_l.size;
+            }
+            return LayoutInfo { size: align_up(off, max_a), align: max_a };
+        }
+    }
+    return LayoutInfo { size: 4, align: 4 };
+}
+
+/// Computes GPU std430 alignment of a type (used to verify C23 <-> GPU layout agreement).
+pub LayoutInfo gpu_std430_layout(ModuleIR* m, u32 tid) {
+    TypeIR* ty = m.type_at(tid);
+    if (ty.kind == TypeKind.Struct) {
+        u32 vl = vec_lanes(ty);
+        if (vl == 2) return LayoutInfo { size: 8, align: 8 };
+        if (vl == 3) return LayoutInfo { size: 12, align: 16 };
+        if (vl == 4) return LayoutInfo { size: 16, align: 16 };
+        u32 md = mat_dim(ty);
+        if (md == 3) return LayoutInfo { size: 48, align: 16 };
+        if (md == 4) return LayoutInfo { size: 64, align: 16 };
+    }
+    return c_layout(m, tid);
+}
+
+/// Extracts push-constant resource handle bindings from a `@gpu.push` struct.
+pub BindingInfo[] collect_push_bindings(ModuleIR* m, StructIR* s, mut u32* total_size) {
+    mut List<BindingInfo> out = list.create<BindingInfo>(ctx.allocator);
+    bool auto_pad = has_attr(s.attrs, "auto_pad");
+    mut u32 off = 0;
+    mut u32 buf_slot = 0;
+    mut u32 tex_slot = 0;
+    mut u32 smp_slot = 0;
+    mut u32 tlas_slot = 0;
+    for (fl in s.fields) {
+        mut LayoutInfo l = c_layout(m, fl.ty);
+        if (auto_pad) l = gpu_std430_layout(m, fl.ty);
+        off = align_up(off, l.align);
+        TypeIR* ft = m.type_at(fl.ty);
+        mut u32 hk = 0;
+        if (is_handle_type(ft, &mut hk)) {
+            mut u32 slot = 0;
+            if (hk == BIND_BUFFER) { slot = buf_slot; buf_slot += 1; }
+            else if (hk == BIND_TEXTURE) { slot = tex_slot; tex_slot += 1; }
+            else if (hk == BIND_SAMPLER) { slot = smp_slot; smp_slot += 1; }
+            else { slot = tlas_slot; tlas_slot += 1; }
+            _ = out.push(BindingInfo { field_name: fl.name, offset: off, kind: hk, slot: slot });
+        }
+        off += l.size;
+    }
+    if (auto_pad) *total_size = align_up(off, 16);
+    else *total_size = align_up(off, 4);
+    return out.take_items().expect("oom");
+}
+
+/// Extracts vertex input attributes from a vertex input struct.
+pub VertexAttrInfo[] collect_vertex_attrs(ModuleIR* m, StructIR* s, mut u32* stride_out) {
+    mut List<VertexAttrInfo> out = list.create<VertexAttrInfo>(ctx.allocator);
+    mut u32 off = 0;
+    mut u32 next_loc = 0;
+    for (fl in s.fields) {
+        LayoutInfo l = c_layout(m, fl.ty);
+        off = align_up(off, l.align);
+        TypeIR* ft = m.type_at(fl.ty);
+        mut u32 loc = next_loc;
+        var loc_arg = get_attr_arg(fl.attrs, "location", "slot");
+        if (loc_arg.is_some()) {
+            loc = parse_u32_or(loc_arg.unwrap(), next_loc);
+        }
+        next_loc = loc + 1;
+        mut u32 comps = 1;
+        mut u32 fmt = 0; // f32
+        u32 vl = vec_lanes(ft);
+        if (vl > 0) {
+            comps = vl;
+            fmt = 0;
+        } else if (ft.kind == TypeKind.Prim) {
+            if (ft.name == "i32") fmt = 1;
+            else if (ft.name == "u32") fmt = 2;
+            else fmt = 0;
+        }
+        _ = out.push(VertexAttrInfo {
+            field_name: fl.name,
+            location: loc,
+            offset: off,
+            components: comps,
+            format: fmt,
+        });
+        off += l.size;
+    }
+    *stride_out = align_up(off, 4);
+    return out.take_items().expect("oom");
+}
+
+// ----- String/Number formatting helpers -----
+
+pub void append_u64(mut StringBuilder* out, u64 v) {
+    mut u8[24] digits;
+    mut usize n = 0;
+    mut u64 x = v;
+    while (true) {
+        digits[n] = ('0' as u64 + x % 10) as u8;
+        n += 1;
+        x /= 10;
+        if (x == 0) break;
+    }
+    while (n > 0) {
+        n -= 1;
+        _ = out.append_byte(digits[n]);
+    }
+}
+
+pub void append_i64(mut StringBuilder* out, i64 v) {
+    if (v < 0) {
+        _ = out.append_byte('-');
+        u64 x = (-(v + 1)) as u64 + 1;
+        append_u64(out, x);
+    } else {
+        append_u64(out, v as u64);
+    }
+}
+
+pub void append_hex_u32(mut StringBuilder* out, u32 v) {
+    string hex = "0123456789abcdef";
+    _ = out.append("0x");
+    mut u32 shift = 28;
+    for (i in 0..8) {
+        u32 nib = (v >> shift) & 0xF;
+        _ = out.append_byte(hex[nib as usize]);
+        if (shift >= 4) shift -= 4;
+    }
+}
+
+void append_c_escaped(mut StringBuilder* out, string s) {
+    _ = out.append_byte('"');
+    for (b in s) {
+        if (b == '"') _ = out.append("\\\"");
+        else if (b == '\\') _ = out.append("\\\\");
+        else if (b == '\n') _ = out.append("\\n");
+        else if (b == '\r') _ = out.append("\\r");
+        else if (b == '\t') _ = out.append("\\t");
+        else _ = out.append_byte(b);
+    }
+    _ = out.append_byte('"');
+}
+
+/// Emits the C registration snippet for one compiled shader entry point.
+pub string emit_c_registration(
+    string mod_path,
+    string c_prefix,
+    string entry_name,
+    u32 stage,
+    u32 local_x,
+    u32 local_y,
+    u32 local_z,
+    u32 push_size,
+    u32[] spirv_words,
+    string glsl_src,
+    string hlsl_src,
+    string msl_src,
+    BindingInfo[] bindings,
+    VertexAttrInfo[] vattrs,
+    u32 vertex_stride
+) {
+    mut StringBuilder c = builder.create(ctx.allocator);
+    _ = c.append("#include \"vx_gpu_registry.h\"\n");
+
+    // Unique symbol prefix: __vx_gpu_<c_prefix>_<entry_name>
+    mut StringBuilder sym_b = builder.create(ctx.allocator);
+    _ = sym_b.append("__vx_gpu_");
+    _ = sym_b.append(c_prefix);
+    _ = sym_b.append("_");
+    _ = sym_b.append(entry_name);
+    string sym = sym_b.finish();
+
+    // SPIR-V words array
+    _ = c.append("static const uint32_t ");
+    _ = c.append(sym);
+    _ = c.append("_spv[] = {\n    ");
+    if (spirv_words.len == 0) {
+        _ = c.append("0u");
+    } else {
+        for (i, w in spirv_words) {
+            if (i > 0) {
+                if (i % 8 == 0) _ = c.append(",\n    ");
+                else _ = c.append(", ");
+            }
+            append_hex_u32(&mut c, w);
+            _ = c.append("u");
+        }
+    }
+    _ = c.append("\n};\n");
+
+    // GLSL source string (split by lines to avoid C string literal length limits)
+    _ = c.append("static const char ");
+    _ = c.append(sym);
+    _ = c.append("_glsl[] =\n");
+    mut usize line_start = 0;
+    for (i in 0 as usize..glsl_src.len) {
+        if (glsl_src[i] == '\n') {
+            _ = c.append("    ");
+            append_c_escaped(&mut c, string.slice(glsl_src, line_start, i + 1));
+            _ = c.append("\n");
+            line_start = i + 1;
+        }
+    }
+    if (line_start < glsl_src.len) {
+        _ = c.append("    ");
+        append_c_escaped(&mut c, string.slice(glsl_src, line_start, glsl_src.len));
+        _ = c.append("\n");
+    }
+    if (glsl_src.len == 0) {
+        _ = c.append("    \"\"\n");
+    }
+    _ = c.append(";\n");
+
+    // HLSL source string (split by lines to avoid C string literal length limits)
+    _ = c.append("static const char ");
+    _ = c.append(sym);
+    _ = c.append("_hlsl[] =\n");
+    mut usize h_start = 0;
+    for (i in 0 as usize..hlsl_src.len) {
+        if (hlsl_src[i] == '\n') {
+            _ = c.append("    ");
+            append_c_escaped(&mut c, string.slice(hlsl_src, h_start, i + 1));
+            _ = c.append("\n");
+            h_start = i + 1;
+        }
+    }
+    if (h_start < hlsl_src.len) {
+        _ = c.append("    ");
+        append_c_escaped(&mut c, string.slice(hlsl_src, h_start, hlsl_src.len));
+        _ = c.append("\n");
+    }
+    if (hlsl_src.len == 0) {
+        _ = c.append("    \"\"\n");
+    }
+    _ = c.append(";\n");
+
+    // MSL source string (split by lines to avoid C string literal length limits)
+    _ = c.append("static const char ");
+    _ = c.append(sym);
+    _ = c.append("_msl[] =\n");
+    mut usize m_start = 0;
+    for (i in 0 as usize..msl_src.len) {
+        if (msl_src[i] == '\n') {
+            _ = c.append("    ");
+            append_c_escaped(&mut c, string.slice(msl_src, m_start, i + 1));
+            _ = c.append("\n");
+            m_start = i + 1;
+        }
+    }
+    if (m_start < msl_src.len) {
+        _ = c.append("    ");
+        append_c_escaped(&mut c, string.slice(msl_src, m_start, msl_src.len));
+        _ = c.append("\n");
+    }
+    if (msl_src.len == 0) {
+        _ = c.append("    \"\"\n");
+    }
+    _ = c.append(";\n");
+
+    // Handle bindings array
+    if (bindings.len > 0) {
+        _ = c.append("static const vx_gpu_handle_binding ");
+        _ = c.append(sym);
+        _ = c.append("_bindings[] = {\n");
+        for (b in bindings) {
+            _ = c.append("    { ");
+            append_u64(&mut c, b.offset as u64);
+            _ = c.append("u, ");
+            append_u64(&mut c, b.kind as u64);
+            _ = c.append("u, ");
+            append_u64(&mut c, b.slot as u64);
+            _ = c.append("u, 0u },\n");
+        }
+        _ = c.append("};\n");
+    }
+
+    // Vertex attrs array
+    if (vattrs.len > 0) {
+        _ = c.append("static const vx_gpu_vertex_attr ");
+        _ = c.append(sym);
+        _ = c.append("_vattrs[] = {\n");
+        for (va in vattrs) {
+            _ = c.append("    { ");
+            append_u64(&mut c, va.location as u64);
+            _ = c.append("u, ");
+            append_u64(&mut c, va.offset as u64);
+            _ = c.append("u, ");
+            append_u64(&mut c, va.components as u64);
+            _ = c.append("u, ");
+            append_u64(&mut c, va.format as u64);
+            _ = c.append("u },\n");
+        }
+        _ = c.append("};\n");
+    }
+
+    // Constructor function
+    _ = c.append("__attribute__((constructor)) static void ");
+    _ = c.append(sym);
+    _ = c.append("_reg(void) {\n");
+    _ = c.append("    vx_gpu_shader_desc d;\n");
+    _ = c.append("    d.module_name = ");
+    append_c_escaped(&mut c, mod_path);
+    _ = c.append(";\n    d.entry_name = ");
+    append_c_escaped(&mut c, entry_name);
+    _ = c.append(";\n    d.stage = ");
+    append_u64(&mut c, stage as u64);
+    _ = c.append("u;\n    d.local_x = ");
+    append_u64(&mut c, local_x as u64);
+    _ = c.append("u;\n    d.local_y = ");
+    append_u64(&mut c, local_y as u64);
+    _ = c.append("u;\n    d.local_z = ");
+    append_u64(&mut c, local_z as u64);
+    _ = c.append("u;\n    d.push_size = ");
+    append_u64(&mut c, push_size as u64);
+    _ = c.append("u;\n    d.spirv_words = ");
+    if (spirv_words.len > 0) {
+        _ = c.append(sym);
+        _ = c.append("_spv;\n    d.spirv_len = ");
+        append_u64(&mut c, spirv_words.len as u64);
+    } else {
+        _ = c.append("NULL;\n    d.spirv_len = 0");
+    }
+    _ = c.append(";\n    d.glsl_src = ");
+    _ = c.append(sym);
+    _ = c.append("_glsl;\n    d.glsl_len = ");
+    append_u64(&mut c, glsl_src.len as u64);
+    _ = c.append(";\n    d.hlsl_src = ");
+    _ = c.append(sym);
+    _ = c.append("_hlsl;\n    d.hlsl_len = ");
+    append_u64(&mut c, hlsl_src.len as u64);
+    _ = c.append(";\n    d.bindings = ");
+    if (bindings.len > 0) {
+        _ = c.append(sym);
+        _ = c.append("_bindings;\n    d.binding_count = ");
+        append_u64(&mut c, bindings.len as u64);
+    } else {
+        _ = c.append("NULL;\n    d.binding_count = 0");
+    }
+    _ = c.append(";\n    d.vertex_attrs = ");
+    if (vattrs.len > 0) {
+        _ = c.append(sym);
+        _ = c.append("_vattrs;\n    d.vertex_attr_count = ");
+        append_u64(&mut c, vattrs.len as u64);
+    } else {
+        _ = c.append("NULL;\n    d.vertex_attr_count = 0");
+    }
+    _ = c.append(";\n    d.vertex_stride = ");
+    append_u64(&mut c, vertex_stride as u64);
+    _ = c.append("u;\n    d.msl_src = ");
+    _ = c.append(sym);
+    _ = c.append("_msl;\n    d.msl_len = ");
+    append_u64(&mut c, msl_src.len as u64);
+    _ = c.append(";\n    vx_gpu_register_shader(&d);\n}\n");
+    return c.finish();
+}
+
+// ----- Shader bundle (`<c_prefix>.vxshaders`, loaded at runtime by `gpu.load_shader_bundle`) -----
+//
+// Text format, whitespace-separated tokens; strings are `<byte length>:<bytes>`:
+//   vxshaders 1
+//   entry <module> <entry> <stage> <local_x> <local_y> <local_z> <push_size> <vertex_stride>
+//   spirv <word count> <hex words...>
+//   glsl <string> hlsl <string> msl <string>
+//   bindings <n> (<offset> <kind> <slot>)*
+//   vattrs <n> (<location> <offset> <components> <format>)*
+//   end
+// Keep in sync with `gpu.bundle` (pkgs/gpu/src/bundle.vx).
+
+void bundle_str(mut StringBuilder* b, string s) {
+    append_u64(b, s.len as u64);
+    _ = b.append(":");
+    _ = b.append(s);
+    _ = b.append(" ");
+}
+
+void bundle_u32(mut StringBuilder* b, u32 v) {
+    append_u64(b, v as u64);
+    _ = b.append(" ");
+}
+
+void bundle_hex(mut StringBuilder* b, u32 v) {
+    string digits = "0123456789abcdef";
+    for (i in 0..8) {
+        u32 shift = (7 - (i as u32)) * 4;
+        _ = b.append_byte(digits[((v >> shift) & 0xF) as usize]);
+    }
+    _ = b.append(" ");
+}
+
+/// Appends one shader entry record to a bundle being built.
+pub void append_bundle_entry(
+    mut StringBuilder* b,
+    string mod_path,
+    string entry_name,
+    u32 stage,
+    u32 local_x,
+    u32 local_y,
+    u32 local_z,
+    u32 push_size,
+    u32[] spirv_words,
+    string glsl_src,
+    string hlsl_src,
+    string msl_src,
+    BindingInfo[] bindings,
+    VertexAttrInfo[] vattrs,
+    u32 vertex_stride
+) {
+    _ = b.append("entry ");
+    bundle_str(b, mod_path);
+    bundle_str(b, entry_name);
+    bundle_u32(b, stage);
+    bundle_u32(b, local_x);
+    bundle_u32(b, local_y);
+    bundle_u32(b, local_z);
+    bundle_u32(b, push_size);
+    bundle_u32(b, vertex_stride);
+    _ = b.append("\nspirv ");
+    bundle_u32(b, spirv_words.len as u32);
+    for (i, w in spirv_words) {
+        if (i > 0 && i % 16 == 0) _ = b.append("\n");
+        bundle_hex(b, w);
+    }
+    _ = b.append("\nglsl ");
+    bundle_str(b, glsl_src);
+    _ = b.append("\nhlsl ");
+    bundle_str(b, hlsl_src);
+    _ = b.append("\nmsl ");
+    bundle_str(b, msl_src);
+    _ = b.append("\nbindings ");
+    bundle_u32(b, bindings.len as u32);
+    for (bi in bindings) {
+        bundle_u32(b, bi.offset);
+        bundle_u32(b, bi.kind);
+        bundle_u32(b, bi.slot);
+    }
+    _ = b.append("\nvattrs ");
+    bundle_u32(b, vattrs.len as u32);
+    for (va in vattrs) {
+        bundle_u32(b, va.location);
+        bundle_u32(b, va.offset);
+        bundle_u32(b, va.components);
+        bundle_u32(b, va.format);
+    }
+    _ = b.append("\nend\n");
+}
+

@@ -1,0 +1,204 @@
+/// 2D and 3D geometric primitives and intersection queries: `Rect`, `AABB`, `Circle`, `Sphere`, `Ray`, `Plane`.
+module std.math.geom;
+
+import std.core.*;
+import std.math;
+import std.math.vec.Vec2;
+import std.math.vec.Vec3;
+
+// ----- Rect (2D axis-aligned rectangle) -----
+
+/// A 2D axis-aligned rectangle with origin `(x, y)` and dimensions `(w, h)`.
+pub struct Rect {
+    pub f32 x;
+    pub f32 y;
+    pub f32 w;
+    pub f32 h;
+}
+
+/// Returns `true` if `p` lies inside or on the boundary of `self`.
+pub bool contains(Rect* self, Vec2 p) {
+    return p.x >= self.x && p.x <= self.x + self.w &&
+           p.y >= self.y && p.y <= self.y + self.h;
+}
+
+/// Returns `true` if `self` and `other` overlap.
+pub bool intersects(Rect* self, Rect* other) {
+    return self.x <= other.x + other.w && self.x + self.w >= other.x &&
+           self.y <= other.y + other.h && self.y + self.h >= other.y;
+}
+
+/// Returns the overlapping region of `self` and `other`, or `Option.None` if they do not overlap.
+pub Option<Rect> overlap_rect(Rect* self, Rect* other) {
+    f32 x0 = math.max_f(self.x, other.x);
+    f32 y0 = math.max_f(self.y, other.y);
+    f32 x1 = math.min_f(self.x + self.w, other.x + other.w);
+    f32 y1 = math.min_f(self.y + self.h, other.y + other.h);
+    if (x1 < x0 || y1 < y0) return none();
+    return some(Rect { x: x0, y: y0, w: x1 - x0, h: y1 - y0 });
+}
+
+// ----- Circle (2D) -----
+
+/// A 2D circle with `center` and `radius`.
+pub struct Circle {
+    pub Vec2 center;
+    pub f32 radius;
+}
+
+/// Returns `true` if `p` is inside or on the boundary of `self`.
+pub bool contains(Circle* self, Vec2 p) {
+    return self.center.distance_sq(p) <= self.radius * self.radius;
+}
+
+/// Returns `true` if circles `self` and `other` overlap.
+pub bool intersects(Circle* self, Circle* other) {
+    f32 r = self.radius + other.radius;
+    return self.center.distance_sq(other.center) <= r * r;
+}
+
+// ----- AABB (3D axis-aligned bounding box) -----
+
+/// A 3D axis-aligned bounding box defined by `min_pt` and `max_pt`.
+pub struct AABB {
+    pub Vec3 min_pt;
+    pub Vec3 max_pt;
+}
+
+/// Returns the center point of `self`.
+pub Vec3 center(AABB* self) {
+    return self.min_pt.add(self.max_pt).scale(0.5);
+}
+
+/// Returns the extents (size along each axis) of `self`.
+pub Vec3 extents(AABB* self) {
+    return self.max_pt.sub(self.min_pt);
+}
+
+/// Returns `true` if `p` lies inside or on the boundary of `self`.
+pub bool contains(AABB* self, Vec3 p) {
+    return p.x >= self.min_pt.x && p.x <= self.max_pt.x &&
+           p.y >= self.min_pt.y && p.y <= self.max_pt.y &&
+           p.z >= self.min_pt.z && p.z <= self.max_pt.z;
+}
+
+/// Returns `true` if `self` and `other` overlap.
+pub bool intersects(AABB* self, AABB* other) {
+    return self.min_pt.x <= other.max_pt.x && self.max_pt.x >= other.min_pt.x &&
+           self.min_pt.y <= other.max_pt.y && self.max_pt.y >= other.min_pt.y &&
+           self.min_pt.z <= other.max_pt.z && self.max_pt.z >= other.min_pt.z;
+}
+
+// ----- Sphere (3D) -----
+
+/// A 3D sphere with `center` and `radius`.
+pub struct Sphere {
+    pub Vec3 center;
+    pub f32 radius;
+}
+
+/// Returns `true` if `p` lies inside or on the boundary of `self`.
+pub bool contains(Sphere* self, Vec3 p) {
+    return self.center.distance_sq(p) <= self.radius * self.radius;
+}
+
+/// Returns `true` if spheres `self` and `other` overlap.
+pub bool intersects(Sphere* self, Sphere* other) {
+    f32 r = self.radius + other.radius;
+    return self.center.distance_sq(other.center) <= r * r;
+}
+
+// ----- Ray & Plane (3D) -----
+
+/// A 3D ray `origin + t * dir` (`t >= 0`).
+pub struct Ray {
+    pub Vec3 origin;
+    pub Vec3 dir;
+}
+
+/// Evaluates point `origin + t * dir` along `self`.
+pub Vec3 at(Ray* self, f32 t) {
+    return self.origin.add(self.dir.scale(t));
+}
+
+/// A 3D plane defined by `normal.dot(p) = d` (where `normal` is unit length).
+pub struct Plane {
+    pub Vec3 normal;
+    pub f32 d;
+}
+
+/// Signed distance from point `p` to plane `self`.
+pub f32 signed_distance(Plane* self, Vec3 p) {
+    return self.normal.dot(p) - self.d;
+}
+
+/// Intersects `ray` with `plane`, returning the non-negative ray parameter `t` or `Option.None`.
+pub Option<f32> ray_plane(Ray* ray, Plane* plane) {
+    f32 denom = plane.normal.dot(ray.dir);
+    if (math.abs_f(denom) < 1.0e-7) return none();
+    f32 t = (plane.d - plane.normal.dot(ray.origin)) / denom;
+    if (t < 0.0) return none();
+    return some(t);
+}
+
+/// Intersects `ray` with `aabb` (slab method), returning the nearest non-negative hit distance `t` or `Option.None`.
+pub Option<f32> ray_aabb(Ray* ray, AABB* aabb) {
+    mut f32 tmin = 0.0;
+    mut f32 tmax = 1.0e30;
+
+    // X slab
+    if (math.abs_f(ray.dir.x) < 1.0e-8) {
+        if ((ray.origin.x < aabb.min_pt.x) || (ray.origin.x > aabb.max_pt.x)) return none();
+    } else {
+        f32 inv = 1.0 / ray.dir.x;
+        mut f32 t1 = (aabb.min_pt.x - ray.origin.x) * inv;
+        mut f32 t2 = (aabb.max_pt.x - ray.origin.x) * inv;
+        if (t1 > t2) swap(&mut t1, &mut t2);
+        tmin = math.max_f(tmin, t1);
+        tmax = math.min_f(tmax, t2);
+        if (tmin > tmax) return none();
+    }
+
+    // Y slab
+    if (math.abs_f(ray.dir.y) < 1.0e-8) {
+        if ((ray.origin.y < aabb.min_pt.y) || (ray.origin.y > aabb.max_pt.y)) return none();
+    } else {
+        f32 inv = 1.0 / ray.dir.y;
+        mut f32 t1 = (aabb.min_pt.y - ray.origin.y) * inv;
+        mut f32 t2 = (aabb.max_pt.y - ray.origin.y) * inv;
+        if (t1 > t2) swap(&mut t1, &mut t2);
+        tmin = math.max_f(tmin, t1);
+        tmax = math.min_f(tmax, t2);
+        if (tmin > tmax) return none();
+    }
+
+    // Z slab
+    if (math.abs_f(ray.dir.z) < 1.0e-8) {
+        if ((ray.origin.z < aabb.min_pt.z) || (ray.origin.z > aabb.max_pt.z)) return none();
+    } else {
+        f32 inv = 1.0 / ray.dir.z;
+        mut f32 t1 = (aabb.min_pt.z - ray.origin.z) * inv;
+        mut f32 t2 = (aabb.max_pt.z - ray.origin.z) * inv;
+        if (t1 > t2) swap(&mut t1, &mut t2);
+        tmin = math.max_f(tmin, t1);
+        tmax = math.min_f(tmax, t2);
+        if (tmin > tmax) return none();
+    }
+
+    return some(tmin);
+}
+
+/// Intersects `ray` (assuming `ray.dir` is unit length) with `sphere`, returning the nearest non-negative `t` or `Option.None`.
+pub Option<f32> ray_sphere(Ray* ray, Sphere* sphere) {
+    Vec3 oc = ray.origin.sub(sphere.center);
+    f32 b = oc.dot(ray.dir);
+    f32 c = oc.dot(oc) - sphere.radius * sphere.radius;
+    f32 disc = b * b - c;
+    if (disc < 0.0) return none();
+    f32 s = math.sqrt(disc);
+    f32 t0 = -b - s;
+    if (t0 >= 0.0) return some(t0);
+    f32 t1 = -b + s;
+    if (t1 >= 0.0) return some(t1);
+    return none();
+}

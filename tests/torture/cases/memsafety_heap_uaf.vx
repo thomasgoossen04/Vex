@@ -1,0 +1,13 @@
+// torture: known_unsound
+// Heap use-after-free: pointers from allocator calls have an unrestricted origin,
+// so a use after mem.destroy() is not caught.
+
+module memsafety_heap_uaf;
+import std.mem;
+int main() {
+    mut int* p = mem.create<int>(ctx.allocator).expect("oom");
+    *p = 5;
+    mem.destroy(ctx.allocator, p);
+    *p = 6;
+    return *p;
+}

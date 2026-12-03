@@ -1,0 +1,44 @@
+module std.tests.signal_test;
+
+import std.core.*;
+import std.signal;
+import std.signal.Signal;
+import std.time;
+
+test "signal install raise take clear" {
+    signal.install(Signal.Interrupt).unwrap();
+    defer _ = signal.restore(Signal.Interrupt);
+    signal.clear(Signal.Interrupt);
+
+    assert(!signal.is_set(Signal.Interrupt));
+    assert(!signal.any_shutdown());
+
+    signal.raise(Signal.Interrupt).unwrap();
+    assert(signal.is_set(Signal.Interrupt));
+    assert(signal.any_shutdown());
+    assert(signal.take(Signal.Interrupt));
+    assert(!signal.is_set(Signal.Interrupt));
+    assert(!signal.take(Signal.Interrupt));
+}
+
+test "signal wait_timeout" {
+    signal.install(Signal.Terminate).unwrap();
+    defer _ = signal.restore(Signal.Terminate);
+    signal.clear(Signal.Terminate);
+
+    assert(!signal.wait_timeout(Signal.Terminate, time.from_ms(15)));
+
+    signal.raise(Signal.Terminate).unwrap();
+    assert(signal.wait_timeout(Signal.Terminate, time.from_ms(50)));
+    assert(!signal.is_set(Signal.Terminate));
+}
+
+@if (target.os != "windows")
+test "signal posix usr1" {
+    signal.install(Signal.User1).unwrap();
+    defer _ = signal.restore(Signal.User1);
+    signal.clear(Signal.User1);
+
+    signal.raise(Signal.User1).unwrap();
+    assert(signal.take(Signal.User1));
+}

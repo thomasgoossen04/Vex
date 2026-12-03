@@ -1,0 +1,459 @@
+/// A small entity component system built around a `World` struct that you define yourself.
+///
+/// - A **component** is any struct. There is no registration and there are no type IDs.
+/// - The **world** is your struct: one [Entities] field and one `Table<T>` field per component type.
+/// - A **system** is a plain function. Its parameters say which tables it reads (`Table<T>*`) and
+///   writes (`mut Table<T>*`).
+/// - A **phase** is a `scope` block that `spawn`s its systems. They run in parallel and all finish at
+///   the closing brace. The compiler rejects two systems in one phase that write the same table, or
+///   where one writes a table the other reads (E0903).
+///
+/// ```vex
+/// # import ecs.Entity;
+/// # import ecs.Table;
+/// struct Position { f32 x; }
+/// struct Velocity { f32 x; }
+/// struct Health { f32 hp; }
+/// struct World {
+///     ecs.Entities entities;
+///     Table<Position> positions;
+///     Table<Velocity> velocities;
+///     Table<Health> healths;
+/// }
+///
+/// void movement(mut Table<Position>* positions, Table<Velocity>* velocities, f32 dt) {
+///     Entity[] ids = positions.ids();
+///     mut Position[] mut rows = positions.rows_mut();
+///     parallel for (i, mut p* in rows) {
+///         if (Velocity* v = velocities.get(ids[i])) { p.x += v.x * dt; }
+///     }
+/// }
+///
+/// void regen(mut Table<Health>* healths, f32 dt) {
+///     mut Health[] mut rows = healths.rows_mut();
+///     for (mut h* in rows) { h.hp += dt; }
+/// }
+///
+/// test "one frame" {
+///     mut World world = ecs.create_world<World>(ctx.allocator);
+///     defer ecs.destroy_world(&mut world);
+///
+///     Entity e = world.entities.create();
+///     world.positions.add(e, Position {});
+///     world.velocities.add(e, Velocity { x: 2 });
+///     world.healths.add(e, Health { hp: 1 });
+///
+///     scope {
+///         spawn movement(&mut world.positions, &world.velocities, 0.5);
+///         spawn regen(&mut world.healths, 0.5);
+///     }
+///
+///     if (Position* p = world.positions.get(e)) { assert_eq(p.x, 1.0 as f32); }
+///     bool despawned = ecs.despawn(&mut world, e);
+///     assert(despawned);
+///     assert_eq(world.positions.len(), 0 as usize);
+/// }
+/// ```
+///
+/// # Structural changes
+///
+/// Creating or despawning entities and adding or removing components move rows around. Do this in
+/// serial code between phases. A system that wants to despawn or create something can push a request
+/// onto a list it takes as a `mut` parameter, which the serial code applies after the phase.
+///
+/// # Queries
+///
+/// To visit entities that have several components, loop over one table (preferably the smallest) and
+/// `get` the other components by entity, as `movement` does above.
+module ecs;
+
+import std.bytes;
+import std.mem;
+import std.mem.Allocator;
+
+attribute table_field {}
+attribute entities_field {}
+
+/// An identifier for one entity: a slot index plus a generation.
+///
+/// After the entity is despawned its slot can be reused with a new generation, so an old `Entity`
+/// never refers to the new one. The zero value `Entity {}` is never alive.
+pub struct Entity {
+    pub u32 index;
+    pub u32 generation;
+}
+
+struct EntityState {
+    mut Allocator alloc;
+    mut u32[] generations; // odd = alive, even = free
+    mut u32[] free_slots;
+    u32 slot_count;
+    u32 free_count;
+    u32 alive_count;
+}
+
+/// The entity allocator of a world. A world struct has exactly one field of this type.
+@entities_field
+pub struct Entities {
+    mut EntityState? state;
+}
+
+// Type-erased sparse set, so that world-wide operations can work on every table.
+// Design notes: docs/internals/ecs.md in the Vex repository.
+struct RawTable {
+    mut EntityState? owner;
+    mut u32[] sparse; // entity index -> dense row + 1 (0 = absent)
+    mut Entity[] dense;
+    mut u8[] data;
+    usize len;
+    usize cap;
+    usize stride;
+    usize align;
+}
+
+/// The components of type `T`, at most one per entity, stored contiguously.
+///
+/// A `Table<T>` only works as a field of a world made with [create_world]. Lookup, insertion and
+/// removal are O(1). Row order is unspecified and changes when a component is removed.
+@table_field
+pub struct Table<T> {
+    RawTable raw;
+}
+
+enum WorldOp { Attach, Remove, Destroy }
+
+// ----- world -----
+
+/// Creates a zero-initialized world `W` and connects its [Entities] and `Table` fields, which may
+/// also sit in nested structs and fixed arrays. Release it with [destroy_world].
+///
+/// All other fields of `W` start out zeroed; assign them afterwards.
+///
+/// # Panics
+///
+/// Panics if `W` does not contain exactly one [Entities].
+pub W create_world<W>(mut Allocator alloc) {
+    mut W world;
+    mut u8[] bytes = world_bytes(&mut world);
+    Schema schema = @schema(W, table_field, entities_field);
+
+    mut EntityState* state = mem.create<EntityState>(alloc).expect("ecs: out of memory");
+    *state = EntityState { alloc: alloc };
+
+    usize found = attach_entities(schema, 0, bytes, state);
+    assert(found == 1, "ecs: the world struct needs exactly one `ecs.Entities` field");
+    for_each_table(schema, 0, bytes, WorldOp.Attach, state, Entity {});
+    return world;
+}
+
+/// Frees all tables and entities of `world`. The world must not be used afterwards.
+pub void destroy_world<W>(mut W* world) {
+    mut u8[] bytes = world_bytes(world);
+    Schema schema = @schema(W, table_field, entities_field);
+    mut EntityState* state = require_entities(schema, bytes);
+    for_each_table(schema, 0, bytes, WorldOp.Destroy, state, Entity {});
+
+    mut Allocator alloc = state.alloc;
+    if (state.generations.len > 0) mem.free_slice<u32>(alloc, state.generations);
+    if (state.free_slots.len > 0) mem.free_slice<u32>(alloc, state.free_slots);
+    mem.destroy<EntityState>(alloc, state);
+    if (mut Entities* entities = find_entities(schema, 0, bytes)) entities.state = null;
+}
+
+/// Removes every component of `e` from every table in `world`, then frees the entity.
+///
+/// Returns `false`, doing nothing, if `e` is not alive; despawning twice is therefore harmless.
+/// Not safe to call while a phase is running.
+pub bool despawn<W>(mut W* world, Entity e) {
+    mut u8[] bytes = world_bytes(world);
+    Schema schema = @schema(W, table_field, entities_field);
+    mut EntityState* state = require_entities(schema, bytes);
+    if (!state_is_alive(state, e)) return false;
+
+    for_each_table(schema, 0, bytes, WorldOp.Remove, state, e);
+    usize slot = e.index as usize;
+    state.generations[slot] += 1;
+    state.free_slots[state.free_count as usize] = e.index;
+    state.free_count += 1;
+    state.alive_count -= 1;
+    return true;
+}
+
+mut u8[] world_bytes<W>(mut W* world) {
+    return @slice(world as mut u8*, @sizeof(W));
+}
+
+// Calls `op` on every table inside the value of schema type `type` that starts at `bytes[0]`.
+void for_each_table(Schema schema, u32 type, mut u8[] bytes, WorldOp op, mut EntityState* state, Entity e) {
+    SchemaType t = schema.types[type as usize];
+    if (t.attrs.len > 0 && t.attrs[0] != null) {
+        mut RawTable* table = (&mut bytes[0]) as mut RawTable*;
+        match (op) {
+            WorldOp.Attach => table.owner = state,
+            WorldOp.Remove => { _ = table.remove_raw(e); }
+            WorldOp.Destroy => table.destroy_raw(),
+        }
+        return;
+    }
+    if (t.kind == 17) { // struct
+        for (i in t.first..t.first + t.count) {
+            SchemaField f = schema.fields[i as usize];
+            usize size = schema.types[f.type as usize].size;
+            for_each_table(schema, f.type, @slice(&mut bytes[f.offset], size), op, state, e);
+        }
+    } else if (t.kind == 15) { // fixed array
+        usize size = schema.types[t.elem as usize].size;
+        for (i in 0..t.len) {
+            for_each_table(schema, t.elem, @slice(&mut bytes[i * size], size), op, state, e);
+        }
+    }
+}
+
+// Returns the number of `Entities` values found, pointing each at `state`.
+usize attach_entities(Schema schema, u32 type, mut u8[] bytes, mut EntityState* state) {
+    SchemaType t = schema.types[type as usize];
+    if (t.attrs.len > 1 && t.attrs[1] != null) {
+        mut Entities* entities = (&mut bytes[0]) as mut Entities*;
+        entities.state = state;
+        return 1;
+    }
+    mut usize found = 0;
+    if (t.kind == 17) {
+        for (i in t.first..t.first + t.count) {
+            SchemaField f = schema.fields[i as usize];
+            usize size = schema.types[f.type as usize].size;
+            found += attach_entities(schema, f.type, @slice(&mut bytes[f.offset], size), state);
+        }
+    } else if (t.kind == 15) {
+        usize size = schema.types[t.elem as usize].size;
+        for (i in 0..t.len) {
+            found += attach_entities(schema, t.elem, @slice(&mut bytes[i * size], size), state);
+        }
+    }
+    return found;
+}
+
+// The `Entities` value of a world, or null.
+mut Entities? find_entities(Schema schema, u32 type, mut u8[] bytes) {
+    SchemaType t = schema.types[type as usize];
+    if (t.attrs.len > 1 && t.attrs[1] != null) return (&mut bytes[0]) as mut Entities*;
+    if (t.kind == 17) {
+        for (i in t.first..t.first + t.count) {
+            SchemaField f = schema.fields[i as usize];
+            usize size = schema.types[f.type as usize].size;
+            if (mut Entities* e = find_entities(schema, f.type, @slice(&mut bytes[f.offset], size))) return e;
+        }
+    } else if (t.kind == 15) {
+        usize size = schema.types[t.elem as usize].size;
+        for (i in 0..t.len) {
+            if (mut Entities* e = find_entities(schema, t.elem, @slice(&mut bytes[i * size], size))) return e;
+        }
+    }
+    return null;
+}
+
+mut EntityState* require_entities(Schema schema, mut u8[] bytes) {
+    if (mut Entities* entities = find_entities(schema, 0, bytes)) {
+        if (mut EntityState* state = entities.state) return state;
+    }
+    panic("ecs: world was not made by `ecs.create_world`, or was already destroyed");
+}
+
+// ----- entities -----
+
+/// Creates a new entity with no components.
+///
+/// # Panics
+///
+/// Panics if the world was not made with [create_world], or if out of memory.
+pub Entity create(mut Entities* self) {
+    if (mut EntityState* state = self.state) return state.create_entity();
+    panic("ecs: `Entities` is not part of a world made by `ecs.create_world`");
+}
+
+/// Returns `true` if `e` was created by this world and has not been despawned.
+pub bool is_alive(Entities* self, Entity e) {
+    if (mut EntityState* state = self.state) return state_is_alive(state, e);
+    return false;
+}
+
+/// Returns the number of live entities.
+pub usize len(Entities* self) {
+    if (mut EntityState* state = self.state) return state.alive_count as usize;
+    return 0;
+}
+
+bool state_is_alive(EntityState* state, Entity e) {
+    if (e.index >= state.slot_count) return false;
+    if ((e.generation & 1) == 0) return false;
+    return state.generations[e.index as usize] == e.generation;
+}
+
+Entity create_entity(mut EntityState* self) {
+    mut u32 index = 0;
+    if (self.free_count > 0) {
+        self.free_count -= 1;
+        index = self.free_slots[self.free_count as usize];
+        self.generations[index as usize] += 1;
+    } else {
+        if ((self.slot_count as usize) >= self.generations.len) {
+            usize old_cap = self.generations.len;
+            mut usize cap = 64;
+            if (old_cap > 0) cap = old_cap * 2;
+            self.generations = mem.realloc_slice<u32>(self.alloc, self.generations, cap).expect("ecs: out of memory");
+            self.free_slots = mem.realloc_slice<u32>(self.alloc, self.free_slots, cap).expect("ecs: out of memory");
+            for (i in old_cap..cap) { self.generations[i] = 0; }
+        }
+        index = self.slot_count;
+        self.slot_count += 1;
+        self.generations[index as usize] = 1;
+    }
+    self.alive_count += 1;
+    return Entity { index: index, generation: self.generations[index as usize] };
+}
+
+// ----- tables -----
+
+/// Gives `e` the component `value`, replacing the one it already has.
+///
+/// # Panics
+///
+/// Panics if `e` is not alive, if the table is not part of a world made with [create_world], or if
+/// out of memory.
+pub void add<T>(mut Table<T>* self, Entity e, T value) {
+    usize row = self.raw.insert_row(e, @sizeof(T), @alignof(T));
+    mut T* items = self.raw.data.ptr as mut T*;
+    mut T[] mut slots = @slice(items, self.raw.len);
+    slots[row] = value;
+}
+
+/// Removes the component of `e`. Returns `false` if it had none.
+pub bool remove<T>(mut Table<T>* self, Entity e) {
+    return self.raw.remove_raw(e);
+}
+
+/// Returns `true` if `e` has a component in this table.
+pub bool has<T>(Table<T>* self, Entity e) {
+    return self.raw.find_row(e) != 0;
+}
+
+/// Returns the component of `e`, or `null` if it has none (or was despawned).
+@borrow
+pub T? get<T>(Table<T>* self, Entity e) {
+    usize found = self.raw.find_row(e);
+    if (found == 0) return null;
+    T* items = self.raw.data.ptr as T*;
+    T[] slots = @slice(items, self.raw.len);
+    return &slots[found - 1];
+}
+
+/// Like [get], but the component can be modified.
+@borrow
+pub mut T? get_mut<T>(mut Table<T>* self, Entity e) {
+    usize found = self.raw.find_row(e);
+    if (found == 0) return null;
+    mut T* items = self.raw.data.ptr as mut T*;
+    mut T[] mut slots = @slice(items, self.raw.len);
+    return &mut slots[found - 1];
+}
+
+/// Returns the number of components in the table.
+pub usize len<T>(Table<T>* self) {
+    return self.raw.len;
+}
+
+/// Returns the entities that have a component here; `ids()[i]` owns `rows()[i]`.
+@view
+pub Entity[] ids<T>(Table<T>* self) {
+    return self.raw.dense[0..self.raw.len];
+}
+
+/// Returns all components, read-only.
+@view
+pub T[] rows<T>(Table<T>* self) {
+    T* items = self.raw.data.ptr as T*;
+    return @slice(items, self.raw.len);
+}
+
+/// Returns all components for modification. Keep the slice in a local before looping over it:
+/// `mut T[] mut rows = table.rows_mut();`.
+@view
+pub mut T[] rows_mut<T>(mut Table<T>* self) {
+    mut T* items = self.raw.data.ptr as mut T*;
+    return @slice(items, self.raw.len);
+}
+
+// Dense row of `e` plus one, or 0.
+usize find_row(RawTable* self, Entity e) {
+    usize index = e.index as usize;
+    if (index >= self.sparse.len) return 0;
+    usize found = self.sparse[index] as usize;
+    if (found == 0 || self.dense[found - 1] != e) return 0;
+    return found;
+}
+
+// Returns the dense row for `e`, appending one if needed.
+usize insert_row(mut RawTable* self, Entity e, usize stride, usize align) {
+    if (mut EntityState* owner = self.owner) {
+        assert(state_is_alive(owner, e), "ecs: `add` on an entity that is not alive");
+        usize found = self.find_row(e);
+        if (found != 0) return found - 1;
+
+        mut Allocator alloc = owner.alloc;
+        self.stride = stride;
+        self.align = align;
+        usize index = e.index as usize;
+        if (index >= self.sparse.len) {
+            usize old_len = self.sparse.len;
+            mut usize new_len = 64;
+            if (old_len > 0) new_len = old_len * 2;
+            while (new_len <= index) { new_len *= 2; }
+            self.sparse = mem.realloc_slice<u32>(alloc, self.sparse, new_len).expect("ecs: out of memory");
+            for (i in old_len..new_len) { self.sparse[i] = 0; }
+        }
+        if (self.len == self.cap) {
+            mut usize cap = 16;
+            if (self.cap > 0) cap = self.cap * 2;
+            self.dense = mem.realloc_slice<Entity>(alloc, self.dense, cap).expect("ecs: out of memory");
+            if (self.data.len == 0) {
+                self.data = alloc.alloc(cap * stride, align).expect("ecs: out of memory");
+            } else {
+                self.data = alloc.realloc(self.data, cap * stride, align).expect("ecs: out of memory");
+            }
+            self.cap = cap;
+        }
+        usize row = self.len;
+        self.dense[row] = e;
+        self.sparse[index] = (row + 1) as u32;
+        self.len += 1;
+        return row;
+    }
+    panic("ecs: `Table` is not part of a world made by `ecs.create_world`");
+}
+
+bool remove_raw(mut RawTable* self, Entity e) {
+    usize found = self.find_row(e);
+    if (found == 0) return false;
+    usize row = found - 1;
+    self.sparse[e.index as usize] = 0;
+    self.len -= 1;
+    usize last = self.len;
+    if (row < last) {
+        Entity moved = self.dense[last];
+        self.dense[row] = moved;
+        usize n = self.stride;
+        _ = bytes.copy(@slice(&mut self.data[row * n], n), self.data[last * n..(last + 1) * n]);
+        self.sparse[moved.index as usize] = found as u32;
+    }
+    return true;
+}
+
+void destroy_raw(mut RawTable* self) {
+    if (mut EntityState* owner = self.owner) {
+        mut Allocator alloc = owner.alloc;
+        if (self.sparse.len > 0) mem.free_slice<u32>(alloc, self.sparse);
+        if (self.dense.len > 0) mem.free_slice<Entity>(alloc, self.dense);
+        if (self.data.len > 0) alloc.free(self.data, self.align);
+    }
+    *self = RawTable {};
+}

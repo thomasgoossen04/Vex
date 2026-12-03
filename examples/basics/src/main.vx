@@ -1,0 +1,95 @@
+module basics;
+
+@c_import("stdio.h") as c;
+
+pub struct Vec2 {
+    pub f32 x;
+    pub f32 y;
+}
+
+struct Player {
+    string name;
+    Vec2 pos;
+    int health;
+    Player? target;
+}
+
+mut int frame_count = 0;
+f32 SPEED = 2.5;
+
+Vec2 vec2_add(Vec2 a, Vec2 b) {
+    return Vec2 { x: a.x + b.x, y: a.y + b.y };
+}
+
+void move(mut Player* self, Vec2 dir) {
+    self.pos = vec2_add(self.pos, Vec2 { x: dir.x * SPEED, y: dir.y * SPEED });
+}
+
+bool is_alive(Player* self) {
+    return self.health > 0;
+}
+
+void print(Player self) {
+    c.printf("%.*s at (%.1f, %.1f) hp=%d\n", self.name.len as int, self.name.ptr, self.pos.x as f64, self.pos.y as f64, self.health);
+}
+
+void damage(mut int* hp, int amount) {
+    *hp -= amount;
+    if (*hp < 0) {
+        *hp = 0;
+    }
+}
+
+int count_alive(Player* a, Player* b) {
+    mut int n = 0;
+    if (a.is_alive()) { n += 1; }
+    if (b.is_alive()) { n += 1; }
+    return n;
+}
+
+int main() {
+    defer c.printf("goodbye from defer\n");
+
+    mut Player hero = Player { name: "hero", pos: Vec2 { x: 0.0, y: 0.0 }, health: 100 };
+    mut Player goblin = Player { name: "goblin", pos: Vec2 { x: 10, y: 4 }, health: 30, target: &hero };
+
+    hero.move(Vec2 { x: 1, y: 0.5 });
+    hero.print();
+
+    mut int i = 0;
+    while (i < 10) {
+        defer frame_count += 1;
+        i += 1;
+        if (i % 2 == 0) {
+            continue;
+        }
+        damage(&mut goblin.health, 7);
+        if (!goblin.is_alive()) {
+            c.printf("goblin defeated at iteration %d\n", i);
+            break;
+        }
+    }
+    goblin.print();
+
+    if (Player* t = goblin.target) {
+        c.printf("goblin targets %.*s\n", t.name.len as int, t.name.ptr);
+    }
+    Player? nobody = null;
+    Player* fallback = nobody ?? &hero;
+    c.printf("fallback is %.*s, alive: %d, frames: %d\n", fallback.name.len as int, fallback.name.ptr, count_alive(&hero, &goblin), frame_count);
+
+    string greeting = "Hello, Vex!";
+    c.printf("%.*s (len %zu, first byte '%c')\n", greeting.len as int, greeting.ptr, greeting.len, greeting[0] as int);
+    return 0;
+}
+
+test "vec2 addition and player damage" {
+    Vec2 v = vec2_add(Vec2 { x: 1.5, y: 2.0 }, Vec2 { x: 2.5, y: -0.5 });
+    assert_eq(v.x, 4.0);
+    assert_eq(v.y, 1.5);
+    mut int hp = 20;
+    damage(&mut hp, 7);
+    assert_eq(hp, 13);
+    damage(&mut hp, 50);
+    assert_eq(hp, 0);
+}

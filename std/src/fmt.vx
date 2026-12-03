@@ -1,0 +1,542 @@
+/// String formatting and formatted output without C varargs.
+///
+/// Arguments are passed as a slice of `fmt.Arg` constructed with short helpers:
+/// `fmt.i` (signed int), `fmt.u` (unsigned int), `fmt.f` (float), `fmt.s` (string),
+/// `fmt.b` (bool), `fmt.c` (Unicode codepoint), `fmt.p` (pointer address), `fmt.any` (`Formattable`).
+///
+/// ```vex
+/// import std.fmt;
+///
+/// fmt.println("hp {} / {:>5.1} at 0x{:04x}", [fmt.i(95), fmt.f(100.0), fmt.u(42)]);
+/// string s = fmt.format(ctx.allocator, "{}: {}", [fmt.s("ok"), fmt.b(true)]).expect("oom");
+/// ```
+module std.fmt;
+
+import std.core.*;
+import std.io;
+import std.io.IoError;
+import std.io.Writer;
+import std.io.BufferWriter;
+import std.io.CFile;
+import std.mem.Allocator;
+import std.mem.AllocError;
+import std.string;
+import std.string.builder;
+import std.string.builder.StringBuilder;
+
+@c_import("vx_sys.h") as sys;
+
+/// Alignment within a padded field width.
+pub enum Align {
+    /// Default alignment (`<` for strings, `>` for numbers).
+    Default,
+    /// Left-aligned (`<`).
+    Left,
+    /// Right-aligned (`>`).
+    Right,
+    /// Center-aligned (`^`).
+    Center,
+}
+
+/// Parsed format specification inside `{:[fill][align][+][0][width][.prec][ty]}`.
+pub struct Spec {
+    pub Align align;
+    pub u8 fill;
+    pub bool sign_plus;
+    pub bool zero_pad;
+    pub usize width;
+    /// Precision, or `-1` when omitted.
+    pub int precision;
+    /// Format type character (`'x'`, `'X'`, `'b'`, `'o'`, `'e'`, `'f'`, or `0` for default).
+    pub u8 ty;
+}
+
+/// Returns the default empty format `Spec`.
+pub Spec default_spec() {
+    return Spec {
+        align: Align.Default,
+        fill: ' ',
+        sign_plus: false,
+        zero_pad: false,
+        width: 0,
+        precision: -1,
+        ty: 0,
+    };
+}
+
+/// Interface for user types that can format themselves into an `io.Writer`.
+///
+/// ```vex
+/// # import std.core.*;
+/// # import std.io;
+/// # import std.io.IoError;
+/// struct Vec2 : fmt.Formattable { f32 x; f32 y; }
+/// Status<IoError> format(Vec2* self, mut io.Writer w, fmt.Spec spec) {
+///     return fmt.write(w, "({}, {})", [fmt.f(self.x), fmt.f(self.y)]);
+/// }
+/// ```
+pub interface Formattable {
+    Status<IoError> format(self, mut Writer w, Spec spec);
+}
+
+/// A dynamically typed formatting argument.
+pub enum Arg {
+    Int { i64 v },
+    Uint { u64 v },
+    Float { f64 v },
+    Str { string v },
+    Bool { bool v },
+    Char { u32 v },
+    Ptr { usize v },
+    Custom { Formattable v },
+}
+
+/// Wraps a signed integer (`i8`, `i16`, `i32`/`int`, `i64`, `isize`) as a `fmt.Arg`.
+pub Arg i(i64 v) { return Arg.Int { v: v }; }
+
+/// Wraps an unsigned integer (`u8`, `u16`, `u32`/`uint`, `u64`, `usize`) as a `fmt.Arg`.
+pub Arg u(u64 v) { return Arg.Uint { v: v }; }
+
+/// Wraps a floating-point number (`f32`, `f64`) as a `fmt.Arg`.
+pub Arg f(f64 v) { return Arg.Float { v: v }; }
+
+/// Wraps a `string` as a `fmt.Arg`.
+pub Arg s(string v) { return Arg.Str { v: v }; }
+
+/// Wraps a `bool` as a `fmt.Arg`.
+pub Arg b(bool v) { return Arg.Bool { v: v }; }
+
+/// Wraps a Unicode scalar value (`u32` or `u8` character literal) as a `fmt.Arg`.
+pub Arg c(u32 v) { return Arg.Char { v: v }; }
+
+/// Wraps a pointer address (`ptr as usize`) as a `0x...` hexadecimal `fmt.Arg`.
+pub Arg p(usize addr) { return Arg.Ptr { v: addr }; }
+
+/// Wraps any `Formattable` value (`&val`) as a `fmt.Arg`.
+pub Arg any(Formattable v) { return Arg.Custom { v: v }; }
+
+// ----- Spec parsing -----
+
+/// Parses the spec string after `:` inside `{...}`. Panics on invalid syntax.
+Spec parse_spec(string raw) {
+    mut Spec sp = default_spec();
+    if (raw.len == 0) return sp;
+    mut usize pos = 0;
+
+    // Optional [fill]align or align
+    if (pos + 1 < raw.len && (raw[pos + 1] == '<' || raw[pos + 1] == '>' || raw[pos + 1] == '^')) {
+        sp.fill = raw[pos];
+        u8 a = raw[pos + 1];
+        if (a == '<') sp.align = Align.Left;
+        else if (a == '>') sp.align = Align.Right;
+        else sp.align = Align.Center;
+        pos += 2;
+    } else if (pos < raw.len && (raw[pos] == '<' || raw[pos] == '>' || raw[pos] == '^')) {
+        u8 a = raw[pos];
+        if (a == '<') sp.align = Align.Left;
+        else if (a == '>') sp.align = Align.Right;
+        else sp.align = Align.Center;
+        pos += 1;
+    }
+
+    // Optional '+'
+    if (pos < raw.len && raw[pos] == '+') {
+        sp.sign_plus = true;
+        pos += 1;
+    }
+
+    // Optional '0' pad
+    if (pos < raw.len && raw[pos] == '0') {
+        sp.zero_pad = true;
+        if (sp.align == Align.Default) {
+            sp.fill = '0';
+            sp.align = Align.Right;
+        }
+        pos += 1;
+    }
+
+    // Optional width
+    mut usize width = 0;
+    while (pos < raw.len && raw[pos] >= '0' && raw[pos] <= '9') {
+        width = width * 10 + ((raw[pos] - '0') as usize);
+        pos += 1;
+    }
+    sp.width = width;
+
+    // Optional .precision
+    if (pos < raw.len && raw[pos] == '.') {
+        pos += 1;
+        if (pos >= raw.len || raw[pos] < '0' || raw[pos] > '9') {
+            panic("fmt: expected digits after '.' in format spec");
+        }
+        mut int prec = 0;
+        while (pos < raw.len && raw[pos] >= '0' && raw[pos] <= '9') {
+            prec = prec * 10 + ((raw[pos] - '0') as int);
+            pos += 1;
+        }
+        sp.precision = prec;
+    }
+
+    // Optional type specifier
+    if (pos < raw.len) {
+        u8 t = raw[pos];
+        if (t == 'x' || t == 'X' || t == 'b' || t == 'o' || t == 'e' || t == 'f') {
+            sp.ty = t;
+            pos += 1;
+        } else {
+            panic("fmt: unknown format type specifier");
+        }
+    }
+    if (pos != raw.len) {
+        panic("fmt: invalid format specification");
+    }
+    return sp;
+}
+
+// ----- Padding & primitive formatting -----
+
+/// Writes `count` copies of byte `ch` to `w`.
+Status<IoError> write_fill(mut Writer w, u8 ch, usize count) {
+    mut u8[32] block = [];
+    if (count > 0) {
+        usize nfill = min(count, 32 as usize);
+        mut usize k = 0;
+        while (k < nfill) {
+            block[k] = ch;
+            k += 1;
+        }
+    }
+    mut usize rem = count;
+    while (rem > 0) {
+        usize chunk = min(rem, 32 as usize);
+        try io.write_all(w, block[0..chunk]);
+        rem -= chunk;
+    }
+    return Status.Ok;
+}
+
+/// Writes `prefix` (e.g. sign) and `body` padded according to `spec` and `default_right`.
+Status<IoError> write_padded(mut Writer w, string prefix, string body, Spec spec, bool default_right) {
+    usize total_len = prefix.len + body.len;
+    if (spec.width <= total_len) {
+        if (prefix.len > 0) {
+            try io.write_str(w, prefix);
+        }
+        return io.write_str(w, body);
+    }
+    usize pad = spec.width - total_len;
+
+    if (spec.zero_pad && prefix.len > 0 && (spec.align == Align.Right || spec.align == Align.Default)) {
+        try io.write_str(w, prefix);
+        try write_fill(w, '0', pad);
+        return io.write_str(w, body);
+    }
+
+    mut Align al = spec.align;
+    if (al == Align.Default) {
+        if (default_right) al = Align.Right;
+        else al = Align.Left;
+    }
+
+    match (al) {
+        Align.Left => {
+            if (prefix.len > 0) {
+                try io.write_str(w, prefix);
+            }
+            try io.write_str(w, body);
+            return write_fill(w, spec.fill, pad);
+        };
+        Align.Center => {
+            usize left_pad = pad / 2;
+            usize right_pad = pad - left_pad;
+            try write_fill(w, spec.fill, left_pad);
+            if (prefix.len > 0) {
+                try io.write_str(w, prefix);
+            }
+            try io.write_str(w, body);
+            return write_fill(w, spec.fill, right_pad);
+        };
+        else => {
+            try write_fill(w, spec.fill, pad);
+            if (prefix.len > 0) {
+                try io.write_str(w, prefix);
+            }
+            return io.write_str(w, body);
+        };
+    }
+}
+
+/// Formats `val` in base `base` (`2`, `8`, `10`, `16`) into the end of `buf[0..66]` and returns the slice view.
+string format_u64_digits(u64 val, u32 base, bool upper, mut u8[] buf) {
+    assert(buf.len >= 66, "format_u64_digits buffer must be >= 66 bytes");
+    string digits_lo = "0123456789abcdef";
+    string digits_hi = "0123456789ABCDEF";
+    mut usize pos = buf.len;
+    if (val == 0) {
+        pos -= 1;
+        buf[pos] = '0';
+        return string.from_bytes(buf[pos..buf.len]);
+    }
+    mut u64 v = val;
+    u64 b64 = base as u64;
+    while (v > 0) {
+        usize rem = (v % b64) as usize;
+        v /= b64;
+        pos -= 1;
+        if (upper) buf[pos] = digits_hi[rem];
+        else buf[pos] = digits_lo[rem];
+    }
+    return string.from_bytes(buf[pos..buf.len]);
+}
+
+Status<IoError> format_uint(mut Writer w, u64 val, string sign_prefix, Spec spec) {
+    mut u32 base = 10;
+    mut bool upper = false;
+    if (spec.ty == 'x') {
+        base = 16;
+    } else if (spec.ty == 'X') {
+        base = 16;
+        upper = true;
+    } else if (spec.ty == 'b') {
+        base = 2;
+    } else if (spec.ty == 'o') {
+        base = 8;
+    } else if (spec.ty != 0) {
+        panic("fmt: invalid type specifier for integer");
+    }
+    mut u8[66] digits_buf = [];
+    string digits = format_u64_digits(val, base, upper, &mut digits_buf);
+    return write_padded(w, sign_prefix, digits, spec, true);
+}
+
+Status<IoError> format_int(mut Writer w, i64 val, Spec spec) {
+    mut string prefix = "";
+    mut u64 mag = 0;
+    if (val < 0) {
+        prefix = "-";
+        if (val == I64_MIN) {
+            mag = (I64_MAX as u64) + 1;
+        } else {
+            mag = (-val) as u64;
+        }
+    } else {
+        if (spec.sign_plus) prefix = "+";
+        mag = val as u64;
+    }
+    return format_uint(w, mag, prefix, spec);
+}
+
+Status<IoError> format_float(mut Writer w, f64 val, Spec spec) {
+    mut int style = 'g' as int;
+    mut int prec = spec.precision;
+    if (spec.ty == 'e') {
+        style = 'e' as int;
+    } else if (spec.ty == 'f') {
+        style = 'f' as int;
+    } else if (spec.ty == 0) {
+        if (prec >= 0) {
+            style = 'f' as int;
+        } else {
+            style = 'g' as int;
+        }
+    } else {
+        panic("fmt: invalid type specifier for float");
+    }
+
+    mut u8[128] cbuf = [];
+    int n = sys.vx_fmt_f64(&mut cbuf[0] as mut char*, cbuf.len, val, style, prec, spec.sign_plus);
+    if (n <= 0) return Status.Err { error: IoError.Other };
+    usize len = min(n as usize, cbuf.len - 1);
+    string full = string.from_bytes(cbuf[0..len]);
+
+    mut string prefix = "";
+    mut string body = full;
+    if (full.len > 0 && (full[0] == '-' || full[0] == '+')) {
+        prefix = string.slice(full, 0, 1);
+        body = string.slice(full, 1, full.len);
+    }
+    return write_padded(w, prefix, body, spec, true);
+}
+
+Status<IoError> format_arg(mut Writer w, Arg arg, Spec spec) {
+    match (arg) {
+        Arg.Int { v } => return format_int(w, v, spec);
+        Arg.Uint { v } => {
+            mut string prefix = "";
+            if (spec.sign_plus) prefix = "+";
+            return format_uint(w, v, prefix, spec);
+        };
+        Arg.Float { v } => return format_float(w, v, spec);
+        Arg.Str { v } => {
+            if (spec.ty != 0) panic("fmt: type specifier not allowed for string");
+            mut string s_val = v;
+            if (spec.precision >= 0 && (spec.precision as usize) < s_val.len) {
+                s_val = string.slice(s_val, 0, spec.precision as usize);
+            }
+            return write_padded(w, "", s_val, spec, false);
+        };
+        Arg.Bool { v } => {
+            if (spec.ty != 0) panic("fmt: type specifier not allowed for bool");
+            mut string bs = "false";
+            if (v) bs = "true";
+            return write_padded(w, "", bs, spec, false);
+        };
+        Arg.Char { v } => {
+            if (spec.ty != 0) panic("fmt: type specifier not allowed for char");
+            mut u8[4] enc = [];
+            usize n = string.encode_utf8(v, &mut enc);
+            return write_padded(w, "", string.from_bytes(enc[0..n]), spec, false);
+        };
+        Arg.Ptr { v } => {
+            mut u8[66] digits_buf = [];
+            string digits = format_u64_digits(v as u64, 16, false, &mut digits_buf);
+            return write_padded(w, "0x", digits, spec, true);
+        };
+        Arg.Custom { v } => return v.format(w, spec);
+    }
+}
+
+// ----- Format string engine -----
+
+/// Formats `fmt_str` with `args` into `w`.
+///
+/// Supports `{}`, positional `{0}`, escaped `{{` and `}}`, and format specs `{:[fill][align][+][0][width][.prec][ty]}`.
+///
+/// # Panics
+///
+/// Panics if `fmt_str` has unclosed braces, invalid format specs, or an argument index out of range.
+pub Status<IoError> write(mut Writer w, string fmt_str, Arg[] args) {
+    mut usize pos = 0;
+    mut usize lit_start = 0;
+    mut usize next_arg = 0;
+
+    while (pos < fmt_str.len) {
+        u8 ch = fmt_str[pos];
+        if (ch == '{') {
+            if (pos > lit_start) {
+                try io.write_str(w, string.slice(fmt_str, lit_start, pos));
+            }
+            if (pos + 1 < fmt_str.len && fmt_str[pos + 1] == '{') {
+                try io.write_byte(w, '{');
+                pos += 2;
+                lit_start = pos;
+                continue;
+            }
+            // Find matching '}'
+            mut usize close = pos + 1;
+            while (close < fmt_str.len && fmt_str[close] != '}') {
+                close += 1;
+            }
+            if (close >= fmt_str.len) {
+                panic("fmt: unclosed '{' in format string");
+            }
+            string inside = string.slice(fmt_str, pos + 1, close);
+            mut string idx_part = inside;
+            mut string spec_part = "";
+            var colon = string.find_byte(inside, ':');
+            match (colon) {
+                Option.Some { value } => {
+                    idx_part = string.slice(inside, 0, value);
+                    spec_part = string.slice(inside, value + 1, inside.len);
+                };
+                Option.None => {};
+            }
+
+            mut usize arg_idx = 0;
+            if (idx_part.len == 0) {
+                arg_idx = next_arg;
+                next_arg += 1;
+            } else {
+                u64 parsed = string.parse_u64(idx_part, 10) catch panic("fmt: invalid argument index in format string");
+                arg_idx = parsed as usize;
+            }
+            if (arg_idx >= args.len) {
+                panic("fmt: format string references more arguments than provided");
+            }
+            Spec spec = parse_spec(spec_part);
+            try format_arg(w, args[arg_idx], spec);
+
+            pos = close + 1;
+            lit_start = pos;
+        } else if (ch == '}') {
+            if (pos + 1 < fmt_str.len && fmt_str[pos + 1] == '}') {
+                if (pos > lit_start) {
+                    try io.write_str(w, string.slice(fmt_str, lit_start, pos));
+                }
+                try io.write_byte(w, '}');
+                pos += 2;
+                lit_start = pos;
+                continue;
+            }
+            panic("fmt: unmatched '}' in format string");
+        } else {
+            pos += 1;
+        }
+    }
+
+    if (pos > lit_start) {
+        return io.write_str(w, string.slice(fmt_str, lit_start, pos));
+    }
+    return Status.Ok;
+}
+
+/// Formats `fmt_str` with `args` into a newly allocated `string` from `alloc`.
+pub Result<string, AllocError> format(mut Allocator alloc, string fmt_str, Arg[] args) {
+    mut StringBuilder sb = builder.create(alloc);
+    defer sb.destroy();
+    write(&mut sb, fmt_str, args) catch return err(AllocError.OutOfMemory);
+    return sb.to_owned();
+}
+
+/// Formats `fmt_str` with `args` into a caller-provided fixed byte buffer `buf`, truncating if full,
+/// and returns the resulting `string` view over `buf`.
+pub string bufprint(mut u8[] buf, string fmt_str, Arg[] args) {
+    mut BufferWriter bw = BufferWriter { buf: buf };
+    _ = write(&mut bw, fmt_str, args);
+    return bw.text();
+}
+
+/// Helper that formats a line into a 1 KiB stack buffer first so normal console output is emitted
+/// in a single `fwrite` call (avoiding mid-line thread interleaving).
+void write_console(mut CFile stream, string fmt_str, Arg[] args, bool newline) {
+    mut u8[1024] storage = [];
+    mut BufferWriter bw = BufferWriter { buf: &mut storage };
+    var st = write(&mut bw, fmt_str, args);
+    if (st.is_ok() && !bw.truncated) {
+        if (newline) {
+            if (bw.len < bw.buf.len) {
+                bw.buf[bw.len] = '\n';
+                bw.len += 1;
+                _ = io.write_all(&mut stream, bw.written());
+                return;
+            }
+        } else {
+            _ = io.write_all(&mut stream, bw.written());
+            return;
+        }
+    }
+    _ = write(&mut stream, fmt_str, args);
+    if (newline) {
+        _ = io.write_byte(&mut stream, '\n');
+    }
+}
+
+/// Formats `fmt_str` with `args` and writes the result to `stdout`.
+pub void print(string fmt_str, Arg[] args) {
+    write_console(io.stdout(), fmt_str, args, false);
+}
+
+/// Formats `fmt_str` with `args` and writes the result followed by `\n` to `stdout`.
+pub void println(string fmt_str, Arg[] args) {
+    write_console(io.stdout(), fmt_str, args, true);
+}
+
+/// Formats `fmt_str` with `args` and writes the result to `stderr`.
+pub void eprint(string fmt_str, Arg[] args) {
+    write_console(io.stderr(), fmt_str, args, false);
+}
+
+/// Formats `fmt_str` with `args` and writes the result followed by `\n` to `stderr`.
+pub void eprintln(string fmt_str, Arg[] args) {
+    write_console(io.stderr(), fmt_str, args, true);
+}

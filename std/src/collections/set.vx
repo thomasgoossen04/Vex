@@ -1,0 +1,228 @@
+/// Order-preserving hash set (`Set<T>`) backed by a dense array and `RawIndex`.
+///
+/// ```vex
+/// import std.collections.set;
+/// import std.collections.set.Set;
+///
+/// mut Set<string> tags = set.create_string(ctx.allocator);
+/// defer tags.destroy();
+/// _ = tags.add("featured");
+/// assert(tags.contains("featured"));
+/// ```
+module std.collections.set;
+
+import std.collections.raw_index;
+import std.collections.raw_index.RawIndex;
+import std.core.*;
+import std.hash;
+import std.math;
+import std.mem;
+import std.mem.Allocator;
+import std.mem.AllocError;
+import std.string;
+
+@c_import("string.h") as cstring;
+
+/// An order-preserving hash set of `T` elements.
+///
+/// Exposes `.items()` returning a dense `T[]` slice so `for (x in s.items())` works directly.
+pub struct Set<T> {
+    pub mut Allocator alloc;
+    pub mut T[] items_buf;
+    pub mut u64[] hashes_buf;
+    pub usize len;
+    pub RawIndex index;
+    pub (fn(T) -> u64)? hasher;
+    pub (fn(T, T) -> bool)? equals;
+    pub u64 seed;
+}
+
+/// Creates an empty `Set<T>` using raw-byte hashing and equality by default.
+pub Set<T> create<T>(mut Allocator alloc) {
+    return Set<T> {
+        alloc: alloc,
+        len: 0,
+        index: raw_index.create(),
+        hasher: null,
+        equals: null,
+        seed: 0,
+    };
+}
+
+/// Creates an empty `Set<T>` with explicit `hasher` and `equals` functions.
+pub Set<T> with_hasher<T>(
+    mut Allocator alloc,
+    fn(T) -> u64 hasher,
+    fn(T, T) -> bool equals
+) {
+    return Set<T> {
+        alloc: alloc,
+        len: 0,
+        index: raw_index.create(),
+        hasher: hasher,
+        equals: equals,
+        seed: 0,
+    };
+}
+
+/// Creates an empty `Set<string>` configured with `hash.hash_string` and `string.eq`.
+pub Set<string> create_string(mut Allocator alloc) {
+    return with_hasher<string>(alloc, hash.hash_string, string.eq);
+}
+
+/// Creates a `Set<T>` with pre-allocated capacity for at least `initial_cap` elements.
+pub Result<Set<T>, AllocError> with_capacity<T>(mut Allocator alloc, usize initial_cap) {
+    mut Set<T> s = create<T>(alloc);
+    if (initial_cap > 0) {
+        try s.reserve(initial_cap);
+    }
+    return ok(s);
+}
+
+/// Releases all memory owned by `self` back to its allocator.
+pub void destroy<T>(mut Set<T>* self) {
+    if (self.items_buf.len > 0) {
+        mem.free_slice<T>(self.alloc, self.items_buf);
+    }
+    if (self.hashes_buf.len > 0) {
+        mem.free_slice<u64>(self.alloc, self.hashes_buf);
+    }
+    self.index.destroy(self.alloc);
+    self.items_buf = @slice(self.items_buf.ptr, 0);
+    self.hashes_buf = @slice(self.hashes_buf.ptr, 0);
+    self.len = 0;
+}
+
+/// Returns the number of elements in `self`.
+pub usize len<T>(Set<T>* self) {
+    return self.len;
+}
+
+/// Returns `true` if `self` is empty.
+pub bool is_empty<T>(Set<T>* self) {
+    return self.len == 0;
+}
+
+/// Removes all elements from `self` while keeping allocated capacity.
+pub void clear<T>(mut Set<T>* self) {
+    self.len = 0;
+    self.index.clear();
+}
+
+/// Returns a read-only slice of the elements in `self` in dense order.
+@view
+pub T[] items<T>(Set<T>* self) {
+    assert(self.len <= self.items_buf.len, "Set invariant: len <= items_buf.len");
+    return self.items_buf[0..self.len];
+}
+
+u64 hash_item<T>(Set<T>* self, T item) {
+    if (fn(T) -> u64 hfn = self.hasher) {
+        mut u64 h = hfn(item);
+        if (self.seed != 0) h = hash.combine(self.seed, h);
+        return h;
+    }
+    u8[] raw = @slice(&item as u8*, @sizeof(T));
+    return hash.wyhash(raw, self.seed);
+}
+
+bool items_equal<T>(Set<T>* self, T a, T b) {
+    if (fn(T, T) -> bool eqfn = self.equals) {
+        return eqfn(a, b);
+    }
+    return cstring.memcmp(&a, &b, @sizeof(T)) == 0;
+}
+
+Option<usize> find_slot<T>(Set<T>* self, T item, u64 h) {
+    if (self.index.slots.len == 0) return none();
+    usize mask = self.index.slots.len - 1;
+    mut usize slot = (h as usize) & mask;
+    mut usize probes = 0;
+    while (probes < self.index.slots.len) {
+        u32 idx = self.index.slots[slot];
+        if (idx == raw_index.EMPTY_SLOT) return none();
+        usize eidx = idx as usize;
+        if (self.hashes_buf[eidx] == h && self.items_equal(self.items_buf[eidx], item)) {
+            return some(slot);
+        }
+        slot = (slot + 1) & mask;
+        probes += 1;
+    }
+    return none();
+}
+
+/// Ensures `self` has capacity for at least `additional` more elements.
+pub Status<AllocError> reserve<T>(mut Set<T>* self, usize additional) {
+    usize needed = math.checked_add(self.len, additional) catch return Status.Err { error: AllocError.Overflow };
+    if (needed >= (raw_index.EMPTY_SLOT as usize)) {
+        return Status.Err { error: AllocError.Overflow };
+    }
+
+    if (needed > self.items_buf.len) {
+        mut usize dense_cap = max(self.items_buf.len, 8 as usize);
+        while (dense_cap < needed) {
+            var doubled = math.checked_mul(dense_cap, 2);
+            if (doubled.is_some()) {
+                dense_cap = doubled.unwrap();
+            } else {
+                dense_cap = needed;
+                break;
+            }
+        }
+        self.items_buf = try mem.realloc_slice<T>(self.alloc, self.items_buf, dense_cap);
+        self.hashes_buf = try mem.realloc_slice<u64>(self.alloc, self.hashes_buf, dense_cap);
+    }
+
+    usize req_table = raw_index.table_capacity_for(needed) catch return Status.Err { error: AllocError.Overflow };
+    if (req_table > self.index.slots.len) {
+        try self.index.allocate_slots(self.alloc, req_table);
+        mut usize i = 0;
+        while (i < self.len) {
+            self.index.insert_fresh(self.hashes_buf[i], i as u32);
+            i += 1;
+        }
+    }
+    return Status.Ok;
+}
+
+/// Inserts `item` into `self`, returning `true` if `item` was newly inserted or `false` if already present.
+pub Result<bool, AllocError> add<T>(mut Set<T>* self, T item) {
+    u64 h = self.hash_item(item);
+    var existing = self.find_slot(item, h);
+    if (existing.is_some()) return ok(false);
+
+    try self.reserve(1);
+
+    usize new_idx = self.len;
+    self.items_buf[new_idx] = item;
+    self.hashes_buf[new_idx] = h;
+    self.index.insert_fresh(h, new_idx as u32);
+    self.len += 1;
+    return ok(true);
+}
+
+/// Returns `true` if `self` contains `item`.
+pub bool contains<T>(Set<T>* self, T item) {
+    if (self.len == 0) return false;
+    u64 h = self.hash_item(item);
+    var slot_opt = self.find_slot(item, h);
+    return slot_opt.is_some();
+}
+
+/// Removes `item` from `self`, returning `true` if it was present.
+pub bool remove<T>(mut Set<T>* self, T item) {
+    if (self.len == 0) return false;
+    u64 h = self.hash_item(item);
+    usize del_slot = self.find_slot(item, h) catch return false;
+    usize del_idx = self.index.slots[del_slot] as usize;
+    self.index.remove_slot_with_hashes(del_slot, self.hashes_buf[0..self.len]);
+
+    self.len -= 1;
+    if (del_idx < self.len) {
+        self.items_buf[del_idx] = self.items_buf[self.len];
+        u64 moved_hash = self.hashes_buf[self.len];
+        self.hashes_buf[del_idx] = moved_hash;
+        self.index.replace_entry_index(moved_hash, self.len as u32, del_idx as u32);
+    }
+    return true;
+}

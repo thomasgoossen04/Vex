@@ -1,0 +1,449 @@
+module shader_exec_test;
+
+import std.core.*;
+import std.math.vec.vec3;
+import std.math.vec.vec4;
+import std.math.vec.Vec3;
+import std.fmt;
+import gpu;
+import gpu.backend.*;
+import exec_shaders;
+import rt_shaders;
+
+u32 RESULTS = 32;
+
+u32 neg(i32 v) { return v as u32; }
+
+u32 vulkan_adapter_count() {
+    mut Arena arena = Arena.create(4096);
+    defer arena.destroy();
+    return gpu.enumerate_adapters(&mut arena, BackendKind.Vulkan).unwrap().len as u32;
+}
+
+gpu.Device open_adapter(u32 index) {
+    return gpu.create_device(DeviceDesc { backend: BackendKind.Vulkan, adapter_index: some(index), validation: true })
+        .expect("every enumerated adapter opens");
+}
+
+/// Runs `cs_language` and compares every result slot with the value computed by hand.
+void check_language(mut gpu.Device* dev) {
+    mut gpu.Buffer<u32> results = dev.create_buffer<u32>(RESULTS as usize, USAGE_STORAGE, MemoryLocation.CpuToGpu).unwrap();
+    defer results.destroy();
+    u32[2] zeroes = [0, 0];
+    mut gpu.Buffer<u32> scratch = dev.create_buffer_from<u32>(zeroes, USAGE_STORAGE, MemoryLocation.CpuToGpu).unwrap();
+    defer scratch.destroy();
+    u32[7] atom_init = [5, 20, 20, 7, 7, 9, 100];
+    mut gpu.Buffer<u32> atoms = dev.create_buffer_from<u32>(atom_init, USAGE_STORAGE, MemoryLocation.CpuToGpu).unwrap();
+    defer atoms.destroy();
+    exec_shaders.Particle[2] parts = [
+        exec_shaders.Particle { pos: vec3(1.0, 1.0, 1.0), life: 1.0, id: 10 },
+        exec_shaders.Particle { pos: vec3(2.0, 3.0, 4.0), life: 5.0, id: 41 },
+    ];
+    mut gpu.Buffer<exec_shaders.Particle> pin = dev.create_buffer_from<exec_shaders.Particle>(parts, USAGE_STORAGE, MemoryLocation.CpuToGpu).unwrap();
+    defer pin.destroy();
+    mut gpu.Buffer<exec_shaders.Particle> pout = dev.create_buffer<exec_shaders.Particle>(1, USAGE_STORAGE, MemoryLocation.CpuToGpu).unwrap();
+    defer pout.destroy();
+    f32[6] pos_data = [9.0, 9.0, 9.0, 4.0, 5.0, 6.0];
+    mut gpu.Buffer<f32> positions = dev.create_buffer_from<f32>(pos_data, USAGE_STORAGE, MemoryLocation.CpuToGpu).unwrap();
+    defer positions.destroy();
+
+    mut gpu.Pipeline pipe = dev.create_compute_pipeline(gpu.shader("exec_shaders", "cs_language")).expect("cs_language pipeline");
+    defer pipe.destroy();
+    exec_shaders.LanguageParams params = exec_shaders.LanguageParams {
+        results: results.handle(), scratch: scratch.handle(), atoms: atoms.handle(),
+        particles_in: pin.handle(), particles_out: pout.handle(), positions: positions.handle(),
+        one: 1, minus_seventeen: -17,
+    };
+    mut gpu.CommandList cmd = dev.begin_commands();
+    cmd.bind_compute_pipeline(&pipe);
+    cmd.push_constants(&params);
+    cmd.dispatch(1, 1, 1);
+    cmd.barrier(Barrier.Full);
+    _ = dev.submit_and_wait(&mut cmd).unwrap();
+
+    mut u32[32] got;
+    results.read_into(&mut got).unwrap();
+    u32[30] want = [
+        25, 243, 22, 14, 9, 7, 0x308, 15, neg(-302), neg(-4),
+        13, 12, 320, 42, 804, 10, 15, 13, 75, 1,
+        3, 41, 456, 2032, 5 + 2000 + 200000, 7 + 700 + 90000, 100, neg(-15), 6, 1,
+    ];
+    mut usize wrong = 0;
+    for (i, w in want) {
+        if (got[i] != w) {
+            fmt.eprintln("  result {}: got {}, want {}", [fmt.u(i as u64), fmt.u(got[i] as u64), fmt.u(w as u64)]);
+            wrong += 1;
+        }
+    }
+    assert_eq(wrong, 0 as usize);
+
+    mut u32[7] atom_after;
+    atoms.read_into(&mut atom_after).unwrap();
+    u32[7] atom_want = [9, 11, 31, 70, 7, 90, 99];
+    for (i, w in atom_want) assert_eq(atom_after[i], w);
+
+    mut exec_shaders.Particle[1] out_part;
+    pout.read_into(&mut out_part).unwrap();
+    assert_eq(out_part[0].pos.x, 4.0 as f32);
+    assert_eq(out_part[0].pos.z, 8.0 as f32);
+    assert_eq(out_part[0].life, 5.5 as f32);
+    assert_eq(out_part[0].id, 42 as u32);
+}
+
+test "vulkan runs the shader language correctly on every adapter" {
+    for (i in 0 as u32..vulkan_adapter_count()) {
+        mut gpu.Device dev = open_adapter(i);
+        check_language(&mut dev);
+        dev.destroy();
+    }
+}
+
+test "opengl runs the shader language correctly" {
+    var dev_r = gpu.open_with(BackendKind.OpenGL);
+    if (dev_r.is_err()) return;
+    mut gpu.Device dev = dev_r.unwrap();
+    defer dev.destroy();
+    if (!dev.capabilities().compute) return;
+    check_language(&mut dev);
+}
+
+/// Storage images, texel fetches, explicit LOD and cube sampling from a compute shader.
+void check_images(mut gpu.Device* dev) {
+    mut u8[64] pixels;
+    for (i in 0..16) {
+        pixels[(i as usize) * 4] = (i * 10) as u8;
+        pixels[(i as usize) * 4 + 1] = 20;
+        pixels[(i as usize) * 4 + 2] = 30;
+        pixels[(i as usize) * 4 + 3] = 255;
+    }
+    TextureDesc storage_desc = TextureDesc {
+        width: 4, height: 4, format: TextureFormat.RGBA8_UNorm,
+        usage: TEX_STORAGE | TEX_TRANSFER_SRC | TEX_TRANSFER_DST,
+    };
+    mut gpu.Texture source = dev.create_texture(storage_desc).unwrap();
+    defer source.destroy();
+    source.write(pixels).unwrap();
+    // Written by the shader before anything else touches it.
+    mut gpu.Texture target = dev.create_texture(storage_desc).unwrap();
+    defer target.destroy();
+    mut gpu.Texture sampled = dev.create_texture_rgba8(4, 4, pixels).unwrap();
+    defer sampled.destroy();
+    mut gpu.Texture cube = dev.create_texture(TextureDesc {
+        width: 2, height: 2, depth_or_layers: 6, dimension: TextureDimension.Cube, format: TextureFormat.RGBA8_UNorm,
+    }).unwrap();
+    defer cube.destroy();
+    for (face in 0 as u32..6) {
+        mut u8[16] texels;
+        for (i in 0 as usize..16) texels[i] = (40 + face * 30) as u8;
+        cube.write_mip(0, face, texels).unwrap();
+    }
+    mut gpu.Sampler smp = dev.create_sampler(SamplerDesc {
+        mag_filter: Filter.Nearest, min_filter: Filter.Nearest,
+    }).unwrap();
+    defer smp.destroy();
+    mut gpu.Buffer<u32> results = dev.create_buffer<u32>(8, USAGE_STORAGE, MemoryLocation.CpuToGpu).unwrap();
+    defer results.destroy();
+
+    mut gpu.Pipeline pipe = dev.create_compute_pipeline(gpu.shader("exec_shaders", "cs_images")).expect("cs_images pipeline");
+    defer pipe.destroy();
+    exec_shaders.ImageParams params = exec_shaders.ImageParams {
+        source: source.handle(), target: target.handle(), sampled: sampled.handle(), cube: cube.handle(),
+        smp: smp.handle(), results: results.handle(),
+    };
+    mut gpu.CommandList cmd = dev.begin_commands();
+    cmd.bind_compute_pipeline(&pipe);
+    cmd.push_constants(&params);
+    cmd.dispatch(1, 1, 1);
+    cmd.barrier(Barrier.Full);
+    _ = dev.submit_and_wait(&mut cmd).unwrap();
+
+    mut u8[64] inverted;
+    target.read_into(&mut inverted).unwrap();
+    for (i in 0 as usize..16) {
+        assert_eq(inverted[i * 4], (255 - i * 10) as u8);
+        assert_eq(inverted[i * 4 + 1], 235 as u8);
+        assert_eq(inverted[i * 4 + 3], 255 as u8);
+    }
+    mut u32[8] got;
+    results.read_into(&mut got).unwrap();
+    assert_eq(got[0], 60 as u32);  // texel (2, 1) is index 6
+    assert_eq(got[1], 60 as u32);  // uv (0.625, 0.375) is the same texel
+    for (face in 0 as u32..6) assert_eq(got[2 + face as usize], 40 + face * 30);
+}
+
+/// `ddx` / `ddy` and an integer varying in a fragment shader.
+void check_derivatives(mut gpu.Device* dev) {
+    mut gpu.Texture target = dev.create_texture(TextureDesc {
+        width: 16, height: 16, format: TextureFormat.RGBA8_UNorm, usage: TEX_COLOR_ATTACHMENT | TEX_TRANSFER_SRC,
+    }).unwrap();
+    defer target.destroy();
+    mut gpu.Pipeline pipe = dev.create_raster_pipeline(RasterPipelineDesc {
+        vertex: gpu.shader("exec_shaders", "vs_quad"),
+        fragment: gpu.shader("exec_shaders", "fs_derivatives"),
+        color_formats: [TextureFormat.RGBA8_UNorm],
+        depth_format: none(),
+    }).expect("derivative pipeline");
+    defer pipe.destroy();
+    mut gpu.CommandList cmd = dev.begin_commands();
+    cmd.begin_render_pass(RenderPassDesc { color_attachments: [ColorAttachment { texture: target.handle() }] });
+    cmd.bind_raster_pipeline(&pipe);
+    cmd.draw(3, 1, 0, 0);
+    cmd.end_render_pass();
+    _ = dev.submit_and_wait(&mut cmd).unwrap();
+    mut u8[1024] px;
+    target.read_into(&mut px).unwrap();
+    usize centre = (8 * 16 + 8) * 4;
+    // 1/16 per pixel: ddx * 8 = 0.5, |ddy| * 4 = 0.25.
+    assert(px[centre] >= 127 && px[centre] <= 128, "ddx");
+    assert(px[centre + 1] >= 63 && px[centre + 1] <= 64, "ddy");
+    assert_eq(px[centre + 2], 51 as u8);
+}
+
+test "vulkan runs storage images, cube sampling and derivatives" {
+    for (i in 0 as u32..vulkan_adapter_count()) {
+        mut gpu.Device dev = open_adapter(i);
+        check_images(&mut dev);
+        check_derivatives(&mut dev);
+        dev.destroy();
+    }
+}
+
+test "opengl runs storage images, cube sampling and derivatives" {
+    var dev_r = gpu.open_with(BackendKind.OpenGL);
+    if (dev_r.is_err()) return;
+    mut gpu.Device dev = dev_r.unwrap();
+    defer dev.destroy();
+    if (!dev.capabilities().compute) return;
+    check_images(&mut dev);
+    check_derivatives(&mut dev);
+}
+
+/// A raytracing pipeline: two miss shaders, three hit groups (plain, recursive, any-hit rejecting),
+/// payloads, hit attributes and ray flags.
+test "vulkan raytracing pipeline traces, recurses and rejects hits" {
+    for (adapter in 0 as u32..vulkan_adapter_count()) {
+        mut gpu.Device dev = open_adapter(adapter);
+        if (dev.capabilities().raytracing_pipeline) check_rt_pipeline(&mut dev);
+        dev.destroy();
+    }
+}
+
+void check_rt_pipeline(mut gpu.Device* dev) {
+    Vec3[3] triangle = [vec3(-1.0, -1.0, 0.0), vec3(1.0, -1.0, 0.0), vec3(0.0, 1.0, 0.0)];
+    mut gpu.Buffer<Vec3> vbuf = dev.create_buffer_from<Vec3>(triangle, USAGE_VERTEX, MemoryLocation.CpuToGpu).unwrap();
+    defer vbuf.destroy();
+    var blas = dev.create_blas(BlasDesc {
+        vertices: vbuf.handle(), vertex_stride: @sizeof(Vec3) as u32, vertex_count: 3, opaque: false,
+    }).unwrap();
+    defer dev.destroy_blas(blas);
+    var tlas = dev.create_tlas(TlasDesc { max_instances: 3 }).unwrap();
+    defer dev.destroy_tlas(tlas);
+    mut RtInstance[3] instances;
+    for (i in 0 as u32..3) {
+        mut Mat3x4 transform = mat3x4_identity();
+        transform.m[3] = (i as f32) * 10.0;
+        instances[i as usize] = RtInstance { transform: transform, custom_index: 7 + i, mask: 0xFF, sbt_offset: i, blas: blas };
+    }
+
+    RtHitGroup[3] groups = [
+        RtHitGroup { closest_hit: some(gpu.shader("rt_shaders", "chit_main")), any_hit: none() },
+        RtHitGroup { closest_hit: some(gpu.shader("rt_shaders", "chit_bounce")), any_hit: none() },
+        RtHitGroup { closest_hit: some(gpu.shader("rt_shaders", "chit_main")), any_hit: some(gpu.shader("rt_shaders", "ahit_reject")) },
+    ];
+    ShaderEntry[2] misses = [gpu.shader("rt_shaders", "miss_main"), gpu.shader("rt_shaders", "miss_alternate")];
+    mut gpu.Pipeline pipe = dev.create_rt_pipeline(RtPipelineDesc {
+        ray_gen: gpu.shader("rt_shaders", "rg_main"), miss: misses, hit_groups: groups, max_recursion_depth: 2,
+    }).expect("rt pipeline");
+    defer pipe.destroy();
+
+    mut gpu.Buffer<u32> results = dev.create_buffer<u32>(6, USAGE_STORAGE, MemoryLocation.CpuToGpu).unwrap();
+    defer results.destroy();
+    rt_shaders.RtParams params = rt_shaders.RtParams { tlas: tlas, results: results.handle() };
+    mut gpu.CommandList cmd = dev.begin_commands();
+    cmd.build_blas(blas);
+    cmd.barrier(Barrier.AccelBuildToTrace);
+    cmd.build_tlas(tlas, instances);
+    cmd.barrier(Barrier.AccelBuildToTrace);
+    cmd.bind_rt_pipeline(&pipe);
+    cmd.push_constants(&params);
+    cmd.trace_rays(5, 1, 1);
+    cmd.barrier(Barrier.Full);
+    _ = dev.submit_and_wait(&mut cmd).unwrap();
+
+    mut u32[6] got;
+    results.read_into(&mut got).unwrap();
+    // 0: hit with custom 7, t 2, barycentric y 0.5. 1: recursion. 2: any-hit rejects -> miss.
+    // 3: second miss shader, origin x 30. 4: closest hit skipped. 5: launch width.
+    u32[6] want = [704, 5704, 9002, 8030, 111, 5];
+    for (i, w in want) assert_eq(got[i], w);
+}
+
+/// Every backend stores row 0 at the top: readback, `frag_coord`, culling, scissor, viewport.
+void check_orientation(mut gpu.Device* dev) {
+    mut gpu.Texture target = dev.create_texture(TextureDesc {
+        width: 16, height: 16, format: TextureFormat.RGBA8_UNorm, usage: TEX_COLOR_ATTACHMENT | TEX_TRANSFER_SRC | TEX_SAMPLED,
+    }).unwrap();
+    defer target.destroy();
+    mut u8[1024] px;
+
+    // frag_coord.y counts down from the top; uv.y (NDC +Y up) counts the other way.
+    mut gpu.Pipeline full = dev.create_raster_pipeline(RasterPipelineDesc {
+        vertex: gpu.shader("exec_shaders", "vs_quad"), fragment: gpu.shader("exec_shaders", "fs_orientation"),
+        color_formats: [TextureFormat.RGBA8_UNorm], depth_format: none(),
+    }).unwrap();
+    defer full.destroy();
+    mut gpu.CommandList a = dev.begin_commands();
+    a.begin_render_pass(RenderPassDesc { color_attachments: [ColorAttachment { texture: target.handle() }] });
+    a.bind_raster_pipeline(&full);
+    a.draw(3, 1, 0, 0);
+    a.end_render_pass();
+    _ = dev.submit_and_wait(&mut a).unwrap();
+    target.read_into(&mut px).unwrap();
+    assert(px[0] <= 1, "row 0 has frag_coord.y 0.5");
+    assert(px[15 * 16 * 4] >= 15, "the last row has frag_coord.y 15.5");
+    assert(px[1] > 230 && px[15 * 16 * 4 + 1] < 25, "NDC +Y is the top row");
+
+    // Back-face culling keeps the counter-clockwise triangle and drops it as a front face.
+    for (cull_front in 0..2) {
+        mut RasterState raster = RasterState { cull: CullMode.Back, front_face: FrontFace.CounterClockwise };
+        if (cull_front == 1) raster.cull = CullMode.Front;
+        mut gpu.Pipeline corner = dev.create_raster_pipeline(RasterPipelineDesc {
+            vertex: gpu.shader("exec_shaders", "vs_corner"), fragment: gpu.shader("exec_shaders", "fs_white"),
+            raster: raster, color_formats: [TextureFormat.RGBA8_UNorm], depth_format: none(),
+        }).unwrap();
+        defer corner.destroy();
+        mut gpu.CommandList b = dev.begin_commands();
+        b.begin_render_pass(RenderPassDesc {
+            color_attachments: [ColorAttachment { texture: target.handle(), clear_color: vec4(0.0, 0.0, 0.0, 1.0) }],
+        });
+        b.bind_raster_pipeline(&corner);
+        b.draw(3, 1, 0, 0);
+        b.end_render_pass();
+        _ = dev.submit_and_wait(&mut b).unwrap();
+        target.read_into(&mut px).unwrap();
+        bool drawn = px[(6 * 16 + 1) * 4] > 200;
+        assert_eq(drawn, cull_front == 0);
+        assert(px[(14 * 16 + 1) * 4] < 20, "nothing in the lower half");
+    }
+
+    // Scissor and viewport rectangles are measured from the top left.
+    for (use_viewport in 0..2) {
+        mut gpu.CommandList c = dev.begin_commands();
+        c.begin_render_pass(RenderPassDesc {
+            color_attachments: [ColorAttachment { texture: target.handle(), clear_color: vec4(0.0, 0.0, 0.0, 1.0) }],
+        });
+        c.bind_raster_pipeline(&full);
+        if (use_viewport == 1) c.set_viewport(0.0, 0.0, 16.0, 4.0, 0.0, 1.0);
+        else c.set_scissor(0, 0, 16, 4);
+        c.draw(3, 1, 0, 0);
+        c.end_render_pass();
+        _ = dev.submit_and_wait(&mut c).unwrap();
+        target.read_into(&mut px).unwrap();
+        // Blue stays 0 and alpha 255 everywhere; green marks drawn pixels.
+        assert(px[(1 * 16 + 4) * 4 + 1] > 0, "the top rows are drawn");
+        assert(px[(10 * 16 + 4) * 4 + 1] == 0, "rows below the rectangle are not");
+    }
+}
+
+test "vulkan stores render targets top row first" {
+    var dev_r = gpu.create_device(DeviceDesc { backend: BackendKind.Vulkan, validation: true });
+    if (dev_r.is_err()) return;
+    mut gpu.Device dev = dev_r.unwrap();
+    defer dev.destroy();
+    check_orientation(&mut dev);
+}
+
+test "opengl stores render targets top row first" {
+    var dev_r = gpu.open_with(BackendKind.OpenGL);
+    if (dev_r.is_err()) return;
+    mut gpu.Device dev = dev_r.unwrap();
+    defer dev.destroy();
+    check_orientation(&mut dev);
+}
+
+/// Depth comparison functions and premultiplied-alpha blending behave alike everywhere.
+void check_raster_state(mut gpu.Device* dev) {
+    mut gpu.Texture target = dev.create_texture(TextureDesc {
+        width: 16, height: 16, format: TextureFormat.RGBA8_UNorm, usage: TEX_COLOR_ATTACHMENT | TEX_TRANSFER_SRC,
+    }).unwrap();
+    defer target.destroy();
+    mut gpu.Texture depth = dev.create_texture(TextureDesc {
+        width: 16, height: 16, format: TextureFormat.Depth32_Float, usage: TEX_DEPTH_ATTACHMENT,
+    }).unwrap();
+    defer depth.destroy();
+    mut u8[1024] px;
+    // `vs_quad` draws at depth 0.
+    CompareOp[4] ops = [CompareOp.Less, CompareOp.Greater, CompareOp.Always, CompareOp.Never];
+    bool[4] passes = [true, false, true, false];
+    for (i, op in ops) {
+        mut gpu.Pipeline pipe = dev.create_raster_pipeline(RasterPipelineDesc {
+            vertex: gpu.shader("exec_shaders", "vs_quad"), fragment: gpu.shader("exec_shaders", "fs_orientation"),
+            depth: DepthState { test_enabled: true, write_enabled: true, compare: op },
+            color_formats: [TextureFormat.RGBA8_UNorm], depth_format: some(TextureFormat.Depth32_Float),
+        }).unwrap();
+        defer pipe.destroy();
+        mut gpu.CommandList cmd = dev.begin_commands();
+        cmd.begin_render_pass(RenderPassDesc {
+            color_attachments: [ColorAttachment { texture: target.handle(), clear_color: vec4(0.0, 0.0, 0.0, 1.0) }],
+            depth_attachment: some(DepthAttachment { texture: depth.handle(), clear_depth: 0.5 }),
+        });
+        cmd.bind_raster_pipeline(&pipe);
+        cmd.draw(3, 1, 0, 0);
+        cmd.end_render_pass();
+        _ = dev.submit_and_wait(&mut cmd).unwrap();
+        target.read_into(&mut px).unwrap();
+        assert_eq(px[(1 * 16 + 4) * 4 + 1] > 0, passes[i]);
+    }
+    // Premultiplied "over": the source colour is added unscaled.
+    mut gpu.Pipeline over = dev.create_raster_pipeline(RasterPipelineDesc {
+        vertex: gpu.shader("exec_shaders", "vs_quad"), fragment: gpu.shader("exec_shaders", "fs_translucent"),
+        blend: BlendState { mode: BlendMode.PremultipliedAlpha },
+        color_formats: [TextureFormat.RGBA8_UNorm], depth_format: none(),
+    }).unwrap();
+    defer over.destroy();
+    mut gpu.CommandList cmd = dev.begin_commands();
+    cmd.begin_render_pass(RenderPassDesc {
+        color_attachments: [ColorAttachment { texture: target.handle(), clear_color: vec4(0.4, 0.4, 0.4, 1.0) }],
+    });
+    cmd.bind_raster_pipeline(&over);
+    cmd.draw(3, 1, 0, 0);
+    cmd.end_render_pass();
+    _ = dev.submit_and_wait(&mut cmd).unwrap();
+    target.read_into(&mut px).unwrap();
+    // 0.2 + 0.4 * (1 - 0.5) = 0.4; straight alpha would give 0.3.
+    assert(px[0] >= 101 && px[0] <= 103, "premultiplied alpha adds the source unscaled");
+}
+
+test "vulkan and opengl apply depth compare and blend state" {
+    BackendKind[2] kinds = [BackendKind.Vulkan, BackendKind.OpenGL];
+    for (kind in kinds) {
+        var dev_r = gpu.create_device(DeviceDesc { backend: kind, validation: true });
+        if (dev_r.is_err()) continue;
+        mut gpu.Device dev = dev_r.unwrap();
+        check_raster_state(&mut dev);
+        dev.destroy();
+    }
+}
+
+test "enumerated adapters open by index" {
+    mut Arena arena = Arena.create(4096);
+    defer arena.destroy();
+    mut AdapterInfo[] vulkan = gpu.enumerate_adapters(&mut arena, BackendKind.Vulkan).unwrap();
+    for (i, a in vulkan) {
+        assert_eq(a.index, i as u32);
+        assert(a.name.len > 0, "adapter name");
+        mut gpu.Device dev = open_adapter(a.index);
+        assert(dev.capabilities().device_name == a.name, "adapter_index selects the listed adapter");
+        dev.destroy();
+    }
+    var past = gpu.create_device(DeviceDesc { backend: BackendKind.Vulkan, adapter_index: some(vulkan.len as u32) });
+    assert(past.is_err(), "an index past the last adapter fails");
+
+    mut AdapterInfo[] only_null = gpu.enumerate_adapters(&mut arena, BackendKind.Null).unwrap();
+    assert_eq(only_null.len, 1 as usize);
+    mut AdapterInfo[] gl = gpu.enumerate_adapters(&mut arena, BackendKind.OpenGL).unwrap();
+    assert(gl.len <= 1, "OpenGL has at most the default adapter");
+    var unsupported = gpu.enumerate_adapters(&mut arena, BackendKind.Metal);
+    assert(unsupported.is_err(), "not implemented for Metal");
+    for (a in vulkan) fmt.println("  adapter {}: {} ({} MiB)", [fmt.u(a.index as u64), fmt.s(a.name), fmt.u(a.vram_bytes >> 20)]);
+}

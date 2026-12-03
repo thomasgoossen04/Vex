@@ -1,0 +1,18 @@
+// torture: known_unsound
+// Known limitation (spec: pointer lifetimes): a function that stores one pointer parameter
+// into memory behind another is not tracked, so a local's address escapes through it.
+
+module memsafety_param_store_escape;
+struct Holder { mut int? p; }
+void stash(mut Holder* h, mut int* v) { h.p = v; }
+mut Holder* make(mut Holder* h) {
+    mut int local = 5;
+    stash(h, &mut local);
+    return h;
+}
+int main() {
+    mut Holder h = Holder { p: null };
+    _ = make(&mut h);
+    if (mut int* p = h.p) { *p = 9; }
+    return 0;
+}

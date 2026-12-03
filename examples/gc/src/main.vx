@@ -1,0 +1,83 @@
+/// A garbage-collected module: allocate freely with `gc.new`, never free, and the compiler rejects
+/// anything that could break memory safety (pointer casts, `@slice`, `@c_import`, arenas, ...).
+gc module main;
+
+import std.fmt;
+import std.collections.list;
+import std.collections.list.List;
+
+/// A persistent (immutable, structurally shared) binary search tree.
+struct Tree {
+    int key;
+    Tree? left;
+    Tree? right;
+}
+
+/// Returns a new tree with `key` added; `t` itself is unchanged and shares untouched subtrees.
+Tree? insert(Tree? t, int key) {
+    if (Tree* n = t) {
+        if (key < n.key) return gc.new(Tree { key: n.key, left: insert(n.left, key), right: n.right });
+        if (key > n.key) return gc.new(Tree { key: n.key, left: n.left, right: insert(n.right, key) });
+        return t;
+    }
+    return gc.new(Tree { key: key });
+}
+
+int size(Tree? t) {
+    if (Tree* n = t) return 1 + size(n.left) + size(n.right);
+    return 0;
+}
+
+bool contains(Tree? t, int key) {
+    Tree? mut cur = t;
+    while (true) {
+        if (Tree* n = cur) {
+            if (key == n.key) return true;
+            if (key < n.key) {
+                cur = n.left;
+            } else {
+                cur = n.right;
+            }
+        } else {
+            return false;
+        }
+    }
+}
+
+int main() {
+    // Keep every version of the tree: old versions stay valid while new ones share their nodes.
+    mut List<Tree?> versions = list.create<Tree?>(ctx.allocator);
+    Tree? mut t = null;
+    for (i in 0..200) {
+        t = insert(t, (i * 7919) % 1000);
+        _ = versions.push(t);
+    }
+    // Churn: thousands of temporary trees become garbage immediately.
+    for (round in 0..50) {
+        Tree? mut tmp = null;
+        for (i in 0..500) {
+            tmp = insert(tmp, (i * 31 + round) % 997);
+        }
+    }
+    gc.collect();
+    Tree? first = versions.items()[0];
+    var st = gc.stats();
+    fmt.println("versions: {}, newest size: {}, first size: {}, contains 919: {}", [
+        fmt.u(versions.len as u64),
+        fmt.i(size(t) as i64),
+        fmt.i(size(first) as i64),
+        fmt.b(contains(t, 919)),
+    ]);
+    fmt.println("collections: {}, live KiB: {}", [fmt.u(st.collections as u64), fmt.u((st.live_bytes / 1024) as u64)]);
+    return 0;
+}
+
+test "old versions survive inserts" {
+    Tree? a = insert(insert(null, 5), 3);
+    Tree? b = insert(a, 8);
+    gc.collect();
+    assert_eq(size(a), 2);
+    assert_eq(size(b), 3);
+    assert(!contains(a, 8));
+    assert(contains(b, 8));
+}

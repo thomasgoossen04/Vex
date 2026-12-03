@@ -1,0 +1,188 @@
+/// Time and clocks: `Duration`, monotonic `Instant`, `Stopwatch`, `sleep`, wall-clock `unix_time`,
+/// and UTC `DateTime` (implementing `fmt.Formattable` as ISO 8601).
+///
+/// ```vex
+/// import std.time;
+/// import std.time.Instant;
+///
+/// Instant start = time.now();
+/// time.sleep(time.from_ms(10));
+/// i64 elapsed_us = start.elapsed().as_us();
+/// ```
+module std.time;
+
+import std.core.*;
+import std.fmt;
+import std.fmt.Formattable;
+import std.fmt.Spec;
+import std.io.IoError;
+import std.io.Writer;
+@c_import("vx_sys.h") as sys;
+
+pub i64 NS_PER_US = 1000;
+pub i64 NS_PER_MS = 1000000;
+pub i64 NS_PER_SEC = 1000000000;
+
+// ----- Duration -----
+
+/// A signed span of time stored in nanoseconds (`ns`).
+pub struct Duration {
+    pub i64 ns;
+}
+
+pub Duration from_ns(i64 ns) { return Duration { ns: ns }; }
+pub Duration from_us(i64 us) { return Duration { ns: us * NS_PER_US }; }
+pub Duration from_ms(i64 ms) { return Duration { ns: ms * NS_PER_MS }; }
+pub Duration from_secs(i64 secs) { return Duration { ns: secs * NS_PER_SEC }; }
+pub Duration from_secs_f64(f64 secs) { return Duration { ns: (secs * 1000000000.0) as i64 }; }
+
+pub i64 as_ns(Duration self) { return self.ns; }
+pub i64 as_us(Duration self) { return self.ns / NS_PER_US; }
+pub i64 as_ms(Duration self) { return self.ns / NS_PER_MS; }
+pub i64 as_secs(Duration self) { return self.ns / NS_PER_SEC; }
+pub f64 as_secs_f64(Duration self) { return (self.ns as f64) / 1000000000.0; }
+
+pub Duration add(Duration self, Duration other) { return Duration { ns: self.ns + other.ns }; }
+pub Duration sub(Duration self, Duration other) { return Duration { ns: self.ns - other.ns }; }
+
+// ----- Instant (monotonic clock) -----
+
+/// A reading of the platform's monotonic clock (`CLOCK_MONOTONIC`).
+pub struct Instant {
+    pub i64 ns;
+}
+
+/// Returns the current monotonic `Instant`.
+pub Instant now() {
+    return Instant { ns: sys.vx_monotonic_ns() };
+}
+
+/// Returns the `Duration` elapsed between `earlier` and `self` (`self - earlier`).
+pub Duration since(Instant self, Instant earlier) {
+    return Duration { ns: self.ns - earlier.ns };
+}
+
+/// Returns the `Duration` elapsed since `self` was captured.
+pub Duration elapsed(Instant self) {
+    return now().since(self);
+}
+
+// ----- Stopwatch -----
+
+/// A start/stop/lap timer backed by `Instant`.
+pub struct Stopwatch {
+    pub i64 accumulated_ns;
+    pub i64 started_at_ns;
+    pub bool running;
+}
+
+/// Creates a new `Stopwatch` and starts it immediately.
+pub Stopwatch start_new() {
+    return Stopwatch {
+        accumulated_ns: 0,
+        started_at_ns: sys.vx_monotonic_ns(),
+        running: true,
+    };
+}
+
+/// Starts or resumes `self`.
+pub void start(mut Stopwatch* self) {
+    if (!self.running) {
+        self.started_at_ns = sys.vx_monotonic_ns();
+        self.running = true;
+    }
+}
+
+/// Pauses `self`.
+pub void stop(mut Stopwatch* self) {
+    if (self.running) {
+        i64 cur = sys.vx_monotonic_ns();
+        self.accumulated_ns += cur - self.started_at_ns;
+        self.running = false;
+    }
+}
+
+/// Resets `self` to zero and stops it.
+pub void reset(mut Stopwatch* self) {
+    self.accumulated_ns = 0;
+    self.started_at_ns = 0;
+    self.running = false;
+}
+
+/// Returns the total elapsed `Duration` of `self`.
+pub Duration elapsed(Stopwatch* self) {
+    mut i64 total = self.accumulated_ns;
+    if (self.running) {
+        total += sys.vx_monotonic_ns() - self.started_at_ns;
+    }
+    return Duration { ns: total };
+}
+
+/// Returns the elapsed `Duration` since the last `lap` (or `start`), resetting the running timer to now.
+pub Duration lap(mut Stopwatch* self) {
+    i64 cur = sys.vx_monotonic_ns();
+    mut i64 delta = self.accumulated_ns;
+    if (self.running) {
+        delta += cur - self.started_at_ns;
+    }
+    self.accumulated_ns = 0;
+    self.started_at_ns = cur;
+    self.running = true;
+    return Duration { ns: delta };
+}
+
+// ----- Sleep & wall clock -----
+
+/// Suspends the current thread for at least `d` (retried automatically on `EINTR`).
+pub void sleep(Duration d) {
+    if (d.ns > 0) {
+        sys.vx_sleep_ns(d.ns);
+    }
+}
+
+/// Returns the wall-clock time elapsed since the Unix epoch (`1970-01-01T00:00:00Z`).
+pub Duration unix_time() {
+    return Duration { ns: sys.vx_unix_ns() };
+}
+
+/// Broken-down UTC calendar date and time. Implements `fmt.Formattable` (`YYYY-MM-DDTHH:MM:SSZ`).
+pub struct DateTime : Formattable {
+    pub i32 year;
+    pub i32 month;
+    pub i32 day;
+    pub i32 hour;
+    pub i32 minute;
+    pub i32 second;
+}
+
+/// Converts a Unix timestamp `Duration` (since 1970-01-01 UTC) into a UTC `DateTime`.
+pub Option<DateTime> utc_from_unix(Duration unix_dur) {
+    i64 secs = unix_dur.as_secs();
+    mut DateTime dt = DateTime {};
+    if (!sys.vx_gmtime_utc(secs, &mut dt.year, &mut dt.month, &mut dt.day, &mut dt.hour, &mut dt.minute, &mut dt.second)) {
+        return none();
+    }
+    return some(dt);
+}
+
+/// Returns the current UTC `DateTime`.
+pub DateTime utc_now() {
+    return utc_from_unix(unix_time()) ?? DateTime { year: 1970, month: 1, day: 1 };
+}
+
+/// Formats `self` as an ISO 8601 UTC timestamp (`YYYY-MM-DDTHH:MM:SSZ`).
+pub Status<IoError> format(DateTime* self, mut Writer w, Spec spec) {
+    _ = spec;
+    return fmt.write(
+        w,
+        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z",
+        [
+            fmt.i(self.year as i64),
+            fmt.i(self.month as i64),
+            fmt.i(self.day as i64),
+            fmt.i(self.hour as i64),
+            fmt.i(self.minute as i64),
+            fmt.i(self.second as i64),
+        ]
+    );
+}

@@ -1,0 +1,240 @@
+/// Renders an 8K (7680x4320) Mandelbrot fractal on the GPU (OpenCL or CUDA) in FP32
+/// (`fractal_f32.png`) and — on GPUs that support FP64 — FP64 (`fractal_f64.png`),
+/// benchmarking compute time and estimated FLOP/s for each precision.
+module main;
+
+import std.compute;
+import std.core.*;
+import std.fmt;
+import std.mem;
+import std.os;
+import std.time;
+import fractal_kernel;
+import fractal_kernel_f64;
+import png;
+
+usize COUNTER_SLOTS = 4096;
+// Inner Mandelbrot loop does 8 FLOPs per iteration:
+//   zy = 2*zx*zy + cy (3), zx = zx2 - zy2 + cx (2), zx2 = zx*zx (1), zy2 = zy*zy (1), zx2 + zy2 (1).
+f64 FLOPS_PER_ITER = 8.0;
+
+Result<f64, string> run_pass<P>(
+    string label,
+    string kernel_name,
+    string out_path,
+    u32 width,
+    u32 height,
+    mut compute.Program* prog,
+    compute.Buffer<P>* d_cfg,
+    mut compute.Buffer<u8>* d_pixels,
+    mut compute.Buffer<u32>* d_counts,
+    mut u8[] host_pixels,
+    mut u32[] host_counts
+) {
+    mut compute.Kernel kern = try prog.get_kernel(kernel_name);
+    defer kern.destroy();
+
+    // Zero iteration counters on the device before timing.
+    for (i in 0 as usize..host_counts.len) host_counts[i] = 0;
+    _ = try d_counts.write(host_counts);
+
+    usize num_pixels = (width as usize) * (height as usize);
+    usize byte_count = num_pixels * 3;
+
+    time.Instant t_gpu = time.now();
+    kern.reset_args();
+    kern.push_buf(d_cfg);
+    kern.push_buf(d_pixels);
+    kern.push_buf(d_counts);
+
+    _ = try kern.dispatch(num_pixels, 256);
+    f64 gpu_secs = t_gpu.elapsed().as_secs_f64();
+    f64 gpu_ms = gpu_secs * 1000.0;
+
+    time.Instant t_read = time.now();
+    _ = try d_pixels.read_into(host_pixels);
+    _ = try d_counts.read_into(host_counts);
+    f64 read_secs = t_read.elapsed().as_secs_f64();
+    f64 read_ms = read_secs * 1000.0;
+
+    mut u64 total_iters = 0;
+    for (c in host_counts) total_iters += c as u64;
+
+    f64 est_flops = (total_iters as f64) * FLOPS_PER_ITER;
+    f64 gflops = (est_flops / gpu_secs) / 1000000000.0;
+    f64 mpix_per_s = ((num_pixels as f64) / gpu_secs) / 1000000.0;
+    f64 read_gb_s = ((byte_count as f64) / read_secs) / 1000000000.0;
+
+    fmt.println("\n--- {} ---", [fmt.s(label)]);
+    if (gflops >= 1000.0) {
+        fmt.println(
+            "Compute:    {:.2} ms ({:.2} MP/s) | {} iters | est. {:.2} TFLOP/s",
+            [fmt.f(gpu_ms), fmt.f(mpix_per_s), fmt.u(total_iters), fmt.f(gflops / 1000.0)],
+        );
+    } else {
+        fmt.println(
+            "Compute:    {:.2} ms ({:.2} MP/s) | {} iters | est. {:.2} GFLOP/s",
+            [fmt.f(gpu_ms), fmt.f(mpix_per_s), fmt.u(total_iters), fmt.f(gflops)],
+        );
+    }
+    fmt.println(
+        "Readback:   {:.2} ms ({:.2} MiB, {:.2} GB/s)",
+        [fmt.f(read_ms), fmt.f((byte_count as f64) / (1024.0 * 1024.0)), fmt.f(read_gb_s)],
+    );
+
+    time.Instant t_png = time.now();
+    usize saved_bytes = try png.write_rgb(out_path, width, height, host_pixels);
+    f64 png_ms = t_png.elapsed().as_secs_f64() * 1000.0;
+
+    fmt.println(
+        "PNG encode: {:.2} ms -> {} ({:.2} MiB)",
+        [fmt.f(png_ms), fmt.s(out_path), fmt.f((saved_bytes as f64) / (1024.0 * 1024.0))],
+    );
+    return ok(gpu_secs);
+}
+
+int main() {
+    string[] args = os.args();
+    mut string out_f32 = "fractal_f32.png";
+    mut string out_f64 = "fractal_f64.png";
+    if (args.len >= 3) {
+        out_f32 = args[1];
+        out_f64 = args[2];
+    }
+
+    // 8K UHD (7680x4320) Seahorse Valley double-spiral view with 2x2 supersampling (132.7M samples).
+    u32 width = 7680;
+    u32 height = 4320;
+    u32 max_iter = 1200;
+    u32 aa = 2;
+    f64 center_x = -0.7436438870371587;
+    f64 center_y = 0.13182590420531197;
+    f64 span_x = 0.0045;
+
+    fractal_kernel.Params params_f32 = fractal_kernel.Params {
+        width: width,
+        height: height,
+        max_iter: max_iter,
+        aa: aa,
+        center_x: center_x as f32,
+        center_y: center_y as f32,
+        span_x: span_x as f32,
+    };
+    fractal_kernel_f64.Params params_f64 = fractal_kernel_f64.Params {
+        width: width,
+        height: height,
+        max_iter: max_iter,
+        aa: aa,
+        center_x: center_x,
+        center_y: center_y,
+        span_x: span_x,
+    };
+
+    mut compute.Device dev = compute.open() catch (e) {
+        fmt.eprintln("compute device error: {}", [fmt.s(e)]);
+        return 1;
+    }
+    defer dev.destroy();
+
+    usize num_pixels = (width as usize) * (height as usize);
+    usize byte_count = num_pixels * 3;
+    u64 total_samples = (num_pixels as u64) * ((aa * aa) as u64);
+
+    fmt.println("GPU:        {} ({})", [fmt.s(dev.name()), fmt.s(dev.backend_name())]);
+    fmt.println(
+        "Resolution: {}x{} ({:.2} MP, {}x{} AA = {} samples)",
+        [
+            fmt.u(width as u64),
+            fmt.u(height as u64),
+            fmt.f((num_pixels as f64) / 1000000.0),
+            fmt.u(aa as u64),
+            fmt.u(aa as u64),
+            fmt.u(total_samples),
+        ],
+    );
+
+    mut compute.Program prog_f32 = dev.load("fractal_kernel") catch (e) {
+        fmt.eprintln("kernel load error: {}", [fmt.s(e)]);
+        return 1;
+    }
+    defer prog_f32.destroy();
+
+    fractal_kernel.Params[1] cfg_f32_arr = [params_f32];
+    mut compute.Buffer<fractal_kernel.Params> d_cfg_f32 = dev.alloc_from<fractal_kernel.Params>(cfg_f32_arr) catch (e) {
+        fmt.eprintln("config upload error: {}", [fmt.s(e)]);
+        return 1;
+    }
+    defer d_cfg_f32.destroy();
+
+    mut compute.Buffer<u8> d_pixels = dev.alloc<u8>(byte_count) catch (e) {
+        fmt.eprintln("device alloc error: {}", [fmt.s(e)]);
+        return 1;
+    }
+    defer d_pixels.destroy();
+
+    mut compute.Buffer<u32> d_counts = dev.alloc<u32>(COUNTER_SLOTS) catch (e) {
+        fmt.eprintln("counter alloc error: {}", [fmt.s(e)]);
+        return 1;
+    }
+    defer d_counts.destroy();
+
+    mut u8[] host_pixels = mem.alloc_slice<u8>(ctx.allocator, byte_count).expect("oom");
+    defer mem.free_slice(ctx.allocator, host_pixels);
+    mut u32[] host_counts = mem.alloc_slice<u32>(ctx.allocator, COUNTER_SLOTS).expect("oom");
+    defer mem.free_slice(ctx.allocator, host_counts);
+
+    f64 t32 = run_pass<fractal_kernel.Params>(
+        "FP32 (f32)",
+        "render_mandelbrot_f32",
+        out_f32,
+        width,
+        height,
+        &mut prog_f32,
+        &d_cfg_f32,
+        &mut d_pixels,
+        &mut d_counts,
+        host_pixels,
+        host_counts,
+    ) catch (e) {
+        fmt.eprintln("f32 error: {}", [fmt.s(e)]);
+        return 1;
+    }
+
+    if (!dev.supports_f64()) {
+        fmt.println("\n--- {} ---\nSkipped: device does not support FP64", [fmt.s("FP64 (f64)")]);
+        return 0;
+    }
+
+    mut compute.Program prog_f64 = dev.load("fractal_kernel_f64") catch (e) {
+        fmt.eprintln("f64 kernel load error: {}", [fmt.s(e)]);
+        return 1;
+    }
+    defer prog_f64.destroy();
+
+    fractal_kernel_f64.Params[1] cfg_f64_arr = [params_f64];
+    mut compute.Buffer<fractal_kernel_f64.Params> d_cfg_f64 = dev.alloc_from<fractal_kernel_f64.Params>(cfg_f64_arr) catch (e) {
+        fmt.eprintln("f64 config upload error: {}", [fmt.s(e)]);
+        return 1;
+    }
+    defer d_cfg_f64.destroy();
+
+    f64 t64 = run_pass<fractal_kernel_f64.Params>(
+        "FP64 (f64)",
+        "render_mandelbrot_f64",
+        out_f64,
+        width,
+        height,
+        &mut prog_f64,
+        &d_cfg_f64,
+        &mut d_pixels,
+        &mut d_counts,
+        host_pixels,
+        host_counts,
+    ) catch (e) {
+        fmt.eprintln("f64 error: {}", [fmt.s(e)]);
+        return 1;
+    }
+
+    fmt.println("\nSpeedup:    FP32 is {:.1}x faster than FP64", [fmt.f(t64 / t32)]);
+    return 0;
+}

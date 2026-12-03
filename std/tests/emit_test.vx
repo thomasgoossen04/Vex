@@ -1,0 +1,24 @@
+module emit_test;
+
+import std.core.*;
+import std.emit;
+import std.emit.*;
+
+AttrArg[1] ARGS = [AttrArg { field: "name", value: "my_add" }];
+
+test "permissive allows everything" {
+    SubsetPolicy p = emit.permissive();
+    assert(p.allow_pointers && p.allow_pointer_casts && p.allow_raw_slices && p.allow_c_import);
+    assert(p.allow_arena && p.allow_ctx && p.allow_ctx_writes && p.allow_threads);
+    assert(!p.single_threaded_program && !p.check_reachable);
+    assert_eq(p.deny.len, 0 as usize);
+}
+
+test "attr_value finds an attribute field" {
+    AttrIR[1] attrs = [AttrIR { name: "c_name", args: ARGS }];
+    var v = emit.attr_value(attrs, "c_name", "name");
+    assert(v.is_some());
+    assert(v.unwrap() == "my_add");
+    var missing = emit.attr_value(attrs, "other", "name");
+    assert(missing.is_none());
+}

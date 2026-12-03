@@ -1,0 +1,9 @@
+// torture: expect_fail
+// torture: expect_error: E0820
+// Constant array index out of bounds.
+
+module memsafety_const_index_oob;
+int main() {
+    int[4] a = [1, 2, 3, 4];
+    return a[7];
+}

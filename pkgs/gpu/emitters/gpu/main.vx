@@ -1,0 +1,219 @@
+/// The `gpu` module kind: compiles Vex `gpu module` shaders to SPIR-V 1.6 binary (Vulkan 1.3),
+/// GLSL 450 / 330 source (OpenGL 4.5 / 3.3 fallback), HLSL (DirectX 11 / 12), and MSL (Metal),
+/// validates C23 vs GPU struct layouts, and embeds compiled blobs + push-constant reflection into
+/// the executable.
+module main;
+
+import std.emit as em;
+import std.emit.*;
+import std.string.builder;
+import std.string.builder.StringBuilder;
+import reflect;
+import glsl;
+import hlsl;
+import msl;
+import spirv;
+
+struct GpuEmitter : ModuleEmitter {}
+
+KindInfo info(GpuEmitter* self) {
+    _ = self;
+    mut SubsetPolicy p = em.permissive();
+    p.allow_pointer_casts = false;
+    p.allow_raw_slices = false;
+    p.allow_c_import = false;
+    p.allow_recursion = false;
+    p.allow_arena = false;
+    p.allow_ctx = false;
+    p.allow_ctx_writes = false;
+    p.allow_threads = false;
+    p.allow_tagged_unions = false;
+    p.allow_interfaces = false;
+    p.check_reachable = false;
+    return KindInfo {
+        mode: EmitMode.ReplaceC,
+        policy: p,
+        prelude: "gpu.shader as gpu",
+    };
+}
+
+void check_push_layout(ModuleIR* m, StructIR* s, mut EmitCtx* ec) {
+    bool auto_pad = reflect.has_attr(s.attrs, "auto_pad");
+    mut u32 c_off = 0;
+    mut u32 gpu_off = 0;
+    for (fl in s.fields) {
+        reflect.LayoutInfo cl = reflect.c_layout(m, fl.ty);
+        reflect.LayoutInfo gl = reflect.gpu_std430_layout(m, fl.ty);
+        if (auto_pad) {
+            gpu_off = reflect.align_up(gpu_off, gl.align) + gl.size;
+            c_off = gpu_off;
+            continue;
+        }
+        c_off = reflect.align_up(c_off, cl.align);
+        gpu_off = reflect.align_up(gpu_off, gl.align);
+        if (c_off != gpu_off) {
+            mut StringBuilder msg = builder.create(ctx.allocator);
+            _ = msg.append("`@gpu.push` struct `");
+            _ = msg.append(s.name);
+            _ = msg.append("` field `");
+            _ = msg.append(fl.name);
+            _ = msg.append("` has C23 offset ");
+            reflect.append_u64(&mut msg, c_off as u64);
+            _ = msg.append(" but GPU std140/std430 offset ");
+            reflect.append_u64(&mut msg, gpu_off as u64);
+            _ = msg.append(" (add `@auto_pad` to the struct, or add explicit `f32 _pad;` / reorder fields)");
+            ec.error(s.span, msg.finish());
+            return;
+        }
+        c_off += cl.size;
+        gpu_off += gl.size;
+    }
+    if (auto_pad) c_off = reflect.align_up(c_off, 16);
+    if (c_off > 256) {
+        mut StringBuilder msg = builder.create(ctx.allocator);
+        _ = msg.append("`@gpu.push` struct `");
+        _ = msg.append(s.name);
+        _ = msg.append("` is ");
+        reflect.append_u64(&mut msg, c_off as u64);
+        _ = msg.append(" bytes (exceeds maximum push-constant block size of 256 bytes)");
+        ec.error(s.span, msg.finish());
+    }
+}
+
+void check(mut GpuEmitter* self, ModuleIR* m, mut EmitCtx* ec) {
+    _ = self;
+    for (s in m.structs) {
+        if (reflect.has_attr(s.attrs, "push")) {
+            check_push_layout(m, &s, ec);
+        }
+    }
+    for (f in m.funcs) {
+        u32 stage = reflect.func_stage(&f);
+        if (stage != reflect.STAGE_NONE && !f.is_pub) {
+            ec.error(f.span, "GPU shader entry point must be `pub`");
+        }
+    }
+}
+
+/// A backend that cannot express an entry gets no source for it; creating that pipeline there fails.
+void warn_unsupported(mut EmitCtx* ec, FuncIR* f, string backend, string why, Span span) {
+    if (why.len == 0) return;
+    mut StringBuilder msg = builder.create(ctx.allocator);
+    _ = msg.append("`gpu` shader `");
+    _ = msg.append(f.name);
+    _ = msg.append("` has no ");
+    _ = msg.append(backend);
+    _ = msg.append(" version: ");
+    _ = msg.append(why);
+    mut Span at = span;
+    if (at.end == 0) at = f.span;
+    ec.warn(at, msg.finish());
+}
+
+void emit(mut GpuEmitter* self, ModuleIR* m, mut EmitCtx* ec) {
+    _ = self;
+    mut StringBuilder all_glsl = builder.create(ctx.allocator);
+    mut StringBuilder all_hlsl = builder.create(ctx.allocator);
+    mut StringBuilder all_msl = builder.create(ctx.allocator);
+    mut StringBuilder all_spvasm = builder.create(ctx.allocator);
+    mut StringBuilder bundle = builder.create(ctx.allocator);
+    _ = bundle.append("vxshaders 1\n");
+    mut bool any_entry = false;
+
+    for (f in m.funcs) {
+        u32 stage = reflect.func_stage(&f);
+        if (stage == reflect.STAGE_NONE) continue;
+        any_entry = true;
+
+        glsl.GlslOutput go = glsl.emit_entry(m, &f, stage);
+        hlsl.HlslOutput ho = hlsl.emit_entry(m, &f, stage, go.local_x, go.local_y, go.local_z, go.bindings);
+        msl.MslOutput mo = msl.emit_entry(m, &f, stage, go.local_x, go.local_y, go.local_z, go.bindings);
+        spirv.SpirvOutput so = spirv.emit_entry(m, &f, stage, go.local_x, go.local_y, go.local_z, ec);
+        // SPIR-V is the reference: its errors fail the build, so other targets only add warnings.
+        if (so.words.len > 0) {
+            warn_unsupported(ec, &f, "OpenGL", go.unsupported, go.unsupported_span);
+            warn_unsupported(ec, &f, "Direct3D", ho.unsupported, ho.unsupported_span);
+            warn_unsupported(ec, &f, "Metal", mo.unsupported, mo.unsupported_span);
+        }
+
+        _ = all_glsl.append("// ===== ");
+        _ = all_glsl.append(f.name);
+        _ = all_glsl.append(" =====\n");
+        _ = all_glsl.append(go.source);
+        _ = all_glsl.append("\n");
+
+        if (ho.source.len > 0) {
+            _ = all_hlsl.append("// ===== ");
+            _ = all_hlsl.append(f.name);
+            _ = all_hlsl.append(" =====\n");
+            _ = all_hlsl.append(ho.source);
+            _ = all_hlsl.append("\n");
+        }
+
+        if (mo.source.len > 0) {
+            _ = all_msl.append("// ===== ");
+            _ = all_msl.append(f.name);
+            _ = all_msl.append(" =====\n");
+            _ = all_msl.append(mo.source);
+            _ = all_msl.append("\n");
+        }
+
+        _ = all_spvasm.append(so.disasm);
+
+        string c_snip = reflect.emit_c_registration(
+            m.path,
+            m.c_prefix,
+            f.name,
+            stage,
+            go.local_x,
+            go.local_y,
+            go.local_z,
+            go.push_size,
+            so.words,
+            go.source,
+            ho.source,
+            mo.source,
+            go.bindings,
+            go.vattrs,
+            go.vertex_stride
+        );
+        ec.add_c(c_snip);
+        reflect.append_bundle_entry(
+            &mut bundle, m.path, f.name, stage, go.local_x, go.local_y, go.local_z, go.push_size,
+            so.words, go.source, ho.source, mo.source, go.bindings, go.vattrs, go.vertex_stride
+        );
+    }
+
+    if (any_entry) {
+        mut StringBuilder glsl_file = builder.create(ctx.allocator);
+        _ = glsl_file.append(m.c_prefix);
+        _ = glsl_file.append(".glsl");
+        ec.add_file(glsl_file.finish(), all_glsl.finish());
+
+        mut StringBuilder hlsl_file = builder.create(ctx.allocator);
+        _ = hlsl_file.append(m.c_prefix);
+        _ = hlsl_file.append(".hlsl");
+        ec.add_file(hlsl_file.finish(), all_hlsl.finish());
+
+        mut StringBuilder msl_file = builder.create(ctx.allocator);
+        _ = msl_file.append(m.c_prefix);
+        _ = msl_file.append(".metal");
+        ec.add_file(msl_file.finish(), all_msl.finish());
+
+        mut StringBuilder spv_file = builder.create(ctx.allocator);
+        _ = spv_file.append(m.c_prefix);
+        _ = spv_file.append(".spvasm");
+        ec.add_file(spv_file.finish(), all_spvasm.finish());
+
+        // Runtime-loadable bundle for shader hot reload (`gpu.load_shader_bundle`).
+        mut StringBuilder bundle_file = builder.create(ctx.allocator);
+        _ = bundle_file.append(m.c_prefix);
+        _ = bundle_file.append(".vxshaders");
+        ec.add_file(bundle_file.finish(), bundle.finish());
+    }
+}
+
+int main() {
+    mut GpuEmitter g = GpuEmitter {};
+    return em.run(&mut g);
+}

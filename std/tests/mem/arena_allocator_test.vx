@@ -1,0 +1,203 @@
+module mem.arena_allocator_test;
+
+import std.core;
+import std.mem;
+import std.mem.AllocError;
+import std.mem.Allocator;
+import std.mem.arena_allocator.ArenaAllocator;
+import std.mem.heap_allocator.HeapAllocator;
+
+/// Child allocator that counts chunk traffic (or refuses everything when `fail` is set).
+struct Counting : Allocator {
+    HeapAllocator heap;
+    bool fail;
+    usize allocs;
+    usize frees;
+    usize live_bytes;
+}
+
+core.Result<mut u8[], AllocError> alloc(mut Counting* self, usize size, usize align) {
+    if (self.fail) return core.err(AllocError.OutOfMemory);
+    self.allocs += 1;
+    self.live_bytes += size;
+    return self.heap.alloc(size, align);
+}
+
+core.Result<mut u8[], AllocError> realloc(mut Counting* self, mut u8[] old_buf, usize new_size, usize align) {
+    panic("arenas never realloc their chunks");
+}
+
+void free(mut Counting* self, mut u8[] buf, usize align) {
+    self.frees += 1;
+    self.live_bytes -= buf.len;
+    self.heap.free(buf, align);
+}
+
+struct Node {
+    i64 value;
+    Node? next;
+}
+
+test "small allocations share one chunk" {
+    mut Counting child = Counting {};
+    mut ArenaAllocator arena = ArenaAllocator { child: &mut child };
+    for (i in 0..100) {
+        mut u8[] buf = arena.alloc(16, 8).expect("alloc");
+        buf[0] = i as u8;
+    }
+    assert_eq(child.allocs, 1 as usize);
+    arena.destroy();
+    assert_eq(child.frees, 1 as usize);
+    assert_eq(child.live_bytes, 0 as usize);
+}
+
+test "the arena grows with more chunks and destroy returns all of them" {
+    mut Counting child = Counting {};
+    mut ArenaAllocator arena = ArenaAllocator { child: &mut child };
+    for (i in 0..1000) {
+        _ = arena.alloc(100, 8).expect("alloc");
+    }
+    assert(child.allocs > 1, "expected several chunks");
+    assert_eq(arena.capacity(), child.live_bytes);
+    arena.destroy();
+    assert_eq(child.frees, child.allocs);
+    assert_eq(child.live_bytes, 0 as usize);
+    assert_eq(arena.capacity(), 0 as usize);
+}
+
+test "allocations larger than a chunk get their own chunk" {
+    mut Counting child = Counting {};
+    mut ArenaAllocator arena = ArenaAllocator { child: &mut child };
+    mut u8[] big = arena.alloc(100000, 8).expect("big");
+    assert_eq(big.len, 100000 as usize);
+    big[99999] = 5;
+    assert_eq(big[99999], 5 as u8);
+    arena.destroy();
+    assert_eq(child.live_bytes, 0 as usize);
+}
+
+test "alignment is honoured, including above the chunk alignment" {
+    mut HeapAllocator heap = HeapAllocator {};
+    mut ArenaAllocator arena = ArenaAllocator { child: &mut heap };
+    defer arena.destroy();
+    usize[5] aligns = [1, 8, 16, 256, 4096];
+    for (a in aligns) {
+        _ = arena.alloc(1, 1).expect("misalign the bump pointer");
+        mut u8[] buf = arena.alloc(24, a).expect("aligned alloc");
+        assert(mem.is_aligned(buf.ptr as usize, a), "misaligned");
+    }
+}
+
+test "contents survive while later chunks are added" {
+    mut HeapAllocator heap = HeapAllocator {};
+    mut ArenaAllocator arena = ArenaAllocator { child: &mut heap };
+    defer arena.destroy();
+    mut Node? head = null;
+    for (i in 0..5000) {
+        mut Node* n = mem.create<Node>(&mut arena).expect("node");
+        n.value = i as i64;
+        n.next = head;
+        head = n;
+    }
+    mut i64 sum = 0;
+    mut usize count = 0;
+    Node? mut cur = head;
+    while (true) {
+        if (Node* n = cur) {
+            sum += n.value;
+            count += 1;
+            cur = n.next;
+        } else {
+            break;
+        }
+    }
+    assert_eq(count, 5000 as usize);
+    assert_eq(sum, (4999 * 5000 / 2) as i64);
+}
+
+test "free reclaims the most recent allocation" {
+    mut HeapAllocator heap = HeapAllocator {};
+    mut ArenaAllocator arena = ArenaAllocator { child: &mut heap };
+    defer arena.destroy();
+    mut u8[] a = arena.alloc(32, 8).expect("a");
+    mut u8[] b = arena.alloc(32, 8).expect("b");
+    arena.free(a, 8);
+    arena.free(b, 8);
+    mut u8[] c = arena.alloc(32, 8).expect("c");
+    assert_eq(c.ptr as usize, b.ptr as usize);
+}
+
+test "realloc grows in place when possible and copies otherwise" {
+    mut HeapAllocator heap = HeapAllocator {};
+    mut ArenaAllocator arena = ArenaAllocator { child: &mut heap };
+    defer arena.destroy();
+    mut u8[] a = arena.alloc(8, 8).expect("a");
+    a[0] = 11;
+    mut u8[] grown = arena.realloc(a, 64, 8).expect("in place");
+    assert_eq(grown.ptr as usize, a.ptr as usize);
+    assert_eq(grown[0], 11 as u8);
+
+    _ = arena.alloc(8, 8).expect("now `grown` is not the last allocation");
+    mut u8[] moved = arena.realloc(grown, 128, 8).expect("copy");
+    assert(moved.ptr as usize != grown.ptr as usize);
+    assert_eq(moved[0], 11 as u8);
+
+    mut u8[] huge = arena.realloc(moved, 50000, 8).expect("into a new chunk");
+    assert_eq(huge[0], 11 as u8);
+    assert_eq(huge.len, 50000 as usize);
+}
+
+test "reset keeps the newest chunk and frees the older ones" {
+    mut Counting child = Counting {};
+    mut ArenaAllocator arena = ArenaAllocator { child: &mut child };
+    for (i in 0..1000) {
+        _ = arena.alloc(100, 8).expect("alloc");
+    }
+    usize chunks = child.allocs;
+    assert(chunks > 1, "expected several chunks");
+    arena.reset();
+    assert_eq(child.frees, chunks - 1);
+    usize kept = arena.capacity();
+    assert_eq(kept, child.live_bytes);
+
+    // Reusing the kept chunk needs no new child allocations.
+    for (i in 0..10) {
+        _ = arena.alloc(100, 8).expect("alloc after reset");
+    }
+    assert_eq(child.allocs, chunks);
+    arena.destroy();
+    assert_eq(child.live_bytes, 0 as usize);
+}
+
+test "child failures propagate and the arena stays usable" {
+    mut Counting child = Counting { fail: true };
+    mut ArenaAllocator arena = ArenaAllocator { child: &mut child };
+    AllocError e = arena.alloc(16, 8).unwrap_err();
+    assert(e == AllocError.OutOfMemory);
+    child.fail = false;
+    mut u8[] ok = arena.alloc(16, 8).expect("alloc after recovery");
+    assert_eq(ok.len, 16 as usize);
+    arena.destroy();
+    assert_eq(child.live_bytes, 0 as usize);
+}
+
+test "bad layouts and overflowing sizes are rejected" {
+    mut HeapAllocator heap = HeapAllocator {};
+    mut ArenaAllocator arena = ArenaAllocator { child: &mut heap };
+    defer arena.destroy();
+    AllocError zero = arena.alloc(0, 8).unwrap_err();
+    assert(zero == AllocError.InvalidLayout);
+    AllocError odd = arena.alloc(8, 3).unwrap_err();
+    assert(odd == AllocError.InvalidLayout);
+    AllocError huge = arena.alloc(core.USIZE_MAX - 4, 8).unwrap_err();
+    assert(huge == AllocError.Overflow);
+}
+
+test "destroy on an empty arena is fine and the arena is reusable" {
+    mut HeapAllocator heap = HeapAllocator {};
+    mut ArenaAllocator arena = ArenaAllocator { child: &mut heap };
+    arena.destroy();
+    arena.reset();
+    _ = arena.alloc(8, 8).expect("alloc after destroy");
+    arena.destroy();
+}

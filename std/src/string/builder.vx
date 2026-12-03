@@ -1,0 +1,175 @@
+/// Growable UTF-8 string builder backed by an `Allocator`, implementing `io.Writer`.
+///
+/// ```vex
+/// import std.string.builder;
+/// import std.string.builder.StringBuilder;
+///
+/// mut StringBuilder sb = builder.create(ctx.allocator);
+/// defer sb.destroy();
+/// _ = sb.append("score: ");
+/// _ = sb.append_byte('1');
+/// string s = sb.view();
+/// ```
+module std.string.builder;
+
+import std.core.*;
+import std.io.IoError;
+import std.io.Writer;
+import std.math;
+import std.mem;
+import std.mem.Allocator;
+import std.mem.AllocError;
+import std.string;
+
+@c_import("string.h") as cstring;
+
+/// A growable byte buffer for building strings incrementally.
+///
+/// Implements `std.io.Writer` so it can be passed directly to `fmt.write(&mut sb, ...)` or `io.write_str(&mut sb, ...)`.
+pub struct StringBuilder : Writer {
+    pub mut Allocator alloc;
+    pub mut u8[] buf;
+    pub usize len;
+}
+
+/// Creates an empty `StringBuilder` that allocates from `alloc`. Release it with `destroy`.
+pub StringBuilder create(mut Allocator alloc) {
+    return StringBuilder {
+        alloc: alloc,
+        len: 0,
+    };
+}
+
+/// Creates a `StringBuilder` with at least `initial_cap` bytes of pre-allocated capacity.
+pub Result<StringBuilder, AllocError> with_capacity(mut Allocator alloc, usize initial_cap) {
+    mut StringBuilder sb = create(alloc);
+    if (initial_cap > 0) {
+        try sb.reserve(initial_cap);
+    }
+    return ok(sb);
+}
+
+/// Releases the buffer owned by `self` back to its allocator and resets `self` to empty.
+pub void destroy(mut StringBuilder* self) {
+    if (self.buf.len > 0) {
+        mem.free_slice<u8>(self.alloc, self.buf);
+    }
+    self.buf = @slice(self.buf.ptr, 0);
+    self.len = 0;
+}
+
+/// Returns the number of bytes currently in `self`.
+pub usize len(StringBuilder* self) {
+    return self.len;
+}
+
+/// Returns `true` if `self` holds 0 bytes.
+pub bool is_empty(StringBuilder* self) {
+    return self.len == 0;
+}
+
+/// Returns the current allocated byte capacity of `self`.
+pub usize capacity(StringBuilder* self) {
+    return self.buf.len;
+}
+
+/// Resets `self.len` to 0 without freeing the underlying capacity.
+pub void clear(mut StringBuilder* self) {
+    self.len = 0;
+}
+
+/// Ensures that `self` has capacity for at least `additional` more bytes beyond `self.len`.
+pub Status<AllocError> reserve(mut StringBuilder* self, usize additional) {
+    assert(self.len <= self.buf.len, "StringBuilder invariant: len <= buf.len");
+    usize needed = math.checked_add(self.len, additional) catch return Status.Err { error: AllocError.Overflow };
+    if (needed <= self.buf.len) return Status.Ok;
+
+    mut usize new_cap = max(self.buf.len, 32 as usize);
+    while (new_cap < needed) {
+        var doubled = math.checked_mul(new_cap, 2);
+        if (doubled.is_some()) {
+            new_cap = doubled.unwrap();
+        } else {
+            new_cap = needed;
+            break;
+        }
+    }
+    self.buf = try mem.realloc_slice<u8>(self.alloc, self.buf, new_cap);
+    assert(self.buf.len >= needed, "StringBuilder reserve postcondition");
+    return Status.Ok;
+}
+
+/// Appends `bytes` to `self`.
+pub Status<AllocError> append_bytes(mut StringBuilder* self, u8[] bytes) {
+    if (bytes.len == 0) return Status.Ok;
+    try self.reserve(bytes.len);
+    _ = cstring.memcpy(&mut self.buf[self.len], bytes.ptr, bytes.len);
+    self.len += bytes.len;
+    assert(self.len <= self.buf.len, "StringBuilder invariant: len <= buf.len");
+    return Status.Ok;
+}
+
+/// Appends string `s` to `self`.
+pub Status<AllocError> append(mut StringBuilder* self, string s) {
+    return self.append_bytes(string.as_bytes(s));
+}
+
+/// Appends a single byte `b` to `self`.
+pub Status<AllocError> append_byte(mut StringBuilder* self, u8 b) {
+    u8[1] arr = [b];
+    return self.append_bytes(arr);
+}
+
+/// Encodes Unicode scalar value `cp` as UTF-8 and appends it to `self`.
+///
+/// # Panics
+///
+/// Panics if `cp` is not a valid Unicode scalar value.
+pub Status<AllocError> append_codepoint(mut StringBuilder* self, u32 cp) {
+    mut u8[4] enc = [];
+    usize n = string.encode_utf8(cp, &mut enc);
+    return self.append_bytes(enc[0..n]);
+}
+
+/// Returns a borrowed `string` view of the builder's current contents.
+/// Valid until the next mutating call or `destroy`.
+@view
+pub string view(StringBuilder* self) {
+    assert(self.len <= self.buf.len, "StringBuilder invariant: len <= buf.len");
+    if (self.len == 0) return "";
+    return string.from_bytes(self.buf[0..self.len]);
+}
+
+/// Allocates an exact-sized copy of the current contents from `self.alloc` and returns it as a `string`.
+/// The caller owns the returned string's backing memory (`string.as_bytes(s)`).
+pub Result<string, AllocError> to_owned(StringBuilder* self) {
+    if (self.len == 0) return ok("");
+    mut u8[] value = try mem.alloc_slice<u8>(self.alloc, self.len);
+    _ = cstring.memcpy(value.ptr, self.buf.ptr, self.len);
+    return ok(string.from_bytes(value));
+}
+
+/// Transfers ownership of the builder's buffer to the caller as a `string`, leaving `self` empty.
+/// Note: if you need to free the backing buffer later with `mem.free_slice`, prefer `to_owned()` + `destroy()`
+/// because `free_slice` requires the full allocated slice length.
+pub string finish(mut StringBuilder* self) {
+    mut string s = "";
+    if (self.len > 0) s = string.from_bytes(self.buf[0..self.len]);
+    self.buf = @slice(self.buf.ptr, 0);
+    self.len = 0;
+    return s;
+}
+
+// ----- io.Writer implementation -----
+
+/// Appends `bytes` to `self`, mapping allocation failures to `IoError.NoSpace`.
+pub Result<usize, IoError> write(mut StringBuilder* self, u8[] bytes) {
+    self.append_bytes(bytes) catch return err(IoError.NoSpace);
+    return ok(bytes.len);
+}
+
+/// No-op flush for `StringBuilder`.
+pub Status<IoError> flush(mut StringBuilder* self) {
+    _ = self;
+    return Status.Ok;
+}

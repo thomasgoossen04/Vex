@@ -1,0 +1,261 @@
+module ecs_test;
+
+import std.core.*;
+import std.collections.list;
+import std.collections.list.List;
+import std.mem.Allocator;
+import std.mem.AllocError;
+import std.mem.heap_allocator.HeapAllocator;
+import ecs;
+import ecs.Entity;
+import ecs.Table;
+
+struct Position { f32 x; f32 y; }
+struct Velocity { f32 x; f32 y; }
+struct Lifetime { f32 left; }
+struct Player;
+struct Wide { f64x4 lanes; u8 tag; }
+struct Name { string text; int[3] extra; }
+
+struct Physics {
+    Table<Velocity> velocities;
+}
+
+interface Hook { void run(self); }
+
+struct World {
+    int frame;
+    ecs.Entities entities;
+    Table<Position> positions;
+    Physics physics;
+    Table<Lifetime>[2] lifetimes;
+    Table<Player> players;
+    Table<Wide> wide;
+    Table<Name> names;
+    Hook? hook;
+    atomic<int> counter;
+}
+
+// Counts live allocations so that leaks and double frees show up.
+struct Counting : Allocator {
+    HeapAllocator heap;
+    isize live;
+}
+
+Result<mut u8[], AllocError> alloc(mut Counting* self, usize size, usize align) {
+    self.live += 1;
+    return self.heap.alloc(size, align);
+}
+
+Result<mut u8[], AllocError> realloc(mut Counting* self, mut u8[] old_buf, usize new_size, usize align) {
+    if (old_buf.len == 0) self.live += 1;
+    return self.heap.realloc(old_buf, new_size, align);
+}
+
+void free(mut Counting* self, mut u8[] buf, usize align) {
+    if (buf.len > 0) self.live -= 1;
+    self.heap.free(buf, align);
+}
+
+test "entities are created, despawned and reused with a new generation" {
+    mut World w = ecs.create_world<World>(ctx.allocator);
+    defer ecs.destroy_world(&mut w);
+
+    assert(!w.entities.is_alive(Entity {}));
+    Entity a = w.entities.create();
+    Entity b = w.entities.create();
+    assert(a != b);
+    assert_eq(w.entities.len(), 2 as usize);
+
+    bool first = ecs.despawn(&mut w, a);
+    bool second = ecs.despawn(&mut w, a);
+    bool zero = ecs.despawn(&mut w, Entity {});
+    assert(first && !second && !zero);
+    assert(!w.entities.is_alive(a));
+
+    Entity c = w.entities.create();
+    assert_eq(c.index, a.index);
+    assert(c != a);
+    assert(w.entities.is_alive(c));
+    assert(!w.entities.is_alive(a));
+}
+
+test "add, get, replace and remove" {
+    mut World w = ecs.create_world<World>(ctx.allocator);
+    defer ecs.destroy_world(&mut w);
+
+    Entity e = w.entities.create();
+    assert(!w.positions.has(e));
+    assert(w.positions.get(e) == null);
+    w.positions.add(e, Position { x: 1 });
+    w.positions.add(e, Position { x: 2 });
+    assert_eq(w.positions.len(), 1 as usize);
+    if (mut Position* p = w.positions.get_mut(e)) { p.y = 5; }
+    if (Position* p = w.positions.get(e)) {
+        assert_eq(p.x, 2.0 as f32);
+        assert_eq(p.y, 5.0 as f32);
+    } else {
+        panic("missing");
+    }
+    bool removed = w.positions.remove(e);
+    bool again = w.positions.remove(e);
+    assert(removed && !again);
+    assert(!w.positions.has(e));
+}
+
+test "despawn reaches nested structs and fixed arrays, and keeps other rows intact" {
+    mut World w = ecs.create_world<World>(ctx.allocator);
+    defer ecs.destroy_world(&mut w);
+
+    mut Entity[200] es;
+    mut Entity[] mut slots = &mut es;
+    for (i, mut e* in slots) {
+        *e = w.entities.create();
+        w.positions.add(*e, Position { x: i as f32 });
+        w.physics.velocities.add(*e, Velocity { y: i as f32 });
+        w.lifetimes[0].add(*e, Lifetime { left: i as f32 });
+        w.lifetimes[1].add(*e, Lifetime { left: (i * 2) as f32 });
+        w.players.add(*e, Player {});
+        if (i % 3 == 0) w.wide.add(*e, Wide { lanes: f64x4.splat(i as f64), tag: i as u8 });
+        w.names.add(*e, Name { text: "n", extra: [i as int, 0, 7] });
+    }
+    for (i, e in es) {
+        if (i % 2 == 0) _ = ecs.despawn(&mut w, e);
+    }
+
+    assert_eq(w.entities.len(), 100 as usize);
+    assert_eq(w.positions.len(), 100 as usize);
+    assert_eq(w.physics.velocities.len(), 100 as usize);
+    assert_eq(w.lifetimes[0].len(), 100 as usize);
+    assert_eq(w.lifetimes[1].len(), 100 as usize);
+    assert_eq(w.players.len(), 100 as usize);
+    assert_eq(w.wide.len(), 33 as usize);
+
+    for (i, e in es) {
+        if (i % 2 == 0) {
+            assert(w.positions.get(e) == null);
+            assert(!w.players.has(e));
+            continue;
+        }
+        if (Position* p = w.positions.get(e)) { assert_eq(p.x, i as f32); } else { panic("position"); }
+        if (Lifetime* l = w.lifetimes[1].get(e)) { assert_eq(l.left, (i * 2) as f32); } else { panic("lifetime"); }
+        if (Name* n = w.names.get(e)) {
+            assert_eq(n.extra[0], i as int);
+            assert_eq(n.extra[2], 7);
+        } else {
+            panic("name");
+        }
+        if (i % 3 == 0) {
+            if (Wide* v = w.wide.get(e)) {
+                assert_eq(v.lanes[3], i as f64);
+                assert_eq(v.tag, i as u8);
+            } else {
+                panic("wide");
+            }
+        }
+    }
+
+    Entity[] ids = w.positions.ids();
+    Position[] rows = w.positions.rows();
+    assert_eq(ids.len, rows.len);
+    for (i, e in ids) {
+        if (Position* p = w.positions.get(e)) { assert_eq(p.x, rows[i].x); } else { panic("ids"); }
+    }
+}
+
+test "an old entity does not see the components of the entity that reused its slot" {
+    mut World w = ecs.create_world<World>(ctx.allocator);
+    defer ecs.destroy_world(&mut w);
+
+    Entity old = w.entities.create();
+    _ = ecs.despawn(&mut w, old);
+    Entity new = w.entities.create();
+    w.positions.add(new, Position { x: 3 });
+    assert(w.positions.get(old) == null);
+    bool removed = w.positions.remove(old);
+    bool despawned = ecs.despawn(&mut w, old);
+    assert(!removed && !despawned);
+    assert(w.positions.has(new));
+}
+
+void movement(mut Table<Position>* positions, Table<Velocity>* velocities, f32 dt) {
+    Entity[] ids = positions.ids();
+    mut Position[] mut rows = positions.rows_mut();
+    parallel for (i, mut p* in rows) {
+        if (Velocity* v = velocities.get(ids[i])) {
+            p.x += v.x * dt;
+            p.y += v.y * dt;
+        }
+    }
+}
+
+void expire(mut Table<Lifetime>* lifetimes, mut List<Entity>* dead, f32 dt) {
+    Entity[] ids = lifetimes.ids();
+    mut Lifetime[] mut rows = lifetimes.rows_mut();
+    for (i, mut l* in rows) {
+        l.left -= dt;
+        if (l.left <= 0) dead.push(ids[i]).expect("oom");
+    }
+}
+
+test "systems run in a parallel phase, then structural changes are applied" {
+    mut World w = ecs.create_world<World>(ctx.allocator);
+    defer ecs.destroy_world(&mut w);
+    mut List<Entity> dead = list.create<Entity>(ctx.allocator);
+    defer dead.destroy();
+
+    for (i in 0..5000) {
+        Entity e = w.entities.create();
+        w.positions.add(e, Position {});
+        w.physics.velocities.add(e, Velocity { x: 1, y: 2 });
+        w.lifetimes[0].add(e, Lifetime { left: (1 + i % 4) as f32 });
+    }
+    for (_ in 0..2) {
+        scope {
+            spawn movement(&mut w.positions, &w.physics.velocities, 1);
+            spawn expire(&mut w.lifetimes[0], &mut dead, 1);
+        }
+        for (e in dead.items()) { _ = ecs.despawn(&mut w, e); }
+        dead.clear();
+    }
+    assert_eq(w.entities.len(), 2500 as usize);
+    for (p in w.positions.rows()) {
+        assert_eq(p.x, 2.0 as f32);
+        assert_eq(p.y, 4.0 as f32);
+    }
+}
+
+test "destroy_world frees every allocation" {
+    mut Counting counting = Counting {};
+    mut World w = ecs.create_world<World>(&mut counting);
+    for (i in 0..300) {
+        Entity e = w.entities.create();
+        w.positions.add(e, Position {});
+        w.lifetimes[1].add(e, Lifetime {});
+        w.players.add(e, Player {});
+        if (i % 2 == 0) _ = ecs.despawn(&mut w, e);
+    }
+    assert(counting.live > 0);
+    ecs.destroy_world(&mut w);
+    assert_eq(counting.live, 0 as isize);
+    assert_eq(w.entities.len(), 0 as usize);
+}
+
+test "add on a despawned entity panics" should_panic("not alive") {
+    mut World w = ecs.create_world<World>(ctx.allocator);
+    Entity e = w.entities.create();
+    _ = ecs.despawn(&mut w, e);
+    w.positions.add(e, Position {});
+}
+
+test "a table outside a world panics on add" should_panic("create_world") {
+    mut Table<Position> loose;
+    loose.add(Entity {}, Position {});
+}
+
+struct NoEntities { Table<Position> positions; }
+
+test "a world needs an Entities field" should_panic("exactly one") {
+    mut NoEntities w = ecs.create_world<NoEntities>(ctx.allocator);
+    _ = w.positions.len();
+}

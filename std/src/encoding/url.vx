@@ -1,0 +1,280 @@
+/// URL handling (RFC 3986): splitting a URL into its parts (`parse` → `Url`), percent-encoding and
+/// decoding, and iterating `application/x-www-form-urlencoded` query strings.
+///
+/// Parsing never allocates: every `Url` field and query parameter is a view of the input, still
+/// percent-encoded. Decode a component with `decode` / `decode_form` into a buffer.
+///
+/// ```vex
+/// import std.encoding.url;
+///
+/// url.Url u = url.parse("https://user@example.com:8080/a/b?q=1&lang=en#top").unwrap();
+/// assert_eq(u.scheme, "https");
+/// assert_eq(u.host, "example.com");
+/// assert_eq(u.port.unwrap(), 8080 as u16);
+/// assert_eq(u.path, "/a/b");
+/// assert_eq(url.query_get(u.query, "lang").unwrap(), "en");
+/// ```
+module std.encoding.url;
+
+import std.core.*;
+import std.encoding.EncodingError;
+import std.encoding.hex;
+import std.mem.AllocError;
+import std.string;
+import std.string.builder.StringBuilder;
+
+// ----- Percent-encoding -----
+
+/// Returns `true` for RFC 3986 unreserved bytes (`A-Z a-z 0-9 - . _ ~`), which never need escaping.
+pub bool is_unreserved(u8 c) {
+    if (c >= 'A' && c <= 'Z') return true;
+    if (c >= 'a' && c <= 'z') return true;
+    if (c >= '0' && c <= '9') return true;
+    return c == '-' || c == '.' || c == '_' || c == '~';
+}
+
+/// Appends `%XX` for byte `b`.
+Status<AllocError> append_escape(mut StringBuilder* sb, u8 b) {
+    string digits = "0123456789ABCDEF";
+    u8[3] esc = ['%', digits[(b >> 4) as usize], digits[(b & 0x0f) as usize]];
+    return sb.append_bytes(esc);
+}
+
+/// Appends `s` to `sb`, escaping every byte except unreserved ones as `%XX` (upper-case hex). Use it
+/// for a path segment or a query key/value.
+pub Status<AllocError> append_encoded(mut StringBuilder* sb, string s) {
+    for (b in s) {
+        if (is_unreserved(b)) { try sb.append_byte(b); }
+        else { try append_escape(sb, b); }
+    }
+    return Status.Ok;
+}
+
+/// Like `append_encoded`, but writes a space as `+` (`application/x-www-form-urlencoded`).
+pub Status<AllocError> append_form_encoded(mut StringBuilder* sb, string s) {
+    for (b in s) {
+        if (b == ' ') { try sb.append_byte('+'); }
+        else if (is_unreserved(b)) { try sb.append_byte(b); }
+        else { try append_escape(sb, b); }
+    }
+    return Status.Ok;
+}
+
+/// Decodes `%XX` escapes (and `+` as space when `plus_is_space`) from `s` into `dst`.
+Result<usize, EncodingError> decode_impl(string s, mut u8[] dst, bool plus_is_space) {
+    mut usize o = 0;
+    mut usize i = 0;
+    while (i < s.len) {
+        if (o >= dst.len) return err(EncodingError.BufferTooSmall);
+        u8 c = s[i];
+        if (c == '%') {
+            if (i + 2 >= s.len) return err(EncodingError.InvalidLength);
+            u8 hi = hex.digit_value(s[i + 1]);
+            u8 lo = hex.digit_value(s[i + 2]);
+            if (hi == 255 || lo == 255) return err(EncodingError.InvalidChar);
+            dst[o] = (hi << 4) | lo;
+            i += 3;
+        } else if (c == '+' && plus_is_space) {
+            dst[o] = ' ';
+            i += 1;
+        } else {
+            dst[o] = c;
+            i += 1;
+        }
+        o += 1;
+    }
+    return ok(o);
+}
+
+/// Percent-decodes `s` into `dst` and returns the number of bytes written (at most `s.len`, so
+/// `dst` may be as long as `s`). `+` is kept as is. Fails on a truncated or non-hex `%` escape and
+/// with `BufferTooSmall` when `dst` runs out.
+pub Result<usize, EncodingError> decode(string s, mut u8[] dst) {
+    return decode_impl(s, dst, false);
+}
+
+/// Like `decode`, but also turns `+` into a space (form / query-string values).
+pub Result<usize, EncodingError> decode_form(string s, mut u8[] dst) {
+    return decode_impl(s, dst, true);
+}
+
+// ----- Query strings -----
+
+/// One `key=value` pair of a query string, both still encoded (decode with `decode_form`).
+pub struct QueryParam {
+    pub string key;
+    pub string value;
+}
+
+/// Iterator over the `&`-separated pairs of a query string (without the leading `?`). Empty pairs
+/// are skipped; a pair without `=` has an empty value.
+pub struct QueryIter {
+    string rest;
+}
+
+/// Starts iterating the pairs of `query` (a leading `?` is ignored).
+pub QueryIter query_iter(string query) {
+    if (query.len > 0 && query[0] == '?') return QueryIter { rest: string.slice(query, 1, query.len) };
+    return QueryIter { rest: query };
+}
+
+/// Returns the next pair, or `none` at the end.
+pub Option<QueryParam> next(mut QueryIter* self) {
+    while (self.rest.len > 0) {
+        mut string part = self.rest;
+        Option<usize> amp = string.find_byte(self.rest, '&');
+        if (amp.is_some()) {
+            usize a = amp.unwrap();
+            part = string.slice(self.rest, 0, a);
+            self.rest = string.slice(self.rest, a + 1, self.rest.len);
+        } else {
+            self.rest = "";
+        }
+        if (part.len == 0) continue;
+        Option<usize> eq = string.find_byte(part, '=');
+        if (eq.is_some()) {
+            usize e = eq.unwrap();
+            return some(QueryParam {
+                key: string.slice(part, 0, e),
+                value: string.slice(part, e + 1, part.len),
+            });
+        }
+        return some(QueryParam { key: part, value: "" });
+    }
+    return none();
+}
+
+/// Returns the raw (still encoded) value of the first pair whose raw key equals `key`.
+pub Option<string> query_get(string query, string key) {
+    mut QueryIter it = query_iter(query);
+    mut Option<QueryParam> p = it.next();
+    while (p.is_some()) {
+        QueryParam qp = p.unwrap();
+        if (qp.key == key) return some(qp.value);
+        p = it.next();
+    }
+    return none();
+}
+
+/// Appends `key=value` to a query string under construction, form-encoding both and inserting `&`
+/// when `sb` is not empty.
+pub Status<AllocError> append_query_param(mut StringBuilder* sb, string key, string value) {
+    if (!sb.is_empty()) {
+        try sb.append_byte('&');
+    }
+    try append_form_encoded(sb, key);
+    try sb.append_byte('=');
+    return append_form_encoded(sb, value);
+}
+
+// ----- URL parsing -----
+
+/// The parts of a URL `scheme://user_info@host:port/path?query#fragment`. Every part is a view of
+/// the parsed text, not decoded; absent parts are empty (`port` is `none`).
+pub struct Url {
+    /// Scheme without `:`, e.g. `"https"` (empty for a relative reference).
+    pub string scheme;
+    /// Text before `@` in the authority, e.g. `"user:pass"`.
+    pub string user_info;
+    /// Host name or address; IPv6 literals keep no brackets (`"::1"`).
+    pub string host;
+    /// Explicit port, if any.
+    pub Option<u16> port;
+    /// Path, including its leading `/` when present.
+    pub string path;
+    /// Query without `?`.
+    pub string query;
+    /// Fragment without `#`.
+    pub string fragment;
+}
+
+/// Returns `true` if `s` is a valid scheme (`ALPHA *( ALPHA / DIGIT / "+" / "-" / "." )`).
+bool valid_scheme(string s) {
+    if (s.len == 0) return false;
+    for (i, c in s) {
+        bool alpha = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
+        if (i == 0 && !alpha) return false;
+        if (!alpha && !(c >= '0' && c <= '9') && c != '+' && c != '-' && c != '.') return false;
+    }
+    return true;
+}
+
+/// Splits the authority `user_info@host:port` into `u`.
+Status<EncodingError> parse_authority(string auth, mut Url* u) {
+    mut string rest = auth;
+    Option<usize> at = string.rfind_byte(rest, '@');
+    if (at.is_some()) {
+        u.user_info = string.slice(rest, 0, at.unwrap());
+        rest = string.slice(rest, at.unwrap() + 1, rest.len);
+    }
+    mut string port_text = "";
+    if (rest.len > 0 && rest[0] == '[') {
+        usize c = string.find_byte(rest, ']') catch return Status.Err { error: EncodingError.InvalidChar };
+        u.host = string.slice(rest, 1, c);
+        string after = string.slice(rest, c + 1, rest.len);
+        if (after.len > 0) {
+            if (after[0] != ':') return Status.Err { error: EncodingError.InvalidChar };
+            port_text = string.slice(after, 1, after.len);
+        }
+    } else {
+        Option<usize> colon = string.rfind_byte(rest, ':');
+        if (colon.is_some()) {
+            u.host = string.slice(rest, 0, colon.unwrap());
+            port_text = string.slice(rest, colon.unwrap() + 1, rest.len);
+        } else {
+            u.host = rest;
+        }
+    }
+    if (port_text.len > 0) {
+        u64 p = string.parse_u64(port_text, 10) catch return Status.Err { error: EncodingError.InvalidChar };
+        if (p > 65535) return Status.Err { error: EncodingError.InvalidChar };
+        u.port = some(p as u16);
+    }
+    return Status.Ok;
+}
+
+/// Splits `text` into its URL parts without decoding or allocating. Accepts absolute URLs
+/// (`http://h/p`), scheme-only forms (`mailto:a@b`) and relative references (`/p?q`, `//h/p`).
+/// Fails with `InvalidChar` on a malformed IPv6 literal or a non-numeric / out-of-range port, and on
+/// spaces or control bytes anywhere in `text`.
+pub Result<Url, EncodingError> parse(string text) {
+    for (c in text) {
+        if (c <= ' ' || c == 0x7f) return err(EncodingError.InvalidChar);
+    }
+    mut Url u = Url { port: none() };
+    mut string rest = text;
+    Option<usize> hash_at = string.find_byte(rest, '#');
+    if (hash_at.is_some()) {
+        u.fragment = string.slice(rest, hash_at.unwrap() + 1, rest.len);
+        rest = string.slice(rest, 0, hash_at.unwrap());
+    }
+    Option<usize> q_at = string.find_byte(rest, '?');
+    if (q_at.is_some()) {
+        u.query = string.slice(rest, q_at.unwrap() + 1, rest.len);
+        rest = string.slice(rest, 0, q_at.unwrap());
+    }
+    Option<usize> colon = string.find_byte(rest, ':');
+    if (colon.is_some()) {
+        string scheme = string.slice(rest, 0, colon.unwrap());
+        Option<usize> slash = string.find_byte(rest, '/');
+        bool before_slash = slash.is_none() || colon.unwrap() < slash.unwrap();
+        if (before_slash && valid_scheme(scheme)) {
+            u.scheme = scheme;
+            rest = string.slice(rest, colon.unwrap() + 1, rest.len);
+        }
+    }
+    if (string.starts_with(rest, "//")) {
+        rest = string.slice(rest, 2, rest.len);
+        Option<usize> slash = string.find_byte(rest, '/');
+        mut string auth = rest;
+        if (slash.is_some()) {
+            auth = string.slice(rest, 0, slash.unwrap());
+            rest = string.slice(rest, slash.unwrap(), rest.len);
+        } else {
+            rest = "";
+        }
+        try parse_authority(auth, &mut u);
+    }
+    u.path = rest;
+    return ok(u);
+}

@@ -1,0 +1,142 @@
+module std.tests.process_test;
+
+import std.core.*;
+import std.io;
+import std.io.IoError;
+import std.mem;
+import std.process;
+import std.process.Child;
+import std.process.Command;
+import std.process.ExitStatus;
+import std.process.Output;
+import std.process.PipeReader;
+import std.process.PipeWriter;
+import std.process.Stdio;
+import std.string;
+
+test "process current_pid" {
+    assert(process.current_pid() > 0);
+}
+
+@if (target.os != "windows")
+test "process output echo" {
+    mut Command cmd = process.command(ctx.allocator, "echo");
+    defer cmd.destroy();
+    cmd.arg("hello-vex").unwrap();
+
+    mut Output out = cmd.output(ctx.allocator).unwrap();
+    defer out.destroy(ctx.allocator);
+    assert(out.status.success());
+    assert_eq(out.status.code, 0);
+    assert_eq(string.trim(out.stdout_str()), "hello-vex");
+    assert_eq(out.err.len, 0 as usize);
+}
+
+@if (target.os != "windows")
+test "process stdin stdout pipe" {
+    mut Command cmd = process.command(ctx.allocator, "cat");
+    defer cmd.destroy();
+    cmd.stdin_mode(Stdio.Pipe);
+    cmd.stdout_mode(Stdio.Pipe);
+    cmd.stderr_mode(Stdio.Null);
+
+    mut Child child = cmd.spawn().unwrap();
+    defer child.destroy();
+    assert(child.pid() > 0);
+
+    mut PipeWriter pin = child.take_stdin().unwrap();
+    io.write_str(&mut pin, "piped payload\n").unwrap();
+    pin.close();
+
+    mut PipeReader pout = child.take_stdout().unwrap();
+    defer pout.close();
+    mut u8[] got = io.read_all(&mut pout, ctx.allocator).unwrap();
+    defer mem.free_slice(ctx.allocator, got);
+
+    ExitStatus st = child.wait().unwrap();
+    assert(st.success());
+    assert_eq(string.from_bytes(got), "piped payload\n");
+}
+
+@if (target.os != "windows")
+test "process env and cwd and exit code" {
+    mut Command cmd = process.command(ctx.allocator, "/bin/sh");
+    defer cmd.destroy();
+    cmd.args(["-c", "printf '%s|%s' \"$VEX_TEST_VAR\" \"$(pwd)\"; exit 7"]).unwrap();
+    cmd.env("VEX_TEST_VAR", "42").unwrap();
+    cmd.cwd("/tmp");
+
+    mut Output out = cmd.output(ctx.allocator).unwrap();
+    defer out.destroy(ctx.allocator);
+    assert(!out.status.success());
+    assert(out.status.exited);
+    assert_eq(out.status.code, 7);
+    assert(string.starts_with(out.stdout_str(), "42|"));
+    assert(string.contains(out.stdout_str(), "tmp"));
+}
+
+@if (target.os != "windows")
+test "process spawn nonexistent returns NotFound" {
+    mut Command cmd = process.command(ctx.allocator, "/nonexistent_vex_binary_xyz");
+    defer cmd.destroy();
+    Result<Child, IoError> r = cmd.spawn();
+    assert(r.is_err());
+    assert_eq(r.unwrap_err(), IoError.NotFound);
+}
+
+@if (target.os != "windows")
+test "process kill" {
+    mut Command cmd = process.command(ctx.allocator, "sleep");
+    defer cmd.destroy();
+    cmd.arg("30").unwrap();
+    cmd.stdin_mode(Stdio.Null);
+    cmd.stdout_mode(Stdio.Null);
+    cmd.stderr_mode(Stdio.Null);
+
+    mut Child child = cmd.spawn().unwrap();
+    defer child.destroy();
+    Option<ExitStatus> running = child.try_wait().unwrap();
+    assert(running.is_none());
+    child.kill().unwrap();
+    ExitStatus st = child.wait().unwrap();
+    assert(!st.success());
+    assert(!st.exited);
+}
+
+@if (target.os == "windows")
+test "process output cmd echo on windows" {
+    mut Command cmd = process.command(ctx.allocator, "cmd.exe");
+    defer cmd.destroy();
+    cmd.args(["/C", "echo", "hello-vex"]).unwrap();
+
+    mut Output out = cmd.output(ctx.allocator).unwrap();
+    defer out.destroy(ctx.allocator);
+    assert(out.status.success());
+    assert_eq(out.status.code, 0);
+    assert_eq(string.trim(out.stdout_str()), "hello-vex");
+    assert_eq(out.err.len, 0 as usize);
+}
+
+@if (target.os == "windows")
+test "process env and exit code on windows" {
+    mut Command cmd = process.command(ctx.allocator, "cmd.exe");
+    defer cmd.destroy();
+    cmd.args(["/C", "echo %VEX_TEST_VAR%& exit /B 7"]).unwrap();
+    cmd.env("VEX_TEST_VAR", "42").unwrap();
+
+    mut Output out = cmd.output(ctx.allocator).unwrap();
+    defer out.destroy(ctx.allocator);
+    assert(!out.status.success());
+    assert(out.status.exited);
+    assert_eq(out.status.code, 7);
+    assert_eq(string.trim(out.stdout_str()), "42");
+}
+
+@if (target.os == "windows")
+test "process spawn nonexistent returns NotFound on windows" {
+    mut Command cmd = process.command(ctx.allocator, "C:\\nonexistent_vex_binary_xyz.exe");
+    defer cmd.destroy();
+    Result<Child, IoError> r = cmd.spawn();
+    assert(r.is_err());
+    assert_eq(r.unwrap_err(), IoError.NotFound);
+}

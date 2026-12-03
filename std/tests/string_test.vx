@@ -1,0 +1,159 @@
+module string_test;
+
+import std.core.*;
+import std.string;
+import std.string.ParseError;
+
+test "from_bytes views the bytes as a string" {
+    u8[3] bytes = [104, 105, 33];
+    string s = string.from_bytes(bytes[0..3]);
+    assert_eq(s.len, 3 as usize);
+    assert(s == "hi!");
+}
+
+test "from_bytes of an empty slice is the empty string" {
+    u8[3] bytes = [1, 2, 3];
+    string s = string.from_bytes(bytes[0..0]);
+    assert_eq(s.len, 0 as usize);
+    assert(s == "");
+    assert(string.is_empty(s));
+}
+
+test "as_bytes and from_bytes round-trip" {
+    string s = "vex";
+    u8[] bytes = string.as_bytes(s);
+    assert_eq(bytes.len, 3 as usize);
+    assert_eq(bytes[0], 118 as u8);
+    assert(string.from_bytes(bytes) == s);
+}
+
+test "eq, compare, and eq_ignore_ascii_case" {
+    assert(string.eq("abc", "abc"));
+    assert(!string.eq("abc", "abd"));
+    assert_eq(string.compare("abc", "abc"), Ordering.Equal);
+    assert_eq(string.compare("abc", "abd"), Ordering.Less);
+    assert_eq(string.compare("abd", "abc"), Ordering.Greater);
+    assert_eq(string.compare("ab", "abc"), Ordering.Less);
+    assert(string.eq_ignore_ascii_case("VexLang_1!", "vexlang_1!"));
+    assert(!string.eq_ignore_ascii_case("Vex", "Vey"));
+}
+
+test "find, rfind, contains, starts_with, ends_with, strip, count" {
+    string s = "hello world, hello vex";
+    assert_eq(string.find(s, "hello").unwrap(), 0 as usize);
+    assert_eq(string.rfind(s, "hello").unwrap(), 13 as usize);
+    assert_eq(string.find(s, "vex").unwrap(), 19 as usize);
+    var missing = string.find(s, "missing");
+    assert(missing.is_none());
+    assert_eq(string.find_byte(s, 'w').unwrap(), 6 as usize);
+    assert_eq(string.rfind_byte(s, 'o').unwrap(), 17 as usize);
+    assert(string.contains(s, "world"));
+    assert(!string.contains(s, "planet"));
+    assert(string.starts_with(s, "hello"));
+    assert(string.ends_with(s, "vex"));
+    assert_eq(string.strip_prefix(s, "hello ").unwrap(), "world, hello vex");
+    assert_eq(string.strip_suffix(s, " vex").unwrap(), "hello world, hello");
+    assert_eq(string.count("abababa", "aba"), 2 as usize);
+}
+
+test "trim and ascii case conversion" {
+    assert_eq(string.trim("  \t\n hello \r\n "), "hello");
+    assert_eq(string.trim_start("   abc "), "abc ");
+    assert_eq(string.trim_end(" abc   "), " abc");
+    assert_eq(string.trim("   "), "");
+    assert(string.is_ascii("hello 123!"));
+
+    mut u8[16] buf = [];
+    string up = string.to_ascii_upper("Vex 1.0!", &mut buf);
+    assert_eq(up, "VEX 1.0!");
+    string lo = string.to_ascii_lower("VEX 1.0!", &mut buf);
+    assert_eq(lo, "vex 1.0!");
+}
+
+test "split, split_once, and lines" {
+    var once = string.split_once("key=val=extra", "=").unwrap();
+    assert_eq(once.first, "key");
+    assert_eq(once.second, "val=extra");
+
+    mut var it = string.split("a,,b,c", ",");
+    string p0 = it.next().unwrap();
+    string p1 = it.next().unwrap();
+    string p2 = it.next().unwrap();
+    string p3 = it.next().unwrap();
+    assert_eq(p0, "a");
+    assert_eq(p1, "");
+    assert_eq(p2, "b");
+    assert_eq(p3, "c");
+    var end = it.next();
+    assert(end.is_none());
+
+    mut var lit = string.lines("first\nsecond\r\nthird\n");
+    string l0 = lit.next().unwrap();
+    string l1 = lit.next().unwrap();
+    string l2 = lit.next().unwrap();
+    assert_eq(l0, "first");
+    assert_eq(l1, "second");
+    assert_eq(l2, "third");
+    var lend = lit.next();
+    assert(lend.is_none());
+}
+
+test "parse_u64, parse_i64, parse_f64, parse_bool" {
+    assert_eq(string.parse_u64("0", 10).unwrap(), 0 as u64);
+    assert_eq(string.parse_u64("18446744073709551615", 10).unwrap(), U64_MAX);
+    assert_eq(string.parse_u64("ff", 16).unwrap(), 255 as u64);
+    assert_eq(string.parse_u64("18446744073709551616", 10).unwrap_err(), ParseError.Overflow);
+    assert_eq(string.parse_u64("", 10).unwrap_err(), ParseError.Empty);
+    assert_eq(string.parse_u64("12x", 10).unwrap_err(), ParseError.InvalidDigit);
+
+    assert_eq(string.parse_i64("-9223372036854775808", 10).unwrap(), I64_MIN);
+    assert_eq(string.parse_i64("9223372036854775807", 10).unwrap(), I64_MAX);
+    assert_eq(string.parse_i64("-42", 10).unwrap(), -42 as i64);
+    assert_eq(string.parse_i64("9223372036854775808", 10).unwrap_err(), ParseError.Overflow);
+
+    f64 f = string.parse_f64("-3.5e2").unwrap();
+    assert(f == -350.0);
+    assert_eq(string.parse_f64("12.3abc").unwrap_err(), ParseError.InvalidDigit);
+    assert_eq(string.parse_f64(" 1.0").unwrap_err(), ParseError.InvalidDigit);
+
+    assert_eq(string.parse_bool("true").unwrap(), true);
+    assert_eq(string.parse_bool("false").unwrap(), false);
+    assert_eq(string.parse_bool("yes").unwrap_err(), ParseError.InvalidDigit);
+}
+
+test "utf8 valid, len, iteration, and encoding" {
+    string s = "Aéλ🦀";
+    assert(string.utf8_valid(s));
+    assert_eq(string.utf8_len(s), 4 as usize);
+    mut var it = string.utf8_chars(s);
+    u32 c0 = it.next().unwrap();
+    u32 c1 = it.next().unwrap();
+    u32 c2 = it.next().unwrap();
+    u32 c3 = it.next().unwrap();
+    assert_eq(c0, 0x41 as u32);
+    assert_eq(c1, 0xE9 as u32);
+    assert_eq(c2, 0x3BB as u32);
+    assert_eq(c3, 0x1F980 as u32);
+    var done = it.next();
+    assert(done.is_none());
+
+    mut u8[4] enc = [];
+    usize n = string.encode_utf8(0x1F980, &mut enc);
+    assert_eq(n, 4 as usize);
+    assert_eq(string.from_bytes(enc[0..n]), "🦀");
+
+    u8[3] bad_bytes = [0x61, 0xFF, 0x62];
+    string bad = string.from_bytes(bad_bytes);
+    assert(!string.utf8_valid(bad));
+    mut var bit = string.utf8_chars(bad);
+    u32 b0 = bit.next().unwrap();
+    u32 b1 = bit.next().unwrap();
+    u32 b2 = bit.next().unwrap();
+    assert_eq(b0, 'a' as u32);
+    assert_eq(b1, string.UTF8_REPLACEMENT);
+    assert_eq(b2, 'b' as u32);
+}
+
+test "slice out of bounds panics" should_panic("string.slice") {
+    _ = string.slice("abc", 2, 1);
+}

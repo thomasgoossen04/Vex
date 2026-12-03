@@ -1,0 +1,593 @@
+module gpu_smoke_test;
+
+import std.core.*;
+import std.fmt;
+import std.math.vec.vec3;
+import std.math.vec.vec4;
+import std.math.mat;
+import gpu;
+import gpu.backend.*;
+import gpu.window;
+import std.time;
+import test_shaders;
+
+test "window headless lifecycle and events" {
+    mut window.Window win = window.open_headless(640, 480).unwrap();
+    defer win.destroy();
+
+    assert(win.is_open(), "window should be open");
+    window.Extent2D sz = win.size();
+    assert_eq(sz.width, 640 as u32);
+    assert_eq(sz.height, 480 as u32);
+    assert_eq(win.scale_factor(), 1.0 as f32);
+
+    window.Event[] evs = win.poll_events();
+    assert_eq(evs.len, 0 as usize);
+
+    NativeSurface ns = win.native_surface();
+    assert_eq(ns.kind, 0 as u32);
+    assert_eq(ns.width, 640 as u32);
+
+    win.close();
+    assert(!win.is_open(), "window should be closed after close()");
+}
+
+test "opengl offscreen compute and raster smoke test" {
+    var dev_r = gpu.open_with(BackendKind.OpenGL);
+    if (dev_r.is_err()) {
+        // Skip cleanly on headless CI machines without EGL/OpenGL
+        return;
+    }
+    mut gpu.Device dev = dev_r.unwrap();
+    defer dev.destroy();
+
+    Capabilities caps = dev.capabilities();
+    assert(caps.device_name.len > 0, "OpenGL device name should be non-empty");
+
+    // 1. Offscreen raster render pass + readback
+    mut gpu.Texture target = dev.create_texture(TextureDesc {
+        width: 16,
+        height: 16,
+        format: TextureFormat.RGBA8_UNorm,
+        usage: TEX_COLOR_ATTACHMENT | TEX_TRANSFER_SRC,
+    }).unwrap();
+    defer target.destroy();
+
+    mut gpu.Pipeline raster = dev.create_raster_pipeline(RasterPipelineDesc {
+        vertex: gpu.shader("test_shaders", "vs_main"),
+        fragment: gpu.shader("test_shaders", "fs_main"),
+        color_formats: [TextureFormat.RGBA8_UNorm],
+    }).unwrap();
+    defer raster.destroy();
+
+    test_shaders.VertexIn[3] verts = [
+        test_shaders.VertexIn { pos: vec3(-1.0, -1.0, 0.0), color: vec3(1.0, 0.0, 0.0) },
+        test_shaders.VertexIn { pos: vec3( 3.0, -1.0, 0.0), color: vec3(1.0, 0.0, 0.0) },
+        test_shaders.VertexIn { pos: vec3(-1.0,  3.0, 0.0), color: vec3(1.0, 0.0, 0.0) },
+    ];
+    mut gpu.Buffer<test_shaders.VertexIn> vbuf = dev.create_buffer_from<test_shaders.VertexIn>(
+        verts, USAGE_VERTEX, MemoryLocation.CpuToGpu
+    ).unwrap();
+    defer vbuf.destroy();
+
+    test_shaders.FrameUniforms u = test_shaders.FrameUniforms {
+        mvp: mat.identity(),
+        tint: vec4(1.0, 1.0, 1.0, 1.0),
+        time: 1.5707963, // sin(pi/2) = 1.0 -> pulse = 1.0
+    };
+
+    mut gpu.CommandList cmd = dev.begin_commands();
+    cmd.begin_render_pass(RenderPassDesc {
+        color_attachments: [ColorAttachment { texture: target.handle(), clear_color: vec4(0.0, 0.0, 0.0, 1.0) }],
+    });
+    cmd.bind_raster_pipeline(&raster);
+    cmd.push_constants(&u);
+    cmd.bind_vertex_buffer(vbuf.handle());
+    cmd.draw(3, 1, 0, 0);
+    cmd.end_render_pass();
+    _ = dev.submit_and_wait(&mut cmd).unwrap();
+
+    mut u8[1024] pixels; // 16 * 16 * 4
+    target.read_into(&mut pixels).unwrap();
+    // Center pixel should be bright red (255, 0, 0, 255)
+    usize center = (8 * 16 + 8) * 4;
+    assert(pixels[center] > 200, "rendered red channel should be bright");
+    assert(pixels[center + 1] < 20, "rendered green channel should be dark");
+
+    // 2. OpenGL 4.3+ Compute shader with transparent bindless SSBO push-constant handles!
+    if (caps.compute) {
+        f32[4] input_data = [2.0, 4.0, 6.0, 8.0];
+        mut gpu.Buffer<f32> in_buf = dev.create_buffer_from<f32>(input_data, USAGE_STORAGE, MemoryLocation.CpuToGpu).unwrap();
+        defer in_buf.destroy();
+        mut gpu.Buffer<f32> out_buf = dev.create_buffer<f32>(4, USAGE_STORAGE, MemoryLocation.GpuToCpu).unwrap();
+        defer out_buf.destroy();
+
+        mut gpu.Pipeline comp = dev.create_compute_pipeline(gpu.shader("test_shaders", "cs_scale")).unwrap();
+        defer comp.destroy();
+
+        test_shaders.ComputeParams cp = test_shaders.ComputeParams {
+            input_buf: in_buf.handle(),
+            output_buf: out_buf.handle(),
+            count: 4,
+            scale: 3.0,
+        };
+
+        mut gpu.CommandList ccmd = dev.begin_commands();
+        ccmd.bind_compute_pipeline(&comp);
+        ccmd.push_constants(&cp);
+        ccmd.dispatch(1, 1, 1);
+        ccmd.barrier(Barrier.ComputeToCompute);
+        _ = dev.submit_and_wait(&mut ccmd).unwrap();
+
+        mut f32[4] result;
+        out_buf.read_into(&mut result).unwrap();
+        assert_eq(result[0], 6.0 as f32);
+        assert_eq(result[1], 12.0 as f32);
+        assert_eq(result[2], 18.0 as f32);
+        assert_eq(result[3], 24.0 as f32);
+    }
+}
+
+test "vulkan device, offscreen raster, bindless textures, compute, and raytracing smoke test" {
+    var dev_r = gpu.open_with(BackendKind.Vulkan);
+    if (dev_r.is_err()) {
+        // Skip cleanly on CI machines without a Vulkan driver
+        return;
+    }
+    mut gpu.Device dev = dev_r.unwrap();
+    defer dev.destroy();
+
+    Capabilities caps = dev.capabilities();
+    assert(caps.device_name.len > 0, "Vulkan device name should be non-empty");
+    assert(caps.compute, "Vulkan always supports compute");
+
+    // 1. Buffer upload -> GPU vkCmdCopyBuffer -> readback
+    u32[4] src = [10, 20, 30, 40];
+    mut gpu.Buffer<u32> a = dev.create_buffer_from<u32>(src, USAGE_TRANSFER_SRC, MemoryLocation.CpuToGpu).unwrap();
+    defer a.destroy();
+    mut gpu.Buffer<u32> b = dev.create_buffer<u32>(4, USAGE_TRANSFER_DST, MemoryLocation.GpuToCpu).unwrap();
+    defer b.destroy();
+
+    mut gpu.CommandList cmd = dev.begin_commands();
+    cmd.copy_buffer(a.handle(), 0, b.handle(), 0, 4 * @sizeof(u32));
+    _ = dev.submit_and_wait(&mut cmd).unwrap();
+
+    mut u32[4] dst;
+    b.read_into(&mut dst).unwrap();
+    assert_eq(dst[0], 10 as u32);
+    assert_eq(dst[3], 40 as u32);
+
+    // 2. Vulkan offscreen raster render pass + read_texture pixel verification
+    mut gpu.Texture target = dev.create_texture(TextureDesc {
+        width: 16,
+        height: 16,
+        format: TextureFormat.RGBA8_UNorm,
+        usage: TEX_COLOR_ATTACHMENT | TEX_TRANSFER_SRC,
+    }).unwrap();
+    defer target.destroy();
+
+    mut gpu.Pipeline raster = dev.create_raster_pipeline(RasterPipelineDesc {
+        vertex: gpu.shader("test_shaders", "vs_main"),
+        fragment: gpu.shader("test_shaders", "fs_main"),
+        color_formats: [TextureFormat.RGBA8_UNorm],
+    }).unwrap();
+    defer raster.destroy();
+
+    test_shaders.VertexIn[3] verts = [
+        test_shaders.VertexIn { pos: vec3(-1.0, -1.0, 0.0), color: vec3(1.0, 0.0, 0.0) },
+        test_shaders.VertexIn { pos: vec3( 3.0, -1.0, 0.0), color: vec3(1.0, 0.0, 0.0) },
+        test_shaders.VertexIn { pos: vec3(-1.0,  3.0, 0.0), color: vec3(1.0, 0.0, 0.0) },
+    ];
+    mut gpu.Buffer<test_shaders.VertexIn> vbuf = dev.create_buffer_from<test_shaders.VertexIn>(
+        verts, USAGE_VERTEX, MemoryLocation.CpuToGpu
+    ).unwrap();
+    defer vbuf.destroy();
+
+    test_shaders.FrameUniforms u = test_shaders.FrameUniforms {
+        mvp: mat.identity(),
+        tint: vec4(1.0, 1.0, 1.0, 1.0),
+        time: 1.5707963,
+    };
+
+    mut gpu.CommandList rcmd = dev.begin_commands();
+    rcmd.begin_render_pass(RenderPassDesc {
+        color_attachments: [ColorAttachment { texture: target.handle(), clear_color: vec4(0.0, 0.0, 0.0, 1.0) }],
+    });
+    rcmd.bind_raster_pipeline(&raster);
+    rcmd.push_constants(&u);
+    rcmd.bind_vertex_buffer(vbuf.handle());
+    rcmd.draw(3, 1, 0, 0);
+    rcmd.end_render_pass();
+    _ = dev.submit_and_wait(&mut rcmd).unwrap();
+
+    mut u8[1024] pixels;
+    target.read_into(&mut pixels).unwrap();
+    usize center = (8 * 16 + 8) * 4;
+    assert(pixels[center] > 200, "Vulkan rendered red channel should be bright");
+    assert(pixels[center + 1] < 20, "Vulkan rendered green channel should be dark");
+
+    // 3. Vulkan bindless texture upload + gpu.sample() + offscreen render + readback
+    mut gpu.Texture green_tex = dev.create_texture(TextureDesc {
+        width: 2,
+        height: 2,
+        format: TextureFormat.RGBA8_UNorm,
+        usage: TEX_SAMPLED | TEX_TRANSFER_DST,
+    }).unwrap();
+    defer green_tex.destroy();
+    u8[16] green_px = [
+        0, 255, 0, 255,  0, 255, 0, 255,
+        0, 255, 0, 255,  0, 255, 0, 255,
+    ];
+    green_tex.write(green_px).unwrap();
+    mut gpu.Sampler smp = dev.create_sampler(SamplerDesc {}).unwrap();
+    defer smp.destroy();
+
+    mut gpu.Pipeline tex_pipe = dev.create_raster_pipeline(RasterPipelineDesc {
+        vertex: gpu.shader("test_shaders", "vs_main"),
+        fragment: gpu.shader("test_shaders", "fs_textured"),
+        color_formats: [TextureFormat.RGBA8_UNorm],
+    }).unwrap();
+    defer tex_pipe.destroy();
+
+    test_shaders.FrameUniforms tu = test_shaders.FrameUniforms {
+        mvp: mat.identity(),
+        tint: vec4(1.0, 1.0, 1.0, 1.0),
+        albedo: green_tex.handle(),
+        smp: smp.handle(),
+        time: 0.0,
+    };
+    mut gpu.CommandList tcmd = dev.begin_commands();
+    tcmd.begin_render_pass(RenderPassDesc {
+        color_attachments: [ColorAttachment { texture: target.handle(), clear_color: vec4(0.0, 0.0, 0.0, 1.0) }],
+    });
+    tcmd.bind_raster_pipeline(&tex_pipe);
+    tcmd.push_constants(&tu);
+    tcmd.bind_vertex_buffer(vbuf.handle());
+    tcmd.draw(3, 1, 0, 0);
+    tcmd.end_render_pass();
+    _ = dev.submit_and_wait(&mut tcmd).unwrap();
+
+    target.read_into(&mut pixels).unwrap();
+    assert(pixels[center] < 20, "Vulkan sampled red channel should be dark");
+    assert(pixels[center + 1] > 200, "Vulkan sampled green channel should be bright");
+
+    // 4. Vulkan SPIR-V 1.6 bindless compute shader (buffer_load / buffer_store)
+    f32[4] input_data = [2.0, 4.0, 6.0, 8.0];
+    mut gpu.Buffer<f32> in_buf = dev.create_buffer_from<f32>(input_data, USAGE_STORAGE, MemoryLocation.CpuToGpu).unwrap();
+    defer in_buf.destroy();
+    mut gpu.Buffer<f32> out_buf = dev.create_buffer<f32>(4, USAGE_STORAGE, MemoryLocation.GpuToCpu).unwrap();
+    defer out_buf.destroy();
+
+    mut gpu.Pipeline comp = dev.create_compute_pipeline(gpu.shader("test_shaders", "cs_scale")).unwrap();
+    defer comp.destroy();
+
+    test_shaders.ComputeParams cp = test_shaders.ComputeParams {
+        input_buf: in_buf.handle(),
+        output_buf: out_buf.handle(),
+        count: 4,
+        scale: 3.0,
+    };
+    mut gpu.CommandList ccmd = dev.begin_commands();
+    ccmd.bind_compute_pipeline(&comp);
+    ccmd.push_constants(&cp);
+    ccmd.dispatch(1, 1, 1);
+    ccmd.barrier(Barrier.ComputeToCompute);
+    _ = dev.submit_and_wait(&mut ccmd).unwrap();
+
+    mut f32[4] result;
+    out_buf.read_into(&mut result).unwrap();
+    assert_eq(result[0], 6.0 as f32);
+    assert_eq(result[1], 12.0 as f32);
+    assert_eq(result[2], 18.0 as f32);
+    assert_eq(result[3], 24.0 as f32);
+
+    // 5. Vulkan hardware raytracing BLAS + TLAS build + inline RayQuery hit verification
+    if (caps.ray_query) {
+        var blas = dev.create_blas(BlasDesc {
+            vertices: vbuf.handle(),
+            vertex_stride: @sizeof(test_shaders.VertexIn) as u32,
+            vertex_count: 3,
+            opaque: true,
+        }).unwrap();
+        defer dev.destroy_blas(blas);
+
+        var tlas = dev.create_tlas(TlasDesc { max_instances: 1 }).unwrap();
+        defer dev.destroy_tlas(tlas);
+
+        RtInstance[1] insts = [
+            RtInstance {
+                transform: mat3x4_identity(),
+                custom_index: 7,
+                mask: 0xFF,
+                sbt_offset: 0,
+                blas: blas,
+            },
+        ];
+
+        mut gpu.Buffer<f32> rq_out = dev.create_buffer<f32>(2, USAGE_STORAGE, MemoryLocation.GpuToCpu).unwrap();
+        defer rq_out.destroy();
+
+        mut gpu.Pipeline rq_pipe = dev.create_compute_pipeline(gpu.shader("test_shaders", "cs_rayquery")).unwrap();
+        defer rq_pipe.destroy();
+
+        test_shaders.RayQueryParams rqp = test_shaders.RayQueryParams {
+            tlas: tlas,
+            out_buf: rq_out.handle(),
+            count: 2,
+        };
+
+        mut gpu.CommandList rtcmd = dev.begin_commands();
+        rtcmd.build_blas(blas);
+        rtcmd.barrier(Barrier.AccelBuildToTrace);
+        rtcmd.build_tlas(tlas, insts);
+        rtcmd.barrier(Barrier.AccelBuildToTrace);
+        rtcmd.bind_compute_pipeline(&rq_pipe);
+        rtcmd.push_constants(&rqp);
+        rtcmd.dispatch(2, 1, 1);
+        rtcmd.barrier(Barrier.ComputeToCompute);
+        _ = dev.submit_and_wait(&mut rtcmd).unwrap();
+
+        mut f32[2] rq_res;
+        rq_out.read_into(&mut rq_res).unwrap();
+        assert(rq_res[0] > 701.9 && rq_res[0] < 702.1, "Vulkan RayQuery ray 0 should hit triangle at t=2 with custom_index=7");
+        assert(rq_res[1] < -0.5, "Vulkan RayQuery ray 1 should miss triangle");
+    }
+
+    _ = fmt.format(ctx.allocator, "Vulkan GPU: {}", [fmt.s(caps.device_name)]);
+}
+
+void run_native_smoke(BackendKind kind) {
+    var dev_r = gpu.open_with(kind);
+    if (dev_r.is_err()) {
+        // Skip cleanly on platforms without this backend
+        return;
+    }
+    mut gpu.Device dev = dev_r.unwrap();
+    defer dev.destroy();
+
+    Capabilities caps = dev.capabilities();
+    assert(caps.device_name.len > 0, "device name should be non-empty");
+    assert(caps.compute, "DirectX 11/12 and Metal support compute");
+
+    // 1. Buffer upload -> GPU copy_buffer -> readback
+    u32[4] src = [10, 20, 30, 40];
+    mut gpu.Buffer<u32> a = dev.create_buffer_from<u32>(src, USAGE_TRANSFER_SRC, MemoryLocation.CpuToGpu).unwrap();
+    defer a.destroy();
+    mut gpu.Buffer<u32> b = dev.create_buffer<u32>(4, USAGE_TRANSFER_DST, MemoryLocation.GpuToCpu).unwrap();
+    defer b.destroy();
+
+    mut gpu.CommandList cmd = dev.begin_commands();
+    cmd.copy_buffer(a.handle(), 0, b.handle(), 0, 4 * @sizeof(u32));
+    _ = dev.submit_and_wait(&mut cmd).unwrap();
+
+    mut u32[4] dst;
+    b.read_into(&mut dst).unwrap();
+    assert_eq(dst[0], 10 as u32);
+    assert_eq(dst[3], 40 as u32);
+
+    // 2. Offscreen raster render pass + read_texture pixel verification
+    mut gpu.Texture target = dev.create_texture(TextureDesc {
+        width: 16,
+        height: 16,
+        format: TextureFormat.RGBA8_UNorm,
+        usage: TEX_COLOR_ATTACHMENT | TEX_TRANSFER_SRC,
+    }).unwrap();
+    defer target.destroy();
+
+    mut gpu.Pipeline raster = dev.create_raster_pipeline(RasterPipelineDesc {
+        vertex: gpu.shader("test_shaders", "vs_main"),
+        fragment: gpu.shader("test_shaders", "fs_main"),
+        color_formats: [TextureFormat.RGBA8_UNorm],
+    }).unwrap();
+    defer raster.destroy();
+
+    test_shaders.VertexIn[3] verts = [
+        test_shaders.VertexIn { pos: vec3(-1.0, -1.0, 0.0), color: vec3(1.0, 0.0, 0.0) },
+        test_shaders.VertexIn { pos: vec3( 3.0, -1.0, 0.0), color: vec3(1.0, 0.0, 0.0) },
+        test_shaders.VertexIn { pos: vec3(-1.0,  3.0, 0.0), color: vec3(1.0, 0.0, 0.0) },
+    ];
+    mut gpu.Buffer<test_shaders.VertexIn> vbuf = dev.create_buffer_from<test_shaders.VertexIn>(
+        verts, USAGE_VERTEX, MemoryLocation.CpuToGpu
+    ).unwrap();
+    defer vbuf.destroy();
+
+    test_shaders.FrameUniforms u = test_shaders.FrameUniforms {
+        mvp: mat.identity(),
+        tint: vec4(1.0, 1.0, 1.0, 1.0),
+        time: 1.5707963,
+    };
+
+    mut gpu.CommandList rcmd = dev.begin_commands();
+    rcmd.begin_render_pass(RenderPassDesc {
+        color_attachments: [ColorAttachment { texture: target.handle(), clear_color: vec4(0.0, 0.0, 0.0, 1.0) }],
+    });
+    rcmd.bind_raster_pipeline(&raster);
+    rcmd.push_constants(&u);
+    rcmd.bind_vertex_buffer(vbuf.handle());
+    rcmd.draw(3, 1, 0, 0);
+    rcmd.end_render_pass();
+    _ = dev.submit_and_wait(&mut rcmd).unwrap();
+
+    mut u8[1024] pixels;
+    target.read_into(&mut pixels).unwrap();
+    usize center = (8 * 16 + 8) * 4;
+    assert(pixels[center] > 200, "rendered red channel should be bright");
+    assert(pixels[center + 1] < 20, "rendered green channel should be dark");
+
+    // 3. Texture upload + gpu.sample() + offscreen render + readback
+    mut gpu.Texture green_tex = dev.create_texture(TextureDesc {
+        width: 2,
+        height: 2,
+        format: TextureFormat.RGBA8_UNorm,
+        usage: TEX_SAMPLED | TEX_TRANSFER_DST,
+    }).unwrap();
+    defer green_tex.destroy();
+    u8[16] green_px = [
+        0, 255, 0, 255,  0, 255, 0, 255,
+        0, 255, 0, 255,  0, 255, 0, 255,
+    ];
+    green_tex.write(green_px).unwrap();
+    mut gpu.Sampler smp = dev.create_sampler(SamplerDesc {}).unwrap();
+    defer smp.destroy();
+
+    mut gpu.Pipeline tex_pipe = dev.create_raster_pipeline(RasterPipelineDesc {
+        vertex: gpu.shader("test_shaders", "vs_main"),
+        fragment: gpu.shader("test_shaders", "fs_textured"),
+        color_formats: [TextureFormat.RGBA8_UNorm],
+    }).unwrap();
+    defer tex_pipe.destroy();
+
+    test_shaders.FrameUniforms tu = test_shaders.FrameUniforms {
+        mvp: mat.identity(),
+        tint: vec4(1.0, 1.0, 1.0, 1.0),
+        albedo: green_tex.handle(),
+        smp: smp.handle(),
+        time: 0.0,
+    };
+    mut gpu.CommandList tcmd = dev.begin_commands();
+    tcmd.begin_render_pass(RenderPassDesc {
+        color_attachments: [ColorAttachment { texture: target.handle(), clear_color: vec4(0.0, 0.0, 0.0, 1.0) }],
+    });
+    tcmd.bind_raster_pipeline(&tex_pipe);
+    tcmd.push_constants(&tu);
+    tcmd.bind_vertex_buffer(vbuf.handle());
+    tcmd.draw(3, 1, 0, 0);
+    tcmd.end_render_pass();
+    _ = dev.submit_and_wait(&mut tcmd).unwrap();
+
+    target.read_into(&mut pixels).unwrap();
+    assert(pixels[center] < 20, "sampled red channel should be dark");
+    assert(pixels[center + 1] > 200, "sampled green channel should be bright");
+
+    // 4. HLSL / MSL compute shader (buffer_load / buffer_store)
+    f32[4] input_data = [2.0, 4.0, 6.0, 8.0];
+    mut gpu.Buffer<f32> in_buf = dev.create_buffer_from<f32>(input_data, USAGE_STORAGE, MemoryLocation.CpuToGpu).unwrap();
+    defer in_buf.destroy();
+    mut gpu.Buffer<f32> out_buf = dev.create_buffer<f32>(4, USAGE_STORAGE, MemoryLocation.GpuToCpu).unwrap();
+    defer out_buf.destroy();
+
+    mut gpu.Pipeline comp = dev.create_compute_pipeline(gpu.shader("test_shaders", "cs_scale")).unwrap();
+    defer comp.destroy();
+
+    test_shaders.ComputeParams cp = test_shaders.ComputeParams {
+        input_buf: in_buf.handle(),
+        output_buf: out_buf.handle(),
+        count: 4,
+        scale: 3.0,
+    };
+    mut gpu.CommandList ccmd = dev.begin_commands();
+    ccmd.bind_compute_pipeline(&comp);
+    ccmd.push_constants(&cp);
+    ccmd.dispatch(1, 1, 1);
+    ccmd.barrier(Barrier.ComputeToCompute);
+    _ = dev.submit_and_wait(&mut ccmd).unwrap();
+
+    mut f32[4] result;
+    out_buf.read_into(&mut result).unwrap();
+    assert_eq(result[0], 6.0 as f32);
+    assert_eq(result[1], 12.0 as f32);
+    assert_eq(result[2], 18.0 as f32);
+    assert_eq(result[3], 24.0 as f32);
+
+    // 5. DXR 1.1 / Metal hardware raytracing BLAS + TLAS + inline RayQuery hit verification
+    if (caps.ray_query) {
+        var blas = dev.create_blas(BlasDesc {
+            vertices: vbuf.handle(),
+            vertex_stride: @sizeof(test_shaders.VertexIn) as u32,
+            vertex_count: 3,
+            opaque: true,
+        }).unwrap();
+        defer dev.destroy_blas(blas);
+
+        var tlas = dev.create_tlas(TlasDesc { max_instances: 1 }).unwrap();
+        defer dev.destroy_tlas(tlas);
+
+        RtInstance[1] insts = [
+            RtInstance {
+                transform: mat3x4_identity(),
+                custom_index: 7,
+                mask: 0xFF,
+                sbt_offset: 0,
+                blas: blas,
+            },
+        ];
+
+        mut gpu.Buffer<f32> rq_out = dev.create_buffer<f32>(2, USAGE_STORAGE, MemoryLocation.GpuToCpu).unwrap();
+        defer rq_out.destroy();
+
+        mut gpu.Pipeline rq_pipe = dev.create_compute_pipeline(gpu.shader("test_shaders", "cs_rayquery")).unwrap();
+        defer rq_pipe.destroy();
+
+        test_shaders.RayQueryParams rqp = test_shaders.RayQueryParams {
+            tlas: tlas,
+            out_buf: rq_out.handle(),
+            count: 2,
+        };
+
+        mut gpu.CommandList rtcmd = dev.begin_commands();
+        rtcmd.build_blas(blas);
+        rtcmd.barrier(Barrier.AccelBuildToTrace);
+        rtcmd.build_tlas(tlas, insts);
+        rtcmd.barrier(Barrier.AccelBuildToTrace);
+        rtcmd.bind_compute_pipeline(&rq_pipe);
+        rtcmd.push_constants(&rqp);
+        rtcmd.dispatch(2, 1, 1);
+        rtcmd.barrier(Barrier.ComputeToCompute);
+        _ = dev.submit_and_wait(&mut rtcmd).unwrap();
+
+        mut f32[2] rq_res;
+        rq_out.read_into(&mut rq_res).unwrap();
+        assert(rq_res[0] > 701.9 && rq_res[0] < 702.1, "RayQuery ray 0 should hit triangle at t=2 with custom_index=7");
+        assert(rq_res[1] < -0.5, "RayQuery ray 1 should miss triangle");
+    }
+}
+
+test "directx 12 device, offscreen raster, textures, and compute smoke test" {
+    run_native_smoke(BackendKind.DirectX12);
+}
+
+test "directx 11 device, offscreen raster, textures, and compute smoke test" {
+    run_native_smoke(BackendKind.DirectX11);
+}
+
+test "metal device, offscreen raster, textures, compute, and raytracing smoke test" {
+    run_native_smoke(BackendKind.Metal);
+}
+
+test "headless windows record cursor and fullscreen state" {
+    mut window.Window win = window.open_headless(640, 480).unwrap();
+    defer win.destroy();
+    assert(win.is_cursor_visible() && !win.is_cursor_locked() && !win.is_fullscreen());
+
+    win.set_cursor_locked(true).unwrap();
+    win.set_cursor_visible(false).unwrap();
+    win.set_cursor_icon(window.CursorIcon.NotAllowed).unwrap();
+    win.set_fullscreen(true).unwrap();
+    assert(!win.is_cursor_visible() && win.is_cursor_locked() && win.is_fullscreen());
+
+    win.set_cursor_locked(false).unwrap();
+    win.set_cursor_visible(true).unwrap();
+    win.set_fullscreen(false).unwrap();
+    assert(win.is_cursor_visible() && !win.is_cursor_locked() && !win.is_fullscreen());
+}
+
+test "a window can be asked to start fullscreen" {
+    mut window.Window win = window.create(window.WindowDesc {
+        title: "full", width: 320, height: 200, fullscreen: true, headless: true,
+    }).unwrap();
+    defer win.destroy();
+    assert(win.is_fullscreen());
+    window.Event[] events = win.poll_events();
+    assert_eq(events.len, 0 as usize);
+}
+
+test "waiting on a headless window returns at once" {
+    mut window.Window win = window.open_headless(64, 64).unwrap();
+    defer win.destroy();
+    usize waited = win.wait_events().len;
+    assert_eq(waited, 0 as usize);
+    usize timed = win.wait_events_timeout(time.from_secs(60)).len;
+    assert_eq(timed, 0 as usize);
+    window.Extent2D fb = win.framebuffer_size();
+    assert_eq(fb.width, 64 as u32);
+}

@@ -1,0 +1,925 @@
+/// Linear-time regular expression engine (Thompson NFA / Pike VM — no backtracking).
+///
+/// Supports literals, `.`, `^`, `$`, `*`, `+`, `?`, non-greedy `*?`/`+?`/`??`, bounded
+/// quantifiers `{n}` / `{n,}` / `{n,m}`, alternation `|`, capturing `(...)` and non-capturing
+/// `(?:...)` groups, character classes `[a-z0-9_]` / `[^...]`, and escapes `\d \D \w \W \s \S \n \r \t`.
+///
+/// ```vex
+/// import std.regex;
+/// import std.regex.Regex;
+/// import std.regex.Captures;
+///
+/// mut Regex re = regex.compile(ctx.allocator, "([a-z]+)=([0-9]+)").unwrap();
+/// defer re.destroy();
+/// Captures caps = re.captures("key=42!").unwrap();
+/// assert_eq(caps.group(0).unwrap().text, "key=42");
+/// assert_eq(caps.group(1).unwrap().text, "key");
+/// assert_eq(caps.group(2).unwrap().text, "42");
+/// ```
+module std.regex;
+
+import std.collections.list;
+import std.collections.list.List;
+import std.core.Option;
+import std.core.Result;
+import std.core.Status;
+import std.core.err;
+import std.core.none;
+import std.core.ok;
+import std.core.some;
+import std.mem;
+import std.mem.Allocator;
+import std.string;
+import std.string.builder;
+import std.string.builder.StringBuilder;
+
+/// Maximum number of capturing groups (including group 0 for the whole match).
+pub usize MAX_GROUPS = 16;
+
+usize MAX_SLOTS = 32; // 2 * MAX_GROUPS
+usize MAX_REPEAT = 100;
+usize MAX_INSTS = 8192;
+
+/// Error returned when compiling a regular expression fails.
+pub enum RegexError {
+    Syntax,
+    UnclosedGroup,
+    UnclosedClass,
+    InvalidQuantifier,
+    InvalidEscape,
+    TooComplex,
+    OutOfMemory,
+}
+
+/// A single match span in the searched input string.
+pub struct Match {
+    pub usize start;
+    pub usize end;
+    pub string text;
+}
+
+/// Captured submatch spans for a single match (group 0 is the entire match).
+pub struct Captures {
+    string input;
+    usize[32] slots;
+    bool[32] present;
+    usize group_count;
+}
+
+/// Returns the number of capture groups (including group 0).
+pub usize len(Captures* self) {
+    return self.group_count;
+}
+
+/// Returns the `Match` for capture group `idx` (`0` = full match), or `none` if unmatched.
+pub Option<Match> group(Captures* self, usize idx) {
+    if (idx >= self.group_count || idx >= MAX_GROUPS) return none();
+    usize s_idx = idx * 2;
+    usize e_idx = s_idx + 1;
+    if (!self.present[s_idx] || !self.present[e_idx]) return none();
+    usize s = self.slots[s_idx];
+    usize e = self.slots[e_idx];
+    if (e < s || e > self.input.len) return none();
+    return some(Match { start: s, end: e, text: string.slice(self.input, s, e) });
+}
+
+// ----- 256-bit character class bitmap -----
+
+struct CharClass {
+    u64[4] bits;
+}
+
+void class_set(mut CharClass* c, u8 b) {
+    usize word = (b as usize) >> 6;
+    u64 bit = (1 as u64) << ((b & 63) as u64);
+    c.bits[word] |= bit;
+}
+
+bool class_test(CharClass* c, u8 b) {
+    usize word = (b as usize) >> 6;
+    u64 bit = (1 as u64) << ((b & 63) as u64);
+    return (c.bits[word] & bit) != 0;
+}
+
+void class_negate(mut CharClass* c) {
+    for (i in 0..4 as usize) {
+        c.bits[i] = ~c.bits[i];
+    }
+}
+
+void class_add_range(mut CharClass* c, u8 lo, u8 hi) {
+    mut usize v = lo as usize;
+    usize end = hi as usize;
+    while (v <= end) {
+        class_set(c, v as u8);
+        v += 1;
+    }
+}
+
+void class_add_digits(mut CharClass* c) {
+    class_add_range(c, '0', '9');
+}
+
+void class_add_word(mut CharClass* c) {
+    class_add_range(c, 'a', 'z');
+    class_add_range(c, 'A', 'Z');
+    class_add_range(c, '0', '9');
+    class_set(c, '_');
+}
+
+void class_add_space(mut CharClass* c) {
+    class_set(c, ' ');
+    class_set(c, '\t');
+    class_set(c, '\n');
+    class_set(c, '\r');
+    class_set(c, 11);
+    class_set(c, 12);
+}
+
+// ----- NFA bytecode -----
+
+enum Op {
+    Byte,
+    Any,
+    Class,
+    StartAnchor,
+    EndAnchor,
+    Split,
+    Jmp,
+    Save,
+    Match,
+}
+
+struct Inst {
+    Op op;
+    u8 byte_val;
+    usize x;
+    usize y;
+}
+
+/// A compiled linear-time regular expression. Call `destroy()` when done.
+pub struct Regex {
+    mut Allocator alloc;
+    List<Inst> insts;
+    List<CharClass> classes;
+    usize num_groups;
+}
+
+/// Releases memory owned by the compiled `Regex`.
+pub void destroy(mut Regex* self) {
+    self.insts.destroy();
+    self.classes.destroy();
+}
+
+// ----- Iterative parser -> AST arena -> NFA compiler -----
+
+enum AstKind {
+    Empty,
+    Byte,
+    Any,
+    Class,
+    StartAnchor,
+    EndAnchor,
+    Concat,
+    Alt,
+    Repeat,
+    Group,
+}
+
+struct AstNode {
+    AstKind kind;
+    u8 byte_val;
+    usize class_idx;
+    usize left;
+    usize right;
+    usize min_rep;
+    usize max_rep; // 0 = unbounded (when has_max == false)
+    bool has_max;
+    bool greedy;
+    usize group_idx; // 0 = non-capturing, 1.. = capture group
+}
+
+struct Frame {
+    bool is_group;
+    usize group_idx; // 0 = non-capturing
+    usize alt_start; // index in `alts` list
+    usize seq_start; // index in `seq` list
+}
+
+struct Compiler {
+    mut Allocator alloc;
+    string pat;
+    usize pos;
+    List<AstNode> nodes;
+    List<CharClass> classes;
+    usize next_group;
+}
+
+Result<usize, RegexError> push_ast(mut Compiler* c, AstNode n) {
+    usize id = c.nodes.len();
+    c.nodes.push(n) catch return err(RegexError.OutOfMemory);
+    return ok(id);
+}
+
+Result<usize, RegexError> push_class(mut Compiler* c, CharClass cc) {
+    usize id = c.classes.len();
+    c.classes.push(cc) catch return err(RegexError.OutOfMemory);
+    return ok(id);
+}
+
+AstNode make_ast(AstKind k) {
+    return AstNode {
+        kind: k,
+        byte_val: 0,
+        class_idx: 0,
+        left: 0,
+        right: 0,
+        min_rep: 0,
+        max_rep: 0,
+        has_max: false,
+        greedy: true,
+        group_idx: 0,
+    };
+}
+
+Result<usize, RegexError> parse_escape(mut Compiler* c) {
+    if (c.pos >= c.pat.len) return err(RegexError.InvalidEscape);
+    u8 ch = c.pat[c.pos];
+    c.pos += 1;
+    if (ch == 'd' || ch == 'D' || ch == 'w' || ch == 'W' || ch == 's' || ch == 'S') {
+        mut CharClass cc;
+        if (ch == 'd' || ch == 'D') class_add_digits(&mut cc);
+        else if (ch == 'w' || ch == 'W') class_add_word(&mut cc);
+        else class_add_space(&mut cc);
+        if (ch == 'D' || ch == 'W' || ch == 'S') class_negate(&mut cc);
+        mut AstNode nd = make_ast(AstKind.Class);
+        nd.class_idx = try push_class(c, cc);
+        return push_ast(c, nd);
+    }
+    mut u8 lit = ch;
+    if (ch == 'n') lit = '\n';
+    else if (ch == 'r') lit = '\r';
+    else if (ch == 't') lit = '\t';
+    mut AstNode nd = make_ast(AstKind.Byte);
+    nd.byte_val = lit;
+    return push_ast(c, nd);
+}
+
+u8 unescape_class_byte(u8 ch) {
+    if (ch == 'n') return '\n';
+    if (ch == 'r') return '\r';
+    if (ch == 't') return '\t';
+    return ch;
+}
+
+Result<usize, RegexError> parse_bracket_class(mut Compiler* c) {
+    mut CharClass cc;
+    mut bool negate = false;
+    if (c.pos < c.pat.len && c.pat[c.pos] == '^') {
+        negate = true;
+        c.pos += 1;
+    }
+    mut bool first = true;
+    mut bool closed = false;
+    while (c.pos < c.pat.len) {
+        u8 ch = c.pat[c.pos];
+        if (ch == ']' && !first) {
+            c.pos += 1;
+            closed = true;
+            break;
+        }
+        first = false;
+        if (ch == '\\') {
+            c.pos += 1;
+            if (c.pos >= c.pat.len) return err(RegexError.InvalidEscape);
+            u8 e = c.pat[c.pos];
+            c.pos += 1;
+            if (e == 'd') { class_add_digits(&mut cc); continue; }
+            if (e == 'w') { class_add_word(&mut cc); continue; }
+            if (e == 's') { class_add_space(&mut cc); continue; }
+            if (e == 'D') { mut CharClass t; class_add_digits(&mut t); class_negate(&mut t); for (k in 0..4 as usize) { cc.bits[k] |= t.bits[k]; } continue; }
+            if (e == 'W') { mut CharClass t; class_add_word(&mut t); class_negate(&mut t); for (k in 0..4 as usize) { cc.bits[k] |= t.bits[k]; } continue; }
+            if (e == 'S') { mut CharClass t; class_add_space(&mut t); class_negate(&mut t); for (k in 0..4 as usize) { cc.bits[k] |= t.bits[k]; } continue; }
+            u8 b = unescape_class_byte(e);
+            if (c.pos + 1 < c.pat.len && c.pat[c.pos] == '-' && c.pat[c.pos + 1] != ']') {
+                c.pos += 1;
+                mut u8 hi = c.pat[c.pos];
+                c.pos += 1;
+                if (hi == '\\' && c.pos < c.pat.len) { hi = unescape_class_byte(c.pat[c.pos]); c.pos += 1; }
+                if (hi < b) return err(RegexError.Syntax);
+                class_add_range(&mut cc, b, hi);
+            } else {
+                class_set(&mut cc, b);
+            }
+        } else {
+            c.pos += 1;
+            if (c.pos + 1 < c.pat.len && c.pat[c.pos] == '-' && c.pat[c.pos + 1] != ']') {
+                c.pos += 1;
+                mut u8 hi = c.pat[c.pos];
+                c.pos += 1;
+                if (hi == '\\' && c.pos < c.pat.len) { hi = unescape_class_byte(c.pat[c.pos]); c.pos += 1; }
+                if (hi < ch) return err(RegexError.Syntax);
+                class_add_range(&mut cc, ch, hi);
+            } else {
+                class_set(&mut cc, ch);
+            }
+        }
+    }
+    if (!closed) return err(RegexError.UnclosedClass);
+    if (negate) class_negate(&mut cc);
+    mut AstNode nd = make_ast(AstKind.Class);
+    nd.class_idx = try push_class(c, cc);
+    return push_ast(c, nd);
+}
+
+Result<usize, RegexError> fold_seq(mut Compiler* c, mut List<usize>* seq, usize start) {
+    usize count = seq.len() - start;
+    if (count == 0) {
+        return push_ast(c, make_ast(AstKind.Empty));
+    }
+    mut usize acc = seq.items()[start];
+    for (i in (start + 1)..seq.len()) {
+        mut AstNode nd = make_ast(AstKind.Concat);
+        nd.left = acc;
+        nd.right = seq.items()[i];
+        acc = try push_ast(c, nd);
+    }
+    seq.truncate(start);
+    return ok(acc);
+}
+
+Result<usize, RegexError> fold_alts(mut Compiler* c, mut List<usize>* alts, usize start) {
+    usize count = alts.len() - start;
+    assert(count > 0, "regex: empty alt list");
+    mut usize acc = alts.items()[start];
+    for (i in (start + 1)..alts.len()) {
+        mut AstNode nd = make_ast(AstKind.Alt);
+        nd.left = acc;
+        nd.right = alts.items()[i];
+        acc = try push_ast(c, nd);
+    }
+    alts.truncate(start);
+    return ok(acc);
+}
+
+Result<usize, RegexError> parse_quantifier(mut Compiler* c, usize atom) {
+    u8 ch = c.pat[c.pos];
+    mut usize lo = 0;
+    mut usize hi = 0;
+    mut bool has_max = false;
+
+    if (ch == '*') {
+        c.pos += 1;
+        lo = 0;
+        has_max = false;
+    } else if (ch == '+') {
+        c.pos += 1;
+        lo = 1;
+        has_max = false;
+    } else if (ch == '?') {
+        c.pos += 1;
+        lo = 0;
+        hi = 1;
+        has_max = true;
+    } else {
+        // {n}, {n,}, {n,m}
+        c.pos += 1;
+        usize s1 = c.pos;
+        while (c.pos < c.pat.len && c.pat[c.pos] >= '0' && c.pat[c.pos] <= '9') c.pos += 1;
+        if (c.pos == s1 || c.pos >= c.pat.len) return err(RegexError.InvalidQuantifier);
+        u64 r1 = string.parse_u64(string.slice(c.pat, s1, c.pos), 10) catch return err(RegexError.InvalidQuantifier);
+        if (r1 > (MAX_REPEAT as u64)) return err(RegexError.InvalidQuantifier);
+        lo = r1 as usize;
+        if (c.pat[c.pos] == '}') {
+            c.pos += 1;
+            hi = lo;
+            has_max = true;
+        } else if (c.pat[c.pos] == ',') {
+            c.pos += 1;
+            if (c.pos < c.pat.len && c.pat[c.pos] == '}') {
+                c.pos += 1;
+                has_max = false;
+            } else {
+                usize s2 = c.pos;
+                while (c.pos < c.pat.len && c.pat[c.pos] >= '0' && c.pat[c.pos] <= '9') c.pos += 1;
+                if (c.pos == s2 || c.pos >= c.pat.len || c.pat[c.pos] != '}') return err(RegexError.InvalidQuantifier);
+                u64 r2 = string.parse_u64(string.slice(c.pat, s2, c.pos), 10) catch return err(RegexError.InvalidQuantifier);
+                if (r2 > (MAX_REPEAT as u64)) return err(RegexError.InvalidQuantifier);
+                hi = r2 as usize;
+                if (hi < lo) return err(RegexError.InvalidQuantifier);
+                has_max = true;
+                c.pos += 1;
+            }
+        } else {
+            return err(RegexError.InvalidQuantifier);
+        }
+    }
+
+    mut bool greedy = true;
+    if (c.pos < c.pat.len && c.pat[c.pos] == '?') {
+        greedy = false;
+        c.pos += 1;
+    }
+
+    mut AstNode nd = make_ast(AstKind.Repeat);
+    nd.left = atom;
+    nd.min_rep = lo;
+    nd.max_rep = hi;
+    nd.has_max = has_max;
+    nd.greedy = greedy;
+    return push_ast(c, nd);
+}
+
+Result<usize, RegexError> parse_pattern(mut Compiler* c) {
+    mut List<Frame> frames = list.create<Frame>(c.alloc);
+    mut List<usize> seq = list.create<usize>(c.alloc);
+    mut List<usize> alts = list.create<usize>(c.alloc);
+    defer {
+        frames.destroy();
+        seq.destroy();
+        alts.destroy();
+    }
+
+    frames.push(Frame { is_group: false, group_idx: 0, alt_start: 0, seq_start: 0 }) catch return err(RegexError.OutOfMemory);
+
+    while (c.pos < c.pat.len) {
+        u8 ch = c.pat[c.pos];
+        usize top = frames.len() - 1;
+        Frame fr = frames.items()[top];
+
+        if (ch == '(') {
+            c.pos += 1;
+            mut usize gidx = 0;
+            if (c.pos + 1 < c.pat.len && c.pat[c.pos] == '?' && c.pat[c.pos + 1] == ':') {
+                c.pos += 2;
+                gidx = 0;
+            } else {
+                if (c.next_group < MAX_GROUPS) {
+                    gidx = c.next_group;
+                    c.next_group += 1;
+                }
+            }
+            frames.push(Frame { is_group: true, group_idx: gidx, alt_start: alts.len(), seq_start: seq.len() }) catch return err(RegexError.OutOfMemory);
+        } else if (ch == ')') {
+            if (!fr.is_group) return err(RegexError.Syntax);
+            c.pos += 1;
+            usize sr = try fold_seq(c, &mut seq, fr.seq_start);
+            alts.push(sr) catch return err(RegexError.OutOfMemory);
+            mut usize inner = try fold_alts(c, &mut alts, fr.alt_start);
+            _ = frames.pop();
+
+            if (fr.group_idx > 0) {
+                mut AstNode gnd = make_ast(AstKind.Group);
+                gnd.left = inner;
+                gnd.group_idx = fr.group_idx;
+                inner = try push_ast(c, gnd);
+            }
+            seq.push(inner) catch return err(RegexError.OutOfMemory);
+        } else if (ch == '|') {
+            c.pos += 1;
+            usize sr = try fold_seq(c, &mut seq, fr.seq_start);
+            alts.push(sr) catch return err(RegexError.OutOfMemory);
+        } else if (ch == '*' || ch == '+' || ch == '?' || ch == '{') {
+            if (seq.len() <= fr.seq_start) return err(RegexError.InvalidQuantifier);
+            usize atom = seq.pop().unwrap();
+            usize qr = try parse_quantifier(c, atom);
+            seq.push(qr) catch return err(RegexError.OutOfMemory);
+        } else if (ch == '.') {
+            c.pos += 1;
+            usize nr = try push_ast(c, make_ast(AstKind.Any));
+            seq.push(nr) catch return err(RegexError.OutOfMemory);
+        } else if (ch == '^') {
+            c.pos += 1;
+            usize nr = try push_ast(c, make_ast(AstKind.StartAnchor));
+            seq.push(nr) catch return err(RegexError.OutOfMemory);
+        } else if (ch == '$') {
+            c.pos += 1;
+            usize nr = try push_ast(c, make_ast(AstKind.EndAnchor));
+            seq.push(nr) catch return err(RegexError.OutOfMemory);
+        } else if (ch == '[') {
+            c.pos += 1;
+            usize nr = try parse_bracket_class(c);
+            seq.push(nr) catch return err(RegexError.OutOfMemory);
+        } else if (ch == '\\') {
+            c.pos += 1;
+            usize nr = try parse_escape(c);
+            seq.push(nr) catch return err(RegexError.OutOfMemory);
+        } else {
+            c.pos += 1;
+            mut AstNode nd = make_ast(AstKind.Byte);
+            nd.byte_val = ch;
+            usize nr = try push_ast(c, nd);
+            seq.push(nr) catch return err(RegexError.OutOfMemory);
+        }
+    }
+
+    if (frames.len() != 1) return err(RegexError.UnclosedGroup);
+    usize sr = try fold_seq(c, &mut seq, 0);
+    alts.push(sr) catch return err(RegexError.OutOfMemory);
+    return fold_alts(c, &mut alts, 0);
+}
+
+// ----- Iterative AST -> NFA bytecode emitter -----
+
+Status<RegexError> emit_inst(mut List<Inst>* out, Inst inst) {
+    if (out.len() >= MAX_INSTS) return Status.Err { error: RegexError.TooComplex };
+    out.push(inst) catch return Status.Err { error: RegexError.OutOfMemory };
+    return Status.Ok;
+}
+
+enum CodeTaskKind {
+    Node,
+    EmitInst,
+    AltMid,
+    AltEnd,
+    OptStart,
+    OptEnd,
+    StarStart,
+    StarEnd,
+}
+
+struct CodeTask {
+    CodeTaskKind kind;
+    usize a;
+    usize b;
+    bool flag;
+    Inst inst;
+}
+
+Status<RegexError> emit_program(mut Allocator alloc, AstNode[] nodes, usize root, mut List<Inst>* out) {
+    mut List<CodeTask> stack = list.create<CodeTask>(alloc);
+    mut List<usize> patch_pcs = list.create<usize>(alloc);
+    defer {
+        stack.destroy();
+        patch_pcs.destroy();
+    }
+
+    try emit_inst(out, Inst { op: Op.Save, byte_val: 0, x: 0, y: 0 });
+
+    Inst dummy = Inst { op: Op.Match, byte_val: 0, x: 0, y: 0 };
+    stack.push(CodeTask { kind: CodeTaskKind.Node, a: root, b: 0, flag: false, inst: dummy }) catch return Status.Err { error: RegexError.OutOfMemory };
+
+    for (_ in 0..(MAX_INSTS * 8)) {
+        CodeTask t = stack.pop() catch break;
+
+        if (t.kind == CodeTaskKind.EmitInst) {
+            try emit_inst(out, t.inst);
+            continue;
+        }
+        if (t.kind == CodeTaskKind.AltMid) {
+            // Emit Jmp(end), save jmp_pc, patch split.y = right_start
+            usize jmp_pc = out.len();
+            try emit_inst(out, Inst { op: Op.Jmp, byte_val: 0, x: 0, y: 0 });
+            usize right_start = out.len();
+            mut Inst[] is = out.items_mut();
+            is[t.a].y = right_start;
+            patch_pcs.push(jmp_pc) catch return Status.Err { error: RegexError.OutOfMemory };
+            continue;
+        }
+        if (t.kind == CodeTaskKind.AltEnd) {
+            usize jmp_pc = patch_pcs.pop().unwrap();
+            usize end_pc = out.len();
+            mut Inst[] is = out.items_mut();
+            is[jmp_pc].x = end_pc;
+            continue;
+        }
+        if (t.kind == CodeTaskKind.OptStart) {
+            usize split_pc = out.len();
+            usize body_pc = split_pc + 1;
+            Inst sp = if_opt_split(t.flag, body_pc);
+            try emit_inst(out, sp);
+            patch_pcs.push(split_pc) catch return Status.Err { error: RegexError.OutOfMemory };
+            continue;
+        }
+        if (t.kind == CodeTaskKind.OptEnd) {
+            usize split_pc = patch_pcs.pop().unwrap();
+            usize end_pc = out.len();
+            mut Inst[] is = out.items_mut();
+            if (t.flag) is[split_pc].y = end_pc;
+            else is[split_pc].x = end_pc;
+            continue;
+        }
+        if (t.kind == CodeTaskKind.StarStart) {
+            usize split_pc = out.len();
+            usize body_pc = split_pc + 1;
+            Inst sp = if_opt_split(t.flag, body_pc);
+            try emit_inst(out, sp);
+            patch_pcs.push(split_pc) catch return Status.Err { error: RegexError.OutOfMemory };
+            continue;
+        }
+        if (t.kind == CodeTaskKind.StarEnd) {
+            usize split_pc = patch_pcs.pop().unwrap();
+            try emit_inst(out, Inst { op: Op.Jmp, byte_val: 0, x: split_pc, y: 0 });
+            usize end_pc = out.len();
+            mut Inst[] is = out.items_mut();
+            if (t.flag) is[split_pc].y = end_pc;
+            else is[split_pc].x = end_pc;
+            continue;
+        }
+
+        // CodeTaskKind.Node
+        AstNode nd = nodes[t.a];
+        if (nd.kind == AstKind.Empty) {
+            continue;
+        } else if (nd.kind == AstKind.Byte) {
+            try emit_inst(out, Inst { op: Op.Byte, byte_val: nd.byte_val, x: 0, y: 0 });
+        } else if (nd.kind == AstKind.Any) {
+            try emit_inst(out, Inst { op: Op.Any, byte_val: 0, x: 0, y: 0 });
+        } else if (nd.kind == AstKind.Class) {
+            try emit_inst(out, Inst { op: Op.Class, byte_val: 0, x: nd.class_idx, y: 0 });
+        } else if (nd.kind == AstKind.StartAnchor) {
+            try emit_inst(out, Inst { op: Op.StartAnchor, byte_val: 0, x: 0, y: 0 });
+        } else if (nd.kind == AstKind.EndAnchor) {
+            try emit_inst(out, Inst { op: Op.EndAnchor, byte_val: 0, x: 0, y: 0 });
+        } else if (nd.kind == AstKind.Concat) {
+            stack.push(CodeTask { kind: CodeTaskKind.Node, a: nd.right, b: 0, flag: false, inst: dummy }) catch return Status.Err { error: RegexError.OutOfMemory };
+            stack.push(CodeTask { kind: CodeTaskKind.Node, a: nd.left, b: 0, flag: false, inst: dummy }) catch return Status.Err { error: RegexError.OutOfMemory };
+        } else if (nd.kind == AstKind.Group) {
+            usize open_slot = nd.group_idx * 2;
+            usize close_slot = open_slot + 1;
+            try emit_inst(out, Inst { op: Op.Save, byte_val: 0, x: open_slot, y: 0 });
+            stack.push(CodeTask { kind: CodeTaskKind.EmitInst, a: 0, b: 0, flag: false, inst: Inst { op: Op.Save, byte_val: 0, x: close_slot, y: 0 } }) catch return Status.Err { error: RegexError.OutOfMemory };
+            stack.push(CodeTask { kind: CodeTaskKind.Node, a: nd.left, b: 0, flag: false, inst: dummy }) catch return Status.Err { error: RegexError.OutOfMemory };
+        } else if (nd.kind == AstKind.Alt) {
+            usize split_pc = out.len();
+            try emit_inst(out, Inst { op: Op.Split, byte_val: 0, x: split_pc + 1, y: 0 });
+            // LIFO execution order: left -> AltMid(split_pc) -> right -> AltEnd
+            stack.push(CodeTask { kind: CodeTaskKind.AltEnd, a: 0, b: 0, flag: false, inst: dummy }) catch return Status.Err { error: RegexError.OutOfMemory };
+            stack.push(CodeTask { kind: CodeTaskKind.Node, a: nd.right, b: 0, flag: false, inst: dummy }) catch return Status.Err { error: RegexError.OutOfMemory };
+            stack.push(CodeTask { kind: CodeTaskKind.AltMid, a: split_pc, b: 0, flag: false, inst: dummy }) catch return Status.Err { error: RegexError.OutOfMemory };
+            stack.push(CodeTask { kind: CodeTaskKind.Node, a: nd.left, b: 0, flag: false, inst: dummy }) catch return Status.Err { error: RegexError.OutOfMemory };
+        } else if (nd.kind == AstKind.Repeat) {
+            // Unroll: `min_rep` mandatory copies, followed by:
+            //   - if !has_max: one `Star` loop (body*)
+            //   - if has_max: `(max_rep - min_rep)` optional copies (body?)
+            // Push in reverse order (LIFO)!
+            if (!nd.has_max) {
+                stack.push(CodeTask { kind: CodeTaskKind.StarEnd, a: 0, b: 0, flag: nd.greedy, inst: dummy }) catch return Status.Err { error: RegexError.OutOfMemory };
+                stack.push(CodeTask { kind: CodeTaskKind.Node, a: nd.left, b: 0, flag: false, inst: dummy }) catch return Status.Err { error: RegexError.OutOfMemory };
+                stack.push(CodeTask { kind: CodeTaskKind.StarStart, a: 0, b: 0, flag: nd.greedy, inst: dummy }) catch return Status.Err { error: RegexError.OutOfMemory };
+            } else {
+                usize opt_count = nd.max_rep - nd.min_rep;
+                for (_ in 0..opt_count) {
+                    stack.push(CodeTask { kind: CodeTaskKind.OptEnd, a: 0, b: 0, flag: nd.greedy, inst: dummy }) catch return Status.Err { error: RegexError.OutOfMemory };
+                    stack.push(CodeTask { kind: CodeTaskKind.Node, a: nd.left, b: 0, flag: false, inst: dummy }) catch return Status.Err { error: RegexError.OutOfMemory };
+                    stack.push(CodeTask { kind: CodeTaskKind.OptStart, a: 0, b: 0, flag: nd.greedy, inst: dummy }) catch return Status.Err { error: RegexError.OutOfMemory };
+                }
+            }
+            for (_ in 0..nd.min_rep) {
+                stack.push(CodeTask { kind: CodeTaskKind.Node, a: nd.left, b: 0, flag: false, inst: dummy }) catch return Status.Err { error: RegexError.OutOfMemory };
+            }
+        }
+    }
+
+    try emit_inst(out, Inst { op: Op.Save, byte_val: 0, x: 1, y: 0 });
+    return emit_inst(out, Inst { op: Op.Match, byte_val: 0, x: 0, y: 0 });
+}
+
+Inst if_opt_split(bool greedy, usize body_pc) {
+    if (greedy) return Inst { op: Op.Split, byte_val: 0, x: body_pc, y: 0 };
+    return Inst { op: Op.Split, byte_val: 0, x: 0, y: body_pc };
+}
+
+/// Compiles `pattern` into a linear-time `Regex`. Call `destroy()` when done.
+pub Result<Regex, RegexError> compile(mut Allocator alloc, string pattern) {
+    mut Compiler comp = Compiler {
+        alloc: alloc,
+        pat: pattern,
+        pos: 0,
+        nodes: list.create<AstNode>(alloc),
+        classes: list.create<CharClass>(alloc),
+        next_group: 1,
+    };
+    defer comp.nodes.destroy();
+    errdefer comp.classes.destroy();
+
+    usize root = try parse_pattern(&mut comp);
+
+    mut List<Inst> insts = list.create<Inst>(alloc);
+    errdefer insts.destroy();
+    try emit_program(alloc, comp.nodes.items(), root, &mut insts);
+
+    return ok(Regex {
+        alloc: alloc,
+        insts: insts,
+        classes: comp.classes,
+        num_groups: comp.next_group,
+    });
+}
+
+// ----- Pike VM (linear-time NFA simulation with captures) -----
+
+struct Thread {
+    usize pc;
+    usize[32] slots;
+    bool[32] present;
+}
+
+struct EpsilonItem {
+    usize pc;
+    usize[32] slots;
+    bool[32] present;
+}
+
+void add_thread(
+    Inst[] prog,
+    mut List<Thread>* dst,
+    mut u32[] visited,
+    u32 gen,
+    usize start_pc,
+    usize[32] init_slots,
+    bool[32] init_present,
+    string text,
+    usize sp,
+    mut List<EpsilonItem>* eps_stack
+) {
+    eps_stack.clear();
+    _ = eps_stack.push(EpsilonItem { pc: start_pc, slots: init_slots, present: init_present });
+
+    for (_ in 0..(MAX_INSTS * 2)) {
+        mut EpsilonItem cur = eps_stack.pop() catch break;
+        if (visited[cur.pc] == gen) continue;
+        visited[cur.pc] = gen;
+
+        Inst inst = prog[cur.pc];
+        if (inst.op == Op.Jmp) {
+            _ = eps_stack.push(EpsilonItem { pc: inst.x, slots: cur.slots, present: cur.present });
+        } else if (inst.op == Op.Split) {
+            // LIFO: push y first so x is explored first (priority order!)
+            _ = eps_stack.push(EpsilonItem { pc: inst.y, slots: cur.slots, present: cur.present });
+            _ = eps_stack.push(EpsilonItem { pc: inst.x, slots: cur.slots, present: cur.present });
+        } else if (inst.op == Op.Save) {
+            if (inst.x < MAX_SLOTS) {
+                cur.slots[inst.x] = sp;
+                cur.present[inst.x] = true;
+            }
+            _ = eps_stack.push(EpsilonItem { pc: cur.pc + 1, slots: cur.slots, present: cur.present });
+        } else if (inst.op == Op.StartAnchor) {
+            if (sp == 0) {
+                _ = eps_stack.push(EpsilonItem { pc: cur.pc + 1, slots: cur.slots, present: cur.present });
+            }
+        } else if (inst.op == Op.EndAnchor) {
+            if (sp == text.len) {
+                _ = eps_stack.push(EpsilonItem { pc: cur.pc + 1, slots: cur.slots, present: cur.present });
+            }
+        } else {
+            _ = dst.push(Thread { pc: cur.pc, slots: cur.slots, present: cur.present });
+        }
+    }
+}
+
+/// Runs an unanchored leftmost-first Pike VM search starting at byte offset `start_pos`.
+pub Option<Captures> captures_at(Regex* self, string text, usize start_pos) {
+    if (start_pos > text.len) return none();
+    Inst[] prog = self.insts.items();
+    CharClass[] classes = self.classes.items();
+    usize n_insts = prog.len;
+    if (n_insts == 0) return none();
+
+    mut List<Thread> cur = list.create<Thread>(self.alloc);
+    mut List<Thread> nxt = list.create<Thread>(self.alloc);
+    mut List<EpsilonItem> eps = list.create<EpsilonItem>(self.alloc);
+    defer {
+        cur.destroy();
+        nxt.destroy();
+        eps.destroy();
+    }
+
+    mut u32[] visited = mem.alloc_slice<u32>(self.alloc, n_insts) catch return none();
+    defer mem.free_slice(self.alloc, visited);
+    for (i in 0..n_insts) { visited[i] = 0; }
+
+    mut u32 gen = 1;
+    mut bool matched = false;
+    mut usize[32] best_slots = [];
+    mut bool[32] best_present = [];
+    usize[32] empty_slots = [];
+    bool[32] empty_present = [];
+
+    mut usize sp = start_pos;
+    while (sp <= text.len) {
+        // Seed a new match attempt at `sp` only if we haven't already found a match (leftmost-first).
+        if (!matched) {
+            add_thread(prog, &mut cur, visited, gen, 0, empty_slots, empty_present, text, sp, &mut eps);
+        }
+        if (cur.len() == 0) break;
+
+        gen += 1;
+        nxt.clear();
+
+        Thread[] threads = cur.items();
+        for (th in threads) {
+            Inst inst = prog[th.pc];
+            if (inst.op == Op.Match) {
+                matched = true;
+                best_slots = th.slots;
+                best_present = th.present;
+                // Leftmost-first: lower-priority threads in `cur` cannot beat this match!
+                break;
+            }
+            if (sp < text.len) {
+                u8 ch = text[sp];
+                mut bool ok_step = false;
+                if (inst.op == Op.Byte) ok_step = ch == inst.byte_val;
+                else if (inst.op == Op.Any) ok_step = ch != '\n';
+                else if (inst.op == Op.Class) ok_step = class_test(&classes[inst.x], ch);
+                if (ok_step) {
+                    add_thread(prog, &mut nxt, visited, gen, th.pc + 1, th.slots, th.present, text, sp + 1, &mut eps);
+                }
+            }
+        }
+
+        // Swap cur and nxt
+        cur.clear();
+        Thread[] nts = nxt.items();
+        for (nt in nts) { _ = cur.push(nt); }
+        sp += 1;
+    }
+
+    if (!matched) return none();
+    return some(Captures {
+        input: text,
+        slots: best_slots,
+        present: best_present,
+        group_count: self.num_groups,
+    });
+}
+
+/// Returns `Captures` for the first match in `text`, or `none`.
+pub Option<Captures> captures(Regex* self, string text) {
+    return self.captures_at(text, 0);
+}
+
+/// Returns `true` if `self` matches anywhere in `text`.
+pub bool is_match(Regex* self, string text) {
+    return self.captures_at(text, 0).is_some();
+}
+
+/// Finds the first match in `text` at or after byte offset `start_pos`.
+pub Option<Match> find_at(Regex* self, string text, usize start_pos) {
+    Captures c = try self.captures_at(text, start_pos);
+    return c.group(0);
+}
+
+/// Finds the first match anywhere in `text`.
+pub Option<Match> find(Regex* self, string text) {
+    return self.find_at(text, 0);
+}
+
+/// Finds all non-overlapping matches in `text`.
+pub Result<List<Match>, mem.AllocError> find_all(Regex* self, mut Allocator alloc, string text) {
+    mut List<Match> out = list.create<Match>(alloc);
+    errdefer out.destroy();
+    mut usize pos = 0;
+    for (_ in 0..(text.len + 2)) {
+        Match m = self.find_at(text, pos) catch break;
+        try out.push(m);
+        if (m.end > pos) {
+            pos = m.end;
+        } else {
+            if (pos >= text.len) break;
+            pos += 1;
+        }
+    }
+    return ok(out);
+}
+
+/// Replaces the first match in `text` with `replacement`. Caller owns the returned string.
+pub Result<string, mem.AllocError> replace(Regex* self, mut Allocator alloc, string text, string replacement) {
+    mut StringBuilder sb = builder.create(alloc);
+    errdefer sb.destroy();
+    Option<Match> mo = self.find(text);
+    if (mo.is_none()) {
+        try sb.append(text);
+        return ok(sb.finish());
+    }
+    Match m = mo.unwrap();
+    try sb.append(string.slice(text, 0, m.start));
+    try sb.append(replacement);
+    try sb.append(string.slice(text, m.end, text.len));
+    return ok(sb.finish());
+}
+
+/// Replaces all non-overlapping matches in `text` with `replacement`. Caller owns the returned string.
+pub Result<string, mem.AllocError> replace_all(Regex* self, mut Allocator alloc, string text, string replacement) {
+    mut StringBuilder sb = builder.create(alloc);
+    errdefer sb.destroy();
+    mut usize last = 0;
+    mut usize pos = 0;
+    for (_ in 0..(text.len + 2)) {
+        Match m = self.find_at(text, pos) catch break;
+        try sb.append(string.slice(text, last, m.start));
+        try sb.append(replacement);
+        last = m.end;
+        if (m.end > pos) {
+            pos = m.end;
+        } else {
+            if (pos >= text.len) break;
+            try sb.append_byte(text[pos]);
+            pos += 1;
+            last = pos;
+        }
+    }
+    try sb.append(string.slice(text, last, text.len));
+    return ok(sb.finish());
+}

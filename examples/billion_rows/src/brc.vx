@@ -1,0 +1,294 @@
+// Shared 1BRC building blocks, used by every solution (sync and parallel).
+//
+// The model: split the file into byte ranges, aggregate each range into its own `Table`,
+// `merge` the tables, print. The sync version is one range and one table; parallel versions
+// only differ in how they run `process_range` over several ranges and combine the results.
+//
+// Temperatures always have exactly one decimal, so they are kept as integer tenths
+// (12.3 -> 123): no float parsing and no rounding drift in the sum.
+module brc;
+
+import std.fs;
+import std.io;
+import std.fmt;
+import std.mem;
+import std.core;
+import std.core.Result;
+import std.core.Status;
+import std.string;
+import std.string.builder;
+import std.sort;
+import std.collections.list;
+import std.collections.list.List;
+import std.collections.map;
+import std.collections.map.Map;
+
+/// Default input written by `create_measurements.sh`.
+pub string DEFAULT_PATH = "data/measurements.txt";
+
+/// Aggregate for one weather station. Temperatures are in tenths of a degree.
+pub struct Station {
+    pub string name;
+    pub i64 min;
+    pub i64 max;
+    pub i64 sum;
+    pub i64 count;
+}
+
+/// Stations by name. Stations live in a list; the map goes from name to list index.
+pub struct Table {
+    List<Station> stations;
+    Map<string, usize> index;
+    // Owns the station names (lines are views into a reused read buffer). Fixed capacity:
+    // the challenge allows at most 10,000 names of at most 100 bytes, so 1 MB worst case.
+    Arena names;
+}
+
+/// A half-open byte range `[start, end)` of the input file.
+pub struct Range {
+    pub u64 start;
+    pub u64 end;
+}
+
+pub Table create_table() {
+    return Table {
+        stations: list.create<Station>(ctx.allocator),
+        index: map.create_string<usize>(ctx.allocator),
+        names: Arena.create(2 << 20),
+    };
+}
+
+pub void destroy(mut Table* self) {
+    self.stations.destroy();
+    self.index.destroy();
+    self.names.destroy();
+}
+
+/// Number of distinct stations.
+pub usize len(Table* self) {
+    return self.stations.len;
+}
+
+/// Records `count` measurements for `name` with the given min/max/sum (one measurement: count 1,
+/// min = max = sum = temp). `name` is copied on first sight, so it may point into a reused buffer.
+pub void add(mut Table* self, string name, i64 min, i64 max, i64 sum, i64 count) {
+    if (mut usize* idx = self.index.get_mut(name)) {
+        if (mut Station* s = self.stations.get_mut(*idx)) {
+            s.min = core.min(s.min, min);
+            s.max = core.max(s.max, max);
+            s.sum += sum;
+            s.count += count;
+        }
+        return;
+    }
+    mut u8[] owned = self.names.alloc_slice<u8>(name.len);
+    for (i, b in name) owned[i] = b;
+    string key = string.from_bytes(owned);
+    _ = self.index.put(key, self.stations.len).expect("oom");
+    self.stations.push(Station { name: key, min: min, max: max, sum: sum, count: count }).expect("oom");
+}
+
+/// Adds every station of `other` into `self`.
+pub void merge(mut Table* self, Table* other) {
+    for (s in other.stations.items()) {
+        self.add(s.name, s.min, s.max, s.sum, s.count);
+    }
+}
+
+/// Parses one `<station>;<temp>` line (without the `\n`) into the table.
+pub void add_line(mut Table* self, string line) {
+    var semi = string.rfind_byte(line, ';');   // the temperature is short: search from the end
+    if (semi.is_none()) return;
+    usize split = semi.unwrap();
+    i64 temp = parse_tenths(string.slice(line, split + 1, line.len));
+    self.add(string.slice(line, 0, split), temp, temp, temp, 1);
+}
+
+/// Parses "-12.3" / "4.5" into tenths (-123 / 45). Input is always well-formed.
+pub i64 parse_tenths(string s) {
+    mut i64 v = 0;
+    mut bool neg = false;
+    for (ch in s) {
+        if (ch == '-') {
+            neg = true;
+        } else if (ch >= '0' && ch <= '9') {
+            v = v * 10 + (ch - '0') as i64;
+        }
+    }
+    if (neg) return -v;
+    return v;
+}
+
+/// Size of the file at `path` in bytes.
+pub Result<u64, io.IoError> file_size(string path) {
+    mut fs.File file = try fs.open(path, fs.Mode.Read);
+    defer file.close();
+    return file.size();
+}
+
+/// Part `i` of `parts` roughly equal byte ranges of a `size`-byte file. Range edges may fall
+/// mid-line; `process_range` handles that, so the parts together cover every line exactly once.
+pub Range split_range(u64 size, usize parts, usize i) {
+    u64 step = size / parts as u64;
+    u64 start = step * i as u64;
+    mut u64 end = start + step;
+    if (i + 1 == parts) end = size;
+    return Range { start: start, end: end };
+}
+
+/// Aggregates every line that STARTS inside `r` into `table`. A line starting before `r.start`
+/// belongs to the previous range; one starting inside `r` is read to its end even past `r.end`.
+/// Opens its own file handle, so ranges can be processed on different threads.
+pub Status<io.IoError> process_range(string path, Range r, mut Table* table) {
+    mut fs.File file = try fs.open(path, fs.Mode.Read);
+    defer file.close();
+
+    // Start one byte early: if that byte is '\n', a line starts exactly at r.start.
+    mut u64 pos = 0;          // file offset of buf[0]
+    mut bool skip_first = false;
+    if (r.start > 0) {
+        pos = r.start - 1;
+        skip_first = true;
+    }
+    try file.seek(pos as i64, fs.SeekFrom.Start);
+
+    mut u8[] buf = mem.alloc_slice<u8>(ctx.allocator, 1 << 20).expect("oom");
+    defer mem.free_slice(ctx.allocator, buf);
+    mut usize filled = 0;     // bytes of buf holding data (a partial line carried over + new data)
+
+    while (true) {
+        usize n = try file.read(@slice(&mut buf[filled], buf.len - filled));
+        bool eof = n == 0;
+        filled += n;
+
+        string data = string.from_bytes(buf[0..filled]);
+        mut usize line_start = 0;
+        while (line_start < filled) {
+            if (pos + line_start as u64 >= r.end && !skip_first) return Status.Ok;
+            var nl = string.find_byte(string.slice(data, line_start, filled), '\n');
+            if (nl.is_none()) break;                    // partial line: needs the next read
+            usize line_end = line_start + nl.unwrap();
+            if (skip_first) {
+                skip_first = false;                     // tail of the previous range's line
+            } else {
+                table.add_line(string.slice(data, line_start, line_end));
+            }
+            line_start = line_end + 1;
+        }
+
+        if (eof) {
+            // Last line without a trailing '\n'.
+            if (line_start < filled && !skip_first) table.add_line(string.slice(data, line_start, filled));
+            return Status.Ok;
+        }
+        // Move the unfinished line to the front of the buffer.
+        usize rest = filled - line_start;
+        for (mut usize i = 0; i < rest; i += 1) buf[i] = buf[line_start + i];
+        pos += line_start as u64;
+        filled = rest;
+    }
+    return Status.Ok;
+}
+
+/// Prints `{Name=min/mean/max, ...}` sorted by name, as the challenge expects.
+pub void print_results(Table* self) {
+    mut builder.StringBuilder out = builder.create(ctx.allocator);
+    defer out.destroy();
+    self.write_results(&mut out);
+    io.println(out.view());
+}
+
+/// Appends the `{Name=min/mean/max, ...}` result line (without newline) to `out`.
+pub void write_results(Table* self, mut builder.StringBuilder* out) {
+    // Sort a copy: sorting the list itself would invalidate the name -> index map.
+    Station[] items = self.stations.items();
+    mut Station[] sorted = mem.alloc_slice<Station>(ctx.allocator, items.len).expect("oom");
+    defer mem.free_slice(ctx.allocator, sorted);
+    for (i, s in items) sorted[i] = s;
+    sort.sort_by(sorted, by_name);
+
+    _ = out.append("{");
+    for (i, s in sorted) {
+        if (i > 0) _ = out.append(", ");
+        _ = out.append(s.name);
+        _ = out.append("=");
+        append_tenths(out, s.min);
+        _ = out.append("/");
+        append_tenths(out, mean_tenths(s.sum, s.count));
+        _ = out.append("/");
+        append_tenths(out, s.max);
+    }
+    _ = out.append("}");
+}
+
+/// Mean in tenths, rounded half up (toward +infinity) like the reference implementation.
+i64 mean_tenths(i64 sum, i64 count) {
+    // floor((2*sum + count) / (2*count)), with floor division for negative numerators.
+    i64 num = 2 * sum + count;
+    i64 den = 2 * count;
+    mut i64 q = num / den;
+    if (num % den != 0 && num < 0) q -= 1;
+    return q;
+}
+
+/// Appends tenths as a one-decimal number: -123 -> "-12.3", 5 -> "0.5".
+void append_tenths(mut builder.StringBuilder* out, i64 t) {
+    if (t < 0) _ = out.append("-");
+    i64 a = core.abs(t);
+    _ = fmt.write(out, "{}.{}", [fmt.i(a / 10), fmt.i(a % 10)]);
+}
+
+bool by_name(Station* a, Station* b) {
+    return string.compare(a.name, b.name) == core.Ordering.Less;
+}
+
+test "parse_tenths" {
+    assert_eq(parse_tenths("12.3"), 123 as i64);
+    assert_eq(parse_tenths("-0.5"), -5 as i64);
+    assert_eq(parse_tenths("-99.9"), -999 as i64);
+}
+
+test "mean rounds half up" {
+    assert_eq(mean_tenths(5, 2), 3 as i64);      // 0.25 -> 0.3
+    assert_eq(mean_tenths(-5, 2), -2 as i64);    // -0.25 -> -0.2
+    assert_eq(mean_tenths(-6, 2), -3 as i64);
+}
+
+test "split_range covers the file" {
+    Range a = split_range(10, 3, 0);
+    Range c = split_range(10, 3, 2);
+    assert_eq(a.start, 0 as u64);
+    assert_eq(c.end, 10 as u64);
+    assert_eq(split_range(10, 3, 1).start, a.end);
+}
+
+test "any split into ranges gives the same result" {
+    string sample = @embed("../samples/measurements-complex-utf8.txt");
+    mut u8[512] path_buf = [];
+    string path = fmt.bufprint(&mut path_buf, "{}/brc_split_test.txt", [fmt.s(fs.temp_dir())]);
+    fs.write_file(path, string.as_bytes(sample)).unwrap();
+    defer _ = fs.remove(path);
+    u64 size = file_size(path).unwrap();
+
+    mut Table whole = create_table();
+    defer whole.destroy();
+    process_range(path, Range { start: 0, end: size }, &mut whole).unwrap();
+    mut builder.StringBuilder expected = builder.create(ctx.allocator);
+    defer expected.destroy();
+    whole.write_results(&mut expected);
+
+    for (parts in 1..40) {
+        mut Table merged = create_table();
+        defer merged.destroy();
+        for (i in 0..parts) {
+            mut Table part = create_table();
+            defer part.destroy();
+            process_range(path, split_range(size, parts as usize, i as usize), &mut part).unwrap();
+            merged.merge(&part);
+        }
+        mut builder.StringBuilder got = builder.create(ctx.allocator);
+        defer got.destroy();
+        merged.write_results(&mut got);
+        assert(got.view() == expected.view(), "split result differs");
+    }
+}

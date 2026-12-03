@@ -1,0 +1,662 @@
+/// Metal GPU backend (`Backend` implementation) for macOS.
+///
+/// Loads Metal.framework and QuartzCore at runtime through the Objective-C runtime (`vx_metal.h`),
+/// so building needs no Apple SDK. Supports rasterization, compute, textures & samplers, depth
+/// buffers, offscreen render passes, GPU buffer copies, `CAMetalLayer` swapchains on Cocoa windows,
+/// and inline hardware raytracing (`gpu.trace_ray_*` on Apple silicon / supported AMD GPUs).
+/// Shaders are the MSL emitted by the `gpu` module kind, compiled by Metal at pipeline creation.
+/// Returns `BackendUnavailable` on non-Apple platforms.
+module gpu.backends.metal;
+
+import std.core.*;
+import std.collections.list;
+import std.collections.list.List;
+import std.log;
+import std.string;
+import gpu.shader.BufferHandle;
+import gpu.shader.TextureHandle;
+import gpu.shader.SamplerHandle;
+import gpu.shader.BlasHandle;
+import gpu.shader.TlasHandle;
+import gpu.backend.*;
+@c_import("backends/vx_metal.h") as mt;
+
+/// Metal `Backend` implementation.
+pub struct MetalBackend : Backend {
+    mut mt.vx_metal_ctx? raw;
+    string device_name;
+    /// Submissions so far (fences are not implemented yet: waits fall back to `wait_idle`).
+    u64 submitted;
+}
+
+void log_cstr_err(char? raw) {
+    if (char* p = raw) {
+        usize n = mt.strlen(p);
+        if (n == 0) return;
+        string text = string.from_bytes(@slice(p as u8*, n));
+        with ctx.tag = "gpu.metal";
+        log.err(text);
+    }
+}
+
+/// Attempts to create a Metal device.
+pub Result<MetalBackend, GpuError> create(PowerPreference power, Option<u32> adapter_index) {
+    mut u32 pref = 0;
+    match (power) {
+        PowerPreference.HighPerformance => pref = 0,
+        PowerPreference.LowPower => pref = 1,
+    }
+    mut i32 idx = -1;
+    if (adapter_index.is_some()) {
+        idx = adapter_index.unwrap() as i32;
+    }
+    mut mt.vx_metal_ctx? raw = mt.vx_metal_create(pref, idx);
+    if (mt.vx_metal_ctx* c = raw) {
+        mut string dname = "Metal";
+        if (char* np = mt.vx_metal_device_name(c)) {
+            usize n = mt.strlen(np);
+            if (n > 0) dname = string.from_bytes(@slice(np as u8*, n));
+        }
+        return ok(MetalBackend { raw: raw, device_name: dname });
+    }
+    return err(GpuError.BackendUnavailable);
+}
+
+pub Capabilities capabilities(MetalBackend* self) {
+    mut bool rq = false;
+    if (mt.vx_metal_ctx* c = self.raw) {
+        rq = mt.vx_metal_has_ray_query(c);
+    }
+    return Capabilities {
+        backend: BackendKind.Metal,
+        device_name: self.device_name,
+        compute: true,
+        raytracing_pipeline: false,
+        ray_query: rq,
+        float16: true,
+        int64: true,
+        max_push_constant_size: 256,
+        max_texture_dimension_2d: 16384,
+        max_sample_count: 1,
+    };
+}
+
+pub void destroy(mut MetalBackend* self) {
+    if (mut mt.vx_metal_ctx* c = self.raw) {
+        mt.vx_metal_destroy(c);
+        self.raw = null;
+    }
+}
+
+pub void wait_idle(mut MetalBackend* self) {
+    if (mut mt.vx_metal_ctx* c = self.raw) mt.vx_metal_wait_idle(c);
+}
+
+// ----- Enum helpers -----
+
+u32 fmt_u32(TextureFormat f) {
+    return format_code(f);
+}
+
+u32 filter_u32(Filter f) { match (f) { Filter.Linear => return 0, Filter.Nearest => return 1, } }
+u32 addr_u32(AddressMode a) { match (a) { AddressMode.Repeat => return 0, AddressMode.ClampToEdge => return 1, AddressMode.MirroredRepeat => return 2, } }
+
+u32 topo_u32(Topology t) {
+    match (t) {
+        Topology.TriangleList => return 0,
+        Topology.TriangleStrip => return 1,
+        Topology.LineList => return 2,
+        Topology.LineStrip => return 3,
+        Topology.PointList => return 4,
+    }
+}
+
+u32 cull_u32(CullMode c) {
+    match (c) { CullMode.None => return 0, CullMode.Back => return 1, CullMode.Front => return 2, }
+}
+
+u32 front_u32(FrontFace f) {
+    match (f) { FrontFace.CounterClockwise => return 0, FrontFace.Clockwise => return 1, }
+}
+
+u32 blend_u32(BlendMode b) {
+    match (b) {
+        BlendMode.Opaque => return 0,
+        BlendMode.AlphaBlend => return 1,
+        BlendMode.Additive => return 2,
+        BlendMode.PremultipliedAlpha => return 3,
+    }
+}
+
+u32 cmp_u32(CompareOp c) {
+    match (c) {
+        CompareOp.Less => return 0,
+        CompareOp.LessOrEqual => return 1,
+        CompareOp.Equal => return 2,
+        CompareOp.Greater => return 3,
+        CompareOp.GreaterOrEqual => return 4,
+        CompareOp.NotEqual => return 5,
+        CompareOp.Always => return 6,
+        CompareOp.Never => return 7,
+    }
+}
+
+u32 present_u32(PresentMode p) {
+    match (p) { PresentMode.Fifo => return 0, PresentMode.Mailbox => return 1, PresentMode.Immediate => return 2, }
+}
+
+// ----- Buffers -----
+
+pub Result<BufferHandle, GpuError> create_buffer(mut MetalBackend* self, usize size_bytes, u32 usage, MemoryLocation loc) {
+    if (mut mt.vx_metal_ctx* c = self.raw) {
+        mut u32 l = 0;
+        match (loc) {
+            MemoryLocation.GpuOnly => l = 0,
+            MemoryLocation.CpuToGpu => l = 1,
+            MemoryLocation.GpuToCpu => l = 2,
+        }
+        u32 id = mt.vx_metal_create_buffer(c, size_bytes, usage, l);
+        if (id == 0) return err(GpuError.OutOfMemory);
+        return ok(BufferHandle { id: id });
+    }
+    return err(GpuError.DeviceLost);
+}
+
+pub void destroy_buffer(mut MetalBackend* self, BufferHandle h) {
+    if (mut mt.vx_metal_ctx* c = self.raw) mt.vx_metal_destroy_buffer(c, h.id);
+}
+
+pub Status<GpuError> write_buffer(mut MetalBackend* self, BufferHandle h, usize offset, u8[] data) {
+    if (mut mt.vx_metal_ctx* c = self.raw) {
+        if (data.len == 0) return Status.Ok;
+        if (!mt.vx_metal_write_buffer(c, h.id, offset, &data[0] as void*, data.len)) {
+            return Status.Err { error: GpuError.InvalidHandle };
+        }
+        return Status.Ok;
+    }
+    return Status.Err { error: GpuError.DeviceLost };
+}
+
+pub Status<GpuError> read_buffer(mut MetalBackend* self, BufferHandle h, usize offset, mut u8[] dst) {
+    if (mut mt.vx_metal_ctx* c = self.raw) {
+        if (dst.len == 0) return Status.Ok;
+        if (!mt.vx_metal_read_buffer(c, h.id, offset, &mut dst[0] as mut void*, dst.len)) {
+            return Status.Err { error: GpuError.InvalidHandle };
+        }
+        return Status.Ok;
+    }
+    return Status.Err { error: GpuError.DeviceLost };
+}
+
+// ----- Textures & Samplers -----
+
+pub Result<TextureHandle, GpuError> create_texture(mut MetalBackend* self, TextureDesc desc) {
+    // TODO(gpu-renderer-feature-gaps): formats past Depth24_Stencil8 and MSAA are not implemented here yet.
+    if (format_code(desc.format) > 8 || desc.sample_count > 1) return err(GpuError.Unsupported);
+    if (mut mt.vx_metal_ctx* c = self.raw) {
+        u32 id = mt.vx_metal_create_texture(c, desc.width, desc.height, fmt_u32(desc.format), desc.usage);
+        if (id == 0) return err(GpuError.OutOfMemory);
+        return ok(TextureHandle { id: id });
+    }
+    return err(GpuError.DeviceLost);
+}
+
+pub void destroy_texture(mut MetalBackend* self, TextureHandle h) {
+    if (mut mt.vx_metal_ctx* c = self.raw) mt.vx_metal_destroy_texture(c, h.id);
+}
+
+pub Status<GpuError> write_texture(mut MetalBackend* self, TextureHandle h, u32 mip, u32 layer, u8[] data) {
+    if (mip != 0 || layer != 0) return Status.Err { error: GpuError.Unsupported };
+    if (mut mt.vx_metal_ctx* c = self.raw) {
+        if (data.len == 0) return Status.Ok;
+        if (!mt.vx_metal_write_texture(c, h.id, &data[0] as void*, data.len)) return Status.Err { error: GpuError.InvalidArgument };
+        return Status.Ok;
+    }
+    return Status.Err { error: GpuError.DeviceLost };
+}
+
+pub Status<GpuError> read_texture(mut MetalBackend* self, TextureHandle h, u32 mip, u32 layer, mut u8[] dst) {
+    if (mip != 0 || layer != 0) return Status.Err { error: GpuError.Unsupported };
+    if (mut mt.vx_metal_ctx* c = self.raw) {
+        if (dst.len == 0) return Status.Ok;
+        if (!mt.vx_metal_read_texture(c, h.id, &mut dst[0] as mut void*, dst.len)) return Status.Err { error: GpuError.InvalidHandle };
+        return Status.Ok;
+    }
+    return Status.Err { error: GpuError.DeviceLost };
+}
+
+pub Result<SamplerHandle, GpuError> create_sampler(mut MetalBackend* self, SamplerDesc desc) {
+    if (mut mt.vx_metal_ctx* c = self.raw) {
+        u32 id = mt.vx_metal_create_sampler(
+            c,
+            filter_u32(desc.mag_filter),
+            filter_u32(desc.min_filter),
+            filter_u32(desc.mip_filter),
+            addr_u32(desc.address_u),
+            addr_u32(desc.address_v),
+            addr_u32(desc.address_w),
+            desc.max_anisotropy as u32
+        );
+        if (id == 0) return err(GpuError.OutOfMemory);
+        return ok(SamplerHandle { id: id });
+    }
+    return err(GpuError.DeviceLost);
+}
+
+pub void destroy_sampler(mut MetalBackend* self, SamplerHandle h) {
+    if (mut mt.vx_metal_ctx* c = self.raw) mt.vx_metal_destroy_sampler(c, h.id);
+}
+
+// ----- Pipelines -----
+
+pub Result<PipelineHandle, GpuError> create_raster_pipeline(mut MetalBackend* self, RasterPipelineDesc desc) {
+    if (desc.stencil.enabled || desc.sample_count > 1) return err(GpuError.Unsupported);
+    if (mut mt.vx_metal_ctx* c = self.raw) {
+        if (desc.vertex.msl.len == 0 || desc.fragment.msl.len == 0) {
+            return err(GpuError.ShaderCompilationFailed);
+        }
+        mt.vx_gpu_shader_desc? vs_d = desc.vertex.raw_desc as mt.vx_gpu_shader_desc?;
+        mt.vx_gpu_shader_desc? ps_d = desc.fragment.raw_desc as mt.vx_gpu_shader_desc?;
+        mut u32 color_fmt = 0xFFFFFFFF;
+        if (desc.color_formats.len > 0) {
+            color_fmt = fmt_u32(desc.color_formats[0]);
+        }
+        mut bool has_depth = false;
+        mut u32 depth_fmt = 7;
+        if (desc.depth_format.is_some()) {
+            // An omitted `depth_format` is zero-filled as `Some(RGBA8_UNorm)`; only depth formats count.
+            u32 df = fmt_u32(desc.depth_format.unwrap());
+            if (df == 7 || df == 8) {
+                has_depth = true;
+                depth_fmt = df;
+            }
+        }
+        u32 id = mt.vx_metal_create_raster_pipeline(
+            c,
+            desc.vertex.msl.ptr as char*, desc.vertex.msl.len,
+            desc.fragment.msl.ptr as char*, desc.fragment.msl.len,
+            vs_d, ps_d,
+            topo_u32(desc.raster.topology),
+            cull_u32(desc.raster.cull),
+            front_u32(desc.raster.front_face),
+            desc.raster.wireframe,
+            blend_u32(desc.blend.mode),
+            desc.depth.test_enabled,
+            desc.depth.write_enabled,
+            cmp_u32(desc.depth.compare),
+            color_fmt,
+            has_depth,
+            depth_fmt
+        );
+        if (id == 0) {
+            log_cstr_err(mt.vx_metal_last_error(c));
+            return err(GpuError.PipelineCreationFailed);
+        }
+        return ok(PipelineHandle { id: id });
+    }
+    return err(GpuError.DeviceLost);
+}
+
+pub Result<PipelineHandle, GpuError> create_compute_pipeline(mut MetalBackend* self, ShaderEntry shader) {
+    if (mut mt.vx_metal_ctx* c = self.raw) {
+        if (shader.msl.len == 0) return err(GpuError.ShaderCompilationFailed);
+        mt.vx_gpu_shader_desc? cs_d = shader.raw_desc as mt.vx_gpu_shader_desc?;
+        u32 id = mt.vx_metal_create_compute_pipeline(c, shader.msl.ptr as char*, shader.msl.len, cs_d);
+        if (id == 0) {
+            log_cstr_err(mt.vx_metal_last_error(c));
+            return err(GpuError.PipelineCreationFailed);
+        }
+        return ok(PipelineHandle { id: id });
+    }
+    return err(GpuError.DeviceLost);
+}
+
+pub Result<PipelineHandle, GpuError> create_rt_pipeline(mut MetalBackend* self, RtPipelineDesc desc) {
+    _ = self; _ = desc;
+    return err(GpuError.Unsupported);
+}
+
+pub void destroy_pipeline(mut MetalBackend* self, PipelineHandle h) {
+    if (mut mt.vx_metal_ctx* c = self.raw) mt.vx_metal_destroy_pipeline(c, h.id);
+}
+
+// ----- Acceleration Structures -----
+
+pub Result<BlasHandle, GpuError> create_blas(mut MetalBackend* self, BlasDesc desc) {
+    if (mut mt.vx_metal_ctx* c = self.raw) {
+        if (!mt.vx_metal_has_ray_query(c)) return err(GpuError.Unsupported);
+        u32 id = mt.vx_metal_create_blas(
+            c,
+            desc.vertices.id, desc.vertex_stride, desc.vertex_count,
+            desc.indices.id, desc.index_count, desc.opaque
+        );
+        if (id == 0) return err(GpuError.OutOfMemory);
+        return ok(BlasHandle { id: id });
+    }
+    return err(GpuError.DeviceLost);
+}
+
+pub void destroy_blas(mut MetalBackend* self, BlasHandle h) {
+    if (mut mt.vx_metal_ctx* c = self.raw) mt.vx_metal_destroy_blas(c, h.id);
+}
+
+pub Result<TlasHandle, GpuError> create_tlas(mut MetalBackend* self, TlasDesc desc) {
+    if (mut mt.vx_metal_ctx* c = self.raw) {
+        if (!mt.vx_metal_has_ray_query(c)) return err(GpuError.Unsupported);
+        u32 id = mt.vx_metal_create_tlas(c, desc.max_instances);
+        if (id == 0) return err(GpuError.OutOfMemory);
+        return ok(TlasHandle { id: id });
+    }
+    return err(GpuError.DeviceLost);
+}
+
+pub void destroy_tlas(mut MetalBackend* self, TlasHandle h) {
+    if (mut mt.vx_metal_ctx* c = self.raw) mt.vx_metal_destroy_tlas(c, h.id);
+}
+
+// ----- Surfaces -----
+
+pub Result<SurfaceHandle, GpuError> create_surface(mut MetalBackend* self, NativeSurface native, SurfaceConfig cfg) {
+    if (mut mt.vx_metal_ctx* c = self.raw) {
+        mut u32 w = cfg.width;
+        if (w == 0) w = native.width;
+        mut u32 h = cfg.height;
+        if (h == 0) h = native.height;
+        u32 id = mt.vx_metal_create_surface(c, native.kind, native.window, w, h, present_u32(cfg.present_mode), fmt_u32(cfg.format));
+        if (id == 0) return err(GpuError.SurfaceLost);
+        return ok(SurfaceHandle { id: id });
+    }
+    return err(GpuError.DeviceLost);
+}
+
+pub Status<GpuError> resize_surface(mut MetalBackend* self, SurfaceHandle s, u32 width, u32 height) {
+    _ = s;
+    if (mut mt.vx_metal_ctx* c = self.raw) {
+        if (!mt.vx_metal_resize_surface(c, width, height)) return Status.Err { error: GpuError.SurfaceLost };
+        return Status.Ok;
+    }
+    return Status.Err { error: GpuError.DeviceLost };
+}
+
+pub Result<Frame, GpuError> acquire_frame(mut MetalBackend* self, SurfaceHandle s) {
+    if (mut mt.vx_metal_ctx* c = self.raw) {
+        mut u32 idx = 0;
+        if (!mt.vx_metal_acquire_frame(c, &mut idx)) return err(GpuError.SurfaceLost);
+        return ok(Frame {
+            surface: s,
+            texture: TextureHandle { id: 0x7F000000 },
+            image_index: idx,
+            width: mt.vx_metal_swap_w(c),
+            height: mt.vx_metal_swap_h(c),
+        });
+    }
+    return err(GpuError.DeviceLost);
+}
+
+pub Status<GpuError> present_frame(mut MetalBackend* self, Frame frame) {
+    _ = frame;
+    if (mut mt.vx_metal_ctx* c = self.raw) {
+        if (!mt.vx_metal_present(c)) return Status.Err { error: GpuError.SurfaceLost };
+        return Status.Ok;
+    }
+    return Status.Err { error: GpuError.DeviceLost };
+}
+
+pub TextureFormat surface_format(mut MetalBackend* self, SurfaceHandle s) {
+    _ = self; _ = s;
+    return TextureFormat.BGRA8_UNorm;
+}
+
+pub void destroy_surface(mut MetalBackend* self, SurfaceHandle s) {
+    _ = s;
+    if (mut mt.vx_metal_ctx* c = self.raw) mt.vx_metal_destroy_surface(c);
+}
+
+// ----- Commands -----
+
+pub u32 cmd_begin(mut MetalBackend* self) {
+    if (mut mt.vx_metal_ctx* c = self.raw) mt.vx_metal_cmd_begin(c);
+    return 1;
+}
+
+pub void cmd_begin_render_pass(mut MetalBackend* self, u32 cmd, RenderPassDesc desc) {
+    _ = cmd;
+    if (mut mt.vx_metal_ctx* c = self.raw) {
+        mut u32 color_id = 0;
+        mut bool clear_c = false;
+        mut f32 cr = 0.0; mut f32 cg = 0.0; mut f32 cb = 0.0; mut f32 ca = 1.0;
+        if (desc.color_attachments.len > 0) {
+            ColorAttachment ca0 = desc.color_attachments[0];
+            color_id = ca0.texture.id;
+            match (ca0.load) { LoadOp.Clear => clear_c = true, else => clear_c = false, }
+            cr = ca0.clear_color.x; cg = ca0.clear_color.y; cb = ca0.clear_color.z; ca = ca0.clear_color.w;
+        }
+        mut u32 depth_id = 0;
+        mut bool clear_d = false;
+        mut f32 dv = 1.0;
+        if (desc.depth_attachment.is_some()) {
+            DepthAttachment da = desc.depth_attachment.unwrap();
+            depth_id = da.texture.id;
+            match (da.load) { LoadOp.Clear => clear_d = true, else => clear_d = false, }
+            dv = da.clear_depth;
+        }
+        mt.vx_metal_cmd_begin_render_pass(c, color_id, clear_c, cr, cg, cb, ca, depth_id, clear_d, dv);
+    }
+}
+
+pub void cmd_end_render_pass(mut MetalBackend* self, u32 cmd) {
+    _ = cmd;
+    if (mut mt.vx_metal_ctx* c = self.raw) mt.vx_metal_cmd_end_render_pass(c);
+}
+
+pub void cmd_set_viewport(mut MetalBackend* self, u32 cmd, f32 x, f32 y, f32 w, f32 h, f32 min_depth, f32 max_depth) {
+    _ = cmd;
+    if (mut mt.vx_metal_ctx* c = self.raw) mt.vx_metal_cmd_set_viewport(c, x, y, w, h, min_depth, max_depth);
+}
+
+pub void cmd_set_scissor(mut MetalBackend* self, u32 cmd, i32 x, i32 y, u32 w, u32 h) {
+    _ = cmd;
+    if (mut mt.vx_metal_ctx* c = self.raw) mt.vx_metal_cmd_set_scissor(c, x, y, w, h);
+}
+
+pub void cmd_bind_raster_pipeline(mut MetalBackend* self, u32 cmd, PipelineHandle pipe) {
+    _ = cmd;
+    if (mut mt.vx_metal_ctx* c = self.raw) mt.vx_metal_cmd_bind_pipeline(c, pipe.id);
+}
+
+pub void cmd_bind_compute_pipeline(mut MetalBackend* self, u32 cmd, PipelineHandle pipe) {
+    _ = cmd;
+    if (mut mt.vx_metal_ctx* c = self.raw) mt.vx_metal_cmd_bind_pipeline(c, pipe.id);
+}
+
+pub void cmd_bind_rt_pipeline(mut MetalBackend* self, u32 cmd, PipelineHandle pipe) { _ = self; _ = cmd; _ = pipe; }
+
+pub void cmd_push_constants(mut MetalBackend* self, u32 cmd, u8[] data) {
+    _ = cmd;
+    if (mut mt.vx_metal_ctx* c = self.raw) {
+        if (data.len > 0) mt.vx_metal_cmd_push_constants(c, &data[0], data.len);
+    }
+}
+
+pub void cmd_bind_vertex_buffer(mut MetalBackend* self, u32 cmd, u32 slot, BufferHandle buf, usize offset) {
+    _ = cmd;
+    if (mut mt.vx_metal_ctx* c = self.raw) mt.vx_metal_cmd_bind_vertex_buffer(c, slot, buf.id, offset);
+}
+
+pub void cmd_bind_index_buffer(mut MetalBackend* self, u32 cmd, BufferHandle buf, usize offset, IndexType idx_type) {
+    _ = cmd;
+    if (mut mt.vx_metal_ctx* c = self.raw) {
+        mut u32 is_u16 = 0;
+        match (idx_type) { IndexType.U16 => is_u16 = 1, IndexType.U32 => is_u16 = 0, }
+        mt.vx_metal_cmd_bind_index_buffer(c, buf.id, offset, is_u16);
+    }
+}
+
+pub void cmd_draw(mut MetalBackend* self, u32 cmd, u32 vertex_count, u32 instance_count, u32 first_vertex, u32 first_instance) {
+    _ = cmd;
+    if (mut mt.vx_metal_ctx* c = self.raw) mt.vx_metal_cmd_draw(c, vertex_count, instance_count, first_vertex, first_instance);
+}
+
+pub void cmd_draw_indexed(mut MetalBackend* self, u32 cmd, u32 index_count, u32 instance_count, u32 first_index, i32 vertex_offset, u32 first_instance) {
+    _ = cmd;
+    if (mut mt.vx_metal_ctx* c = self.raw) mt.vx_metal_cmd_draw_indexed(c, index_count, instance_count, first_index, vertex_offset, first_instance);
+}
+
+pub void cmd_dispatch(mut MetalBackend* self, u32 cmd, u32 group_x, u32 group_y, u32 group_z) {
+    _ = cmd;
+    if (mut mt.vx_metal_ctx* c = self.raw) mt.vx_metal_cmd_dispatch(c, group_x, group_y, group_z);
+}
+
+pub void cmd_build_blas(mut MetalBackend* self, u32 cmd, BlasHandle blas) {
+    _ = cmd;
+    if (mut mt.vx_metal_ctx* c = self.raw) mt.vx_metal_cmd_build_blas(c, blas.id);
+}
+
+pub void cmd_build_tlas(mut MetalBackend* self, u32 cmd, TlasHandle tlas, RtInstance[] instances) {
+    _ = cmd;
+    if (mut mt.vx_metal_ctx* c = self.raw) {
+        if (instances.len == 0) {
+            mt.vx_metal_cmd_build_tlas(c, tlas.id, null, 0);
+            return;
+        }
+        mut List<mt.vx_metal_rt_inst_in> raw_insts = list.create<mt.vx_metal_rt_inst_in>(ctx.allocator);
+        defer raw_insts.destroy();
+        for (i in 0..instances.len) {
+            _ = raw_insts.push(mt.vx_metal_rt_inst_in {
+                transform: &instances[i].transform.m[0],
+                custom_index: instances[i].custom_index,
+                mask: instances[i].mask,
+                sbt_offset: instances[i].sbt_offset,
+                blas_handle: instances[i].blas.id,
+            });
+        }
+        mt.vx_metal_cmd_build_tlas(c, tlas.id, &raw_insts.items()[0], raw_insts.len);
+    }
+}
+
+pub void cmd_trace_rays(mut MetalBackend* self, u32 cmd, u32 width, u32 height, u32 depth) { _ = self; _ = cmd; _ = width; _ = height; _ = depth; }
+
+pub void cmd_copy_buffer(mut MetalBackend* self, u32 cmd, BufferHandle src, usize src_off, BufferHandle dst, usize dst_off, usize size) {
+    _ = cmd;
+    if (mut mt.vx_metal_ctx* c = self.raw) mt.vx_metal_cmd_copy_buffer(c, src.id, src_off, dst.id, dst_off, size);
+}
+
+pub void cmd_barrier(mut MetalBackend* self, u32 cmd, Barrier barrier) {
+    _ = cmd; _ = barrier;
+    if (mut mt.vx_metal_ctx* c = self.raw) mt.vx_metal_cmd_barrier(c);
+}
+
+Status<GpuError> submit_one(mut MetalBackend* self, u32 cmd, bool wait) {
+    _ = cmd;
+    if (mut mt.vx_metal_ctx* c = self.raw) {
+        if (!mt.vx_metal_cmd_submit(c, wait)) return Status.Err { error: GpuError.DeviceLost };
+        return Status.Ok;
+    }
+    return Status.Err { error: GpuError.DeviceLost };
+}
+
+// ----- Renderer features not implemented on this backend yet -----
+// TODO(gpu-renderer-feature-gaps): real fences, per-resource barriers, indirect draws, texture
+// copies/blits/mips, timestamp queries, debug labels and several open command lists. Until then
+// these keep the `Backend` contract with conservative or no-op behaviour, and `capabilities()`
+// reports the optional features as unavailable.
+
+pub void release_thread(mut MetalBackend* self) {
+    _ = self;
+}
+
+/// Without fences, waits for the whole device so the returned value is never optimistic.
+pub u64 completed_submission(mut MetalBackend* self) {
+    self.wait_idle();
+    return self.submitted;
+}
+
+pub Status<GpuError> wait_submission(mut MetalBackend* self, u64 value, u64 timeout_ns) {
+    _ = timeout_ns;
+    if (value > self.submitted) return Status.Err { error: GpuError.InvalidArgument };
+    self.wait_idle();
+    return Status.Ok;
+}
+
+pub Result<QuerySetHandle, GpuError> create_query_set(mut MetalBackend* self, QueryKind kind, u32 count) {
+    _ = self; _ = kind; _ = count;
+    return err(GpuError.Unsupported);
+}
+
+pub void destroy_query_set(mut MetalBackend* self, QuerySetHandle h) {
+    _ = self; _ = h;
+}
+
+pub Status<GpuError> read_query_results(mut MetalBackend* self, QuerySetHandle h, u32 first, mut u64[] dst) {
+    _ = self; _ = h; _ = first; _ = dst;
+    return Status.Err { error: GpuError.Unsupported };
+}
+
+pub void cmd_discard(mut MetalBackend* self, u32 cmd) {
+    _ = self; _ = cmd;
+}
+
+/// Per-resource transitions fall back to a full barrier (correct, but over-synchronised).
+pub void cmd_resource_barriers(mut MetalBackend* self, u32 cmd, TextureBarrier[] textures, BufferBarrier[] buffers) {
+    if (textures.len + buffers.len > 0) self.cmd_barrier(cmd, Barrier.Full);
+}
+
+pub void cmd_set_stencil_reference(mut MetalBackend* self, u32 cmd, u32 reference) {
+    _ = self; _ = cmd; _ = reference;
+}
+
+pub void cmd_draw_indirect(mut MetalBackend* self, u32 cmd, bool indexed, BufferHandle args, usize offset, u32 draw_count, u32 stride, BufferHandle count, usize count_offset) {
+    _ = self; _ = cmd; _ = indexed; _ = args; _ = offset; _ = draw_count; _ = stride; _ = count; _ = count_offset;
+}
+
+pub void cmd_dispatch_indirect(mut MetalBackend* self, u32 cmd, BufferHandle args, usize offset) {
+    _ = self; _ = cmd; _ = args; _ = offset;
+}
+
+pub void cmd_copy_buffer_to_texture(mut MetalBackend* self, u32 cmd, BufferTextureLayout src, TextureHandle dst, TextureRegion region) {
+    _ = self; _ = cmd; _ = src; _ = dst; _ = region;
+}
+
+pub void cmd_copy_texture_to_buffer(mut MetalBackend* self, u32 cmd, TextureHandle src, TextureRegion region, BufferTextureLayout dst) {
+    _ = self; _ = cmd; _ = src; _ = region; _ = dst;
+}
+
+pub void cmd_copy_texture(mut MetalBackend* self, u32 cmd, TextureHandle src, TextureRegion src_region, TextureHandle dst, TextureRegion dst_region) {
+    _ = self; _ = cmd; _ = src; _ = src_region; _ = dst; _ = dst_region;
+}
+
+pub void cmd_blit_texture(mut MetalBackend* self, u32 cmd, TextureHandle src, TextureRegion src_region, TextureHandle dst, TextureRegion dst_region, Filter filter) {
+    _ = self; _ = cmd; _ = src; _ = src_region; _ = dst; _ = dst_region; _ = filter;
+}
+
+pub void cmd_generate_mipmaps(mut MetalBackend* self, u32 cmd, TextureHandle tex) {
+    _ = self; _ = cmd; _ = tex;
+}
+
+pub void cmd_reset_queries(mut MetalBackend* self, u32 cmd, QuerySetHandle qs, u32 first, u32 count) {
+    _ = self; _ = cmd; _ = qs; _ = first; _ = count;
+}
+
+pub void cmd_write_timestamp(mut MetalBackend* self, u32 cmd, QuerySetHandle qs, u32 index) {
+    _ = self; _ = cmd; _ = qs; _ = index;
+}
+
+pub void cmd_push_debug_group(mut MetalBackend* self, u32 cmd, string label) {
+    _ = self; _ = cmd; _ = label;
+}
+
+pub void cmd_pop_debug_group(mut MetalBackend* self, u32 cmd) {
+    _ = self; _ = cmd;
+}
+
+pub void cmd_insert_debug_marker(mut MetalBackend* self, u32 cmd, string label) {
+    _ = self; _ = cmd; _ = label;
+}
+
+/// One command list at a time: a batch of more than one list is not supported yet.
+pub Result<u64, GpuError> cmd_submit(mut MetalBackend* self, u32[] cmds, bool wait) {
+    if (cmds.len != 1) return err(GpuError.Unsupported);
+    try submit_one(self, cmds[0], wait);
+    self.submitted += 1;
+    return ok(self.submitted);
+}

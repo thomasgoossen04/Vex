@@ -1,0 +1,874 @@
+/// Vulkan 1.3 + Bindless + Hardware Raytracing backend (`Backend` implementation).
+///
+/// Dynamically loads `libvulkan.so.1` / `vulkan-1.dll` at runtime via `vx_vulkan.h`, and on macOS
+/// the Vulkan loader or MoltenVK (`brew install molten-vk`; Homebrew and `$VULKAN_SDK` paths are
+/// searched). Supports Vulkan 1.3 dynamic rendering, global bindless descriptors, textures, depth
+/// buffers, full pipeline state, X11 / Wayland / Win32 / Cocoa (`CAMetalLayer`) swapchains, and
+/// `VK_KHR_ray_query` / `VK_KHR_ray_tracing_pipeline` hardware raytracing where the driver has it
+/// (MoltenVK does not, so on macOS use the Metal backend for raytracing).
+module gpu.backends.vulkan;
+
+import std.core.*;
+import std.collections.list;
+import std.collections.list.List;
+import std.string;
+import gpu.shader.BufferHandle;
+import gpu.shader.TextureHandle;
+import gpu.shader.SamplerHandle;
+import gpu.shader.BlasHandle;
+import gpu.shader.TlasHandle;
+import gpu.backend.*;
+@c_import("backends/vx_vulkan.h") as vk;
+
+pub struct VulkanBackend : Backend {
+    mut vk.vx_vk_ctx? raw;
+    string device_name;
+}
+
+/// Creates a Vulkan device; `validation` enables the Khronos validation layer when installed.
+pub Result<VulkanBackend, GpuError> create(PowerPreference power, Option<u32> adapter_index, bool validation) {
+    mut u32 pref = 0;
+    match (power) {
+        PowerPreference.HighPerformance => pref = 0,
+        PowerPreference.LowPower => pref = 1,
+    }
+    mut i32 idx = -1;
+    if (adapter_index.is_some()) {
+        idx = adapter_index.unwrap() as i32;
+    }
+    mut vk.vx_vk_ctx? ctx_ptr = vk.vx_vk_create(pref, idx, validation);
+    if (vk.vx_vk_ctx* c = ctx_ptr) {
+        char? name_p = vk.vx_vk_device_name(c);
+        mut string dname = "Vulkan 1.3";
+        if (char* np = name_p) {
+            usize n = vk.strlen(np);
+            if (n > 0) dname = string.from_bytes(@slice(np as u8*, n));
+        }
+        return ok(VulkanBackend { raw: ctx_ptr, device_name: dname });
+    }
+    if (idx >= 0 && adapter_count() > 0) return err(GpuError.NoAdapter);
+    return err(GpuError.BackendUnavailable);
+}
+
+/// Number of Vulkan physical devices (0 without a Vulkan driver).
+pub u32 adapter_count() {
+    mut vk.vx_vk_adapter_list list = vk.vx_vk_adapter_list {};
+    vk.vx_vk_enumerate(&mut list);
+    return list.count;
+}
+
+/// The Vulkan physical devices in `DeviceDesc.adapter_index` order, allocated in `arena`.
+pub mut AdapterInfo[] adapters(mut Arena* arena) {
+    mut vk.vx_vk_adapter_list list = vk.vx_vk_adapter_list {};
+    vk.vx_vk_enumerate(&mut list);
+    mut AdapterInfo[] out = arena.alloc_slice<AdapterInfo>(list.count as usize);
+    for (i in 0 as usize..out.len) {
+        mut AdapterType kind = AdapterType.Other;
+        u32 t = list.adapters[i].type;
+        if (t == 1) kind = AdapterType.IntegratedGpu;
+        else if (t == 2) kind = AdapterType.DiscreteGpu;
+        else if (t == 3) kind = AdapterType.VirtualGpu;
+        else if (t == 4) kind = AdapterType.Cpu;
+        mut u8[] name = arena.alloc_slice<u8>(0);
+        if (char* np = vk.vx_vk_adapter_name(&list, i as u32)) {
+            usize n = vk.strlen(np);
+            u8[] source = @slice(np as u8*, n);
+            name = arena.alloc_slice<u8>(n);
+            for (k in 0 as usize..n) name[k] = source[k];
+        }
+        out[i] = AdapterInfo {
+            index: i as u32,
+            name: string.from_bytes(name),
+            kind: kind,
+            backend: BackendKind.Vulkan,
+            vram_bytes: list.adapters[i].vram_bytes,
+        };
+    }
+    return out;
+}
+
+pub Capabilities capabilities(VulkanBackend* self) {
+    mut bool rq = false;
+    mut bool rtp = false;
+    mut u32 max_tex = 16384;
+    mut Capabilities caps = Capabilities {
+        backend: BackendKind.Vulkan,
+        parallel_recording: true,
+        multi_draw_indirect: true,
+        max_sample_count: 1,
+    };
+    if (vk.vx_vk_ctx* c = self.raw) {
+        rq = c.has_ray_query;
+        rtp = c.has_rt_pipeline;
+        if (c.max_tex_2d > 0) max_tex = c.max_tex_2d;
+        caps.indirect_count = c.has_indirect_count;
+        caps.texture_compression_bc = c.has_bc;
+        caps.texture_compression_astc = c.has_astc;
+        caps.max_sample_count = c.max_samples;
+        caps.timestamp_queries = c.has_timestamps;
+        caps.debug_labels = c.has_debug_utils;
+    }
+    caps.device_name = self.device_name;
+    caps.compute = true;
+    caps.raytracing_pipeline = rtp;
+    caps.ray_query = rq;
+    caps.float16 = true;
+    caps.int64 = true;
+    caps.max_push_constant_size = 128;
+    caps.max_texture_dimension_2d = max_tex;
+    return caps;
+}
+
+pub void destroy(mut VulkanBackend* self) {
+    if (mut vk.vx_vk_ctx* c = self.raw) {
+        vk.vx_vk_destroy(c);
+        self.raw = null;
+    }
+}
+
+pub void wait_idle(mut VulkanBackend* self) {
+    if (mut vk.vx_vk_ctx* c = self.raw) {
+        vk.vx_vk_wait_idle(c);
+    }
+}
+
+pub void release_thread(mut VulkanBackend* self) {
+    _ = self;
+}
+
+pub u64 completed_submission(mut VulkanBackend* self) {
+    if (mut vk.vx_vk_ctx* c = self.raw) return vk.vx_vk_completed_value(c);
+    return 0;
+}
+
+pub Status<GpuError> wait_submission(mut VulkanBackend* self, u64 value, u64 timeout_ns) {
+    if (mut vk.vx_vk_ctx* c = self.raw) {
+        u32 r = vk.vx_vk_wait_value(c, value, timeout_ns);
+        if (r == 1) return Status.Err { error: GpuError.Timeout };
+        if (r != 0) return Status.Err { error: GpuError.InvalidArgument };
+        return Status.Ok;
+    }
+    return Status.Err { error: GpuError.DeviceLost };
+}
+
+// ----- Enum mapping helpers -----
+
+u32 fmt_u32(TextureFormat f) {
+    return format_code(f);
+}
+
+u32 dim_u32(TextureDimension d) {
+    match (d) {
+        TextureDimension.D2 => return 0,
+        TextureDimension.D3 => return 1,
+        TextureDimension.Cube => return 2,
+        TextureDimension.D2Array => return 3,
+    }
+}
+
+u32 stencil_op_u32(StencilOp op) {
+    match (op) {
+        StencilOp.Keep => return 0,
+        StencilOp.Zero => return 1,
+        StencilOp.Replace => return 2,
+        StencilOp.IncrementClamp => return 3,
+        StencilOp.DecrementClamp => return 4,
+        StencilOp.Invert => return 5,
+        StencilOp.IncrementWrap => return 6,
+        StencilOp.DecrementWrap => return 7,
+    }
+}
+
+u32 load_u32(LoadOp op) {
+    match (op) { LoadOp.Clear => return 0, LoadOp.Load => return 1, LoadOp.DontCare => return 2, }
+}
+
+u32 store_u32(StoreOp op) {
+    match (op) { StoreOp.Store => return 0, StoreOp.DontCare => return 1, }
+}
+
+u32 state_u32(ResourceState st) {
+    match (st) {
+        ResourceState.Undefined => return 0,
+        ResourceState.ColorAttachment => return 1,
+        ResourceState.DepthWrite => return 2,
+        ResourceState.DepthRead => return 3,
+        ResourceState.ShaderRead => return 4,
+        ResourceState.ShaderWrite => return 5,
+        ResourceState.TransferSrc => return 6,
+        ResourceState.TransferDst => return 7,
+        ResourceState.Present => return 8,
+        ResourceState.IndirectArgument => return 9,
+        ResourceState.VertexBuffer => return 10,
+        ResourceState.IndexBuffer => return 11,
+    }
+}
+
+vk.vx_vk_region_in region_in(TextureRegion r) {
+    return vk.vx_vk_region_in {
+        mip: r.mip, base_layer: r.base_layer, layer_count: r.layer_count,
+        x: r.x, y: r.y, z: r.z, width: r.width, height: r.height, depth: r.depth,
+    };
+}
+
+u32 filter_u32(Filter f) { match (f) { Filter.Linear => return 0, Filter.Nearest => return 1, } }
+u32 addr_u32(AddressMode a) { match (a) { AddressMode.Repeat => return 0, AddressMode.ClampToEdge => return 1, AddressMode.MirroredRepeat => return 2, } }
+
+u32 topo_u32(Topology t) {
+    match (t) {
+        Topology.TriangleList => return 0,
+        Topology.TriangleStrip => return 1,
+        Topology.LineList => return 2,
+        Topology.LineStrip => return 3,
+        Topology.PointList => return 4,
+    }
+}
+
+u32 cull_u32(CullMode c) {
+    match (c) {
+        CullMode.None => return 0,
+        CullMode.Back => return 1,
+        CullMode.Front => return 2,
+    }
+}
+
+u32 front_u32(FrontFace f) {
+    match (f) {
+        FrontFace.CounterClockwise => return 0,
+        FrontFace.Clockwise => return 1,
+    }
+}
+
+u32 blend_u32(BlendMode b) {
+    match (b) {
+        BlendMode.Opaque => return 0,
+        BlendMode.AlphaBlend => return 1,
+        BlendMode.Additive => return 2,
+        BlendMode.PremultipliedAlpha => return 3,
+    }
+}
+
+u32 cmp_u32(CompareOp c) {
+    match (c) {
+        CompareOp.Less => return 0,
+        CompareOp.LessOrEqual => return 1,
+        CompareOp.Equal => return 2,
+        CompareOp.Greater => return 3,
+        CompareOp.GreaterOrEqual => return 4,
+        CompareOp.NotEqual => return 5,
+        CompareOp.Always => return 6,
+        CompareOp.Never => return 7,
+    }
+}
+
+u32 present_u32(PresentMode p) {
+    match (p) {
+        PresentMode.Fifo => return 0,
+        PresentMode.Mailbox => return 1,
+        PresentMode.Immediate => return 2,
+    }
+}
+
+u32 barrier_u32(Barrier b) {
+    match (b) {
+        Barrier.ComputeToCompute => return 0,
+        Barrier.ComputeToRaster => return 1,
+        Barrier.RasterToCompute => return 2,
+        Barrier.TransferToShader => return 3,
+        Barrier.AccelBuildToTrace => return 4,
+        Barrier.Full => return 5,
+    }
+}
+
+// ----- Buffers -----
+
+pub Result<BufferHandle, GpuError> create_buffer(mut VulkanBackend* self, usize size_bytes, u32 usage, MemoryLocation loc) {
+    _ = usage;
+    _ = loc;
+    if (mut vk.vx_vk_ctx* c = self.raw) {
+        u32 id = vk.vx_vk_create_buffer(c, size_bytes);
+        if (id == 0) return err(GpuError.OutOfMemory);
+        return ok(BufferHandle { id: id });
+    }
+    return err(GpuError.DeviceLost);
+}
+
+pub void destroy_buffer(mut VulkanBackend* self, BufferHandle h) {
+    if (mut vk.vx_vk_ctx* c = self.raw) vk.vx_vk_destroy_buffer(c, h.id);
+}
+
+pub Status<GpuError> write_buffer(mut VulkanBackend* self, BufferHandle h, usize offset, u8[] data) {
+    if (mut vk.vx_vk_ctx* c = self.raw) {
+        if (data.len == 0) return Status.Ok;
+        if (!vk.vx_vk_write_buffer(c, h.id, offset, &data[0] as void*, data.len)) {
+            return Status.Err { error: GpuError.InvalidHandle };
+        }
+        return Status.Ok;
+    }
+    return Status.Err { error: GpuError.DeviceLost };
+}
+
+pub Status<GpuError> read_buffer(mut VulkanBackend* self, BufferHandle h, usize offset, mut u8[] dst) {
+    if (mut vk.vx_vk_ctx* c = self.raw) {
+        if (dst.len == 0) return Status.Ok;
+        if (!vk.vx_vk_read_buffer(c, h.id, offset, &mut dst[0] as mut void*, dst.len)) {
+            return Status.Err { error: GpuError.InvalidHandle };
+        }
+        return Status.Ok;
+    }
+    return Status.Err { error: GpuError.DeviceLost };
+}
+
+// ----- Textures & Samplers -----
+
+pub Result<TextureHandle, GpuError> create_texture(mut VulkanBackend* self, TextureDesc desc) {
+    if (mut vk.vx_vk_ctx* c = self.raw) {
+        FormatInfo fi = format_info(desc.format);
+        u32 code = fmt_u32(desc.format);
+        if (fi.compressed && !((code <= 27 && c.has_bc) || (code >= 28 && c.has_astc))) return err(GpuError.Unsupported);
+        if (desc.sample_count > c.max_samples) return err(GpuError.Unsupported);
+        if (!vk.vx_vk_format_supported(c, code, desc.usage)) return err(GpuError.Unsupported);
+        if (desc.mip_levels > full_mip_count(desc.width, desc.height)) return err(GpuError.InvalidArgument);
+        u32 id = vk.vx_vk_create_texture(c, desc.width, desc.height, desc.depth_or_layers, desc.mip_levels,
+            dim_u32(desc.dimension), code, desc.usage, desc.sample_count);
+        if (id == 0) return err(GpuError.OutOfMemory);
+        return ok(TextureHandle { id: id });
+    }
+    return err(GpuError.DeviceLost);
+}
+
+pub void destroy_texture(mut VulkanBackend* self, TextureHandle h) {
+    if (mut vk.vx_vk_ctx* c = self.raw) vk.vx_vk_destroy_texture(c, h.id);
+}
+
+pub Status<GpuError> write_texture(mut VulkanBackend* self, TextureHandle h, u32 mip, u32 layer, u8[] data) {
+    if (mut vk.vx_vk_ctx* c = self.raw) {
+        if (data.len == 0) return Status.Ok;
+        if (!vk.vx_vk_write_texture(c, h.id, mip, layer, &data[0] as void*, data.len)) {
+            return Status.Err { error: GpuError.InvalidHandle };
+        }
+        return Status.Ok;
+    }
+    return Status.Err { error: GpuError.DeviceLost };
+}
+
+pub Status<GpuError> read_texture(mut VulkanBackend* self, TextureHandle h, u32 mip, u32 layer, mut u8[] dst) {
+    if (mut vk.vx_vk_ctx* c = self.raw) {
+        if (dst.len == 0) return Status.Ok;
+        if (!vk.vx_vk_read_texture(c, h.id, mip, layer, &mut dst[0] as mut void*, dst.len)) {
+            return Status.Err { error: GpuError.InvalidHandle };
+        }
+        return Status.Ok;
+    }
+    return Status.Err { error: GpuError.DeviceLost };
+}
+
+pub Result<SamplerHandle, GpuError> create_sampler(mut VulkanBackend* self, SamplerDesc desc) {
+    if (mut vk.vx_vk_ctx* c = self.raw) {
+        u32 id = vk.vx_vk_create_sampler(
+            c,
+            filter_u32(desc.mag_filter),
+            filter_u32(desc.min_filter),
+            addr_u32(desc.address_u),
+            addr_u32(desc.address_v)
+        );
+        if (id == 0) return err(GpuError.OutOfMemory);
+        return ok(SamplerHandle { id: id });
+    }
+    return err(GpuError.DeviceLost);
+}
+
+pub void destroy_sampler(mut VulkanBackend* self, SamplerHandle h) {
+    if (mut vk.vx_vk_ctx* c = self.raw) vk.vx_vk_destroy_sampler(c, h.id);
+}
+
+// ----- Pipelines -----
+
+pub Result<PipelineHandle, GpuError> create_raster_pipeline(mut VulkanBackend* self, RasterPipelineDesc desc) {
+    if (mut vk.vx_vk_ctx* c = self.raw) {
+        if (desc.vertex.spirv.len == 0 || desc.fragment.spirv.len == 0) {
+            return err(GpuError.ShaderCompilationFailed);
+        }
+        vk.vx_gpu_shader_desc? vs_d = desc.vertex.raw_desc as vk.vx_gpu_shader_desc?;
+        mut u32 color_fmt = 0xFFFFFFFF;
+        if (desc.color_formats.len > 0) {
+            color_fmt = fmt_u32(desc.color_formats[0]);
+        }
+        mut bool has_depth = false;
+        mut u32 depth_fmt = 7;
+        // An omitted `depth_format` zero-fills to Some(RGBA8_UNorm): only depth formats count.
+        if (desc.depth_format.is_some() && format_info(desc.depth_format.unwrap()).depth) {
+            has_depth = true;
+            depth_fmt = fmt_u32(desc.depth_format.unwrap());
+        }
+        StencilState st = desc.stencil;
+        vk.vx_vk_raster_ext ext = vk.vx_vk_raster_ext {
+            samples: desc.sample_count,
+            stencil: st.enabled,
+            front_fail: stencil_op_u32(st.front.fail),
+            front_depth_fail: stencil_op_u32(st.front.depth_fail),
+            front_pass: stencil_op_u32(st.front.pass),
+            front_cmp: cmp_u32(st.front.compare),
+            back_fail: stencil_op_u32(st.back.fail),
+            back_depth_fail: stencil_op_u32(st.back.depth_fail),
+            back_pass: stencil_op_u32(st.back.pass),
+            back_cmp: cmp_u32(st.back.compare),
+            read_mask: st.read_mask as u32,
+            write_mask: st.write_mask as u32,
+        };
+        u32 id = vk.vx_vk_create_raster_pipeline(
+            c,
+            &desc.vertex.spirv[0], desc.vertex.spirv.len,
+            &desc.fragment.spirv[0], desc.fragment.spirv.len,
+            vs_d,
+            topo_u32(desc.raster.topology),
+            cull_u32(desc.raster.cull),
+            front_u32(desc.raster.front_face),
+            desc.raster.wireframe,
+            blend_u32(desc.blend.mode),
+            desc.depth.test_enabled,
+            desc.depth.write_enabled,
+            cmp_u32(desc.depth.compare),
+            color_fmt,
+            has_depth,
+            depth_fmt,
+            &ext
+        );
+        if (id == 0) return err(GpuError.PipelineCreationFailed);
+        return ok(PipelineHandle { id: id });
+    }
+    return err(GpuError.DeviceLost);
+}
+
+pub Result<PipelineHandle, GpuError> create_compute_pipeline(mut VulkanBackend* self, ShaderEntry shader) {
+    if (mut vk.vx_vk_ctx* c = self.raw) {
+        if (shader.spirv.len == 0) return err(GpuError.ShaderCompilationFailed);
+        u32 id = vk.vx_vk_create_compute_pipeline(c, &shader.spirv[0], shader.spirv.len);
+        if (id == 0) return err(GpuError.PipelineCreationFailed);
+        return ok(PipelineHandle { id: id });
+    }
+    return err(GpuError.DeviceLost);
+}
+
+/// The SPIR-V of one ray tracing shader; none for an absent one.
+vk.vx_vk_rt_shader rt_shader(ShaderEntry entry) {
+    mut vk.vx_vk_rt_shader out = vk.vx_vk_rt_shader {};
+    if (entry.spirv.len > 0) {
+        out.words = &entry.spirv[0];
+        out.len = entry.spirv.len;
+    }
+    return out;
+}
+
+pub Result<PipelineHandle, GpuError> create_rt_pipeline(mut VulkanBackend* self, RtPipelineDesc desc) {
+    if (mut vk.vx_vk_ctx* c = self.raw) {
+        if (!c.has_rt_pipeline) return err(GpuError.Unsupported);
+        if (desc.miss.len > 16 || desc.hit_groups.len > 16) return err(GpuError.InvalidArgument);
+        if (desc.ray_gen.stage != ShaderStage.RayGen) return err(GpuError.InvalidArgument);
+        if (desc.ray_gen.spirv.len == 0) return err(GpuError.ShaderCompilationFailed);
+
+        mut vk.vx_vk_rt_shader[16] misses;
+        for (i, m in desc.miss) {
+            if (m.stage != ShaderStage.Miss) return err(GpuError.InvalidArgument);
+            if (m.spirv.len == 0) return err(GpuError.ShaderCompilationFailed);
+            misses[i] = rt_shader(m);
+        }
+        mut vk.vx_vk_rt_hit_group[16] hits;
+        for (i, group in desc.hit_groups) {
+            if (group.closest_hit.is_some()) {
+                ShaderEntry ch = group.closest_hit.unwrap();
+                if (ch.spirv.len > 0) {
+                    if (ch.stage != ShaderStage.ClosestHit) return err(GpuError.InvalidArgument);
+                    hits[i].closest_hit = rt_shader(ch);
+                }
+            }
+            if (group.any_hit.is_some()) {
+                ShaderEntry ah = group.any_hit.unwrap();
+                if (ah.spirv.len > 0) {
+                    if (ah.stage != ShaderStage.AnyHit) return err(GpuError.InvalidArgument);
+                    hits[i].any_hit = rt_shader(ah);
+                }
+            }
+        }
+        u32 id = vk.vx_vk_create_rt_pipeline(
+            c,
+            rt_shader(desc.ray_gen),
+            &misses[0], desc.miss.len as u32,
+            &hits[0], desc.hit_groups.len as u32,
+            desc.max_recursion_depth
+        );
+        if (id == 0) return err(GpuError.PipelineCreationFailed);
+        return ok(PipelineHandle { id: id });
+    }
+    return err(GpuError.DeviceLost);
+}
+
+pub void destroy_pipeline(mut VulkanBackend* self, PipelineHandle h) {
+    if (mut vk.vx_vk_ctx* c = self.raw) vk.vx_vk_destroy_pipeline(c, h.id);
+}
+
+// ----- Acceleration Structures -----
+
+pub Result<BlasHandle, GpuError> create_blas(mut VulkanBackend* self, BlasDesc desc) {
+    if (mut vk.vx_vk_ctx* c = self.raw) {
+        if (!c.has_ray_query && !c.has_rt_pipeline) return err(GpuError.Unsupported);
+        u32 id = vk.vx_vk_create_blas(
+            c,
+            desc.vertices.id, desc.vertex_stride, desc.vertex_count,
+            desc.indices.id, desc.index_count, desc.opaque
+        );
+        if (id == 0) return err(GpuError.OutOfMemory);
+        return ok(BlasHandle { id: id });
+    }
+    return err(GpuError.DeviceLost);
+}
+
+pub void destroy_blas(mut VulkanBackend* self, BlasHandle h) {
+    if (mut vk.vx_vk_ctx* c = self.raw) vk.vx_vk_destroy_blas(c, h.id);
+}
+
+pub Result<TlasHandle, GpuError> create_tlas(mut VulkanBackend* self, TlasDesc desc) {
+    if (mut vk.vx_vk_ctx* c = self.raw) {
+        if (!c.has_ray_query && !c.has_rt_pipeline) return err(GpuError.Unsupported);
+        u32 id = vk.vx_vk_create_tlas(c, desc.max_instances);
+        if (id == 0) return err(GpuError.OutOfMemory);
+        return ok(TlasHandle { id: id });
+    }
+    return err(GpuError.DeviceLost);
+}
+
+pub void destroy_tlas(mut VulkanBackend* self, TlasHandle h) {
+    if (mut vk.vx_vk_ctx* c = self.raw) vk.vx_vk_destroy_tlas(c, h.id);
+}
+
+// ----- Queries -----
+
+pub Result<QuerySetHandle, GpuError> create_query_set(mut VulkanBackend* self, QueryKind kind, u32 count) {
+    _ = kind;
+    if (mut vk.vx_vk_ctx* c = self.raw) {
+        if (!c.has_timestamps) return err(GpuError.Unsupported);
+        u32 id = vk.vx_vk_create_query_set(c, count);
+        if (id == 0) return err(GpuError.OutOfMemory);
+        return ok(QuerySetHandle { id: id });
+    }
+    return err(GpuError.DeviceLost);
+}
+
+pub void destroy_query_set(mut VulkanBackend* self, QuerySetHandle h) {
+    if (mut vk.vx_vk_ctx* c = self.raw) vk.vx_vk_destroy_query_set(c, h.id);
+}
+
+pub Status<GpuError> read_query_results(mut VulkanBackend* self, QuerySetHandle h, u32 first, mut u64[] dst) {
+    if (mut vk.vx_vk_ctx* c = self.raw) {
+        if (dst.len == 0) return Status.Ok;
+        u32 r = vk.vx_vk_read_query_results(c, h.id, first, dst.len as u32, &mut dst[0]);
+        if (r == 1) return Status.Err { error: GpuError.Timeout };
+        if (r != 0) return Status.Err { error: GpuError.InvalidArgument };
+        return Status.Ok;
+    }
+    return Status.Err { error: GpuError.DeviceLost };
+}
+
+// ----- Surfaces -----
+
+pub Result<SurfaceHandle, GpuError> create_surface(mut VulkanBackend* self, NativeSurface native, SurfaceConfig cfg) {
+    if (mut vk.vx_vk_ctx* c = self.raw) {
+        mut u32 w = cfg.width;
+        if (w == 0) w = native.width;
+        mut u32 h = cfg.height;
+        if (h == 0) h = native.height;
+        u32 id = vk.vx_vk_create_surface(c, native.kind, native.display, native.window, w, h,
+            present_u32(cfg.present_mode), cfg.transparent);
+        if (id == 0) return err(GpuError.SurfaceLost);
+        return ok(SurfaceHandle { id: id });
+    }
+    return err(GpuError.DeviceLost);
+}
+
+pub Status<GpuError> resize_surface(mut VulkanBackend* self, SurfaceHandle s, u32 width, u32 height) {
+    _ = s;
+    if (mut vk.vx_vk_ctx* c = self.raw) {
+        if (!vk.vx_vk_rebuild_swapchain(c, width, height)) return Status.Err { error: GpuError.SurfaceLost };
+        return Status.Ok;
+    }
+    return Status.Err { error: GpuError.DeviceLost };
+}
+
+pub Result<Frame, GpuError> acquire_frame(mut VulkanBackend* self, SurfaceHandle s) {
+    if (mut vk.vx_vk_ctx* c = self.raw) {
+        mut u32 idx = 0;
+        if (!vk.vx_vk_acquire_frame(c, &mut idx)) return err(GpuError.SurfaceLost);
+        return ok(Frame {
+            surface: s,
+            texture: TextureHandle { id: 0x7F000000 | idx },
+            image_index: idx,
+            width: c.swap_w,
+            height: c.swap_h,
+        });
+    }
+    return err(GpuError.DeviceLost);
+}
+
+pub Status<GpuError> present_frame(mut VulkanBackend* self, Frame frame) {
+    if (mut vk.vx_vk_ctx* c = self.raw) {
+        if (!vk.vx_vk_present_frame(c, frame.image_index)) return Status.Err { error: GpuError.SurfaceLost };
+        return Status.Ok;
+    }
+    return Status.Err { error: GpuError.DeviceLost };
+}
+
+pub TextureFormat surface_format(mut VulkanBackend* self, SurfaceHandle s) {
+    _ = s;
+    if (mut vk.vx_vk_ctx* c = self.raw) {
+        u32 code = vk.vx_vk_surface_format(c);
+        if (code == 0) return TextureFormat.RGBA8_UNorm;
+        if (code == 1) return TextureFormat.RGBA8_sRGB;
+        if (code == 15) return TextureFormat.RGB10A2_UNorm;
+        if (code == 16) return TextureFormat.BGRA8_sRGB;
+    }
+    return TextureFormat.BGRA8_UNorm;
+}
+
+pub void destroy_surface(mut VulkanBackend* self, SurfaceHandle s) {
+    _ = s;
+    if (mut vk.vx_vk_ctx* c = self.raw) vk.vx_vk_destroy_surface(c);
+}
+
+// ----- Commands -----
+
+pub u32 cmd_begin(mut VulkanBackend* self) {
+    if (mut vk.vx_vk_ctx* c = self.raw) return vk.vx_vk_cmd_begin(c);
+    return 0;
+}
+
+pub void cmd_discard(mut VulkanBackend* self, u32 cmd) {
+    if (mut vk.vx_vk_ctx* c = self.raw) vk.vx_vk_cmd_discard(c, cmd);
+}
+
+pub void cmd_begin_render_pass(mut VulkanBackend* self, u32 cmd, RenderPassDesc desc) {
+    if (mut vk.vx_vk_ctx* c = self.raw) {
+        if (desc.color_attachments.len > 0) {
+            ColorAttachment ca = desc.color_attachments[0];
+            mut u32 depth_id = 0;
+            mut u32 depth_load = 0;
+            mut u32 depth_store = 0;
+            mut f32 depth_v = 1.0;
+            mut u32 st_load = 0;
+            mut u32 st_store = 0;
+            mut u32 st_v = 0;
+            if (desc.depth_attachment.is_some()) {
+                DepthAttachment da = desc.depth_attachment.unwrap();
+                depth_id = da.texture.id;
+                depth_load = load_u32(da.load);
+                depth_store = store_u32(da.store);
+                depth_v = da.clear_depth;
+                st_load = load_u32(da.stencil_load);
+                st_store = store_u32(da.stencil_store);
+                st_v = da.clear_stencil;
+            }
+            vk.vx_vk_cmd_begin_render_pass(
+                c, cmd,
+                ca.texture.id, load_u32(ca.load), store_u32(ca.store),
+                ca.clear_color.x, ca.clear_color.y, ca.clear_color.z, ca.clear_color.w,
+                ca.resolve_target.id,
+                depth_id, depth_load, depth_store, depth_v,
+                st_load, st_store, st_v
+            );
+        }
+    }
+}
+
+pub void cmd_end_render_pass(mut VulkanBackend* self, u32 cmd) {
+    if (mut vk.vx_vk_ctx* c = self.raw) vk.vx_vk_cmd_end_render_pass(c, cmd);
+}
+
+pub void cmd_set_viewport(mut VulkanBackend* self, u32 cmd, f32 x, f32 y, f32 w, f32 h, f32 min_depth, f32 max_depth) {
+    if (mut vk.vx_vk_ctx* c = self.raw) vk.vx_vk_cmd_set_viewport(c, cmd, x, y, w, h, min_depth, max_depth);
+}
+
+pub void cmd_set_scissor(mut VulkanBackend* self, u32 cmd, i32 x, i32 y, u32 w, u32 h) {
+    if (mut vk.vx_vk_ctx* c = self.raw) vk.vx_vk_cmd_set_scissor(c, cmd, x, y, w, h);
+}
+
+pub void cmd_bind_raster_pipeline(mut VulkanBackend* self, u32 cmd, PipelineHandle pipe) {
+    if (mut vk.vx_vk_ctx* c = self.raw) vk.vx_vk_cmd_bind_raster(c, cmd, pipe.id);
+}
+
+pub void cmd_bind_compute_pipeline(mut VulkanBackend* self, u32 cmd, PipelineHandle pipe) {
+    if (mut vk.vx_vk_ctx* c = self.raw) vk.vx_vk_cmd_bind_compute(c, cmd, pipe.id);
+}
+
+pub void cmd_bind_rt_pipeline(mut VulkanBackend* self, u32 cmd, PipelineHandle pipe) {
+    if (mut vk.vx_vk_ctx* c = self.raw) vk.vx_vk_cmd_bind_rt(c, cmd, pipe.id);
+}
+
+pub void cmd_push_constants(mut VulkanBackend* self, u32 cmd, u8[] data) {
+    if (mut vk.vx_vk_ctx* c = self.raw) {
+        if (data.len > 0) vk.vx_vk_cmd_push_constants(c, cmd, &data[0] as void*, data.len);
+    }
+}
+
+pub void cmd_bind_vertex_buffer(mut VulkanBackend* self, u32 cmd, u32 slot, BufferHandle buf, usize offset) {
+    if (mut vk.vx_vk_ctx* c = self.raw) vk.vx_vk_cmd_bind_vertex_buffer(c, cmd, slot, buf.id, offset);
+}
+
+pub void cmd_bind_index_buffer(mut VulkanBackend* self, u32 cmd, BufferHandle buf, usize offset, IndexType idx_type) {
+    if (mut vk.vx_vk_ctx* c = self.raw) {
+        mut u32 is_u16 = 0;
+        match (idx_type) { IndexType.U16 => is_u16 = 1, IndexType.U32 => is_u16 = 0, }
+        vk.vx_vk_cmd_bind_index_buffer(c, cmd, buf.id, offset, is_u16);
+    }
+}
+
+pub void cmd_draw(mut VulkanBackend* self, u32 cmd, u32 vertex_count, u32 instance_count, u32 first_vertex, u32 first_instance) {
+    if (mut vk.vx_vk_ctx* c = self.raw) vk.vx_vk_cmd_draw(c, cmd, vertex_count, instance_count, first_vertex, first_instance);
+}
+
+pub void cmd_draw_indexed(mut VulkanBackend* self, u32 cmd, u32 index_count, u32 instance_count, u32 first_index, i32 vertex_offset, u32 first_instance) {
+    if (mut vk.vx_vk_ctx* c = self.raw) vk.vx_vk_cmd_draw_indexed(c, cmd, index_count, instance_count, first_index, vertex_offset, first_instance);
+}
+
+pub void cmd_dispatch(mut VulkanBackend* self, u32 cmd, u32 group_x, u32 group_y, u32 group_z) {
+    if (mut vk.vx_vk_ctx* c = self.raw) vk.vx_vk_cmd_dispatch(c, cmd, group_x, group_y, group_z);
+}
+
+pub void cmd_build_blas(mut VulkanBackend* self, u32 cmd, BlasHandle blas) {
+    if (mut vk.vx_vk_ctx* c = self.raw) vk.vx_vk_cmd_build_blas(c, cmd, blas.id);
+}
+
+pub void cmd_build_tlas(mut VulkanBackend* self, u32 cmd, TlasHandle tlas, RtInstance[] instances) {
+    if (mut vk.vx_vk_ctx* c = self.raw) {
+        if (instances.len == 0) {
+            vk.vx_vk_cmd_build_tlas(c, cmd, tlas.id, null, 0);
+            return;
+        }
+        mut List<vk.vx_vk_rt_inst_in> raw_insts = list.create<vk.vx_vk_rt_inst_in>(ctx.allocator);
+        defer raw_insts.destroy();
+        for (i in 0..instances.len) {
+            _ = raw_insts.push(vk.vx_vk_rt_inst_in {
+                transform: &instances[i].transform.m[0],
+                custom_index: instances[i].custom_index,
+                mask: instances[i].mask,
+                sbt_offset: instances[i].sbt_offset,
+                blas_handle: instances[i].blas.id,
+            });
+        }
+        vk.vx_vk_cmd_build_tlas(c, cmd, tlas.id, &raw_insts.items()[0], raw_insts.len);
+    }
+}
+
+pub void cmd_trace_rays(mut VulkanBackend* self, u32 cmd, u32 width, u32 height, u32 depth) {
+    if (mut vk.vx_vk_ctx* c = self.raw) vk.vx_vk_cmd_trace_rays(c, cmd, width, height, depth);
+}
+
+pub void cmd_copy_buffer(mut VulkanBackend* self, u32 cmd, BufferHandle src, usize src_off, BufferHandle dst, usize dst_off, usize size) {
+    if (mut vk.vx_vk_ctx* c = self.raw) vk.vx_vk_cmd_copy_buffer(c, cmd, src.id, src_off, dst.id, dst_off, size);
+}
+
+pub void cmd_barrier(mut VulkanBackend* self, u32 cmd, Barrier barrier) {
+    if (mut vk.vx_vk_ctx* c = self.raw) vk.vx_vk_cmd_barrier(c, cmd, barrier_u32(barrier));
+}
+
+pub void cmd_resource_barriers(mut VulkanBackend* self, u32 cmd, TextureBarrier[] textures, BufferBarrier[] buffers) {
+    if (mut vk.vx_vk_ctx* c = self.raw) {
+        mut List<vk.vx_vk_tex_barrier_in> tb = list.create<vk.vx_vk_tex_barrier_in>(ctx.allocator);
+        defer tb.destroy();
+        mut List<vk.vx_vk_buf_barrier_in> bb = list.create<vk.vx_vk_buf_barrier_in>(ctx.allocator);
+        defer bb.destroy();
+        for (t in textures) {
+            _ = tb.push(vk.vx_vk_tex_barrier_in {
+                handle: t.texture.id, before: state_u32(t.before), after: state_u32(t.after),
+                base_mip: t.base_mip, mip_count: t.mip_count, base_layer: t.base_layer, layer_count: t.layer_count,
+            });
+        }
+        for (b in buffers) {
+            _ = bb.push(vk.vx_vk_buf_barrier_in {
+                handle: b.buffer.id, before: state_u32(b.before), after: state_u32(b.after),
+                offset: b.offset, size: b.size,
+            });
+        }
+        vk.vx_vk_tex_barrier_in? mut tp = null;
+        if (tb.len > 0) tp = &tb.items()[0];
+        vk.vx_vk_buf_barrier_in? mut bp = null;
+        if (bb.len > 0) bp = &bb.items()[0];
+        vk.vx_vk_cmd_resource_barriers(c, cmd, tp, tb.len, bp, bb.len);
+    }
+}
+
+pub void cmd_set_stencil_reference(mut VulkanBackend* self, u32 cmd, u32 reference) {
+    if (mut vk.vx_vk_ctx* c = self.raw) vk.vx_vk_cmd_set_stencil_reference(c, cmd, reference);
+}
+
+pub void cmd_draw_indirect(mut VulkanBackend* self, u32 cmd, bool indexed, BufferHandle args, usize offset, u32 draw_count, u32 stride, BufferHandle count, usize count_offset) {
+    if (mut vk.vx_vk_ctx* c = self.raw) {
+        vk.vx_vk_cmd_draw_indirect(c, cmd, indexed, args.id, offset, draw_count, stride, count.id, count_offset);
+    }
+}
+
+pub void cmd_dispatch_indirect(mut VulkanBackend* self, u32 cmd, BufferHandle args, usize offset) {
+    if (mut vk.vx_vk_ctx* c = self.raw) vk.vx_vk_cmd_dispatch_indirect(c, cmd, args.id, offset);
+}
+
+pub void cmd_copy_buffer_to_texture(mut VulkanBackend* self, u32 cmd, BufferTextureLayout src, TextureHandle dst, TextureRegion region) {
+    if (mut vk.vx_vk_ctx* c = self.raw) {
+        vk.vx_vk_region_in r = region_in(region);
+        vk.vx_vk_cmd_copy_buffer_to_texture(c, cmd, src.buffer.id, src.offset, src.bytes_per_row, src.rows_per_image, dst.id, &r);
+    }
+}
+
+pub void cmd_copy_texture_to_buffer(mut VulkanBackend* self, u32 cmd, TextureHandle src, TextureRegion region, BufferTextureLayout dst) {
+    if (mut vk.vx_vk_ctx* c = self.raw) {
+        vk.vx_vk_region_in r = region_in(region);
+        vk.vx_vk_cmd_copy_texture_to_buffer(c, cmd, src.id, &r, dst.buffer.id, dst.offset, dst.bytes_per_row, dst.rows_per_image);
+    }
+}
+
+pub void cmd_copy_texture(mut VulkanBackend* self, u32 cmd, TextureHandle src, TextureRegion src_region, TextureHandle dst, TextureRegion dst_region) {
+    if (mut vk.vx_vk_ctx* c = self.raw) {
+        vk.vx_vk_region_in sr = region_in(src_region);
+        vk.vx_vk_region_in dr = region_in(dst_region);
+        vk.vx_vk_cmd_copy_texture(c, cmd, src.id, &sr, dst.id, &dr);
+    }
+}
+
+pub void cmd_blit_texture(mut VulkanBackend* self, u32 cmd, TextureHandle src, TextureRegion src_region, TextureHandle dst, TextureRegion dst_region, Filter filter) {
+    if (mut vk.vx_vk_ctx* c = self.raw) {
+        vk.vx_vk_region_in sr = region_in(src_region);
+        vk.vx_vk_region_in dr = region_in(dst_region);
+        vk.vx_vk_cmd_blit_texture(c, cmd, src.id, &sr, dst.id, &dr, filter_u32(filter));
+    }
+}
+
+pub void cmd_generate_mipmaps(mut VulkanBackend* self, u32 cmd, TextureHandle tex) {
+    if (mut vk.vx_vk_ctx* c = self.raw) vk.vx_vk_cmd_generate_mipmaps(c, cmd, tex.id);
+}
+
+pub void cmd_reset_queries(mut VulkanBackend* self, u32 cmd, QuerySetHandle qs, u32 first, u32 count) {
+    if (mut vk.vx_vk_ctx* c = self.raw) vk.vx_vk_cmd_reset_queries(c, cmd, qs.id, first, count);
+}
+
+pub void cmd_write_timestamp(mut VulkanBackend* self, u32 cmd, QuerySetHandle qs, u32 index) {
+    if (mut vk.vx_vk_ctx* c = self.raw) vk.vx_vk_cmd_write_timestamp(c, cmd, qs.id, index);
+}
+
+pub void cmd_push_debug_group(mut VulkanBackend* self, u32 cmd, string label) {
+    if (mut vk.vx_vk_ctx* c = self.raw) vk.vx_vk_cmd_push_debug_group(c, cmd, label.ptr as char*, label.len);
+}
+
+pub void cmd_pop_debug_group(mut VulkanBackend* self, u32 cmd) {
+    if (mut vk.vx_vk_ctx* c = self.raw) vk.vx_vk_cmd_pop_debug_group(c, cmd);
+}
+
+pub void cmd_insert_debug_marker(mut VulkanBackend* self, u32 cmd, string label) {
+    if (mut vk.vx_vk_ctx* c = self.raw) vk.vx_vk_cmd_insert_debug_marker(c, cmd, label.ptr as char*, label.len);
+}
+
+pub Result<u64, GpuError> cmd_submit(mut VulkanBackend* self, u32[] cmds, bool wait) {
+    if (mut vk.vx_vk_ctx* c = self.raw) {
+        if (cmds.len == 0) return err(GpuError.InvalidArgument);
+        u64 v = vk.vx_vk_cmd_submit(c, &cmds[0], cmds.len, wait);
+        if (v == 0) return err(GpuError.InvalidArgument);
+        return ok(v);
+    }
+    return err(GpuError.DeviceLost);
+}

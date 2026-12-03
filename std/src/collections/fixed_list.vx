@@ -1,0 +1,174 @@
+/// Fixed-capacity contiguous list (`FixedList<T>`) over caller-provided storage (no dynamic allocation).
+///
+/// ```vex
+/// import std.collections.fixed_list.FixedList;
+///
+/// mut int[16] storage = [];
+/// mut FixedList<int> xs = FixedList<int> { storage: &mut storage };
+/// xs.push(42).unwrap();
+/// ```
+module std.collections.fixed_list;
+
+import std.core.*;
+
+/// Error returned when pushing into a full fixed-capacity collection.
+pub enum CapacityError {
+    /// The fixed backing storage has no remaining capacity.
+    Full,
+}
+
+/// A fixed-capacity list backed by a caller-provided `mut T[]` slice.
+/// Follows NASA Power-of-10 Rule 3 (zero dynamic allocation).
+pub struct FixedList<T> {
+    pub mut T[] storage;
+    pub usize len;
+}
+
+/// Returns the number of elements currently stored in `self`.
+pub usize len<T>(FixedList<T>* self) {
+    return self.len;
+}
+
+/// Returns `true` if `self` holds no elements.
+pub bool is_empty<T>(FixedList<T>* self) {
+    return self.len == 0;
+}
+
+/// Returns `true` if `self.len == self.storage.len`.
+pub bool is_full<T>(FixedList<T>* self) {
+    return self.len >= self.storage.len;
+}
+
+/// Returns the maximum number of elements `self` can hold.
+pub usize capacity<T>(FixedList<T>* self) {
+    return self.storage.len;
+}
+
+/// Resets `self.len` to 0.
+pub void clear<T>(mut FixedList<T>* self) {
+    self.len = 0;
+}
+
+/// Appends `value` to `self`, or returns `CapacityError.Full` if full.
+pub Status<CapacityError> push<T>(mut FixedList<T>* self, T value) {
+    assert(self.len <= self.storage.len, "FixedList invariant: len <= storage.len");
+    if (self.len >= self.storage.len) {
+        return Status.Err { error: CapacityError.Full };
+    }
+    self.storage[self.len] = value;
+    self.len += 1;
+    return Status.Ok;
+}
+
+/// Removes and returns the last element, or `Option.None` if empty.
+pub Option<T> pop<T>(mut FixedList<T>* self) {
+    if (self.len == 0) return none();
+    self.len -= 1;
+    return some(self.storage[self.len]);
+}
+
+/// Returns a read-only pointer to element `index`, or `null` if `index >= self.len`.
+@borrow
+pub T? get<T>(FixedList<T>* self, usize index) {
+    if (index >= self.len) return null;
+    return &self.storage[index];
+}
+
+/// Returns a mutable pointer to element `index`, or `null` if `index >= self.len`.
+@borrow
+pub mut T? get_mut<T>(mut FixedList<T>* self, usize index) {
+    if (index >= self.len) return null;
+    return &mut self.storage[index];
+}
+
+/// Overwrites element `index` with `value`. Panics if `index >= self.len`.
+pub void set<T>(mut FixedList<T>* self, usize index, T value) {
+    assert(index < self.len, "FixedList.set index out of bounds");
+    self.storage[index] = value;
+}
+
+/// Inserts `value` at `index`, shifting subsequent elements right. Returns `CapacityError.Full` if full.
+pub Status<CapacityError> insert<T>(mut FixedList<T>* self, usize index, T value) {
+    assert(index <= self.len, "FixedList.insert index out of bounds");
+    if (self.len >= self.storage.len) {
+        return Status.Err { error: CapacityError.Full };
+    }
+    mut usize i = self.len;
+    while (i > index) {
+        self.storage[i] = self.storage[i - 1];
+        i -= 1;
+    }
+    self.storage[index] = value;
+    self.len += 1;
+    return Status.Ok;
+}
+
+/// Removes and returns the element at `index`, shifting subsequent elements left.
+pub T remove<T>(mut FixedList<T>* self, usize index) {
+    assert(index < self.len, "FixedList.remove index out of bounds");
+    T removed = self.storage[index];
+    mut usize i = index;
+    while (i + 1 < self.len) {
+        self.storage[i] = self.storage[i + 1];
+        i += 1;
+    }
+    self.len -= 1;
+    return removed;
+}
+
+/// Removes and returns the element at `index` in O(1) time by swapping it with the last element.
+pub T swap_remove<T>(mut FixedList<T>* self, usize index) {
+    assert(index < self.len, "FixedList.swap_remove index out of bounds");
+    T removed = self.storage[index];
+    self.len -= 1;
+    if (index < self.len) {
+        self.storage[index] = self.storage[self.len];
+    }
+    return removed;
+}
+
+/// Shortens `self` to `new_len` elements.
+pub void truncate<T>(mut FixedList<T>* self, usize new_len) {
+    if (new_len < self.len) {
+        self.len = new_len;
+    }
+}
+
+/// Appends all elements of `slice` to `self`, or returns `CapacityError.Full` without modifying `self` if it would not fit.
+pub Status<CapacityError> extend<T>(mut FixedList<T>* self, T[] slice) {
+    if (slice.len > self.storage.len - self.len) {
+        return Status.Err { error: CapacityError.Full };
+    }
+    for (x in slice) {
+        self.storage[self.len] = x;
+        self.len += 1;
+    }
+    return Status.Ok;
+}
+
+/// Returns a read-only slice of the active elements in `self`.
+pub T[] items<T>(FixedList<T>* self) {
+    assert(self.len <= self.storage.len, "FixedList invariant: len <= storage.len");
+    return self.storage[0..self.len];
+}
+
+/// Returns a writable slice of the active elements in `self`.
+pub mut T[] items_mut<T>(mut FixedList<T>* self) {
+    assert(self.len <= self.storage.len, "FixedList invariant: len <= storage.len");
+    if (self.len == 0) return @slice(self.storage.ptr, 0);
+    return @slice(&mut self.storage[0], self.len);
+}
+
+/// Returns a pointer to the first element, or `null` if empty.
+@borrow
+pub T? first<T>(FixedList<T>* self) {
+    if (self.len == 0) return null;
+    return &self.storage[0];
+}
+
+/// Returns a pointer to the last element, or `null` if empty.
+@borrow
+pub T? last<T>(FixedList<T>* self) {
+    if (self.len == 0) return null;
+    return &self.storage[self.len - 1];
+}

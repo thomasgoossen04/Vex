@@ -1,0 +1,138 @@
+module mem.fixed_buffer_allocator_test;
+
+import std.core;
+import std.mem;
+import std.mem.AllocError;
+import std.mem.fixed_buffer_allocator.FixedBufferAllocator;
+
+/// Whether `inner` lies entirely inside `outer`.
+bool within(u8[] outer, u8[] inner) {
+    usize lo = outer.ptr as usize;
+    usize p = inner.ptr as usize;
+    return p >= lo && p + inner.len <= lo + outer.len;
+}
+
+test "allocations come from the buffer, in order" {
+    mut u8[256] storage;
+    mut FixedBufferAllocator fba = FixedBufferAllocator { buffer: &mut storage };
+    mut u8[] a = fba.alloc(10, 1).expect("a");
+    mut u8[] b = fba.alloc(20, 1).expect("b");
+    assert(within(fba.buffer, a));
+    assert(within(fba.buffer, b));
+    assert_eq(b.ptr as usize, (a.ptr as usize) + 10);
+    assert_eq(fba.used(), 30 as usize);
+    a[9] = 1;
+    b[0] = 2;
+    assert_eq(storage[9], 1 as u8);
+    assert_eq(storage[10], 2 as u8);
+}
+
+test "alignment is applied to the address, even for an unaligned buffer" {
+    mut u8[512] storage;
+    // Start the buffer at an odd address.
+    mut FixedBufferAllocator fba = FixedBufferAllocator { buffer: @slice(&mut storage[1], storage.len - 1) };
+    usize[4] aligns = [2, 8, 16, 64];
+    for (a in aligns) {
+        mut u8[] buf = fba.alloc(3, a).expect("aligned alloc");
+        assert(mem.is_aligned(buf.ptr as usize, a), "misaligned");
+        assert(within(fba.buffer, buf));
+    }
+}
+
+test "running out of space is OutOfMemory and leaves the allocator usable" {
+    mut u8[64] storage;
+    mut FixedBufferAllocator fba = FixedBufferAllocator { buffer: &mut storage };
+    _ = fba.alloc(60, 1).expect("fits");
+    AllocError full = fba.alloc(8, 1).unwrap_err();
+    assert(full == AllocError.OutOfMemory);
+    assert_eq(fba.used(), 60 as usize);
+    mut u8[] rest = fba.alloc(4, 1).expect("exactly fills the buffer");
+    assert_eq(rest.len, 4 as usize);
+    AllocError empty = fba.alloc(1, 1).unwrap_err();
+    assert(empty == AllocError.OutOfMemory);
+}
+
+test "an empty buffer can't allocate" {
+    mut FixedBufferAllocator fba = FixedBufferAllocator {};
+    AllocError e = fba.alloc(1, 1).unwrap_err();
+    assert(e == AllocError.OutOfMemory);
+}
+
+test "bad layouts are rejected" {
+    mut u8[64] storage;
+    mut FixedBufferAllocator fba = FixedBufferAllocator { buffer: &mut storage };
+    AllocError zero = fba.alloc(0, 8).unwrap_err();
+    assert(zero == AllocError.InvalidLayout);
+    AllocError odd = fba.alloc(8, 12).unwrap_err();
+    assert(odd == AllocError.InvalidLayout);
+}
+
+test "free reclaims only the most recent allocation" {
+    mut u8[128] storage;
+    mut FixedBufferAllocator fba = FixedBufferAllocator { buffer: &mut storage };
+    mut u8[] a = fba.alloc(16, 1).expect("a");
+    mut u8[] b = fba.alloc(16, 1).expect("b");
+    fba.free(a, 1);
+    assert_eq(fba.used(), 32 as usize);
+    fba.free(b, 1);
+    assert_eq(fba.used(), 16 as usize);
+    mut u8[] c = fba.alloc(16, 1).expect("c");
+    assert_eq(c.ptr as usize, b.ptr as usize);
+}
+
+test "realloc grows the most recent allocation in place" {
+    mut u8[128] storage;
+    mut FixedBufferAllocator fba = FixedBufferAllocator { buffer: &mut storage };
+    mut u8[] a = fba.alloc(8, 1).expect("a");
+    a[7] = 9;
+    mut u8[] grown = fba.realloc(a, 100, 1).expect("grow in place");
+    assert_eq(grown.ptr as usize, a.ptr as usize);
+    assert_eq(grown.len, 100 as usize);
+    assert_eq(grown[7], 9 as u8);
+    assert_eq(fba.used(), 100 as usize);
+    AllocError too_big = fba.realloc(grown, 200, 1).unwrap_err();
+    assert(too_big == AllocError.OutOfMemory);
+    mut u8[] shrunk = fba.realloc(grown, 4, 1).expect("shrink");
+    assert_eq(shrunk.len, 4 as usize);
+    assert_eq(fba.used(), 4 as usize);
+}
+
+test "realloc of an older allocation copies" {
+    mut u8[128] storage;
+    mut FixedBufferAllocator fba = FixedBufferAllocator { buffer: &mut storage };
+    mut u8[] a = fba.alloc(4, 1).expect("a");
+    _ = fba.alloc(4, 1).expect("b");
+    for (i, mut x* in a) {
+        *x = (i as u8) + 1;
+    }
+    mut u8[] moved = fba.realloc(a, 16, 1).expect("grow by copying");
+    assert(moved.ptr as usize != a.ptr as usize);
+    assert_eq(moved[0], 1 as u8);
+    assert_eq(moved[3], 4 as u8);
+    mut u8[] smaller = fba.realloc(a, 2, 1).expect("shrinking never moves");
+    assert_eq(smaller.ptr as usize, a.ptr as usize);
+}
+
+test "reset reclaims everything" {
+    mut u8[64] storage;
+    mut FixedBufferAllocator fba = FixedBufferAllocator { buffer: &mut storage };
+    mut u8[] first = fba.alloc(64, 1).expect("fill");
+    fba.reset();
+    assert_eq(fba.used(), 0 as usize);
+    mut u8[] again = fba.alloc(64, 1).expect("fill again");
+    assert_eq(again.ptr as usize, first.ptr as usize);
+}
+
+test "works with the typed helpers in std.mem" {
+    mut u8[1024] storage;
+    mut FixedBufferAllocator fba = FixedBufferAllocator { buffer: &mut storage };
+    mut u32[] xs = mem.alloc_slice<u32>(&mut fba, 10).expect("alloc");
+    assert(mem.is_aligned(xs.ptr as usize, @alignof(u32)));
+    for (i, mut x* in xs) {
+        *x = i as u32;
+    }
+    xs = mem.realloc_slice(&mut fba, xs, 20).expect("grow");
+    assert_eq(xs[9], 9 as u32);
+    mem.free_slice(&mut fba, xs);
+    assert_eq(fba.used(), 0 as usize);
+}

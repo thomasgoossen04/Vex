@@ -1,0 +1,85 @@
+module std.tests.csv_test;
+
+import std.core.*;
+import std.csv;
+import std.csv.CsvError;
+import std.csv.Options;
+import std.csv.Reader;
+import std.csv.Record;
+import std.csv.Writer;
+import std.string.builder;
+import std.string.builder.StringBuilder;
+
+test "csv parse basic quoted and multiline" {
+    string data = "a,b,c\r\n1,\"two,2\",\"line1\nline2\"\r\n\"he said \"\"hi\"\"\",,\n";
+    mut Reader r = csv.reader(data);
+
+    mut Record r0 = r.next_record(ctx.allocator).unwrap().unwrap();
+    defer r0.destroy(ctx.allocator);
+    assert_eq(r0.fields.len, 3 as usize);
+    assert_eq(r0.fields[0], "a");
+    assert_eq(r0.fields[1], "b");
+    assert_eq(r0.fields[2], "c");
+
+    mut Record r1 = r.next_record(ctx.allocator).unwrap().unwrap();
+    defer r1.destroy(ctx.allocator);
+    assert_eq(r1.fields.len, 3 as usize);
+    assert_eq(r1.fields[0], "1");
+    assert_eq(r1.fields[1], "two,2");
+    assert_eq(r1.fields[2], "line1\nline2");
+
+    mut Record r2 = r.next_record(ctx.allocator).unwrap().unwrap();
+    defer r2.destroy(ctx.allocator);
+    assert_eq(r2.fields.len, 3 as usize);
+    assert_eq(r2.fields[0], "he said \"hi\"");
+    assert_eq(r2.fields[1], "");
+    assert_eq(r2.fields[2], "");
+
+    Option<Record> eof = r.next_record(ctx.allocator).unwrap();
+    assert(eof.is_none());
+}
+
+test "csv custom delimiter and trim" {
+    mut Options opts = csv.default_options();
+    opts.delimiter = ';';
+    opts.trim_spaces = true;
+    opts.skip_empty_lines = true;
+
+    mut Reader r = csv.reader_with("\n  alpha ; beta ; \" gamma \" \n\n", opts);
+    mut Record rec = r.next_record(ctx.allocator).unwrap().unwrap();
+    defer rec.destroy(ctx.allocator);
+    assert_eq(rec.fields.len, 3 as usize);
+    assert_eq(rec.fields[0], "alpha");
+    assert_eq(rec.fields[1], "beta");
+    assert_eq(rec.fields[2], " gamma ");
+}
+
+test "csv writer round-trip" {
+    mut StringBuilder sb = builder.create(ctx.allocator);
+    defer sb.destroy();
+
+    mut Writer w = csv.writer(&mut sb);
+    w.write_record(["name", "note"]).unwrap();
+    w.write_record(["Ada", "likes, \"quotes\"\nand lines"]).unwrap();
+
+    mut Reader r = csv.reader(sb.view());
+    mut Record h = r.next_record(ctx.allocator).unwrap().unwrap();
+    defer h.destroy(ctx.allocator);
+    assert_eq(h.fields[0], "name");
+    assert_eq(h.fields[1], "note");
+
+    mut Record row = r.next_record(ctx.allocator).unwrap().unwrap();
+    defer row.destroy(ctx.allocator);
+    assert_eq(row.fields[0], "Ada");
+    assert_eq(row.fields[1], "likes, \"quotes\"\nand lines");
+}
+
+test "csv errors" {
+    mut Reader r1 = csv.reader("\"unterminated");
+    Result<Option<Record>, CsvError> e1 = r1.next_record(ctx.allocator);
+    assert_eq(e1.unwrap_err(), CsvError.UnterminatedQuote);
+
+    mut Reader r2 = csv.reader("a\"b,c");
+    Result<Option<Record>, CsvError> e2 = r2.next_record(ctx.allocator);
+    assert_eq(e2.unwrap_err(), CsvError.UnexpectedQuote);
+}

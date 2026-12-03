@@ -1,0 +1,241 @@
+module main;
+
+import std.core.*;
+import std.fmt;
+import std.log;
+import std.os;
+import std.time;
+import std.math.vec.vec3;
+import std.math.vec.vec4;
+import std.math.mat;
+import gpu;
+import gpu.backend.*;
+import gpu.window;
+import shaders;
+import ui;
+
+struct GpuState {
+    gpu.Device dev;
+    gpu.Surface surface;
+    gpu.Buffer<shaders.Vertex> tri_vbuf;
+    gpu.Buffer<shaders.Vertex> ui_vbuf;
+    gpu.Pipeline pipe;
+    BackendKind kind;
+}
+
+Result<GpuState, GpuError> init_gpu(BackendKind kind, mut window.Window* win) {
+    mut gpu.Device dev = try gpu.open_with(kind);
+    errdefer dev.destroy();
+
+    window.Extent2D sz = win.size();
+    mut gpu.Surface surface = try dev.create_surface(
+        win.native_surface(),
+        SurfaceConfig { width: sz.width, height: sz.height, present_mode: PresentMode.Fifo }
+    );
+
+    shaders.Vertex[3] triangle = [
+        shaders.Vertex { pos: vec3( 0.0,  0.65, 0.0), color: vec3(1.0, 0.2, 0.25) },
+        shaders.Vertex { pos: vec3(-0.6, -0.50, 0.0), color: vec3(0.2, 0.95, 0.35) },
+        shaders.Vertex { pos: vec3( 0.6, -0.50, 0.0), color: vec3(0.2, 0.45, 1.0) },
+    ];
+    mut gpu.Buffer<shaders.Vertex> tri_vbuf = dev.create_buffer_from<shaders.Vertex>(
+        triangle, USAGE_VERTEX, MemoryLocation.CpuToGpu
+    ).expect("vertex buffer");
+
+    mut gpu.Buffer<shaders.Vertex> ui_vbuf = dev.create_buffer<shaders.Vertex>(
+        ui.MAX_UI_VERTS, USAGE_VERTEX, MemoryLocation.CpuToGpu
+    ).expect("ui vertex buffer");
+
+    mut gpu.Pipeline pipe = dev.create_raster_pipeline(RasterPipelineDesc {
+        vertex: gpu.shader("shaders", "vs_main"),
+        fragment: gpu.shader("shaders", "fs_main"),
+        color_formats: [surface.format()],
+    }).expect("raster pipeline");
+
+    Capabilities caps = dev.capabilities();
+    string bname = backend_label(caps.backend);
+    fmt.println("Active backend [{}]: {}", [fmt.s(bname), fmt.s(caps.device_name)]);
+
+    mut u8[128] title_buf;
+    string title = fmt.bufprint(&mut title_buf, "Vex GPU — Triangle [{}]", [fmt.s(bname)]);
+    win.set_title(title);
+
+    return ok(GpuState {
+        dev: dev,
+        surface: surface,
+        tri_vbuf: tri_vbuf,
+        ui_vbuf: ui_vbuf,
+        pipe: pipe,
+        kind: caps.backend,
+    });
+}
+
+void destroy_gpu(mut GpuState* g) {
+    g.dev.wait_idle();
+    g.pipe.destroy();
+    g.ui_vbuf.destroy();
+    g.tri_vbuf.destroy();
+    g.surface.destroy();
+    g.dev.destroy();
+}
+
+string backend_label(BackendKind k) {
+    match (k) {
+        BackendKind.DirectX12 => return "DirectX 12",
+        BackendKind.DirectX11 => return "DirectX 11",
+        BackendKind.Metal => return "Metal",
+        BackendKind.Vulkan => return "Vulkan 1.3",
+        BackendKind.OpenGL => return "OpenGL 4.5",
+        BackendKind.Null => return "Null",
+        BackendKind.Auto => return "Auto",
+    }
+}
+
+BackendKind next_backend(BackendKind cur) {
+    match (cur) {
+        BackendKind.DirectX12 => return BackendKind.DirectX11,
+        BackendKind.DirectX11 => return BackendKind.Metal,
+        BackendKind.Metal => return BackendKind.Vulkan,
+        BackendKind.Vulkan => return BackendKind.OpenGL,
+        BackendKind.OpenGL => return BackendKind.DirectX12,
+        else => return BackendKind.Null,
+    }
+}
+
+u32 backend_theme_id(BackendKind k) {
+    match (k) {
+        BackendKind.DirectX12 => return 0,
+        BackendKind.DirectX11 => return 1,
+        BackendKind.Vulkan => return 2,
+        BackendKind.OpenGL => return 3,
+        BackendKind.Metal => return 4,
+        else => return 2,
+    }
+}
+
+window.Window open_app_window(bool headless) {
+    if (headless) return window.open_headless(800, 600).expect("headless window");
+    return window.open("Vex GPU — Triangle", 800, 600).expect("window");
+}
+
+int main() {
+    ctx.level = log.Level.Debug;
+    bool headless = os.env("VEX_HEADLESS").is_some();
+
+    mut window.Window win = open_app_window(headless);
+    defer win.destroy();
+
+    mut BackendKind initial_kind = BackendKind.Auto;
+    var env_b = os.env("VEX_GPU_BACKEND");
+    if (env_b.is_some()) {
+        string v = env_b.unwrap();
+        if (v == "dx12" || v == "d3d12") initial_kind = BackendKind.DirectX12;
+        if (v == "dx11" || v == "d3d11") initial_kind = BackendKind.DirectX11;
+        if (v == "metal" || v == "mtl") initial_kind = BackendKind.Metal;
+        if (v == "vulkan" || v == "vk") initial_kind = BackendKind.Vulkan;
+        if (v == "opengl" || v == "gl") initial_kind = BackendKind.OpenGL;
+    }
+    if (headless) initial_kind = BackendKind.Null;
+
+    mut GpuState state = init_gpu(initial_kind, &mut win).expect("failed to initialize GPU");
+    defer destroy_gpu(&mut state);
+
+    mut ui.Button switch_btn = ui.Button { x: 16.0, y: 16.0, w: 152.0, h: 42.0 };
+    mut shaders.Vertex[2048] ui_verts;
+
+    time.Instant start = time.now();
+    mut u32 frames = 0;
+
+    while (win.is_open()) {
+        mut bool want_switch = false;
+        for (ev in win.poll_events()) {
+            match (ev) {
+                window.Event.Closed => win.close(),
+                window.Event.Resized { width, height } => {
+                    _ = state.surface.resize(width, height);
+                },
+                window.Event.MouseMove { x, y, dx, dy } => {
+                    _ = dx; _ = dy;
+                    switch_btn.update_hover(x, y);
+                },
+                window.Event.MouseDown { button, x, y } => {
+                    if (button == window.MouseButton.Left && switch_btn.contains(x, y)) {
+                        want_switch = true;
+                    }
+                },
+                window.Event.KeyDown { key, mods, repeat } => {
+                    _ = mods; _ = repeat;
+                    if (key == window.Key.Escape) win.close();
+                    if (key == window.Key.B) want_switch = true;
+                },
+                else => {},
+            }
+        }
+
+        // Runtime backend hot-switch (DX12 -> DX11 -> Metal -> Vulkan -> OpenGL)
+        if (want_switch && !headless) {
+            BackendKind prev_kind = state.kind;
+            destroy_gpu(&mut state);
+            mut BackendKind cand = next_backend(prev_kind);
+            mut bool switched_ok = false;
+            for (_ in 0..5) {
+                var switched = init_gpu(cand, &mut win);
+                if (switched.is_ok()) {
+                    state = switched.unwrap();
+                    switched_ok = true;
+                    break;
+                }
+                cand = next_backend(cand);
+            }
+            if (!switched_ok) {
+                log.warn("No alternate backend available; restoring previous backend");
+                state = init_gpu(prev_kind, &mut win).expect("restore backend");
+            }
+        }
+
+        window.Extent2D sz = win.size();
+        usize ui_count = ui.build_button_mesh(&switch_btn, sz.width as f32, sz.height as f32, backend_theme_id(state.kind), &mut ui_verts);
+        if (ui_count > 0) {
+            _ = state.ui_vbuf.write(ui_verts[0..ui_count]);
+        }
+
+        f32 t = start.elapsed().as_secs_f64() as f32;
+        shaders.FrameUniforms tri_u = shaders.FrameUniforms {
+            mvp: mat.rotate(vec3(0.0, 0.0, 1.0), t * 0.8),
+        };
+        shaders.FrameUniforms ui_u = shaders.FrameUniforms {
+            mvp: mat.identity(),
+        };
+
+        Frame frame = state.surface.acquire_frame().expect("acquire frame");
+        mut gpu.CommandList cmd = state.dev.begin_commands();
+        cmd.begin_render_pass(RenderPassDesc {
+            color_attachments: [ColorAttachment {
+                texture: frame.texture,
+                clear_color: vec4(0.06, 0.07, 0.11, 1.0),
+            }],
+        });
+        cmd.bind_raster_pipeline(&state.pipe);
+
+        // 1. Rotating RGB triangle
+        cmd.push_constants(&tri_u);
+        cmd.bind_vertex_buffer(state.tri_vbuf.handle());
+        cmd.draw(3, 1, 0, 0);
+
+        // 2. Backend-switch UI button overlay
+        if (ui_count > 0) {
+            cmd.push_constants(&ui_u);
+            cmd.bind_vertex_buffer(state.ui_vbuf.handle());
+            cmd.draw(ui_count as u32, 1, 0, 0);
+        }
+
+        cmd.end_render_pass();
+        _ = state.dev.submit(&mut cmd).expect("submit");
+        state.surface.present(frame).expect("present");
+
+        frames += 1;
+        if (headless && frames >= 3) break;
+    }
+
+    return 0;
+}

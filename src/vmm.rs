@@ -1,0 +1,1896 @@
+//! `vmm` (Vex Module Manager): project scaffolding, manifest (`vmm.toml`) & lockfile (`vmm.lock`),
+//! local path and Git dependency resolution, native C interop (`[c]` + `pkg-config`), and content-hashed build caching.
+
+use crate::driver::{self, CompileConfig, Output};
+use crate::embed::EmbedPaths;
+use crate::progress::Progress;
+use crate::toolchain::{CcJob, CppShimJob, IncrementalJob, Toolchain, update_compile_commands};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, HashMap};
+use std::io::IsTerminal;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+/// Parsed vmm.toml package manifest with package metadata, dependencies, native C/C++ linking configuration,
+/// `[module_kinds]`, `[features]`, `[compute]` and `[[runtime_libs]]`. Note: `to_toml_string` does not write
+/// `[compute]`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Manifest {
+    pub package: PackageMeta,
+    #[serde(default)]
+    pub dependencies: BTreeMap<String, DependencySpec>,
+    #[serde(default)]
+    pub c: CConfig,
+    #[serde(default)]
+    pub cpp: CppConfig,
+    /// `[module_kinds]`: custom module kind keyword -> emitter package (spec/20-module-kinds.md).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub module_kinds: BTreeMap<String, ModuleKindSpec>,
+    /// `[features]`: feature name -> features it enables; `default` lists the ones on by default.
+    #[serde(default)]
+    pub features: BTreeMap<String, Vec<String>>,
+    /// `[compute]`: GPU compute settings (`backend = "opencl" | "cuda"`).
+    #[serde(default, skip_serializing_if = "ComputeConfig::is_empty")]
+    pub compute: ComputeConfig,
+    /// `[[runtime_libs]]`: shared libraries the program loads at runtime, copied next to built executables.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub runtime_libs: Vec<RuntimeLib>,
+}
+
+/// `[compute]` table in `vmm.toml`.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ComputeConfig {
+    /// Compute backend: `"opencl"` (default) or `"cuda"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backend: Option<String>,
+}
+
+impl ComputeConfig {
+    pub fn is_empty(&self) -> bool {
+        self.backend.is_none()
+    }
+}
+
+/// `[package]` of vmm.toml. `std` (default true, serialized only when false) controls the implicit standard library.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PackageMeta {
+    pub name: String,
+    #[serde(default = "default_version")]
+    pub version: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entry: Option<String>,
+    /// `std = false` opts out of the implicit standard library (`import std.*` then fails to resolve
+    /// unless `std` is declared as a dependency).
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub std: bool,
+    /// Optional compiler version requirement (e.g. `">=0.1.37"` or `"0.1.37"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vex: Option<String>,
+    /// Optional pinned toolchain version for `vexup` (e.g. `"0.1.37"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub toolchain: Option<String>,
+    /// Compiler-bundled opt-in first-party packages (e.g. `["gpu"]`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub vex_packages: Vec<String>,
+}
+
+fn default_version() -> String {
+    "0.1.0".to_string()
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn is_true(b: &bool) -> bool {
+    *b
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DependencySpec {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tag: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rev: Option<String>,
+}
+
+/// One `[module_kinds]` entry: `name = { path = "../my-kind" }` (an emitter package directory or `.vx` file,
+/// relative to the manifest) or `name = { package = "dep" }` (the root of a dependency).
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ModuleKindSpec {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub package: Option<String>,
+}
+
+/// One `[[runtime_libs]]` entry: a shared library the program `dlopen`s at runtime. When the build
+/// target matches `os`, `vmm build` copies the first `search` hit next to the executable so the program
+/// also runs on machines without the library installed. Missing libraries are not an error unless `required`.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RuntimeLib {
+    /// File name, e.g. `"libMoltenVK.dylib"`.
+    pub name: String,
+    /// Target OS it applies to (`"macos"`, `"linux"`, `"windows"`); every target when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub os: Option<String>,
+    /// Directories to look in, in order; relative to the declaring manifest, `$VAR/...` expands an env var.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub search: Vec<String>,
+    /// Fail the build when the library is not found (default: skip it, noted with `--verbose`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub required: bool,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CConfig {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub include_dirs: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lib_dirs: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub libs: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cflags: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pkg_config: Vec<String>,
+}
+
+impl CConfig {
+    pub fn is_empty(&self) -> bool {
+        self.include_dirs.is_empty()
+            && self.lib_dirs.is_empty()
+            && self.libs.is_empty()
+            && self.cflags.is_empty()
+            && self.pkg_config.is_empty()
+    }
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CppConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub std: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub include_dirs: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lib_dirs: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub libs: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cxxflags: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pkg_config: Vec<String>,
+}
+
+impl CppConfig {
+    pub fn is_empty(&self) -> bool {
+        self.std.is_none()
+            && self.include_dirs.is_empty()
+            && self.lib_dirs.is_empty()
+            && self.libs.is_empty()
+            && self.cxxflags.is_empty()
+            && self.pkg_config.is_empty()
+    }
+}
+
+/// Deterministic vmm.lock lockfile pinning resolved path and Git dependencies to exact revisions.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Lockfile {
+    pub version: u32,
+    #[serde(default, rename = "package")]
+    pub packages: Vec<LockedPackage>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct LockedPackage {
+    pub name: String,
+    pub source: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rev: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dependencies: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct MergedCConfig {
+    pub include_dirs: Vec<PathBuf>,
+    pub lib_dirs: Vec<PathBuf>,
+    pub libs: Vec<String>,
+    pub cflags: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct MergedCppConfig {
+    pub std: String,
+    pub include_dirs: Vec<PathBuf>,
+    pub lib_dirs: Vec<PathBuf>,
+    pub libs: Vec<String>,
+    pub cxxflags: Vec<String>,
+}
+
+/// Resolved vmm project with dependency roots, merged C/C++ configuration, lockfile, selected toolchain, enabled
+/// features, -D defines, resolved module kind emitter locations, and the `[[runtime_libs]]` of all packages as (entry,
+/// declaring manifest dir, package name).
+#[derive(Clone, Debug)]
+pub struct ResolvedProject {
+    pub root: PathBuf,
+    pub manifest: Manifest,
+    pub entry_file: PathBuf,
+    pub is_lib: bool,
+    pub package_roots: HashMap<String, PathBuf>,
+    pub c_config: MergedCConfig,
+    pub cpp_config: MergedCppConfig,
+    pub lockfile: Lockfile,
+    /// C toolchain and target to build with; auto-selected (native) when `None`.
+    pub toolchain: Option<Toolchain>,
+    /// `[features]` of the package and all its dependencies (features are build-wide).
+    pub feature_defs: BTreeMap<String, Vec<String>>,
+    /// Enabled features (closure over `feature_defs`); the `default` features unless changed by `select_features`.
+    pub features: Vec<String>,
+    /// `-D NAME[=VALUE]` defines for `@if(define("NAME"))`.
+    pub defines: Vec<(String, String)>,
+    /// `[module_kinds]` resolved to emitter locations.
+    pub module_kinds: Vec<(String, PathBuf)>,
+    /// `[[runtime_libs]]` of the package, its dependencies and bundled packages: `(lib, manifest dir, package)`.
+    pub runtime_libs: Vec<(RuntimeLib, PathBuf, String)>,
+    /// CLI progress/timing reporter (default: silent no-op).
+    pub progress: Progress,
+}
+
+/// Result of build_project: generated C (file, or the build dir for incremental builds), executable, whether nothing
+/// was rebuilt, and recompiled/total units for incremental builds.
+#[derive(Clone, Debug)]
+pub struct BuildArtifact {
+    /// The generated C: one `.c` file, or (incremental debug builds) the directory holding the header and units.
+    pub c_file: PathBuf,
+    pub exe_file: PathBuf,
+    /// Nothing was compiled or linked.
+    pub cached: bool,
+    /// Incremental builds: `(recompiled units, total units)`.
+    pub units: Option<(usize, usize)>,
+}
+
+impl Manifest {
+    pub fn load(path: &Path) -> Result<Self, String> {
+        let text = std::fs::read_to_string(path).map_err(|e| format!("cannot read `{}`: {e}", path.display()))?;
+        Self::parse(&text, path)
+    }
+
+    pub fn parse(text: &str, path: &Path) -> Result<Self, String> {
+        let manifest: Manifest = toml::from_str(text).map_err(|e| format!("invalid `{}`: {e}", path.display()))?;
+        validate_package_name(&manifest.package.name)?;
+        for (dep_name, spec) in &manifest.dependencies {
+            validate_package_name(dep_name)?;
+            spec.validate(dep_name)?;
+        }
+        for (name, implied) in &manifest.features {
+            for f in implied {
+                if !manifest.features.contains_key(f) {
+                    return Err(format!("invalid `{}`: feature `{name}` enables unknown feature `{f}`", path.display()));
+                }
+            }
+        }
+        if let Some(req) = &manifest.package.vex {
+            let cur = crate::version::SemVer::current();
+            if !cur.matches_req(req).map_err(|e| format!("invalid `{}`: {e}", path.display()))? {
+                return Err(format!(
+                    "package `{}` requires Vex compiler `{req}`, but running compiler is `{cur}` (run `vexup update`)",
+                    manifest.package.name
+                ));
+            }
+        }
+        Ok(manifest)
+    }
+
+    pub fn to_toml_string(&self) -> String {
+        let mut out = String::new();
+        out.push_str("[package]\n");
+        out.push_str(&format!("name = {:?}\n", self.package.name));
+        out.push_str(&format!("version = {:?}\n", self.package.version));
+        if let Some(entry) = &self.package.entry {
+            out.push_str(&format!("entry = {:?}\n", entry));
+        }
+        if !self.package.std {
+            out.push_str("std = false\n");
+        }
+        if let Some(vex) = &self.package.vex {
+            out.push_str(&format!("vex = {:?}\n", vex));
+        }
+        if let Some(tc) = &self.package.toolchain {
+            out.push_str(&format!("toolchain = {:?}\n", tc));
+        }
+        if !self.package.vex_packages.is_empty() {
+            out.push_str(&format!("vex_packages = {:?}\n", self.package.vex_packages));
+        }
+        out.push_str("\n[dependencies]\n");
+        for (name, spec) in &self.dependencies {
+            out.push_str(&format!("{name} = {}\n", spec.to_inline_toml()));
+        }
+        if !self.c.is_empty() {
+            out.push_str("\n[c]\n");
+            if !self.c.include_dirs.is_empty() {
+                out.push_str(&format!("include_dirs = {:?}\n", self.c.include_dirs));
+            }
+            if !self.c.lib_dirs.is_empty() {
+                out.push_str(&format!("lib_dirs = {:?}\n", self.c.lib_dirs));
+            }
+            if !self.c.libs.is_empty() {
+                out.push_str(&format!("libs = {:?}\n", self.c.libs));
+            }
+            if !self.c.cflags.is_empty() {
+                out.push_str(&format!("cflags = {:?}\n", self.c.cflags));
+            }
+            if !self.c.pkg_config.is_empty() {
+                out.push_str(&format!("pkg_config = {:?}\n", self.c.pkg_config));
+            }
+        }
+        if !self.cpp.is_empty() {
+            out.push_str("\n[cpp]\n");
+            if let Some(std) = &self.cpp.std {
+                out.push_str(&format!("std = {std:?}\n"));
+            }
+            if !self.cpp.include_dirs.is_empty() {
+                out.push_str(&format!("include_dirs = {:?}\n", self.cpp.include_dirs));
+            }
+            if !self.cpp.lib_dirs.is_empty() {
+                out.push_str(&format!("lib_dirs = {:?}\n", self.cpp.lib_dirs));
+            }
+            if !self.cpp.libs.is_empty() {
+                out.push_str(&format!("libs = {:?}\n", self.cpp.libs));
+            }
+            if !self.cpp.cxxflags.is_empty() {
+                out.push_str(&format!("cxxflags = {:?}\n", self.cpp.cxxflags));
+            }
+            if !self.cpp.pkg_config.is_empty() {
+                out.push_str(&format!("pkg_config = {:?}\n", self.cpp.pkg_config));
+            }
+        }
+        if !self.module_kinds.is_empty() {
+            out.push_str("\n[module_kinds]\n");
+            for (name, spec) in &self.module_kinds {
+                let mut parts = Vec::new();
+                if let Some(p) = &spec.path {
+                    parts.push(format!("path = {p:?}"));
+                }
+                if let Some(p) = &spec.package {
+                    parts.push(format!("package = {p:?}"));
+                }
+                out.push_str(&format!("{name} = {{ {} }}\n", parts.join(", ")));
+            }
+        }
+        if !self.features.is_empty() {
+            out.push_str("\n[features]\n");
+            for (name, implied) in &self.features {
+                out.push_str(&format!("{name} = {implied:?}\n"));
+            }
+        }
+        for lib in &self.runtime_libs {
+            out.push_str("\n[[runtime_libs]]\n");
+            out.push_str(&format!("name = {:?}\n", lib.name));
+            if let Some(os) = &lib.os {
+                out.push_str(&format!("os = {os:?}\n"));
+            }
+            if !lib.search.is_empty() {
+                out.push_str(&format!("search = {:?}\n", lib.search));
+            }
+            if lib.required {
+                out.push_str("required = true\n");
+            }
+        }
+        out
+    }
+}
+
+impl DependencySpec {
+    pub fn validate(&self, name: &str) -> Result<(), String> {
+        match (&self.path, &self.git) {
+            (Some(_), Some(_)) => Err(format!("dependency `{name}` cannot specify both `path` and `git`")),
+            (None, None) => Err(format!("dependency `{name}` must specify either `path` or `git`")),
+            (Some(_), None) => {
+                if self.tag.is_some() || self.branch.is_some() || self.rev.is_some() {
+                    return Err(format!("path dependency `{name}` cannot specify `tag`, `branch`, or `rev`"));
+                }
+                Ok(())
+            }
+            (None, Some(_)) => {
+                let refs = usize::from(self.tag.is_some()) + usize::from(self.branch.is_some()) + usize::from(self.rev.is_some());
+                if refs > 1 {
+                    return Err(format!("git dependency `{name}` can specify at most one of `tag`, `branch`, or `rev`"));
+                }
+                Ok(())
+            }
+        }
+    }
+
+    pub fn source_string(&self) -> String {
+        if let Some(p) = &self.path {
+            format!("path+{p}")
+        } else if let Some(g) = &self.git {
+            if let Some(t) = &self.tag {
+                format!("git+{g}?tag={t}")
+            } else if let Some(b) = &self.branch {
+                format!("git+{g}?branch={b}")
+            } else if let Some(r) = &self.rev {
+                format!("git+{g}?rev={r}")
+            } else {
+                format!("git+{g}")
+            }
+        } else {
+            String::new()
+        }
+    }
+
+    pub fn to_inline_toml(&self) -> String {
+        let mut parts = Vec::new();
+        if let Some(p) = &self.path {
+            parts.push(format!("path = {p:?}"));
+        }
+        if let Some(g) = &self.git {
+            parts.push(format!("git = {g:?}"));
+        }
+        if let Some(t) = &self.tag {
+            parts.push(format!("tag = {t:?}"));
+        }
+        if let Some(b) = &self.branch {
+            parts.push(format!("branch = {b:?}"));
+        }
+        if let Some(r) = &self.rev {
+            parts.push(format!("rev = {r:?}"));
+        }
+        format!("{{ {} }}", parts.join(", "))
+    }
+}
+
+impl Lockfile {
+    pub fn load(path: &Path) -> Result<Option<Self>, String> {
+        if !path.exists() {
+            return Ok(None);
+        }
+        let text = std::fs::read_to_string(path).map_err(|e| format!("cannot read `{}`: {e}", path.display()))?;
+        let lock: Lockfile = toml::from_str(&text).map_err(|e| format!("invalid `{}`: {e}", path.display()))?;
+        Ok(Some(lock))
+    }
+
+    pub fn to_toml_string(&self) -> String {
+        let mut out = String::from("# Auto-generated by vmm. Do not edit manually.\nversion = 1\n");
+        for pkg in &self.packages {
+            out.push_str("\n[[package]]\n");
+            out.push_str(&format!("name = {:?}\n", pkg.name));
+            out.push_str(&format!("source = {:?}\n", pkg.source));
+            if let Some(rev) = &pkg.rev {
+                out.push_str(&format!("rev = {:?}\n", rev));
+            }
+            if !pkg.dependencies.is_empty() {
+                out.push_str(&format!("dependencies = {:?}\n", pkg.dependencies));
+            }
+        }
+        out
+    }
+
+    pub fn save(&self, path: &Path) -> Result<(), String> {
+        let content = self.to_toml_string();
+        if path.exists() && std::fs::read_to_string(path).ok().as_deref() == Some(content.as_str()) {
+            return Ok(());
+        }
+        std::fs::write(path, content).map_err(|e| format!("cannot write `{}`: {e}", path.display()))
+    }
+}
+
+pub fn validate_package_name(name: &str) -> Result<(), String> {
+    if name.is_empty() {
+        return Err("package name cannot be empty".into());
+    }
+    let mut chars = name.chars();
+    let first = chars.next().unwrap();
+    if !(first.is_ascii_alphabetic() || first == '_') {
+        return Err(format!("invalid package name `{name}`: must start with an ASCII letter or `_`"));
+    }
+    if !chars.all(|c| c.is_ascii_alphanumeric() || c == '_') {
+        return Err(format!("invalid package name `{name}`: must contain only ASCII letters, digits, or `_` (valid Vex module identifier)"));
+    }
+    Ok(())
+}
+
+pub fn sanitize_package_name(raw: &str) -> String {
+    let mut s = String::new();
+    for (i, c) in raw.chars().enumerate() {
+        if c.is_ascii_alphanumeric() || c == '_' {
+            if i == 0 && c.is_ascii_digit() {
+                s.push('_');
+            }
+            s.push(c);
+        } else if c == '-' {
+            s.push('_');
+        }
+    }
+    if s.is_empty() { "vex_app".into() } else { s }
+}
+
+pub fn find_project_root(start: &Path) -> Result<PathBuf, String> {
+    let mut cur = if start.is_absolute() {
+        start.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map_err(|e| format!("cannot determine current directory: {e}"))?
+            .join(start)
+    };
+    loop {
+        if cur.join("vmm.toml").is_file() {
+            return Ok(cur);
+        }
+        if !cur.pop() {
+            return Err(format!("could not find `vmm.toml` in `{}` or any parent directory", start.display()));
+        }
+    }
+}
+
+/// Scaffolds a new Vex project directory with vmm.toml, .gitignore, and src/main.vx or src/lib.vx.
+pub fn new_project(dir: &Path, is_lib: bool) -> Result<PathBuf, String> {
+    if dir.exists() {
+        return Err(format!("destination `{}` already exists", dir.display()));
+    }
+    let raw_name = dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| format!("invalid project directory `{}`", dir.display()))?;
+    let pkg_name = sanitize_package_name(raw_name);
+    validate_package_name(&pkg_name)?;
+
+    std::fs::create_dir_all(dir.join("src")).map_err(|e| format!("cannot create `{}`: {e}", dir.display()))?;
+    write_scaffold(dir, &pkg_name, is_lib)?;
+    Ok(dir.to_path_buf())
+}
+
+/// Initializes a vmm.toml package inside an existing directory.
+pub fn init_project(dir: &Path, is_lib: bool) -> Result<PathBuf, String> {
+    let manifest_path = dir.join("vmm.toml");
+    if manifest_path.exists() {
+        return Err(format!("`{}` already exists", manifest_path.display()));
+    }
+    let abs = if dir.is_absolute() {
+        dir.to_path_buf()
+    } else {
+        std::env::current_dir().map_err(|e| e.to_string())?.join(dir)
+    };
+    let raw_name = abs.file_name().and_then(|n| n.to_str()).unwrap_or("vex_app");
+    let pkg_name = sanitize_package_name(raw_name);
+    validate_package_name(&pkg_name)?;
+
+    std::fs::create_dir_all(dir.join("src")).map_err(|e| format!("cannot create `src` in `{}`: {e}", dir.display()))?;
+    write_scaffold(dir, &pkg_name, is_lib)?;
+    Ok(manifest_path)
+}
+
+fn write_scaffold(dir: &Path, pkg_name: &str, is_lib: bool) -> Result<(), String> {
+    let manifest = Manifest {
+        package: PackageMeta {
+            name: pkg_name.to_string(),
+            version: default_version(),
+            entry: if is_lib { Some("src/lib.vx".into()) } else { None },
+            std: true,
+            vex: None,
+            toolchain: None,
+            vex_packages: Vec::new(),
+        },
+        dependencies: BTreeMap::new(),
+        c: CConfig::default(),
+        cpp: CppConfig::default(),
+        module_kinds: BTreeMap::new(),
+        features: BTreeMap::new(),
+        runtime_libs: Vec::new(),
+        compute: ComputeConfig::default(),
+    };
+    std::fs::write(dir.join("vmm.toml"), manifest.to_toml_string()).map_err(|e| e.to_string())?;
+
+    let gitignore = dir.join(".gitignore");
+    if !gitignore.exists() {
+        std::fs::write(&gitignore, "/target/\n").map_err(|e| e.to_string())?;
+    }
+
+    if is_lib {
+        let lib_file = dir.join("src/lib.vx");
+        if !lib_file.exists() {
+            let content = format!(
+                "module {pkg_name};\n\nimport std.io;\n\n/// Prints a greeting.\npub void hello() {{\n    io.println(\"Hello from {pkg_name}!\");\n}}\n\npub int add(int a, int b) {{\n    return a + b;\n}}\n\ntest \"add works\" {{\n    assert_eq(add(2, 3), 5);\n}}\n"
+            );
+            std::fs::write(&lib_file, content).map_err(|e| e.to_string())?;
+        }
+    } else {
+        let main_file = dir.join("src/main.vx");
+        if !main_file.exists() {
+            let content = "module main;\n\nimport std.io;\n\nint main() {\n    io.println(\"Hello from Vex!\");\n    return 0;\n}\n";
+            std::fs::write(&main_file, content).map_err(|e| e.to_string())?;
+        }
+    }
+    Ok(())
+}
+
+pub fn vmm_cache_dir() -> PathBuf {
+    if let Ok(p) = std::env::var("VMM_HOME") {
+        return PathBuf::from(p).join("cache/git");
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        return PathBuf::from(home).join(".vmm/cache/git");
+    }
+    std::env::temp_dir().join("vmm-cache/git")
+}
+
+pub fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for &b in bytes {
+        hash ^= b as u64;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
+}
+
+fn fetch_git_dependency(
+    cache_base: &Path,
+    name: &str,
+    spec: &DependencySpec,
+    locked_rev: Option<&str>,
+    force_update: bool,
+    progress: &Progress,
+) -> Result<(PathBuf, String), String> {
+    let url = spec.git.as_ref().ok_or_else(|| format!("missing git URL for `{name}`"))?;
+    std::fs::create_dir_all(cache_base).map_err(|e| format!("cannot create cache dir `{}`: {e}", cache_base.display()))?;
+    let hash = fnv1a_64(format!("{name}:{url}").as_bytes());
+    let repo_dir = cache_base.join(format!("{name}-{hash:016x}"));
+
+    if !repo_dir.join(".git").exists() {
+        let timing_name = format!("git clone `{name}`");
+        let _g = progress.slow_phase("Fetching", format!("`{name}` ({url})"), Some(&timing_name));
+        let mut cmd = Command::new("git");
+        cmd.args(["clone", "--quiet", url]).arg(&repo_dir);
+        progress.verbose_cmd(&cmd);
+        let status = cmd
+            .status()
+            .map_err(|e| format!("failed to run `git clone`: {e}"))?;
+        if !status.success() {
+            return Err(format!("`git clone {url}` failed for dependency `{name}`"));
+        }
+    } else if force_update || locked_rev.is_none() {
+        let timing_name = format!("git fetch `{name}`");
+        let _g = progress.slow_phase("Updating", format!("`{name}` ({url})"), Some(&timing_name));
+        let mut cmd = Command::new("git");
+        cmd.arg("-C")
+            .arg(&repo_dir)
+            .args(["fetch", "--all", "--tags", "--quiet"]);
+        progress.verbose_cmd(&cmd);
+        let _ = cmd.status();
+    }
+
+    let target_ref = if !force_update && let Some(rev) = locked_rev {
+        rev.to_string()
+    } else if let Some(rev) = &spec.rev {
+        rev.clone()
+    } else if let Some(tag) = &spec.tag {
+        tag.clone()
+    } else if let Some(branch) = &spec.branch {
+        let origin_branch = format!("origin/{branch}");
+        let check = Command::new("git")
+            .arg("-C")
+            .arg(&repo_dir)
+            .args(["rev-parse", "--verify", "--quiet", &origin_branch])
+            .output();
+        if check.map(|o| o.status.success()).unwrap_or(false) {
+            origin_branch
+        } else {
+            branch.clone()
+        }
+    } else {
+        "HEAD".to_string()
+    };
+
+    let checkout = Command::new("git")
+        .arg("-C")
+        .arg(&repo_dir)
+        .args(["checkout", "--quiet", "--force", &target_ref])
+        .output()
+        .map_err(|e| format!("failed to run `git checkout`: {e}"))?;
+    if !checkout.status.success() {
+        // Fetch and retry checkout once in case locked rev wasn't fetched yet
+        let _ = Command::new("git")
+            .arg("-C")
+            .arg(&repo_dir)
+            .args(["fetch", "--all", "--tags", "--quiet"])
+            .status();
+        let retry = Command::new("git")
+            .arg("-C")
+            .arg(&repo_dir)
+            .args(["checkout", "--quiet", "--force", &target_ref])
+            .status()
+            .map_err(|e| format!("failed to run `git checkout`: {e}"))?;
+        if !retry.success() {
+            return Err(format!(
+                "could not checkout `{target_ref}` in git dependency `{name}` ({url}): {}",
+                String::from_utf8_lossy(&checkout.stderr).trim()
+            ));
+        }
+    }
+
+    let rev_out = Command::new("git")
+        .arg("-C")
+        .arg(&repo_dir)
+        .args(["rev-parse", "HEAD"])
+        .output()
+        .map_err(|e| format!("failed to run `git rev-parse HEAD`: {e}"))?;
+    if !rev_out.status.success() {
+        return Err(format!("could not determine commit hash for git dependency `{name}`"));
+    }
+    let rev = String::from_utf8_lossy(&rev_out.stdout).trim().to_string();
+    Ok((repo_dir, rev))
+}
+
+struct ResolvedDepNode {
+    name: String,
+    root: PathBuf,
+    manifest: Manifest,
+    source: String,
+    rev: Option<String>,
+}
+
+struct DepResolver<'a> {
+    cache_base: &'a Path,
+    locked_revs: HashMap<String, (String, Option<String>)>,
+    force_update: bool,
+    nodes: HashMap<String, ResolvedDepNode>,
+    visiting: Vec<String>,
+    topo_order: Vec<String>,
+    progress: &'a Progress,
+}
+
+impl DepResolver<'_> {
+    fn resolve_deps_dfs(&mut self, parent_root: &Path, parent_manifest: &Manifest) -> Result<(), String> {
+        for (dep_name, spec) in &parent_manifest.dependencies {
+            if self.visiting.contains(dep_name) {
+                let mut chain = self.visiting.clone();
+                chain.push(dep_name.clone());
+                return Err(format!("cyclic dependency detected: {}", chain.join(" -> ")));
+            }
+            if self.nodes.contains_key(dep_name) {
+                continue;
+            }
+
+            let source = spec.source_string();
+            let (dep_root, rev) = if let Some(rel_path) = &spec.path {
+                let candidate = parent_root.join(rel_path);
+                if !candidate.exists() {
+                    return Err(format!("dependency `{dep_name}` path `{}` does not exist", candidate.display()));
+                }
+                (candidate, None)
+            } else {
+                let locked_rev = self.locked_revs.get(dep_name).and_then(|(s, r)| if s == &source { r.as_deref() } else { None });
+                let (dir, rev) = fetch_git_dependency(self.cache_base, dep_name, spec, locked_rev, self.force_update, self.progress)?;
+                (dir, Some(rev))
+            };
+
+            let dep_manifest_path = dep_root.join("vmm.toml");
+            let dep_manifest = if dep_manifest_path.exists() {
+                Manifest::load(&dep_manifest_path)?
+            } else {
+                Manifest {
+                    package: PackageMeta {
+                        name: dep_name.clone(),
+                        version: default_version(),
+                        entry: Some("src/lib.vx".into()),
+                        std: true,
+                        vex: None,
+                        toolchain: None,
+                        vex_packages: Vec::new(),
+                    },
+                    dependencies: BTreeMap::new(),
+                    c: CConfig::default(),
+                    cpp: CppConfig::default(),
+                    module_kinds: BTreeMap::new(),
+                    features: BTreeMap::new(),
+                    compute: ComputeConfig::default(),
+                    runtime_libs: Vec::new(),
+                }
+            };
+
+            self.visiting.push(dep_name.clone());
+            self.resolve_deps_dfs(&dep_root, &dep_manifest)?;
+            self.visiting.pop();
+
+            self.nodes.insert(
+                dep_name.clone(),
+                ResolvedDepNode {
+                    name: dep_name.clone(),
+                    root: dep_root,
+                    manifest: dep_manifest,
+                    source,
+                    rev,
+                },
+            );
+            self.topo_order.push(dep_name.clone());
+        }
+        Ok(())
+    }
+}
+
+/// Resolves all transitive path and Git dependencies, merges `[c]` configurations, and writes `vmm.lock`.
+pub fn resolve_project(project_root: &Path, force_update: bool) -> Result<ResolvedProject, String> {
+    resolve_project_with_progress(project_root, force_update, &Progress::silent())
+}
+
+pub fn resolve_project_with_progress(project_root: &Path, force_update: bool, progress: &Progress) -> Result<ResolvedProject, String> {
+    resolve_project_inner(project_root, force_update, &vmm_cache_dir(), progress)
+}
+
+pub fn resolve_project_with_cache(project_root: &Path, force_update: bool, cache_base: &Path) -> Result<ResolvedProject, String> {
+    resolve_project_inner(project_root, force_update, cache_base, &Progress::silent())
+}
+
+fn resolve_project_inner(project_root: &Path, force_update: bool, cache_base: &Path, progress: &Progress) -> Result<ResolvedProject, String> {
+    let manifest_path = project_root.join("vmm.toml");
+    let manifest = Manifest::load(&manifest_path)?;
+    let lock_path = project_root.join("vmm.lock");
+    let existing_lock = Lockfile::load(&lock_path)?.unwrap_or_default();
+    let mut locked_revs: HashMap<String, (String, Option<String>)> = HashMap::new();
+    for pkg in &existing_lock.packages {
+        locked_revs.insert(pkg.name.clone(), (pkg.source.clone(), pkg.rev.clone()));
+    }
+
+    let mut resolver = DepResolver {
+        cache_base,
+        locked_revs,
+        force_update,
+        nodes: HashMap::new(),
+        visiting: vec![manifest.package.name.clone()],
+        topo_order: Vec::new(),
+        progress,
+    };
+    resolver.resolve_deps_dfs(project_root, &manifest)?;
+
+    let mut package_roots = HashMap::new();
+    let mut merged_c = MergedCConfig::default();
+    let mut feature_defs = manifest.features.clone();
+    let mut merged_cpp = MergedCppConfig { std: "c++20".to_string(), ..Default::default() };
+    let mut runtime_libs: Vec<(RuntimeLib, PathBuf, String)> = Vec::new();
+
+    for dep_name in &resolver.topo_order {
+        let node = &resolver.nodes[dep_name];
+        for (name, implied) in &node.manifest.features {
+            let e = feature_defs.entry(name.clone()).or_default();
+            for f in implied {
+                if !e.contains(f) {
+                    e.push(f.clone());
+                }
+            }
+        }
+        let src_dir = if node.root.join("src").is_dir() {
+            node.root.join("src")
+        } else {
+            node.root.clone()
+        };
+        package_roots.insert(dep_name.clone(), src_dir);
+        for lib in &node.manifest.runtime_libs {
+            runtime_libs.push((lib.clone(), node.root.clone(), dep_name.clone()));
+        }
+        merge_c_config(&mut merged_c, &node.manifest.c, &node.root)?;
+        merge_cpp_config(&mut merged_cpp, &node.manifest.cpp, &node.root)?;
+    }
+    let mut module_kinds = Vec::new();
+    // Resolve compiler-bundled opt-in packages (`vex_packages = ["gpu"]`) from root and deps.
+    let mut bundled_names: Vec<String> = Vec::new();
+    for dep_name in &resolver.topo_order {
+        for p in &resolver.nodes[dep_name].manifest.package.vex_packages {
+            if !bundled_names.contains(p) {
+                bundled_names.push(p.clone());
+            }
+        }
+    }
+    for p in &manifest.package.vex_packages {
+        if !bundled_names.contains(p) {
+            bundled_names.push(p.clone());
+        }
+    }
+    for pkg_name in &bundled_names {
+        if pkg_name == &manifest.package.name || package_roots.contains_key(pkg_name) {
+            continue;
+        }
+        let pkg_dir = driver::bundled_package_dir(pkg_name)
+            .ok_or_else(|| format!("unknown bundled Vex package `{pkg_name}` (not found in `pkgs/{pkg_name}`)"))?;
+        package_roots.insert(pkg_name.clone(), pkg_dir.join("src"));
+        let pkg_manifest_path = pkg_dir.join("vmm.toml");
+        if pkg_manifest_path.is_file() {
+            let pkg_manifest = Manifest::load(&pkg_manifest_path)?;
+            for (name, implied) in &pkg_manifest.features {
+                let e = feature_defs.entry(name.clone()).or_default();
+                for f in implied {
+                    if !e.contains(f) {
+                        e.push(f.clone());
+                    }
+                }
+            }
+            merge_c_config(&mut merged_c, &pkg_manifest.c, &pkg_dir)?;
+            merge_cpp_config(&mut merged_cpp, &pkg_manifest.cpp, &pkg_dir)?;
+            for lib in &pkg_manifest.runtime_libs {
+                runtime_libs.push((lib.clone(), pkg_dir.clone(), pkg_name.clone()));
+            }
+            for (kname, spec) in &pkg_manifest.module_kinds {
+                if let Some(p) = &spec.path {
+                    module_kinds.push((kname.clone(), pkg_dir.join(p)));
+                }
+            }
+        }
+    }
+    merge_c_config(&mut merged_c, &manifest.c, project_root)?;
+    merge_cpp_config(&mut merged_cpp, &manifest.cpp, project_root)?;
+    for lib in &manifest.runtime_libs {
+        runtime_libs.push((lib.clone(), project_root.to_path_buf(), manifest.package.name.clone()));
+    }
+
+    let mut lock_packages: Vec<LockedPackage> = resolver
+        .nodes
+        .values()
+        .map(|n| LockedPackage {
+            name: n.name.clone(),
+            source: n.source.clone(),
+            rev: n.rev.clone(),
+            dependencies: n.manifest.dependencies.keys().cloned().collect(),
+        })
+        .collect();
+    lock_packages.sort_by(|a, b| a.name.cmp(&b.name));
+    let lockfile = Lockfile {
+        version: 1,
+        packages: lock_packages,
+    };
+    if !lockfile.packages.is_empty() || lock_path.exists() {
+        lockfile.save(&lock_path)?;
+    }
+
+    let (entry_file, is_lib) = determine_entry_file(project_root, &manifest)?;
+    for (name, spec) in &manifest.module_kinds {
+        let dir = match (&spec.path, &spec.package) {
+            (Some(p), None) => project_root.join(p),
+            (None, Some(dep)) => package_roots
+                .get(dep)
+                .and_then(|src| src.parent().map(Path::to_path_buf))
+                .ok_or_else(|| format!("module kind `{name}` names package `{dep}`, which is not a dependency"))?,
+            _ => return Err(format!("module kind `{name}` must specify exactly one of `path` or `package`")),
+        };
+        if let Some(existing) = module_kinds.iter_mut().find(|(n, _)| n == name) {
+            existing.1 = dir;
+        } else {
+            module_kinds.push((name.clone(), dir));
+        }
+    }
+
+    let mut defines = Vec::new();
+    if let Some(backend) = &manifest.compute.backend {
+        defines.push(("COMPUTE_BACKEND".to_string(), backend.clone()));
+    }
+
+    let mut proj = ResolvedProject {
+        root: project_root.to_path_buf(),
+        manifest,
+        entry_file,
+        is_lib,
+        package_roots,
+        c_config: merged_c,
+        cpp_config: merged_cpp,
+        lockfile,
+        toolchain: None,
+        feature_defs,
+        features: Vec::new(),
+        defines,
+        module_kinds,
+        runtime_libs,
+        progress: progress.clone(),
+    };
+    select_features(&mut proj, &[], false)?;
+    Ok(proj)
+}
+
+/// Enables `requested` features (plus `default` unless `no_default`) and everything they imply, for `@if(feature(..))`.
+pub fn select_features(proj: &mut ResolvedProject, requested: &[String], no_default: bool) -> Result<(), String> {
+    let mut stack: Vec<String> = requested.to_vec();
+    if !no_default {
+        stack.extend(proj.feature_defs.get("default").into_iter().flatten().cloned());
+    }
+    let mut enabled: Vec<String> = Vec::new();
+    while let Some(f) = stack.pop() {
+        let Some(implied) = proj.feature_defs.get(&f) else {
+            let mut known: Vec<&str> = proj.feature_defs.keys().map(String::as_str).filter(|k| *k != "default").collect();
+            known.sort();
+            return Err(if known.is_empty() {
+                format!("unknown feature `{f}`: no `[features]` are declared in `vmm.toml`")
+            } else {
+                format!("unknown feature `{f}`; declared features: {}", known.join(", "))
+            });
+        };
+        if f != "default" && !enabled.contains(&f) {
+            enabled.push(f.clone());
+        }
+        stack.extend(implied.iter().filter(|i| !enabled.contains(i)).cloned());
+    }
+    enabled.sort();
+    proj.features = enabled;
+    Ok(())
+}
+
+fn determine_entry_file(project_root: &Path, manifest: &Manifest) -> Result<(PathBuf, bool), String> {
+    if let Some(entry) = &manifest.package.entry {
+        let p = project_root.join(entry);
+        let is_lib = entry.ends_with("lib.vx");
+        return Ok((p, is_lib));
+    }
+    let main_vx = project_root.join("src/main.vx");
+    if main_vx.exists() {
+        return Ok((main_vx, false));
+    }
+    let lib_vx = project_root.join("src/lib.vx");
+    if lib_vx.exists() {
+        return Ok((lib_vx, true));
+    }
+    Ok((main_vx, false))
+}
+
+fn merge_c_config(merged: &mut MergedCConfig, c: &CConfig, pkg_root: &Path) -> Result<(), String> {
+    for inc in &c.include_dirs {
+        let p = pkg_root.join(inc);
+        if !merged.include_dirs.contains(&p) {
+            merged.include_dirs.push(p);
+        }
+    }
+    for lib_dir in &c.lib_dirs {
+        let p = pkg_root.join(lib_dir);
+        if !merged.lib_dirs.contains(&p) {
+            merged.lib_dirs.push(p);
+        }
+    }
+    for lib in &c.libs {
+        if !merged.libs.contains(lib) {
+            merged.libs.push(lib.clone());
+        }
+    }
+    for flag in &c.cflags {
+        if !merged.cflags.contains(flag) {
+            merged.cflags.push(flag.clone());
+        }
+    }
+    for pc in &c.pkg_config {
+        query_pkg_config(pc, merged)?;
+    }
+    Ok(())
+}
+
+fn merge_cpp_config(merged: &mut MergedCppConfig, cpp: &CppConfig, pkg_root: &Path) -> Result<(), String> {
+    if let Some(std) = &cpp.std
+        && !std.is_empty()
+    {
+        merged.std = std.clone();
+    }
+    for inc in &cpp.include_dirs {
+        let p = pkg_root.join(inc);
+        if !merged.include_dirs.contains(&p) {
+            merged.include_dirs.push(p);
+        }
+    }
+    for lib_dir in &cpp.lib_dirs {
+        let p = pkg_root.join(lib_dir);
+        if !merged.lib_dirs.contains(&p) {
+            merged.lib_dirs.push(p);
+        }
+    }
+    for lib in &cpp.libs {
+        if !merged.libs.contains(lib) {
+            merged.libs.push(lib.clone());
+        }
+    }
+    for flag in &cpp.cxxflags {
+        if !merged.cxxflags.contains(flag) {
+            merged.cxxflags.push(flag.clone());
+        }
+    }
+    for pc in &cpp.pkg_config {
+        let mut tmp = MergedCConfig::default();
+        query_pkg_config(pc, &mut tmp)?;
+        for p in tmp.include_dirs {
+            if !merged.include_dirs.contains(&p) {
+                merged.include_dirs.push(p);
+            }
+        }
+        for p in tmp.lib_dirs {
+            if !merged.lib_dirs.contains(&p) {
+                merged.lib_dirs.push(p);
+            }
+        }
+        for l in tmp.libs {
+            if !merged.libs.contains(&l) {
+                merged.libs.push(l);
+            }
+        }
+        for f in tmp.cflags {
+            if !merged.cxxflags.contains(&f) {
+                merged.cxxflags.push(f);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn query_pkg_config(pkg: &str, merged: &mut MergedCConfig) -> Result<(), String> {
+    let out = Command::new("pkg-config")
+        .args(["--cflags", "--libs", pkg])
+        .output()
+        .map_err(|e| format!("failed to run `pkg-config` for `{pkg}`: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "`pkg-config --cflags --libs {pkg}` failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    for tok in stdout.split_whitespace() {
+        if let Some(inc) = tok.strip_prefix("-I") {
+            let p = PathBuf::from(inc);
+            if !merged.include_dirs.contains(&p) {
+                merged.include_dirs.push(p);
+            }
+        } else if let Some(lib_dir) = tok.strip_prefix("-L") {
+            let p = PathBuf::from(lib_dir);
+            if !merged.lib_dirs.contains(&p) {
+                merged.lib_dirs.push(p);
+            }
+        } else if let Some(lib) = tok.strip_prefix("-l") {
+            let l = lib.to_string();
+            if !merged.libs.contains(&l) {
+                merged.libs.push(l);
+            }
+        } else {
+            let f = tok.to_string();
+            if !merged.cflags.contains(&f) {
+                merged.cflags.push(f);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn discover_vx_files(dir: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    let mut paths: Vec<PathBuf> = entries.filter_map(|e| e.ok().map(|e| e.path())).collect();
+    paths.sort();
+    for p in paths {
+        if p.is_dir() {
+            discover_vx_files(&p, out);
+        } else if p.extension().and_then(|e| e.to_str()) == Some("vx") {
+            out.push(p);
+        }
+    }
+}
+
+pub fn make_compile_config(proj: &ResolvedProject, test_mode: bool) -> CompileConfig {
+    let mut extra_roots = Vec::new();
+    if test_mode {
+        discover_vx_files(&proj.root.join("src"), &mut extra_roots);
+        discover_vx_files(&proj.root.join("tests"), &mut extra_roots);
+        extra_roots.retain(|p| p != &proj.entry_file);
+    }
+    CompileConfig {
+        include_dirs: proj.c_config.include_dirs.clone(),
+        cflags: proj.c_config.cflags.clone(),
+        cpp_include_dirs: proj.cpp_config.include_dirs.clone(),
+        cpp_std: proj.cpp_config.std.clone(),
+        cxxflags: proj.cpp_config.cxxflags.clone(),
+        test_mode,
+        package_name: Some(proj.manifest.package.name.clone()),
+        package_roots: proj.package_roots.clone(),
+        no_std: !proj.manifest.package.std,
+        extra_roots,
+        header_cache_dir: Some(proj.root.join("target/cache/c_headers")),
+        toolchain: proj.toolchain.clone(),
+        embed_paths: Default::default(),
+        features: proj.features.clone(),
+        known_features: Some(proj.feature_defs.keys().filter(|k| *k != "default").cloned().collect()),
+        defines: proj.defines.clone(),
+        module_kinds: proj.module_kinds.clone(),
+        progress: proj.progress.clone(),
+        ..Default::default()
+    }
+}
+
+/// The project's toolchain, or the auto-selected native one (downloading zig if nothing is found).
+fn project_toolchain(proj: &ResolvedProject) -> Result<Toolchain, String> {
+    match &proj.toolchain {
+        Some(tc) => Ok(tc.clone()),
+        None => Toolchain::select(None, None, true),
+    }
+}
+
+/// `target/{debug,release}` for native builds, `target/<triple>/{debug,release}` when cross-compiling.
+fn profile_dir(proj: &ResolvedProject, tc: Option<&Toolchain>, release: bool) -> PathBuf {
+    let mut dir = proj.root.join("target");
+    if let Some(t) = tc.and_then(|tc| tc.target.as_deref()) {
+        dir.push(t);
+    }
+    dir.join(if release { "release" } else { "debug" })
+}
+
+pub fn check_project(proj: &ResolvedProject, test_mode: bool) -> Result<Output, String> {
+    check_project_with(proj, test_mode, false, EmbedPaths::Absolute)
+}
+
+/// [`check_project`] for a profile (`release` drives `@if(build.release)`) with a choice of how the emitted C
+/// refers to `@embed`ded files.
+fn check_project_with(proj: &ResolvedProject, test_mode: bool, release: bool, embed_paths: EmbedPaths) -> Result<Output, String> {
+    let with_tc;
+    let proj = if proj.toolchain.is_none() {
+        with_tc = ResolvedProject { toolchain: Some(project_toolchain(proj)?), ..proj.clone() };
+        &with_tc
+    } else {
+        proj
+    };
+    if !test_mode && proj.is_lib && !proj.root.join("src/main.vx").exists() {
+        let mut cfg = make_compile_config(proj, false);
+        cfg.embed_paths = embed_paths;
+        cfg.release = release;
+        discover_vx_files(&proj.root.join("src"), &mut cfg.extra_roots);
+        cfg.extra_roots.retain(|p| p != &proj.entry_file);
+        return run_frontend(&proj.entry_file, &|p| std::fs::read_to_string(p).ok(), &cfg);
+    }
+    let cfg = CompileConfig { embed_paths, release, ..make_compile_config(proj, test_mode) };
+    run_frontend(&proj.entry_file, &|p| std::fs::read_to_string(p).ok(), &cfg)
+}
+
+fn run_frontend(entry: &Path, read: &dyn Fn(&Path) -> Option<String>, cfg: &CompileConfig) -> Result<Output, String> {
+    let out = driver::compile_project(entry, read, cfg);
+    let color = std::io::stderr().is_terminal();
+    if !out.diags.list.is_empty() {
+        cfg.progress.clear();
+        eprint!("{}", out.render_diagnostics(color));
+    }
+    if out.c_code.is_none() {
+        let n = out.diags.error_count();
+        return Err(format!(
+            "could not compile `{}` due to {n} previous error{}",
+            entry.display(),
+            if n == 1 { "" } else { "s" }
+        ));
+    }
+    Ok(out)
+}
+
+fn compute_build_fingerprint(out: &Output, c_code: &str, proj: &ResolvedProject, tc: &Toolchain, release: bool, test_mode: bool) -> String {
+    let mut buf = Vec::new();
+    buf.extend_from_slice(c_code.as_bytes());
+    buf.push(0);
+    // `#embed`ed files are compiler inputs that the C code only names: include their size and mtime.
+    for f in &out.embedded {
+        let mtime = f.mtime.and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_nanos()).unwrap_or(0);
+        buf.extend_from_slice(format!("{}:{}:{mtime}", f.path.display(), f.len).as_bytes());
+        buf.push(0);
+    }
+    buf.extend_from_slice(tc.cache_tag().as_bytes());
+    buf.push(0);
+    buf.push(u8::from(release));
+    buf.push(u8::from(test_mode));
+    for inc in &proj.c_config.include_dirs {
+        buf.extend_from_slice(inc.to_string_lossy().as_bytes());
+        buf.push(0);
+    }
+    for lib_dir in &proj.c_config.lib_dirs {
+        buf.extend_from_slice(lib_dir.to_string_lossy().as_bytes());
+        buf.push(0);
+    }
+    for lib in &proj.c_config.libs {
+        buf.extend_from_slice(lib.as_bytes());
+        buf.push(0);
+    }
+    for flag in &proj.c_config.cflags {
+        buf.extend_from_slice(flag.as_bytes());
+        buf.push(0);
+    }
+    if let Some(shim) = &out.cpp_shim {
+        buf.extend_from_slice(shim.as_bytes());
+        buf.push(0);
+    }
+    buf.extend_from_slice(proj.cpp_config.std.as_bytes());
+    buf.push(0);
+    for inc in &proj.cpp_config.include_dirs {
+        buf.extend_from_slice(inc.to_string_lossy().as_bytes());
+        buf.push(0);
+    }
+    for lib_dir in &proj.cpp_config.lib_dirs {
+        buf.extend_from_slice(lib_dir.to_string_lossy().as_bytes());
+        buf.push(0);
+    }
+    for lib in &proj.cpp_config.libs {
+        buf.extend_from_slice(lib.as_bytes());
+        buf.push(0);
+    }
+    for flag in &proj.cpp_config.cxxflags {
+        buf.extend_from_slice(flag.as_bytes());
+        buf.push(0);
+    }
+    format!("{:016x}", fnv1a_64(&buf))
+}
+
+/// Builds the package into `target/[<triple>/]{debug,release}`: libraries via build_library, executables and test runners
+/// via build_executable, then copies applicable `[[runtime_libs]]` next to the executable (bundle_runtime_libs).
+pub fn build_project(proj: &ResolvedProject, release: bool, test_mode: bool) -> Result<BuildArtifact, String> {
+    let tc = project_toolchain(proj)?;
+    let proj = &ResolvedProject { toolchain: Some(tc.clone()), ..proj.clone() };
+    if !test_mode && is_library(proj) {
+        return build_library(proj, &tc, release);
+    }
+    let artifact = build_executable(proj, &tc, release, test_mode)?;
+    bundle_runtime_libs(proj, &tc, &artifact.exe_file)?;
+    Ok(artifact)
+}
+
+/// Directory named by one `[[runtime_libs]]` `search` entry, or `None` when it uses an unset env var.
+fn runtime_lib_dir(entry: &str, base: &Path) -> Option<PathBuf> {
+    let expanded = if let Some(rest) = entry.strip_prefix('$') {
+        let (var, tail) = rest.split_once('/').unwrap_or((rest, ""));
+        let val = std::env::var(var).ok().filter(|v| !v.is_empty())?;
+        if tail.is_empty() { val } else { format!("{val}/{tail}") }
+    } else {
+        entry.to_string()
+    };
+    let p = PathBuf::from(expanded);
+    Some(if p.is_absolute() { p } else { base.join(p) })
+}
+
+/// Whether the Mach-O file at `path` (thin or universal) contains code for `arch` (`aarch64` / `x86_64`).
+/// Non-Mach-O files and unknown architectures are accepted.
+fn macho_has_arch(path: &Path, arch: &str) -> bool {
+    let want: u32 = match arch {
+        "aarch64" => 0x0100_000C,
+        "x86_64" => 0x0100_0007,
+        _ => return true,
+    };
+    let Ok(bytes) = std::fs::read(path) else { return true };
+    let be = |o: usize| bytes.get(o..o + 4).map(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]));
+    let le = |o: usize| bytes.get(o..o + 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
+    match be(0) {
+        Some(0xCAFE_BABE) | Some(0xCAFE_BABF) => {
+            let wide = be(0) == Some(0xCAFE_BABF);
+            let n = be(4).unwrap_or(0) as usize;
+            let stride = if wide { 32 } else { 20 };
+            (0..n.min(64)).any(|i| be(8 + i * stride) == Some(want))
+        }
+        _ => match le(0) {
+            Some(0xFEED_FACF) | Some(0xFEED_FACE) => le(4) == Some(want),
+            _ => true,
+        },
+    }
+}
+
+/// Copies the `[[runtime_libs]]` that apply to the build target next to `exe` (skipping up-to-date copies).
+fn bundle_runtime_libs(proj: &ResolvedProject, tc: &Toolchain, exe: &Path) -> Result<(), String> {
+    let (target_arch, target_os) = tc.target_arch_os();
+    let Some(out_dir) = exe.parent() else { return Ok(()) };
+    for (lib, base, pkg) in &proj.runtime_libs {
+        if lib.os.as_deref().is_some_and(|os| os != target_os) {
+            continue;
+        }
+        let found = lib
+            .search
+            .iter()
+            .filter_map(|e| runtime_lib_dir(e, base))
+            .map(|d| d.join(&lib.name))
+            .filter_map(|p| std::fs::canonicalize(&p).ok())
+            .find(|p| p.is_file() && (target_os != "macos" || macho_has_arch(p, target_arch)));
+        let Some(src) = found else {
+            let msg = format!(
+                "runtime library `{}` (package `{pkg}`) not found for {target_arch}-{target_os} in {:?}",
+                lib.name, lib.search
+            );
+            if lib.required {
+                return Err(msg);
+            }
+            proj.progress.verbose(&format!("{msg}; not bundled"));
+            continue;
+        };
+        let dest = out_dir.join(&lib.name);
+        let up_to_date = match (std::fs::metadata(&src), std::fs::metadata(&dest)) {
+            (Ok(s), Ok(d)) => s.len() == d.len() && s.modified().ok() <= d.modified().ok(),
+            _ => false,
+        };
+        if up_to_date {
+            continue;
+        }
+        // Package-manager files are often read-only; replace instead of overwriting in place.
+        let _ = std::fs::remove_file(&dest);
+        std::fs::copy(&src, &dest).map_err(|e| format!("cannot copy `{}` to `{}`: {e}", src.display(), dest.display()))?;
+        #[cfg(unix)]
+        if let Ok(meta) = std::fs::metadata(&dest) {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = meta.permissions().mode() | 0o200; // owner-writable, so later builds can replace it
+            let _ = std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(mode));
+        }
+        proj.progress.status("Bundled", &format!("{} (package `{pkg}`) from {}", lib.name, src.display()));
+    }
+    Ok(())
+}
+
+/// Builds the executable (or test runner) of `proj`; `build_project` adds runtime-library bundling.
+fn build_executable(proj: &ResolvedProject, tc: &Toolchain, release: bool, test_mode: bool) -> Result<BuildArtifact, String> {
+    let tc = tc.clone();
+    if !release && !test_mode {
+        return build_incremental(proj, &tc);
+    }
+    let out = check_project_with(proj, test_mode, release, EmbedPaths::Absolute)?;
+    let c_code = out.c_code.clone().unwrap();
+
+    let profile_dir = profile_dir(proj, Some(&tc), release);
+    let cache_dir = proj.root.join("target/cache");
+    std::fs::create_dir_all(&profile_dir).map_err(|e| format!("cannot create `{}`: {e}", profile_dir.display()))?;
+    std::fs::create_dir_all(&cache_dir).map_err(|e| format!("cannot create `{}`: {e}", cache_dir.display()))?;
+
+    let bin_name = if test_mode {
+        format!("{}-test", proj.manifest.package.name)
+    } else {
+        proj.manifest.package.name.clone()
+    };
+    let exe_file = tc.exe_name(&profile_dir.join(&bin_name));
+    let c_file = profile_dir.join(format!("{bin_name}.c"));
+    let hash_file = cache_dir.join(format!(
+        "{}-{}-{}.hash",
+        tc.target_name(),
+        if release { "release" } else { "debug" },
+        bin_name
+    ));
+
+    let mut include_dirs = vec![proj.entry_file.parent().unwrap_or(Path::new(".")).to_path_buf()];
+    include_dirs.extend(out.package_roots.iter().cloned());
+    include_dirs.extend(proj.c_config.include_dirs.iter().cloned());
+
+    let fingerprint = compute_build_fingerprint(&out, &c_code, proj, &tc, release, test_mode);
+    driver::write_kind_files(&out.kind_files, &profile_dir)?;
+    // The fingerprint covers the C code; the `-MMD` dep file catches edits to the C headers it includes.
+    if exe_file.exists()
+        && c_file.exists()
+        && std::fs::read_to_string(&hash_file).ok().as_deref() == Some(fingerprint.as_str())
+        && crate::toolchain::object_fresh(&exe_file, &crate::toolchain::dep_file(&c_file))
+    {
+        proj.progress.record_timing("cc compile & link", std::time::Duration::ZERO, Some("cached".into()));
+        write_compile_commands(proj, &tc, std::slice::from_ref(&c_file), release, &include_dirs)?;
+        return Ok(BuildArtifact {
+            c_file,
+            exe_file,
+            cached: true,
+            units: None,
+        });
+    }
+
+    std::fs::write(&c_file, &c_code).map_err(|e| format!("cannot write `{}`: {e}", c_file.display()))?;
+    write_compile_commands(proj, &tc, std::slice::from_ref(&c_file), release, &include_dirs)?;
+
+    let mut lib_dirs = proj.c_config.lib_dirs.clone();
+    for d in &proj.cpp_config.lib_dirs {
+        if !lib_dirs.contains(d) {
+            lib_dirs.push(d.clone());
+        }
+    }
+    let mut libs = proj.c_config.libs.clone();
+    for l in &proj.cpp_config.libs {
+        if !libs.contains(l) {
+            libs.push(l.clone());
+        }
+    }
+    let cpp_shim = out.cpp_shim.as_deref().map(|code| CppShimJob {
+        code,
+        std: &proj.cpp_config.std,
+        include_dirs: &proj.cpp_config.include_dirs,
+        cxxflags: &proj.cpp_config.cxxflags,
+    });
+    tc.compile(&CcJob {
+        c_file: &c_file,
+        exe: &exe_file,
+        release,
+        include_dirs,
+        lib_dirs,
+        libs,
+        cflags: proj.c_config.cflags.clone(),
+        cpp_shim,
+        progress: proj.progress.clone(),
+    })?;
+    let _ = std::fs::write(&hash_file, &fingerprint);
+    Ok(BuildArtifact {
+        c_file,
+        exe_file,
+        cached: false,
+        units: None,
+    })
+}
+
+/// A library package: `src/lib.vx` and no `src/main.vx` binary target.
+pub fn is_library(proj: &ResolvedProject) -> bool {
+    proj.is_lib && !proj.root.join("src/main.vx").exists()
+}
+
+/// Builds a library package into the static library `target/<profile>/lib<name>.a` (one translation unit
+/// holding every module under `src/`), next to the files of its custom module kinds (e.g. `clib` headers),
+/// so C programs can link it.
+fn build_library(proj: &ResolvedProject, tc: &Toolchain, release: bool) -> Result<BuildArtifact, String> {
+    let out = check_project_with(proj, false, release, EmbedPaths::Absolute)?;
+    let c_code = out.c_code.clone().unwrap();
+    let profile_dir = profile_dir(proj, Some(tc), release);
+    let cache_dir = proj.root.join("target/cache");
+    std::fs::create_dir_all(&profile_dir).map_err(|e| format!("cannot create `{}`: {e}", profile_dir.display()))?;
+    std::fs::create_dir_all(&cache_dir).map_err(|e| format!("cannot create `{}`: {e}", cache_dir.display()))?;
+    let name = &proj.manifest.package.name;
+    let lib_file = profile_dir.join(format!("lib{name}.a"));
+    let c_file = profile_dir.join(format!("{name}.c"));
+    let hash_file = cache_dir.join(format!("{}-{}-lib{name}.hash", tc.target_name(), if release { "release" } else { "debug" }));
+    let mut include_dirs = vec![proj.entry_file.parent().unwrap_or(Path::new(".")).to_path_buf()];
+    include_dirs.extend(out.package_roots.iter().cloned());
+    include_dirs.extend(proj.c_config.include_dirs.iter().cloned());
+    driver::write_kind_files(&out.kind_files, &profile_dir)?;
+    let fingerprint = compute_build_fingerprint(&out, &c_code, proj, tc, release, false);
+    let cached = lib_file.exists()
+        && c_file.exists()
+        && std::fs::read_to_string(&hash_file).ok().as_deref() == Some(fingerprint.as_str())
+        && crate::toolchain::object_fresh(&lib_file, &crate::toolchain::dep_file(&c_file));
+    if !cached {
+        std::fs::write(&c_file, &c_code).map_err(|e| format!("cannot write `{}`: {e}", c_file.display()))?;
+        let cpp_shim = out.cpp_shim.as_deref().map(|code| CppShimJob {
+            code,
+            std: &proj.cpp_config.std,
+            include_dirs: &proj.cpp_config.include_dirs,
+            cxxflags: &proj.cpp_config.cxxflags,
+        });
+        tc.compile_static_lib(&CcJob {
+            c_file: &c_file,
+            exe: &lib_file,
+            release,
+            include_dirs: include_dirs.clone(),
+            lib_dirs: Vec::new(),
+            libs: Vec::new(),
+            cflags: proj.c_config.cflags.clone(),
+            cpp_shim,
+            progress: proj.progress.clone(),
+        })?;
+        let _ = std::fs::write(&hash_file, &fingerprint);
+    } else {
+        proj.progress.record_timing("cc compile & archive", std::time::Duration::ZERO, Some("cached".into()));
+    }
+    write_compile_commands(proj, tc, std::slice::from_ref(&c_file), release, &include_dirs)?;
+    Ok(BuildArtifact { c_file, exe_file: lib_file, cached, units: None })
+}
+
+/// Updates `target/compile_commands.json` with entries for `c_files` so editors / `clangd` can
+/// inspect generated C files without spurious errors.
+fn write_compile_commands(
+    proj: &ResolvedProject,
+    tc: &Toolchain,
+    c_files: &[PathBuf],
+    release: bool,
+    include_dirs: &[PathBuf],
+) -> Result<(), String> {
+    let entries: Vec<_> = c_files
+        .iter()
+        .map(|f| tc.compile_command(&proj.root, f, release, include_dirs, &proj.c_config.cflags))
+        .collect();
+    update_compile_commands(&proj.root.join("target/compile_commands.json"), &entries)
+}
+
+/// Size and mtime of every `#embed`ed file: build inputs the C code only names.
+fn embed_fingerprint(out: &Output) -> String {
+    let mut s = String::new();
+    for f in &out.embedded {
+        let mtime = f.mtime.and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_nanos()).unwrap_or(0);
+        s.push_str(&format!("{}:{}:{mtime}\n", f.path.display(), f.len));
+    }
+    s
+}
+
+/// Debug build of the binary: one C file per module in `target/<profile>/build/`, objects cached in
+/// `build/obj/` and only stale units recompiled (`Toolchain::build_incremental`).
+fn build_incremental(proj: &ResolvedProject, tc: &Toolchain) -> Result<BuildArtifact, String> {
+    let profile_dir = profile_dir(proj, Some(tc), false);
+    let build_dir = profile_dir.join("build");
+    let header = format!("{}.h", proj.manifest.package.name);
+    let cfg = make_compile_config(proj, false);
+    let (out, split) = driver::compile_project_split(&proj.entry_file, &|p| std::fs::read_to_string(p).ok(), &cfg, &header);
+    if !out.diags.list.is_empty() {
+        proj.progress.clear();
+        eprint!("{}", out.render_diagnostics(std::io::stderr().is_terminal()));
+    }
+    let Some(split) = split else {
+        let n = out.diags.error_count();
+        return Err(format!("could not compile `{}` due to {n} previous error{}", proj.entry_file.display(), if n == 1 { "" } else { "s" }));
+    };
+    let exe_file = tc.exe_name(&profile_dir.join(&proj.manifest.package.name));
+    let mut include_dirs = vec![proj.entry_file.parent().unwrap_or(Path::new(".")).to_path_buf()];
+    include_dirs.extend(out.package_roots.iter().cloned());
+    include_dirs.extend(proj.c_config.include_dirs.iter().cloned());
+    let mut lib_dirs = proj.c_config.lib_dirs.clone();
+    for d in &proj.cpp_config.lib_dirs {
+        if !lib_dirs.contains(d) {
+            lib_dirs.push(d.clone());
+        }
+    }
+    let mut libs = proj.c_config.libs.clone();
+    for l in &proj.cpp_config.libs {
+        if !libs.contains(l) {
+            libs.push(l.clone());
+        }
+    }
+    let cpp_shim = out.cpp_shim.as_deref().map(|code| CppShimJob {
+        code,
+        std: &proj.cpp_config.std,
+        include_dirs: &proj.cpp_config.include_dirs,
+        cxxflags: &proj.cpp_config.cxxflags,
+    });
+    let stats = tc.build_incremental(&IncrementalJob {
+        dir: &build_dir,
+        header_name: &header,
+        header: &split.header,
+        units: &split.units,
+        unit_keys: &[("vx_data".to_string(), embed_fingerprint(&out))],
+        exe: &exe_file,
+        release: false,
+        include_dirs: include_dirs.clone(),
+        lib_dirs,
+        libs,
+        cflags: proj.c_config.cflags.clone(),
+        cpp_shim,
+        progress: proj.progress.clone(),
+    })?;
+    driver::write_kind_files(&out.kind_files, &profile_dir)?;
+    let mut cc_includes = vec![build_dir.clone()];
+    cc_includes.extend(include_dirs);
+    let unit_files: Vec<PathBuf> = split.units.iter().map(|(name, _)| build_dir.join(format!("{name}.c"))).collect();
+    write_compile_commands(proj, tc, &unit_files, false, &cc_includes)?;
+    Ok(BuildArtifact {
+        c_file: build_dir,
+        exe_file,
+        cached: stats.compiled == 0 && !stats.linked,
+        units: Some((stats.compiled, stats.units)),
+    })
+}
+
+/// Writes the C to `target/<profile>/<name>.c` (or stdout). `#embed` paths are relative to that
+/// directory (the current directory for stdout); `standalone` inlines embedded files as bytes instead.
+pub fn emit_project(proj: &ResolvedProject, release: bool, stdout: bool, standalone: bool) -> Result<Option<PathBuf>, String> {
+    let tc = project_toolchain(proj)?;
+    let proj = &ResolvedProject { toolchain: Some(tc.clone()), ..proj.clone() };
+    let profile_dir = profile_dir(proj, Some(&tc), release);
+    let embed_paths = match (standalone, stdout) {
+        (true, _) => EmbedPaths::Inline,
+        (false, true) => EmbedPaths::RelativeTo(PathBuf::from(".")),
+        (false, false) => EmbedPaths::RelativeTo(profile_dir.clone()),
+    };
+    let out = check_project_with(proj, false, release, embed_paths)?;
+    let c_code = out.c_code.unwrap();
+    if stdout {
+        print!("{c_code}");
+        return Ok(None);
+    }
+    std::fs::create_dir_all(&profile_dir).map_err(|e| format!("cannot create `{}`: {e}", profile_dir.display()))?;
+    let c_file = profile_dir.join(format!("{}.c", proj.manifest.package.name));
+    std::fs::write(&c_file, c_code).map_err(|e| format!("cannot write `{}`: {e}", c_file.display()))?;
+    let mut include_dirs = vec![proj.entry_file.parent().unwrap_or(Path::new(".")).to_path_buf()];
+    include_dirs.extend(out.package_roots);
+    include_dirs.extend(proj.c_config.include_dirs.iter().cloned());
+    write_compile_commands(proj, &tc, std::slice::from_ref(&c_file), release, &include_dirs)?;
+    Ok(Some(c_file))
+}
+
+/// Adds or updates a dependency in vmm.toml, fetches it, and updates vmm.lock.
+pub fn add_dependency(project_root: &Path, name: &str, spec: DependencySpec) -> Result<ResolvedProject, String> {
+    add_dependency_with_cache(project_root, name, spec, &vmm_cache_dir())
+}
+
+pub fn add_dependency_with_cache(project_root: &Path, name: &str, spec: DependencySpec, cache_base: &Path) -> Result<ResolvedProject, String> {
+    validate_package_name(name)?;
+    spec.validate(name)?;
+    let manifest_path = project_root.join("vmm.toml");
+    let mut manifest = Manifest::load(&manifest_path)?;
+    if name == manifest.package.name {
+        return Err(format!("package `{name}` cannot depend on itself"));
+    }
+    manifest.dependencies.insert(name.to_string(), spec);
+    std::fs::write(&manifest_path, manifest.to_toml_string()).map_err(|e| format!("cannot write `{}`: {e}", manifest_path.display()))?;
+    resolve_project_with_cache(project_root, false, cache_base)
+}
+
+pub fn clean_project(project_root: &Path) -> Result<(), String> {
+    let target = project_root.join("target");
+    if target.exists() {
+        std::fs::remove_dir_all(&target).map_err(|e| format!("cannot remove `{}`: {e}", target.display()))?;
+    }
+    Ok(())
+}
+
+/// Removes Vex's on-disk build/emitter/doctest caches (`$VEX_HOME/cache/{build,emitters,doctest}`),
+/// and optionally the Git dependency cache (`~/.vmm/cache/git`) when `include_git` is true.
+/// Returns the paths that existed and were removed.
+pub fn clean_caches(include_git: bool) -> Result<Vec<PathBuf>, String> {
+    let vex_cache = crate::toolchain::vex_home().join("cache");
+    let mut candidates = vec![
+        vex_cache.join("build"),
+        vex_cache.join("emitters"),
+        vex_cache.join("doctest"),
+    ];
+    if include_git {
+        candidates.push(vmm_cache_dir());
+    }
+    let mut removed = Vec::new();
+    for dir in candidates {
+        if dir.exists() {
+            std::fs::remove_dir_all(&dir).map_err(|e| format!("cannot remove `{}`: {e}", dir.display()))?;
+            removed.push(dir);
+        }
+    }
+    Ok(removed)
+}
+
+/// The package's module root: `src/` when it exists, else the package directory.
+pub fn package_src_dir(proj: &ResolvedProject) -> PathBuf {
+    let src = proj.root.join("src");
+    if src.is_dir() { src } else { proj.root.clone() }
+}
+
+/// Parses every `.vx` file of the package (under [`package_src_dir`]) for `vex doc` / doc tests; parse
+/// problems are printed and the affected files skipped.
+pub fn load_package_docs(proj: &ResolvedProject, options: crate::doc::DocOptions) -> crate::doc::DocSet {
+    let src = package_src_dir(proj);
+    let files: Vec<(PathBuf, String)> = crate::doc::collect_vx_files(&src)
+        .into_iter()
+        .map(|p| {
+            let display = p.strip_prefix(&proj.root).unwrap_or(&p).to_string_lossy().replace('\\', "/");
+            (p, display)
+        })
+        .collect();
+    let set = crate::doc::DocSet::load(&files, &|p| std::fs::read_to_string(p).ok(), options);
+    if !set.diags.list.is_empty() {
+        eprint!("{}", set.diags.render(&set.sources, std::io::stderr().is_terminal()));
+    }
+    set
+}
+
+/// Writes the package's documentation page to `out` (default `target/doc/<name>.html`) and returns its path.
+/// When documenting `std` (`vex docs` / `vex doc --std`), also includes all compiler-bundled packages under `pkgs/`
+/// (such as `gpu`) so every first-party module appears under **Modules**.
+pub fn doc_project(proj: &ResolvedProject, private: bool, out: Option<PathBuf>) -> Result<PathBuf, String> {
+    let name = proj.manifest.package.name.clone();
+    let version = if name == "std" { crate::version::VERSION.to_string() } else { proj.manifest.package.version.clone() };
+    let options = crate::doc::DocOptions { title: name.clone(), version: Some(version), private };
+    let set = if name == "std" {
+        let mut files: Vec<(PathBuf, String)> = crate::doc::collect_vx_files(&package_src_dir(proj))
+            .into_iter()
+            .map(|p| {
+                let display = p.strip_prefix(&proj.root).unwrap_or(&p).to_string_lossy().replace('\\', "/");
+                (p, display)
+            })
+            .collect();
+        if let Some(pkgs_root) = crate::driver::pkgs_dir()
+            && let Ok(entries) = std::fs::read_dir(&pkgs_root)
+        {
+            let mut pkg_dirs: Vec<PathBuf> = entries.flatten().map(|e| e.path()).filter(|p| p.join("src/lib.vx").is_file()).collect();
+            pkg_dirs.sort();
+            for pkg_dir in pkg_dirs {
+                let pkg_name = pkg_dir.file_name().and_then(|n| n.to_str()).unwrap_or("pkg");
+                for p in crate::doc::collect_vx_files(&pkg_dir.join("src")) {
+                    let rel = p.strip_prefix(&pkg_dir).unwrap_or(&p).to_string_lossy().replace('\\', "/");
+                    files.push((p, format!("pkgs/{pkg_name}/{rel}")));
+                }
+            }
+        }
+        let set = crate::doc::DocSet::load(&files, &|p| std::fs::read_to_string(p).ok(), options);
+        if !set.diags.list.is_empty() {
+            eprint!("{}", set.diags.render(&set.sources, std::io::stderr().is_terminal()));
+        }
+        set
+    } else {
+        load_package_docs(proj, options)
+    };
+    let path = out.unwrap_or_else(|| proj.root.join("target/doc").join(format!("{name}.html")));
+    write_doc_page(&set, &path)?;
+    Ok(path)
+}
+
+/// Renders `set` and writes the page to `path`, creating its directory.
+pub fn write_doc_page(set: &crate::doc::DocSet, path: &Path) -> Result<(), String> {
+    if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+        std::fs::create_dir_all(dir).map_err(|e| format!("cannot create `{}`: {e}", dir.display()))?;
+    }
+    std::fs::write(path, crate::doc::html::render(set)).map_err(|e| format!("cannot write `{}`: {e}", path.display()))
+}
+
+/// Builds the doc test runner of a package into `out_dir` (default `target/doctest`): every ```` ```vex ````
+/// snippet whose item path contains `filter` becomes a test (see `doctest.rs`). Returns the runner and the
+/// number of snippets, or `None` when there is nothing to test. Run it with the argument
+/// [`crate::doctest::DOCTEST_MODULE`] so only doc tests run.
+pub fn build_doc_tests(proj: &ResolvedProject, release: bool, filter: Option<&str>, out_dir: Option<PathBuf>) -> Result<Option<(PathBuf, usize)>, String> {
+    let tc = project_toolchain(proj)?;
+    let set = load_package_docs(proj, crate::doc::DocOptions { title: proj.manifest.package.name.clone(), version: None, private: true });
+    let mut snippets = crate::doctest::collect(&set);
+    if let Some(f) = filter {
+        snippets.retain(|s| s.item.contains(f));
+    }
+    if snippets.is_empty() {
+        return Ok(None);
+    }
+    let src = package_src_dir(proj);
+    let program = crate::doctest::generate(&snippets, &src);
+    let mut cfg = make_compile_config(&ResolvedProject { toolchain: Some(tc.clone()), ..proj.clone() }, true);
+    cfg.extra_roots.clear();
+    cfg.release = release;
+    cfg.embed_paths = EmbedPaths::Absolute;
+    let dir = out_dir.unwrap_or_else(|| proj.root.join("target/doctest"));
+    // The generated modules are compiled from memory; a copy under `<out>/generated/` helps reading errors.
+    let gen_dir = dir.join("generated");
+    let _ = std::fs::remove_dir_all(&gen_dir);
+    for (path, text) in &program.files {
+        if let Ok(rel) = path.strip_prefix(&src) {
+            let target = gen_dir.join(rel);
+            if let Some(parent) = target.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let _ = std::fs::write(target, text);
+        }
+    }
+    let read = |p: &Path| program.files.get(p).cloned().or_else(|| std::fs::read_to_string(p).ok());
+    let out = run_frontend(&program.entry, &|p| read(p), &cfg).map_err(|e| format!("{e}\n(the generated doc test modules are in `{}`)", gen_dir.display()))?;
+    std::fs::create_dir_all(&dir).map_err(|e| format!("cannot create `{}`: {e}", dir.display()))?;
+    let bin = format!("{}-doctest", proj.manifest.package.name);
+    let exe = tc.exe_name(&dir.join(&bin));
+    let c_file = dir.join(format!("{bin}.c"));
+    std::fs::write(&c_file, out.c_code.as_deref().unwrap_or_default()).map_err(|e| format!("cannot write `{}`: {e}", c_file.display()))?;
+    let mut include_dirs = vec![src];
+    include_dirs.extend(out.package_roots.iter().cloned());
+    include_dirs.extend(proj.c_config.include_dirs.iter().cloned());
+    let mut lib_dirs = proj.c_config.lib_dirs.clone();
+    for d in &proj.cpp_config.lib_dirs {
+        if !lib_dirs.contains(d) {
+            lib_dirs.push(d.clone());
+        }
+    }
+    let mut libs = proj.c_config.libs.clone();
+    for l in &proj.cpp_config.libs {
+        if !libs.contains(l) {
+            libs.push(l.clone());
+        }
+    }
+    let cpp_shim = out.cpp_shim.as_deref().map(|code| CppShimJob {
+        code,
+        std: &proj.cpp_config.std,
+        include_dirs: &proj.cpp_config.include_dirs,
+        cxxflags: &proj.cpp_config.cxxflags,
+    });
+    tc.compile(&CcJob {
+        c_file: &c_file,
+        exe: &exe,
+        release,
+        include_dirs,
+        lib_dirs,
+        libs,
+        cflags: proj.c_config.cflags.clone(),
+        cpp_shim,
+        progress: proj.progress.clone(),
+    })?;
+    Ok(Some((exe, snippets.len())))
+}
+
+/// Builds ([`build_doc_tests`]) and runs the package's doc tests; returns the runner's exit code (0 when
+/// there are no doc tests).
+pub fn run_doc_tests(proj: &ResolvedProject, release: bool, filter: Option<&str>, out_dir: Option<PathBuf>) -> Result<i32, String> {
+    let Some((exe, n)) = build_doc_tests(proj, release, filter, out_dir)? else {
+        println!("no doc tests in package `{}`", proj.manifest.package.name);
+        return Ok(0);
+    };
+    proj.progress.print_timings();
+    let msg = format!("{n} doc test{} of `{}`", if n == 1 { "" } else { "s" }, proj.manifest.package.name);
+    proj.progress.status("Running", &msg);
+    proj.progress.clear();
+    let status = Command::new(&exe)
+        .arg(crate::doctest::DOCTEST_MODULE)
+        .current_dir(&proj.root)
+        .status()
+        .map_err(|e| format!("could not run `{}`: {e}", exe.display()))?;
+    Ok(status.code().unwrap_or(1))
+}

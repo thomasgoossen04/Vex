@@ -1,0 +1,536 @@
+/// Fundamental types and utilities for the Vex standard library.
+module std.core;
+
+/// An optional value: either `Option.Some` containing a `T`, or `Option.None`.
+///
+/// Use `Option<T>` for functions that may not return a value, or fields that
+/// may be absent, instead of sentinel values.
+///
+/// # Example
+///
+/// ```vex
+/// Option<int> x = some(42);
+/// if (x.is_some()) {
+///     int v = x.unwrap();
+/// }
+/// ```
+pub enum Option<T> {
+    /// Absence of a value. Declared first, so that zeroed memory (an omitted struct field,
+    /// `mut Option<T> x;`) is `None`.
+    None,
+    /// Present value of type `T`.
+    Some { T value }
+}
+
+/// Wraps `value` in `Option.Some`.
+pub Option<T> some<T>(T value) { return Option.Some { value: value }; }
+
+/// Returns an empty `Option.None`.
+pub Option<T> none<T>() { return Option.None; }
+
+/// Returns `true` if `self` is `Option.Some`.
+pub bool is_some<T>(Option<T>* self) {
+    match (self) {
+        Option.Some { value } => {
+            _ = value;
+            return true;
+        };
+        Option.None => return false;
+    }
+}
+
+/// Returns `true` if `self` is `Option.None`.
+pub bool is_none<T>(Option<T>* self) { return !self.is_some(); }
+
+/// Returns the contained `Option.Some` value.
+///
+/// # Panics
+///
+/// Panics if `self` is `Option.None`. Prefer `match` or `expect` when a
+/// descriptive failure message is helpful.
+pub T unwrap<T>(Option<T> self) {
+    match (self) {
+        Option.Some { value } => return value;
+        Option.None => panic("called Option.unwrap() on Option.None");
+    }
+}
+
+/// Returns the contained `Option.Some` value, or panics with `msg`.
+///
+/// # Panics
+///
+/// Panics with `msg` if `self` is `Option.None`.
+///
+/// # Example
+///
+/// ```vex
+/// # Option<int> maybe_val = some(8080);
+/// int v = maybe_val.expect("config value must be set");
+/// ```
+pub T expect<T>(Option<T> self, string msg) {
+    match (self) {
+        Option.Some { value } => return value;
+        Option.None => panic(msg);
+    }
+}
+
+/// Returns the contained `Option.Some` value or returns the fallback
+pub T unwrap_or<T>(Option<T> self, T fallback) {
+    match (self) {
+        Option.Some { value } => return value;
+        Option.None => return fallback;
+    }
+}
+
+/// Returns the contained `Option.Some` value or runs the fallback function
+/// which returns T
+pub T unwrap_or_else<T>(Option<T> self, fn() -> T fallback) {
+    match (self) {
+        Option.Some { value } => return value;
+        Option.None => return fallback();
+    }
+}
+
+/// Returns a pointer to the contained `Option.Some` value, or `null` if `self` is `Option.None`.
+@borrow
+pub T? as_ptr<T>(Option<T>* self) {
+    match (self) {
+        Option.Some { value } => return value;
+        Option.None => return null;
+    }
+}
+
+/// Returns a mutable pointer to the contained `Option.Some` value, or `null` if `self` is `Option.None`.
+@borrow
+pub mut T? as_mut_ptr<T>(mut Option<T>* self) {
+    match (self) {
+        Option.Some { value } => return value;
+        Option.None => return null;
+    }
+}
+
+/// Takes the value out of `self`, leaving `Option.None` in its place.
+pub Option<T> take<T>(mut Option<T>* self) {
+    Option<T> old = *self;
+    *self = Option.None;
+    return old;
+}
+
+/// Replaces the value in `self` with `Option.Some` containing `value`, returning the previous `Option<T>`.
+pub Option<T> replace<T>(mut Option<T>* self, T value) {
+    Option<T> old = *self;
+    *self = Option.Some { value: value };
+    return old;
+}
+
+/// Applies `f` to the contained `Option.Some` value, returning `Option.Some` with the result,
+/// or `Option.None` if `self` is `Option.None`.
+pub Option<U> map<T, U>(Option<T> self, fn(T) -> U f) {
+    match (self) {
+        Option.Some { value } => return Option.Some { value: f(value) };
+        Option.None => return Option.None;
+    }
+}
+
+/// Returns `true` if `self` and `other` are both `Option.None`, or both `Option.Some` with equal values.
+pub bool eq<T: eq>(Option<T>* self, Option<T>* other) {
+    match (self) {
+        Option.Some { value } => {
+            T* a = value;
+            match (other) {
+                Option.Some { value } => return *value == *a;
+                Option.None => return false;
+            }
+        };
+        Option.None => return other.is_none();
+    }
+}
+
+/// The outcome of an operation that may fail: either `Result.Ok` containing a `T`,
+/// or `Result.Err` containing an error `E`.
+///
+/// Use `Result<T, E>` for expected runtime failures (I/O, parsing, allocation).
+/// Use `assert` or `panic` for programmer bugs and violated invariants.
+///
+/// # Example
+///
+/// ```vex
+/// # enum MyError { NotFound }
+/// Result<int, MyError> r = Result.Ok { value: 42 };
+/// if (r.is_ok()) {
+///     int v = r.unwrap();
+/// }
+/// ```
+pub enum Result<T, E> {
+    /// Successful value of type `T`.
+    Ok { T value },
+    /// Failure value of type `E`.
+    Err { E error }
+}
+
+/// Converts `Option<T>` into `Result<T, E>`, mapping `Option.Some` to `Result.Ok`
+/// and `Option.None` to `Result.Err` with `error`.
+pub Result<T, E> ok_or<T, E>(Option<T> self, E error) {
+    match (self) {
+        Option.Some { value } => return Result.Ok { value: value };
+        Option.None => return Result.Err { error: error };
+    }
+}
+
+/// Wraps `value` in `Result.Ok`.
+pub Result<T, E> ok<T, E>(T value) { return Result.Ok { value: value }; }
+
+/// Wraps `error` in `Result.Err`.
+pub Result<T, E> err<T, E>(E error) { return Result.Err { error: error }; }
+
+/// Returns `true` if `self` is `Result.Ok`.
+pub bool is_ok<T, E>(Result<T, E>* self) {
+    match (self) {
+        Result.Ok { value } => {
+            _ = value;
+            return true;
+        };
+        Result.Err { error } => {
+            _ = error;
+            return false;
+        };
+    }
+}
+
+/// Returns `true` if `self` is `Result.Err`.
+pub bool is_err<T, E>(Result<T, E>* self) { return !self.is_ok(); }
+
+/// Returns the contained `Result.Ok` value.
+///
+/// # Panics
+///
+/// Panics if `self` is `Result.Err`. Prefer `match` or `expect` when a
+/// descriptive failure message is helpful.
+pub T unwrap<T, E>(Result<T, E> self) {
+    match (self) {
+        Result.Ok { value } => return value;
+        Result.Err { error } => {
+            _ = error;
+            panic("called Result.unwrap() on Result.Err");
+        };
+    }
+}
+
+/// Returns the contained `Result.Ok` value, or panics with `msg`.
+///
+/// # Panics
+///
+/// Panics with `msg` if `self` is `Result.Err`.
+pub T expect<T, E>(Result<T, E> self, string msg) {
+    match (self) {
+        Result.Ok { value } => return value;
+        Result.Err { error } => {
+            _ = error;
+            panic(msg);
+        };
+    }
+}
+
+/// Returns the contained `Result.Err` error.
+///
+/// # Panics
+///
+/// Panics if `self` is `Result.Ok`.
+pub E unwrap_err<T, E>(Result<T, E> self) {
+    match (self) {
+        Result.Ok { value } => {
+            _ = value;
+            panic("called Result.unwrap_err() on Result.Ok");
+        };
+        Result.Err { error } => return error;
+    }
+}
+
+/// Returns the contained `Result.Err` error, or panics with `msg`.
+///
+/// # Panics
+///
+/// Panics with `msg` if `self` is `Result.Ok`.
+pub E expect_err<T, E>(Result<T, E> self, string msg) {
+    match (self) {
+        Result.Ok { value } => {
+            _ = value;
+            panic(msg);
+        };
+        Result.Err { error } => return error;
+    }
+}
+
+/// Returns the contained `Result.Ok` value, or `fallback` if `self` is `Result.Err`.
+pub T unwrap_or<T, E>(Result<T, E> self, T fallback) {
+    match (self) {
+        Result.Ok { value } => return value;
+        Result.Err { error } => {
+            _ = error;
+            return fallback;
+        };
+    }
+}
+
+/// Returns the contained `Result.Ok` value, or computes one from the error using `fallback`.
+pub T unwrap_or_else<T, E>(Result<T, E> self, fn(E) -> T fallback) {
+    match (self) {
+        Result.Ok { value } => return value;
+        Result.Err { error } => return fallback(error);
+    }
+}
+
+/// Returns a pointer to the contained `Result.Ok` value, or `null` if `self` is `Result.Err`.
+@borrow
+pub T? as_ptr<T, E>(Result<T, E>* self) {
+    match (self) {
+        Result.Ok { value } => return value;
+        Result.Err { error } => {
+            _ = error;
+            return null;
+        };
+    }
+}
+
+/// Returns a mutable pointer to the contained `Result.Ok` value, or `null` if `self` is `Result.Err`.
+@borrow
+pub mut T? as_mut_ptr<T, E>(mut Result<T, E>* self) {
+    match (self) {
+        Result.Ok { value } => return value;
+        Result.Err { error } => {
+            _ = error;
+            return null;
+        };
+    }
+}
+
+/// Returns a pointer to the contained `Result.Err` error, or `null` if `self` is `Result.Ok`.
+@borrow
+pub E? err_ptr<T, E>(Result<T, E>* self) {
+    match (self) {
+        Result.Ok { value } => {
+            _ = value;
+            return null;
+        };
+        Result.Err { error } => return error;
+    }
+}
+
+/// Applies `f` to the contained `Result.Ok` value, leaving `Result.Err` untouched.
+pub Result<U, E> map<T, E, U>(Result<T, E> self, fn(T) -> U f) {
+    match (self) {
+        Result.Ok { value } => return Result.Ok { value: f(value) };
+        Result.Err { error } => return Result.Err { error: error };
+    }
+}
+
+/// Applies `f` to the contained `Result.Err` error, leaving `Result.Ok` untouched.
+pub Result<T, F> map_err<T, E, F>(Result<T, E> self, fn(E) -> F f) {
+    match (self) {
+        Result.Ok { value } => return Result.Ok { value: value };
+        Result.Err { error } => return Result.Err { error: f(error) };
+    }
+}
+
+/// Converts `Result<T, E>` to `Option<T>`, discarding any error.
+pub Option<T> to_option<T, E>(Result<T, E> self) {
+    match (self) {
+        Result.Ok { value } => return Option.Some { value: value };
+        Result.Err { error } => {
+            _ = error;
+            return Option.None;
+        };
+    }
+}
+
+/// Converts `Result<T, E>` to `Option<E>`, discarding any `Ok` value.
+pub Option<E> err_option<T, E>(Result<T, E> self) {
+    match (self) {
+        Result.Ok { value } => {
+            _ = value;
+            return Option.None;
+        };
+        Result.Err { error } => return Option.Some { value: error };
+    }
+}
+
+/// Returns `true` if `self` and `other` are both `Result.Ok` with equal values,
+/// or both `Result.Err` with equal errors.
+pub bool eq<T: eq, E: eq>(Result<T, E>* self, Result<T, E>* other) {
+    match (self) {
+        Result.Ok { value } => {
+            T* a = value;
+            match (other) {
+                Result.Ok { value } => return *value == *a;
+                Result.Err { error } => {
+                    _ = error;
+                    return false;
+                };
+            }
+        };
+        Result.Err { error } => {
+            E* a = error;
+            match (other) {
+                Result.Ok { value } => {
+                    _ = value;
+                    return false;
+                };
+                Result.Err { error } => return *error == *a;
+            }
+        };
+    }
+}
+
+/// The outcome of a fallible operation that returns no value on success:
+/// either `Status.Ok`, or `Status.Err` containing an error `E`.
+///
+/// Use `Status<E>` instead of `Result<T, E>` when an operation only reports
+/// whether it succeeded or why it failed (e.g., writing a file, flushing a buffer).
+///
+/// # Example
+///
+/// ```vex
+/// # import std.io.IoError;
+/// # void handle(IoError e) {}
+/// Status<IoError> s = Status.Ok;
+/// match (s) {
+///     Status.Ok => {}
+///     Status.Err { error } => handle(error),
+/// }
+/// ```
+pub enum Status<E> {
+    /// Operation succeeded.
+    Ok,
+    /// Operation failed with an error of type `E`.
+    Err { E error }
+}
+
+/// Returns `true` if `self` is `Status.Ok`.
+pub bool is_ok<E>(Status<E>* self) {
+    match (self) {
+        Status.Ok => return true;
+        Status.Err { error } => {
+            _ = error;
+            return false;
+        };
+    }
+}
+
+/// Returns `true` if `self` is `Status.Err`.
+pub bool is_err<E>(Status<E>* self) { return !self.is_ok(); }
+
+/// Asserts that `self` is `Status.Ok`, or panics.
+pub void unwrap<E>(Status<E> self) {
+    match (self) {
+        Status.Ok => return;
+        Status.Err { error } => {
+            _ = error;
+            panic("called Status.unwrap() on Status.Err");
+        };
+    }
+}
+
+/// Asserts that `self` is `Status.Ok`, or panics with `msg`.
+pub void expect<E>(Status<E> self, string msg) {
+    match (self) {
+        Status.Ok => return;
+        Status.Err { error } => {
+            _ = error;
+            panic(msg);
+        };
+    }
+}
+
+/// Returns the contained `Status.Err` error, or panics if `self` is `Status.Ok`.
+pub E unwrap_err<E>(Status<E> self) {
+    match (self) {
+        Status.Ok => panic("called Status.unwrap_err() on Status.Ok");
+        Status.Err { error } => return error;
+    }
+}
+
+/// The result of comparing two ordered values.
+///
+/// Discriminants are `-1`, `0`, and `1`, matching conventional three-way comparison.
+pub enum Ordering {
+    /// The left value is strictly less than the right value.
+    Less = -1,
+    /// The two values are equal.
+    Equal = 0,
+    /// The left value is strictly greater than the right value.
+    Greater = 1
+}
+
+/// Compares `a` and `b`, returning `Ordering.Less`, `Ordering.Equal`, or `Ordering.Greater`.
+pub Ordering cmp<T: ord>(T a, T b) {
+    if (a < b) return Ordering.Less;
+    if (a > b) return Ordering.Greater;
+    return Ordering.Equal;
+}
+
+/// Returns the smaller of `a` and `b` (returns `b` when they are equal).
+pub T min<T: ord>(T a, T b) {
+    if (a < b) return a;
+    return b;
+}
+
+/// Returns the larger of `a` and `b` (returns `b` when they are equal).
+pub T max<T: ord>(T a, T b) {
+    if (a > b) return a;
+    return b;
+}
+
+/// Restricts `value` to the inclusive range `[lo, hi]`.
+///
+/// Returns `lo` if `value < lo`, `hi` if `value > hi`, and `value` otherwise.
+///
+/// # Panics
+///
+/// Panics if `lo > hi`.
+pub T clamp<T: ord>(T value, T lo, T hi) {
+    assert(lo <= hi, "clamp requires low <= high");
+    if (value < lo) return lo;
+    if (value > hi) return hi;
+    return value;
+}
+
+/// Returns the absolute value of `x`.
+///
+/// Note: for signed integer minimums (e.g. `I32_MIN`), negating overflows in two's complement.
+pub T abs<T: num>(T x) {
+    if (x < 0) return -x;
+    return x;
+}
+
+/// Swaps the values stored at `a` and `b` in place.
+pub void swap<T>(mut T* a, mut T* b) {
+    T tmp = *a;
+    *a = *b;
+    *b = tmp;
+}
+
+/// Replaces the value stored at `dst` with `value` and returns the previous value.
+pub T exchange<T>(mut T* dst, T value) {
+    T old = *dst;
+    *dst = value;
+    return old;
+}
+
+pub i8 I8_MIN = -128;
+pub i8 I8_MAX = 127;
+pub u8 U8_MAX = 255;
+
+pub i16 I16_MIN = -32768;
+pub i16 I16_MAX = 32767;
+pub u16 U16_MAX = 65535;
+
+pub i32 I32_MIN = -2147483648;
+pub i32 I32_MAX = 2147483647;
+pub u32 U32_MAX = 4294967295;
+
+pub i64 I64_MIN = -9223372036854775807 - 1;
+pub i64 I64_MAX = 9223372036854775807;
+pub u64 U64_MAX = 18446744073709551615;
+
+/// Max value representable by `usize` on current target
+pub usize USIZE_MAX = ~(0 as usize);

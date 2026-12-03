@@ -1,0 +1,14 @@
+// torture: known_unsound
+// E0591 only sees reset() in the same function: a callee resetting the arena is missed,
+// and the stale pointer aliases later allocations.
+
+module memsafety_arena_reset_in_callee;
+void wipe(mut Arena* a) { a.reset(); }
+int main() {
+    mut Arena arena = Arena.create(1024);
+    defer arena.destroy();
+    mut int* p = arena.alloc<int>();
+    wipe(&mut arena);
+    *p = 3;
+    return 0;
+}

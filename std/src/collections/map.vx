@@ -1,0 +1,320 @@
+/// Order-preserving hash map (`Map<K, V>`) with dense entry storage and open-addressed index table.
+///
+/// Entries are stored contiguously in insertion order (`remove` uses `swap_remove`), so
+/// `for (e in m.entries())` iterates densely without visiting empty hash buckets.
+///
+/// ```vex
+/// import std.collections.map;
+/// import std.collections.map.Map;
+///
+/// mut Map<string, int> scores = map.create_string<int>(ctx.allocator);
+/// defer scores.destroy();
+/// _ = scores.put("alice", 100);
+/// if (int* s = scores.get("alice")) { assert_eq(*s, 100); }
+/// ```
+module std.collections.map;
+
+import std.collections.raw_index;
+import std.collections.raw_index.RawIndex;
+import std.core.*;
+import std.hash;
+import std.math;
+import std.mem;
+import std.mem.Allocator;
+import std.mem.AllocError;
+import std.string;
+
+@c_import("string.h") as cstring;
+
+/// A key-value pair stored in `Map<K, V>`.
+pub struct Entry<K, V> {
+    pub K key;
+    pub V value;
+}
+
+/// Result of `get_or_put`: a mutable pointer to the value in the map and whether a new entry was inserted.
+pub struct GetOrPut<V> {
+    pub mut V* value_ptr;
+    pub bool inserted;
+}
+
+/// An order-preserving hash map from `K` to `V`.
+///
+/// When `hasher` / `equals` are `null`, keys are hashed and compared by their raw in-memory bytes
+/// (`@sizeof(K)` bytes via `wyhash` and `memcmp`), which works out-of-the-box for integers, enums,
+/// `Handle<T>`, pointers, and padding-free POD structs.
+/// For `string` keys, use `map.create_string<V>(alloc)` (which sets `hash.hash_string` and `string.eq`).
+/// Note: do not use raw-byte hashing for floating-point keys (`-0.0` vs `+0.0`, `NaN`) or structs with padding.
+pub struct Map<K, V> {
+    pub mut Allocator alloc;
+    pub mut Entry<K, V>[] entries_buf;
+    pub mut u64[] hashes_buf;
+    pub usize len;
+    pub RawIndex index;
+    pub (fn(K) -> u64)? hasher;
+    pub (fn(K, K) -> bool)? equals;
+    pub u64 seed;
+}
+
+/// Creates an empty `Map<K, V>` using raw-byte hashing and equality by default.
+pub Map<K, V> create<K, V>(mut Allocator alloc) {
+    return Map<K, V> {
+        alloc: alloc,
+        len: 0,
+        index: raw_index.create(),
+        hasher: null,
+        equals: null,
+        seed: 0,
+    };
+}
+
+/// Creates an empty `Map<K, V>` with a custom hash `seed` (e.g. from `rand.os_seed()` for untrusted inputs).
+pub Map<K, V> with_seed<K, V>(mut Allocator alloc, u64 seed) {
+    mut Map<K, V> m = create<K, V>(alloc);
+    m.seed = seed;
+    return m;
+}
+
+/// Creates an empty `Map<K, V>` with explicit `hasher` and `equals` functions.
+pub Map<K, V> with_hasher<K, V>(
+    mut Allocator alloc,
+    fn(K) -> u64 hasher,
+    fn(K, K) -> bool equals
+) {
+    return Map<K, V> {
+        alloc: alloc,
+        len: 0,
+        index: raw_index.create(),
+        hasher: hasher,
+        equals: equals,
+        seed: 0,
+    };
+}
+
+/// Creates an empty `Map<string, V>` configured with `hash.hash_string` and `string.eq`.
+pub Map<string, V> create_string<V>(mut Allocator alloc) {
+    return with_hasher<string, V>(alloc, hash.hash_string, string.eq);
+}
+
+/// Creates a `Map<K, V>` with pre-allocated capacity for at least `initial_cap` entries.
+pub Result<Map<K, V>, AllocError> with_capacity<K, V>(mut Allocator alloc, usize initial_cap) {
+    mut Map<K, V> m = create<K, V>(alloc);
+    if (initial_cap > 0) {
+        try m.reserve(initial_cap);
+    }
+    return ok(m);
+}
+
+/// Releases all memory owned by `self` back to its allocator.
+pub void destroy<K, V>(mut Map<K, V>* self) {
+    if (self.entries_buf.len > 0) {
+        mem.free_slice<Entry<K, V>>(self.alloc, self.entries_buf);
+    }
+    if (self.hashes_buf.len > 0) {
+        mem.free_slice<u64>(self.alloc, self.hashes_buf);
+    }
+    self.index.destroy(self.alloc);
+    self.entries_buf = @slice(self.entries_buf.ptr, 0);
+    self.hashes_buf = @slice(self.hashes_buf.ptr, 0);
+    self.len = 0;
+}
+
+/// Returns the number of entries in `self`.
+pub usize len<K, V>(Map<K, V>* self) {
+    return self.len;
+}
+
+/// Returns `true` if `self` holds no entries.
+pub bool is_empty<K, V>(Map<K, V>* self) {
+    return self.len == 0;
+}
+
+/// Removes all entries from `self` while keeping the allocated capacity.
+pub void clear<K, V>(mut Map<K, V>* self) {
+    self.len = 0;
+    self.index.clear();
+}
+
+/// Returns a read-only slice of all entries in dense insertion order (valid until the next mutation).
+@view
+pub Entry<K, V>[] entries<K, V>(Map<K, V>* self) {
+    assert(self.len <= self.entries_buf.len, "Map invariant: len <= entries_buf.len");
+    return self.entries_buf[0..self.len];
+}
+
+/// Returns a mutable slice of all entries in dense order.
+/// Callers may mutate `.value` in place, but must NOT mutate `.key` (doing so would corrupt the hash index).
+@view
+pub mut Entry<K, V>[] entries_mut<K, V>(mut Map<K, V>* self) {
+    assert(self.len <= self.entries_buf.len, "Map invariant: len <= entries_buf.len");
+    if (self.len == 0) return @slice(self.entries_buf.ptr, 0);
+    return @slice(&mut self.entries_buf[0], self.len);
+}
+
+u64 hash_key<K, V>(Map<K, V>* self, K key) {
+    if (fn(K) -> u64 hfn = self.hasher) {
+        mut u64 h = hfn(key);
+        if (self.seed != 0) h = hash.combine(self.seed, h);
+        return h;
+    }
+    u8[] raw = @slice(&key as u8*, @sizeof(K));
+    return hash.wyhash(raw, self.seed);
+}
+
+bool keys_equal<K, V>(Map<K, V>* self, K a, K b) {
+    if (fn(K, K) -> bool eqfn = self.equals) {
+        return eqfn(a, b);
+    }
+    return cstring.memcmp(&a, &b, @sizeof(K)) == 0;
+}
+
+/// Finds the hash table slot holding `key` (with precomputed `h`), or `Option.None` if absent.
+Option<usize> find_slot<K, V>(Map<K, V>* self, K key, u64 h) {
+    if (self.index.slots.len == 0) return none();
+    usize mask = self.index.slots.len - 1;
+    mut usize slot = (h as usize) & mask;
+    mut usize probes = 0;
+    while (probes < self.index.slots.len) {
+        u32 idx = self.index.slots[slot];
+        if (idx == raw_index.EMPTY_SLOT) return none();
+        usize eidx = idx as usize;
+        if (self.hashes_buf[eidx] == h && self.keys_equal(self.entries_buf[eidx].key, key)) {
+            return some(slot);
+        }
+        slot = (slot + 1) & mask;
+        probes += 1;
+    }
+    return none();
+}
+
+/// Ensures `self` has capacity for at least `additional` more entries without exceeding 3/4 load.
+pub Status<AllocError> reserve<K, V>(mut Map<K, V>* self, usize additional) {
+    usize needed = math.checked_add(self.len, additional) catch return Status.Err { error: AllocError.Overflow };
+    if (needed >= (raw_index.EMPTY_SLOT as usize)) {
+        return Status.Err { error: AllocError.Overflow };
+    }
+
+    // Grow dense arrays if needed
+    if (needed > self.entries_buf.len) {
+        mut usize dense_cap = max(self.entries_buf.len, 8 as usize);
+        while (dense_cap < needed) {
+            var doubled = math.checked_mul(dense_cap, 2);
+            if (doubled.is_some()) {
+                dense_cap = doubled.unwrap();
+            } else {
+                dense_cap = needed;
+                break;
+            }
+        }
+        self.entries_buf = try mem.realloc_slice<Entry<K, V>>(self.alloc, self.entries_buf, dense_cap);
+        self.hashes_buf = try mem.realloc_slice<u64>(self.alloc, self.hashes_buf, dense_cap);
+    }
+
+    // Grow and rehash index table if load factor > 3/4
+    usize req_table = raw_index.table_capacity_for(needed) catch return Status.Err { error: AllocError.Overflow };
+    if (req_table > self.index.slots.len) {
+        try self.index.allocate_slots(self.alloc, req_table);
+        mut usize i = 0;
+        while (i < self.len) {
+            self.index.insert_fresh(self.hashes_buf[i], i as u32);
+            i += 1;
+        }
+    }
+    return Status.Ok;
+}
+
+/// Inserts or updates `key` with `value`, returning the previous value if `key` was already present.
+pub Result<Option<V>, AllocError> put<K, V>(mut Map<K, V>* self, K key, V value) {
+    u64 h = self.hash_key(key);
+    var existing_slot = self.find_slot(key, h);
+    if (existing_slot.is_some()) {
+        usize slot = existing_slot.unwrap();
+        usize idx = self.index.slots[slot] as usize;
+        V old = self.entries_buf[idx].value;
+        self.entries_buf[idx].value = value;
+        return ok(some(old));
+    }
+
+    try self.reserve(1);
+
+    usize new_idx = self.len;
+    self.entries_buf[new_idx] = Entry<K, V> { key: key, value: value };
+    self.hashes_buf[new_idx] = h;
+    self.index.insert_fresh(h, new_idx as u32);
+    self.len += 1;
+    return ok(none<V>());
+}
+
+/// Looks up `key` or inserts `default_val` if absent, returning a mutable pointer to the value in the map
+/// and whether a new entry was inserted.
+pub Result<GetOrPut<V>, AllocError> get_or_put<K, V>(mut Map<K, V>* self, K key, V default_val) {
+    u64 h = self.hash_key(key);
+    var existing_slot = self.find_slot(key, h);
+    if (existing_slot.is_some()) {
+        usize slot = existing_slot.unwrap();
+        usize idx = self.index.slots[slot] as usize;
+        return ok(GetOrPut<V> {
+            value_ptr: &mut self.entries_buf[idx].value,
+            inserted: false,
+        });
+    }
+
+    try self.reserve(1);
+
+    usize new_idx = self.len;
+    self.entries_buf[new_idx] = Entry<K, V> { key: key, value: default_val };
+    self.hashes_buf[new_idx] = h;
+    self.index.insert_fresh(h, new_idx as u32);
+    self.len += 1;
+    return ok(GetOrPut<V> {
+        value_ptr: &mut self.entries_buf[new_idx].value,
+        inserted: true,
+    });
+}
+
+/// Returns a read-only pointer to the value associated with `key`, or `null` if absent.
+/// Valid until the next mutating call on `self`.
+@borrow
+pub V? get<K, V>(Map<K, V>* self, K key) {
+    if (self.len == 0) return null;
+    u64 h = self.hash_key(key);
+    usize slot = self.find_slot(key, h) catch return null;
+    usize idx = self.index.slots[slot] as usize;
+    return &self.entries_buf[idx].value;
+}
+
+/// Returns a mutable pointer to the value associated with `key`, or `null` if absent.
+/// Valid until the next mutating call on `self`.
+@borrow
+pub mut V? get_mut<K, V>(mut Map<K, V>* self, K key) {
+    if (self.len == 0) return null;
+    u64 h = self.hash_key(key);
+    usize slot = self.find_slot(key, h) catch return null;
+    usize idx = self.index.slots[slot] as usize;
+    return &mut self.entries_buf[idx].value;
+}
+
+/// Returns `true` if `key` is present in `self`.
+pub bool contains<K, V>(Map<K, V>* self, K key) {
+    return self.get(key) != null;
+}
+
+/// Removes `key` from `self` and returns its previous value, or `Option.None` if absent.
+/// Note: swaps the last dense entry into the removed entry's slot (O(1) removal).
+pub Option<V> remove<K, V>(mut Map<K, V>* self, K key) {
+    if (self.len == 0) return none();
+    u64 h = self.hash_key(key);
+    usize del_slot = try self.find_slot(key, h);
+    usize del_idx = self.index.slots[del_slot] as usize;
+    V removed_val = self.entries_buf[del_idx].value;
+    self.index.remove_slot_with_hashes(del_slot, self.hashes_buf[0..self.len]);
+
+    self.len -= 1;
+    if (del_idx < self.len) {
+        self.entries_buf[del_idx] = self.entries_buf[self.len];
+        u64 moved_hash = self.hashes_buf[self.len];
+        self.hashes_buf[del_idx] = moved_hash;
+        self.index.replace_entry_index(moved_hash, self.len as u32, del_idx as u32);
+    }
+    return some(removed_val);
+}

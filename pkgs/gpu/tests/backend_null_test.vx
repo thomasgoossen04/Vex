@@ -1,0 +1,108 @@
+module backend_null_test;
+
+import std.core.*;
+import std.math.vec.vec4;
+import gpu;
+import gpu.shader.BlasHandle;
+import gpu.shader.TlasHandle;
+import gpu.backend.*;
+import gpu.backends.headless as null_backend;
+import test_shaders;
+
+test "null backend buffer round-trip and copy" {
+    mut gpu.Device dev = gpu.open_with(BackendKind.Null).unwrap();
+    defer dev.destroy();
+
+    Capabilities caps = dev.capabilities();
+    assert(caps.compute, "null backend reports compute");
+    assert(caps.ray_query, "null backend reports ray_query");
+    assert(caps.raytracing_pipeline, "null backend reports raytracing_pipeline");
+
+    f32[4] src = [1.5, 2.5, 3.5, 4.5];
+    mut gpu.Buffer<f32> a = dev.create_buffer_from<f32>(src, USAGE_STORAGE | USAGE_TRANSFER_SRC, MemoryLocation.CpuToGpu).unwrap();
+    defer a.destroy();
+
+    mut gpu.Buffer<f32> b = dev.create_buffer<f32>(4, USAGE_STORAGE | USAGE_TRANSFER_DST, MemoryLocation.GpuToCpu).unwrap();
+    defer b.destroy();
+
+    mut gpu.CommandList cmd = dev.begin_commands();
+    cmd.copy_buffer(a.handle(), 0, b.handle(), 0, 4 * @sizeof(f32));
+    cmd.barrier(Barrier.TransferToShader);
+    _ = dev.submit_and_wait(&mut cmd).unwrap();
+
+    mut f32[4] dst;
+    b.read_into(&mut dst).unwrap();
+    assert_eq(dst[0], 1.5 as f32);
+    assert_eq(dst[1], 2.5 as f32);
+    assert_eq(dst[2], 3.5 as f32);
+    assert_eq(dst[3], 4.5 as f32);
+}
+
+test "null backend full raster, compute, and raytracing command recording" {
+    mut null_backend.NullBackend nb = null_backend.create();
+    mut gpu.Device dev = gpu.create_device_with_backend(&mut nb);
+    defer dev.destroy();
+
+    mut gpu.Texture tex = dev.create_texture_rgba8(64, 64, [255, 0, 128, 255]).unwrap();
+    defer tex.destroy();
+    mut u8[4] px;
+    tex.read_into(&mut px).unwrap();
+    assert_eq(px[0], 255 as u8);
+    assert_eq(px[2], 128 as u8);
+
+    mut gpu.Sampler smp = dev.create_sampler(SamplerDesc {}).unwrap();
+    defer smp.destroy();
+
+    mut gpu.Pipeline raster = dev.create_raster_pipeline(RasterPipelineDesc {
+        vertex: gpu.shader("test_shaders", "vs_main"),
+        fragment: gpu.shader("test_shaders", "fs_main"),
+        color_formats: [TextureFormat.RGBA8_UNorm],
+    }).unwrap();
+    defer raster.destroy();
+
+    mut gpu.Pipeline comp = dev.create_compute_pipeline(gpu.shader("test_shaders", "cs_scale")).unwrap();
+    defer comp.destroy();
+
+    mut gpu.Surface surf = dev.create_surface(NativeSurface { width: 128, height: 128 }, SurfaceConfig { width: 128, height: 128 }).unwrap();
+    defer surf.destroy();
+    Frame frame = surf.acquire_frame().unwrap();
+
+    test_shaders.FrameUniforms uniforms = test_shaders.FrameUniforms {
+        tint: vec4(1.0, 1.0, 1.0, 1.0),
+        albedo: tex.handle(),
+        smp: smp.handle(),
+        time: 0.5,
+    };
+
+    mut gpu.CommandList cmd = dev.begin_commands();
+    cmd.begin_render_pass(RenderPassDesc {
+        color_attachments: [ColorAttachment { texture: frame.texture, clear_color: vec4(0.1, 0.1, 0.1, 1.0) }],
+    });
+    cmd.bind_raster_pipeline(&raster);
+    cmd.push_constants(&uniforms);
+    cmd.draw(3, 1, 0, 0);
+    cmd.end_render_pass();
+
+    cmd.bind_compute_pipeline(&comp);
+    cmd.dispatch(4, 1, 1);
+    cmd.barrier(Barrier.ComputeToRaster);
+
+    BlasHandle blas = dev.create_blas(BlasDesc { vertex_stride: 12, vertex_count: 3, opaque: true }).unwrap();
+    TlasHandle tlas = dev.create_tlas(TlasDesc { max_instances: 4 }).unwrap();
+    cmd.build_blas(blas);
+    cmd.build_tlas(tlas, [RtInstance { transform: mat3x4_identity(), mask: 0xFF, blas: blas }]);
+    cmd.trace_rays(64, 64, 1);
+    _ = dev.submit_and_wait(&mut cmd).unwrap();
+    surf.present(frame).unwrap();
+
+    dev.destroy_tlas(tlas);
+    dev.destroy_blas(blas);
+
+    assert_eq(nb.stats.draws, 1 as u64);
+    assert_eq(nb.stats.dispatches, 1 as u64);
+    assert_eq(nb.stats.blas_builds, 1 as u64);
+    assert_eq(nb.stats.tlas_builds, 1 as u64);
+    assert_eq(nb.stats.ray_traces, 1 as u64);
+    assert_eq(nb.stats.submits, 1 as u64);
+    assert_eq(nb.stats.presents, 1 as u64);
+}

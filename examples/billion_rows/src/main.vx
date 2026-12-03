@@ -1,0 +1,273 @@
+// One Billion Row Challenge, simple single-threaded version.
+//
+//   ./create_measurements.sh 1000000      # writes data/measurements.txt
+//   vmm run --release -- data/measurements.txt   (defaults to that path)
+//
+// The shared parsing/aggregation/printing lives in brc.vx; this file only decides how the
+// work is scheduled: here, the whole file as one range into one table.
+module main;
+
+import std.os;
+import std.io;
+import std.fmt;
+import std.time;
+import std.mem;
+import std.fs;
+import std.compute;
+import std.string;
+import std.string.builder;
+import brc;
+import brc_simd;
+import brc_gpu;
+import brc_gpu_fast;
+
+bool process_sync(string path, u64 size, mut brc.Table* out) {
+    brc.process_range(path, brc.Range { start: 0, end: size }, out) catch (e) {
+        fmt.eprintln("read error: {}", [fmt.s(io.error_name(e))]);
+        return false;
+    }
+    return true;
+}
+
+bool process_parallel(string path, u64 size, mut brc.Table* out) {
+    usize n = os.cpu_count() * 4;
+    mut brc.Table[] tables = mem.alloc_slice<brc.Table>(ctx.allocator, n).expect("oom");
+    defer mem.free_slice(ctx.allocator, tables);
+
+    for (mut t* in tables) {
+        *t = brc.create_table();
+    }
+    defer for (mut t* in tables) t.destroy();
+
+    mut int fails = 0;
+    parallel for (i, mut t* in tables) reduce(+: fails) {
+        var st = brc.process_range(path, brc.split_range(size, n, i), t);
+        if (st.is_err()) fails += 1;
+    }
+
+    if (fails > 0) {
+        fmt.eprintln("{} ranges failed to read", [fmt.i(fails as i64)]);
+        return false;
+    }
+
+    for (t in tables) out.merge(&t);
+    return true;
+}
+
+bool process_simd(string path, u64 size, mut brc.Table* out) {
+    usize n = os.cpu_count();
+    mut brc_simd.SimdTable[] tables = mem.alloc_slice<brc_simd.SimdTable>(ctx.allocator, n).expect("oom");
+    defer mem.free_slice(ctx.allocator, tables);
+
+    mut int fails = 0;
+    parallel for (i, mut t* in tables) reduce(+: fails) {
+        *t = brc_simd.create_table();
+        var st = brc_simd.process_range(path, brc.split_range(size, n, i), t);
+        if (st.is_err()) fails += 1;
+    }
+    defer for (mut t* in tables) t.destroy();
+
+    if (fails > 0) {
+        fmt.eprintln("{} ranges failed to read", [fmt.i(fails as i64)]);
+        return false;
+    }
+
+    for (t in tables) brc_simd.merge_into(&t, out);
+    return true;
+}
+
+bool process_gpu(string path, u64 size, mut brc.Table* out, mut bool* ran) {
+    mut compute.Device dev = compute.open() catch (e) {
+        fmt.eprintln("process_gpu() skipped: {}", [fmt.s(e)]);
+        return true;
+    }
+    defer dev.destroy();
+
+    mut compute.Program prog = dev.load("brc_gpu") catch (e) {
+        fmt.eprintln("process_gpu() skipped ({}): {}", [fmt.s(dev.backend_name()), fmt.s(e)]);
+        return true;
+    }
+    *ran = true;
+    defer prog.destroy();
+    mut compute.Kernel kern = prog.get_kernel("process_chunk").expect("missing process_chunk kernel");
+    defer kern.destroy();
+
+    usize table_cap = 32768; // power of two; 1BRC has at most 10,000 stations
+    mut brc_gpu.Slot[] host_table = mem.alloc_slice<brc_gpu.Slot>(ctx.allocator, table_cap).expect("oom");
+    defer mem.free_slice(ctx.allocator, host_table);
+    for (mut s* in host_table) {
+        s.hash = 0;
+        s.min = 999999;
+        s.max = -999999;
+        s.sum = 0;
+        s.count = 0;
+        s.name_len = 0;
+    }
+
+    mut compute.Buffer<brc_gpu.Slot> d_table = dev.alloc_from<brc_gpu.Slot>(host_table).expect("alloc d_table");
+    defer d_table.destroy();
+
+    usize chunk_cap = 32 << 20; // 32 MiB chunks
+    mut usize buf_len = chunk_cap;
+    if (size < buf_len as u64 && size > 0) buf_len = size as usize;
+    mut u8[] host_chunk = mem.alloc_slice<u8>(ctx.allocator, buf_len).expect("oom");
+    defer mem.free_slice(ctx.allocator, host_chunk);
+    mut compute.Buffer<u8> d_chunk = dev.alloc<u8>(buf_len).expect("alloc d_chunk");
+    defer d_chunk.destroy();
+
+    mut fs.File file = fs.open(path, fs.Mode.Read) catch (e) {
+        fmt.eprintln("read error: {}", [fmt.s(io.error_name(e))]);
+        return false;
+    }
+    defer file.close();
+
+    mut usize carried = 0;
+    while (true) {
+        usize n = file.read(@slice(&mut host_chunk[carried], buf_len - carried)) catch (e) {
+            fmt.eprintln("read error: {}", [fmt.s(io.error_name(e))]);
+            return false;
+        }
+        bool eof = n == 0;
+        usize filled = carried + n;
+        if (filled == 0) break;
+
+        // Cut at the last newline unless at EOF, carrying any partial line to the next chunk.
+        mut usize valid = filled;
+        if (!eof) {
+            mut usize p = filled;
+            while (p > 0 && host_chunk[p - 1] != '\n') p -= 1;
+            valid = p;
+        }
+
+        if (valid > 0) {
+            _ = d_chunk.write(host_chunk[0..valid]).expect("upload chunk");
+            usize threads = 16384;
+            mut u64 stride = ((valid as u64) + (threads as u64) - 1) / (threads as u64);
+            if (stride < 64) stride = 64;
+            usize active = (((valid as u64) + stride - 1) / stride) as usize;
+            kern.reset_args();
+            kern.push_buf(&d_chunk);
+            kern.push_u64(valid as u64);
+            kern.push_u64(stride);
+            kern.push_buf(&d_table);
+            _ = kern.dispatch(active, 256).expect("dispatch");
+        }
+
+        if (eof) break;
+        carried = filled - valid;
+        for (mut usize i = 0; i < carried; i += 1) host_chunk[i] = host_chunk[valid + i];
+    }
+
+    _ = d_table.read_into(host_table).expect("readback table");
+    for (s in host_table) {
+        if (s.hash != 0 && s.count > 0) {
+            string name = string.from_bytes(s.name[0..s.name_len as usize]);
+            out.add(name, s.min, s.max, s.sum, s.count);
+        }
+    }
+    return true;
+}
+
+void print_timing(string label, f64 secs, u64 size, f64 sync_secs) {
+    mut f64 gbps = 0.0;
+    if (secs > 0.000001) gbps = ((size as f64) / 1000000000.0) / secs;
+    mut f64 speedup = 0.0;
+    if (secs > 0.000001 && sync_secs > 0.0) speedup = sync_secs / secs;
+    fmt.eprintln("  {}  {:.3} s  ({:.2} GB/s, {:.1}x)", [fmt.s(label), fmt.f(secs), fmt.f(gbps), fmt.f(speedup)]);
+}
+
+int main() {
+    string[] args = os.args();
+    mut string path = brc.DEFAULT_PATH;
+    if (args.len > 1) path = args[1];
+
+    u64 size = brc.file_size(path) catch (e) {
+        fmt.eprintln("cannot open {}: {}", [fmt.s(path), fmt.s(io.error_name(e))]);
+        return 1;
+    }
+
+    // Timed parts: only the processing. Each version fills its own table.
+    mut brc.Table sync_result = brc.create_table();
+    defer sync_result.destroy();
+    mut time.Instant start = time.now();
+    bool sync_ok = process_sync(path, size, &mut sync_result);
+    f64 sync_secs = start.elapsed().as_secs_f64();
+
+    mut brc.Table parallel_result = brc.create_table();
+    defer parallel_result.destroy();
+    start = time.now();
+    bool parallel_ok = process_parallel(path, size, &mut parallel_result);
+    f64 parallel_secs = start.elapsed().as_secs_f64();
+
+    mut brc.Table simd_result = brc.create_table();
+    defer simd_result.destroy();
+    start = time.now();
+    bool simd_ok = process_simd(path, size, &mut simd_result);
+    f64 simd_secs = start.elapsed().as_secs_f64();
+
+    mut brc.Table gpu_result = brc.create_table();
+    defer gpu_result.destroy();
+    mut bool gpu_ran = false;
+    start = time.now();
+    bool gpu_ok = process_gpu(path, size, &mut gpu_result, &mut gpu_ran);
+    f64 gpu_secs = start.elapsed().as_secs_f64();
+
+    mut brc.Table gpu_fast_result = brc.create_table();
+    defer gpu_fast_result.destroy();
+    mut bool gpu_fast_ran = false;
+    start = time.now();
+    bool gpu_fast_ok = brc_gpu_fast.process_gpu_fast(path, size, &mut gpu_fast_result, &mut gpu_fast_ran);
+    f64 gpu_fast_secs = start.elapsed().as_secs_f64();
+
+    // Print all timings together first, with throughput (GB/s) and speedup over sync.
+    fmt.eprintln("input: {:.2} GB ({})", [fmt.f((size as f64) / 1000000000.0), fmt.s(path)]);
+    print_timing("process_sync()    ", sync_secs, size, sync_secs);
+    print_timing("process_parallel()", parallel_secs, size, sync_secs);
+    print_timing("process_simd()    ", simd_secs, size, sync_secs);
+    if (gpu_ran) {
+        print_timing("process_gpu()     ", gpu_secs, size, sync_secs);
+    }
+    if (gpu_fast_ran) {
+        print_timing("process_gpu_fast()", gpu_fast_secs, size, sync_secs);
+    }
+    if (gpu_ran || gpu_fast_ran) {
+        var opened = compute.open();
+        if (opened.is_ok()) {
+            mut compute.Device dev = opened.unwrap();
+            defer dev.destroy();
+            fmt.eprintln("gpu: {} ({})", [fmt.s(dev.name()), fmt.s(dev.backend_name())]);
+        }
+    }
+
+    if (!sync_ok || !parallel_ok || !simd_ok || !gpu_ok || !gpu_fast_ok) return 1;
+
+    // Verification (untimed): the sync result is the reference; compare the formatted output.
+    mut builder.StringBuilder expected = builder.create(ctx.allocator);
+    defer expected.destroy();
+    sync_result.write_results(&mut expected);
+    io.println(expected.view());
+
+    if (!verify("process_parallel()", &parallel_result, expected.view())) return 1;
+    if (!verify("process_simd()", &simd_result, expected.view())) return 1;
+    if (gpu_ran && !verify("process_gpu()", &gpu_result, expected.view())) return 1;
+    if (gpu_fast_ran && !verify("process_gpu_fast()", &gpu_fast_result, expected.view())) return 1;
+    return 0;
+}
+
+/// Compares `got`'s formatted result with the reference output; reports on stderr.
+bool verify(string name, brc.Table* got, string expected) {
+    mut builder.StringBuilder out = builder.create(ctx.allocator);
+    defer out.destroy();
+    got.write_results(&mut out);
+    string actual = out.view();
+    if (actual == expected) {
+        fmt.eprintln("{}: OK", [fmt.s(name)]);
+        return true;
+    }
+    // Point at the first differing byte to make mismatches easy to find.
+    mut usize i = 0;
+    while (i < actual.len && i < expected.len && actual[i] == expected[i]) i += 1;
+    fmt.eprintln("{}: MISMATCH at byte {} ({} stations, expected output {} bytes, got {} bytes)",
+        [fmt.s(name), fmt.u(i as u64), fmt.u(got.len() as u64), fmt.u(expected.len as u64), fmt.u(actual.len as u64)]);
+    return false;
+}

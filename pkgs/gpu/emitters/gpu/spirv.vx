@@ -1,0 +1,2850 @@
+/// Direct `ModuleIR` -> SPIR-V 1.6 binary word emitter (zero external shader compiler deps).
+///
+/// Emits valid SPIR-V 1.6 (`0x07230203`) words directly from Vex `ModuleIR` for Vulkan 1.3. This is
+/// the reference lowering: whatever it cannot lower is a compile error, never silently dropped.
+///
+/// - Types and constants are deduplicated; every expression result carries its SPIR-V type.
+/// - Locals, struct members, vector components and array elements are real places (`OpAccessChain`).
+/// - Helper functions of the module become SPIR-V functions.
+/// - Storage buffers are one `uint[]` view; typed values are assembled word by word with the C23
+///   layout of the type, so host and shader always agree (`vec3` has a 12 byte stride).
+module spirv;
+
+import std.emit.*;
+import std.math;
+import std.string;
+import std.string.builder;
+import std.string.builder.StringBuilder;
+import std.collections.list;
+import std.collections.list.List;
+import reflect;
+
+// ----- SPIR-V opcodes -----
+u32 OP_SOURCE            = 3;
+u32 OP_EXTENSION         = 10;
+u32 OP_EXT_INST_IMPORT   = 11;
+u32 OP_EXT_INST          = 12;
+u32 OP_MEMORY_MODEL      = 14;
+u32 OP_ENTRY_POINT       = 15;
+u32 OP_EXECUTION_MODE    = 16;
+u32 OP_CAPABILITY        = 17;
+u32 OP_TYPE_VOID         = 19;
+u32 OP_TYPE_BOOL         = 20;
+u32 OP_TYPE_INT          = 21;
+u32 OP_TYPE_FLOAT        = 22;
+u32 OP_TYPE_VECTOR       = 23;
+u32 OP_TYPE_MATRIX       = 24;
+u32 OP_TYPE_IMAGE        = 25;
+u32 OP_TYPE_SAMPLER      = 26;
+u32 OP_TYPE_SAMPLED_IMG  = 27;
+u32 OP_TYPE_ARRAY        = 28;
+u32 OP_TYPE_RUNTIME_ARR  = 29;
+u32 OP_TYPE_STRUCT       = 30;
+u32 OP_TYPE_POINTER      = 32;
+u32 OP_TYPE_FUNCTION     = 33;
+u32 OP_CONSTANT_TRUE     = 41;
+u32 OP_CONSTANT_FALSE    = 42;
+u32 OP_CONSTANT          = 43;
+u32 OP_CONSTANT_NULL     = 46;
+u32 OP_FUNCTION          = 54;
+u32 OP_FUNCTION_PARAM    = 55;
+u32 OP_FUNCTION_END      = 56;
+u32 OP_FUNCTION_CALL     = 57;
+u32 OP_VARIABLE          = 59;
+u32 OP_LOAD              = 61;
+u32 OP_STORE             = 62;
+u32 OP_ACCESS_CHAIN      = 65;
+u32 OP_ARRAY_LENGTH      = 68;
+u32 OP_DECORATE          = 71;
+u32 OP_MEMBER_DECORATE   = 72;
+u32 OP_VECTOR_EXTRACT    = 77;
+u32 OP_VECTOR_SHUFFLE    = 79;
+u32 OP_COMPOSITE_CONSTR  = 80;
+u32 OP_COMPOSITE_EXTR    = 81;
+u32 OP_TRANSPOSE         = 84;
+u32 OP_SAMPLED_IMAGE     = 86;
+u32 OP_IMG_SAMPLE_IMPL   = 87;
+u32 OP_IMG_SAMPLE_EXPL   = 88;
+u32 OP_IMG_FETCH         = 95;
+u32 OP_IMG_READ          = 98;
+u32 OP_IMG_WRITE         = 99;
+u32 OP_CONVERT_F_TO_U    = 109;
+u32 OP_CONVERT_F_TO_S    = 110;
+u32 OP_CONVERT_S_TO_F    = 111;
+u32 OP_CONVERT_U_TO_F    = 112;
+u32 OP_BITCAST           = 124;
+u32 OP_SNEGATE           = 126;
+u32 OP_FNEGATE           = 127;
+u32 OP_IADD              = 128;
+u32 OP_FADD              = 129;
+u32 OP_ISUB              = 130;
+u32 OP_FSUB              = 131;
+u32 OP_IMUL              = 132;
+u32 OP_FMUL              = 133;
+u32 OP_UDIV              = 134;
+u32 OP_SDIV              = 135;
+u32 OP_FDIV              = 136;
+u32 OP_UMOD              = 137;
+u32 OP_FREM              = 140;
+u32 OP_VEC_TIMES_SCALAR  = 142;
+u32 OP_MAT_TIMES_SCALAR  = 143;
+u32 OP_MAT_TIMES_VEC     = 145;
+u32 OP_MAT_TIMES_MAT     = 146;
+u32 OP_DOT               = 148;
+u32 OP_LOGICAL_EQUAL     = 164;
+u32 OP_LOGICAL_NOT_EQUAL = 165;
+u32 OP_LOGICAL_NOT       = 168;
+u32 OP_SELECT            = 169;
+u32 OP_IEQUAL            = 170;
+u32 OP_INOT_EQUAL        = 171;
+u32 OP_UGREATER_THAN     = 172;
+u32 OP_SGREATER_THAN     = 173;
+u32 OP_UGREATER_EQ       = 174;
+u32 OP_SGREATER_EQ       = 175;
+u32 OP_ULESS_THAN        = 176;
+u32 OP_SLESS_THAN        = 177;
+u32 OP_ULESS_EQ          = 178;
+u32 OP_SLESS_EQ          = 179;
+u32 OP_FORD_EQUAL        = 180;
+u32 OP_FUNORD_NEQ        = 183;
+u32 OP_FORD_LT           = 184;
+u32 OP_FORD_GT           = 186;
+u32 OP_FORD_LE           = 188;
+u32 OP_FORD_GE           = 190;
+u32 OP_SHR_LOGICAL       = 194;
+u32 OP_SHR_ARITH         = 195;
+u32 OP_SHL_LOGICAL       = 196;
+u32 OP_BITWISE_OR        = 197;
+u32 OP_BITWISE_XOR       = 198;
+u32 OP_BITWISE_AND       = 199;
+u32 OP_NOT               = 200;
+u32 OP_DPDX              = 207;
+u32 OP_DPDY              = 208;
+u32 OP_CONTROL_BARRIER   = 224;
+u32 OP_ATOMIC_EXCHANGE   = 229;
+u32 OP_ATOMIC_CAS        = 230;
+u32 OP_ATOMIC_IADD       = 234;
+u32 OP_ATOMIC_UMIN       = 237;
+u32 OP_ATOMIC_UMAX       = 239;
+u32 OP_PHI               = 245;
+u32 OP_LOOP_MERGE        = 246;
+u32 OP_SELECTION_MERGE   = 247;
+u32 OP_LABEL             = 248;
+u32 OP_BRANCH            = 249;
+u32 OP_BRANCH_COND       = 250;
+u32 OP_KILL              = 252;
+u32 OP_RETURN            = 253;
+u32 OP_RETURN_VALUE      = 254;
+u32 OP_UNREACHABLE       = 255;
+u32 OP_TRACE_RAY         = 4445;
+u32 OP_IGNORE_HIT        = 4448;
+u32 OP_TERMINATE_RAY     = 4449;
+u32 OP_TYPE_RAY_QUERY    = 4472;
+u32 OP_RQ_INITIALIZE     = 4473;
+u32 OP_RQ_PROCEED        = 4477;
+u32 OP_RQ_GET_INTERSECT  = 4479;
+u32 OP_TYPE_ACCEL_KHR    = 5341;
+u32 OP_RQ_GET_T          = 6018;
+u32 OP_RQ_GET_CUSTOM     = 6019;
+u32 OP_RQ_GET_INST_ID    = 6020;
+u32 OP_RQ_GET_PRIM_ID    = 6023;
+u32 OP_RQ_GET_BARY       = 6024;
+u32 OP_RQ_GET_FRONT      = 6025;
+
+// Execution models
+u32 EXEC_VERTEX      = 0;
+u32 EXEC_FRAGMENT    = 4;
+u32 EXEC_GLCOMPUTE   = 5;
+u32 EXEC_RAY_GEN     = 5313;
+u32 EXEC_ANY_HIT     = 5315;
+u32 EXEC_CLOSEST_HIT = 5316;
+u32 EXEC_MISS        = 5317;
+
+// Storage classes
+u32 SC_UNIFORM_CONST   = 0;
+u32 SC_INPUT           = 1;
+u32 SC_OUTPUT          = 3;
+u32 SC_FUNCTION        = 7;
+u32 SC_PUSH_CONSTANT   = 9;
+u32 SC_STORAGE_BUF     = 12;
+u32 SC_RAY_PAYLOAD     = 5338;
+u32 SC_HIT_ATTRIB      = 5339;
+u32 SC_INCOMING_PAYLOAD = 5342;
+
+// Decorations
+u32 DEC_BLOCK         = 2;
+u32 DEC_COL_MAJOR     = 5;
+u32 DEC_ARRAY_STRIDE  = 6;
+u32 DEC_MATRIX_STRIDE = 7;
+u32 DEC_BUILTIN       = 11;
+u32 DEC_FLAT          = 14;
+u32 DEC_LOCATION      = 30;
+u32 DEC_BINDING       = 33;
+u32 DEC_DESC_SET      = 34;
+u32 DEC_OFFSET        = 35;
+
+// BuiltIns
+u32 BI_POSITION        = 0;
+u32 BI_PRIMITIVE_ID    = 7;
+u32 BI_INSTANCE_ID     = 6;
+u32 BI_FRAG_COORD      = 15;
+u32 BI_NUM_WORKGROUPS  = 24;
+u32 BI_WORKGROUP_ID    = 26;
+u32 BI_LOCAL_INV_ID    = 27;
+u32 BI_GLOBAL_INV_ID   = 28;
+u32 BI_VERTEX_INDEX    = 42;
+u32 BI_INSTANCE_INDEX  = 43;
+u32 BI_LAUNCH_ID       = 5319;
+u32 BI_LAUNCH_SIZE     = 5320;
+u32 BI_WORLD_RAY_ORIGIN = 5321;
+u32 BI_WORLD_RAY_DIR   = 5322;
+u32 BI_RAY_TMIN        = 5325;
+u32 BI_RAY_TMAX        = 5326;
+u32 BI_INSTANCE_CUSTOM = 5327;
+u32 BI_HIT_KIND        = 5333;
+
+// GLSL.std.450 instructions
+u32 GL_ROUND       = 1;
+u32 GL_TRUNC       = 3;
+u32 GL_FABS        = 4;
+u32 GL_FSIGN       = 6;
+u32 GL_FLOOR       = 8;
+u32 GL_CEIL        = 9;
+u32 GL_RADIANS     = 11;
+u32 GL_DEGREES     = 12;
+u32 GL_SIN         = 13;
+u32 GL_COS         = 14;
+u32 GL_TAN         = 15;
+u32 GL_ASIN        = 16;
+u32 GL_ACOS        = 17;
+u32 GL_ATAN        = 18;
+u32 GL_ATAN2       = 25;
+u32 GL_POW         = 26;
+u32 GL_EXP         = 27;
+u32 GL_LOG         = 28;
+u32 GL_LOG2        = 30;
+u32 GL_SQRT        = 31;
+u32 GL_DETERMINANT = 33;
+u32 GL_FMIN        = 37;
+u32 GL_FMAX        = 40;
+u32 GL_FCLAMP      = 43;
+u32 GL_FMIX        = 46;
+u32 GL_SMOOTHSTEP  = 49;
+u32 GL_LENGTH      = 66;
+u32 GL_DISTANCE    = 67;
+u32 GL_CROSS       = 68;
+u32 GL_NORMALIZE   = 69;
+u32 GL_REFLECT     = 71;
+
+pub struct SpirvOutput {
+    pub u32[] words;
+    pub string disasm;
+}
+
+enum TK {
+    Void,
+    Bool,
+    Int,
+    Uint,
+    Float,
+    Vector,
+    Matrix,
+    Array,
+    Struct,
+    Opaque
+}
+
+struct TyInfo {
+    u32 id;
+    TK kind;
+    /// Component, column or element type.
+    u32 elem;
+    /// Lanes, columns or array length.
+    u32 count;
+}
+
+struct Member {
+    u32 owner;
+    u32 index;
+    string name;
+    u32 ty;
+}
+
+struct StructCache {
+    usize local;
+    u32 id;
+}
+
+struct PtrType {
+    u32 sc;
+    u32 elem;
+    u32 id;
+}
+
+struct ConstEntry {
+    u32 ty;
+    u32 bits;
+    bool is_null;
+    u32 id;
+}
+
+struct FnType {
+    u32[] sig;
+    u32 id;
+}
+
+/// An SSA value and its SPIR-V type.
+struct Val {
+    u32 id;
+    u32 ty;
+}
+
+/// A pointer to storage; `id` 0 means "not a place".
+struct Place {
+    u32 id;
+    u32 ty;
+    u32 sc;
+}
+
+struct Local {
+    string name;
+    u32 ptr;
+    u32 ty;
+    u32 sc;
+}
+
+struct IoVar {
+    u32 member;
+    u32 var_id;
+    u32 ty;
+    bool zero;
+}
+
+struct GlobalVar {
+    u32 key_a;
+    u32 key_b;
+    u32 id;
+}
+
+struct LoopLabels {
+    u32 merge;
+    u32 cont;
+}
+
+struct HelperFn {
+    usize func;
+    u32 id;
+}
+
+struct CallEdge {
+    i64 caller;
+    usize callee;
+}
+
+struct SpvBuilder {
+    ModuleIR* m;
+    mut EmitCtx* ec;
+    bool failed;
+    u32 stage;
+    u32 next_id;
+    u32 glsl_ext_id;
+    List<u32> caps;
+    List<u32> cap_ids;
+    List<u32> exts;
+    List<string> ext_names;
+    List<u32> entry_iface;
+    List<u32> decs;
+    List<u32> types;
+    List<u32> funcs_out;
+    List<u32> func_vars;
+    List<u32> body;
+    u32 cur_label;
+    bool terminated;
+
+    List<TyInfo> infos;
+    List<Member> members;
+    List<StructCache> structs;
+    List<PtrType> ptrs;
+    List<ConstEntry> consts;
+    List<FnType> fn_types;
+
+    u32 t_void;
+    u32 t_bool;
+    u32 t_i32;
+    u32 t_u32;
+    u32 t_f32;
+    u32 t_vec2;
+    u32 t_vec3;
+    u32 t_vec4;
+    u32 t_ray;
+    u32 t_ray_hit;
+    u32 c_true;
+    u32 c_false;
+
+    /// Input built-ins keyed by (builtin id, 0).
+    List<GlobalVar> builtins;
+    /// Outgoing ray payloads keyed by (type, 0).
+    List<GlobalVar> payloads;
+
+    u32 var_ssbo;
+    u32 t_ssbo_block;
+    u32 t_img2d;
+    u32 t_img_cube;
+    u32 t_img_storage;
+    u32 t_smp;
+    u32 var_tex2d;
+    u32 var_tex_cube;
+    u32 var_storage;
+    u32 var_smp;
+    u32 t_accel;
+    u32 t_ray_query;
+    u32 var_tlas;
+
+    string push_param;
+    u32 push_var_id;
+    u32 push_type_id;
+    u32 var_gl_pos;
+    u32 var_frag_out;
+    List<IoVar> out_vars;
+
+    List<Local> locals;
+    List<LoopLabels> loops;
+    List<HelperFn> helpers;
+    List<CallEdge> calls;
+    /// Index of the function being emitted, -1 for the entry point.
+    i64 cur_func;
+    /// Return type of the function being emitted (helpers only).
+    u32 cur_ret;
+    u32 depth;
+}
+
+// ----- Diagnostics -----
+
+string concat3(string a, string b, string c) {
+    mut StringBuilder s = builder.create(ctx.allocator);
+    _ = s.append(a);
+    _ = s.append(b);
+    _ = s.append(c);
+    return s.finish();
+}
+
+/// Reports the first lowering failure of this entry and returns a placeholder value.
+Val fail(mut SpvBuilder* b, Span span, string msg) {
+    if (!b.failed) {
+        b.failed = true;
+        b.ec.error(span, concat3("`gpu` shader: ", msg, ""));
+    }
+    return Val { id: const_u32(b, 0), ty: b.t_u32 };
+}
+
+// ----- Instruction encoding -----
+
+u32 alloc_id(mut SpvBuilder* b) {
+    u32 id = b.next_id;
+    b.next_id += 1;
+    return id;
+}
+
+void push_inst0(mut List<u32>* buf, u32 opcode) {
+    _ = buf.push((1 << 16) | (opcode & 0xFFFF));
+}
+
+void push_inst(mut List<u32>* buf, u32 opcode, u32[] ops) {
+    u32 word_count = (1 + ops.len) as u32;
+    _ = buf.push((word_count << 16) | (opcode & 0xFFFF));
+    for (w in ops) {
+        _ = buf.push(w);
+    }
+}
+
+void push_str_words(mut List<u32>* buf, string s) {
+    mut usize i = 0;
+    while (i <= s.len) {
+        mut u32 w = 0;
+        for (k in 0 as usize..4 as usize) {
+            usize idx = i + k;
+            mut u32 byte_v = 0;
+            if (idx < s.len) byte_v = s[idx] as u32;
+            w |= (byte_v << ((k * 8) as u32));
+        }
+        _ = buf.push(w);
+        i += 4;
+    }
+}
+
+u32 str_word_count(string s) {
+    return ((s.len / 4) + 1) as u32;
+}
+
+/// Appends `opcode result_type result ops...` to the function body and returns the result.
+Val inst(mut SpvBuilder* b, u32 opcode, u32 ty, u32[] ops) {
+    u32 id = alloc_id(b);
+    u32 word_count = (3 + ops.len) as u32;
+    _ = b.body.push((word_count << 16) | (opcode & 0xFFFF));
+    _ = b.body.push(ty);
+    _ = b.body.push(id);
+    for (w in ops) _ = b.body.push(w);
+    return Val { id: id, ty: ty };
+}
+
+Val inst1(mut SpvBuilder* b, u32 opcode, u32 ty, u32 a) {
+    return inst(b, opcode, ty, [a]);
+}
+
+Val inst2(mut SpvBuilder* b, u32 opcode, u32 ty, u32 a, u32 c) {
+    return inst(b, opcode, ty, [a, c]);
+}
+
+Val glsl_op1(mut SpvBuilder* b, u32 op, u32 ty, u32 a) {
+    return inst(b, OP_EXT_INST, ty, [b.glsl_ext_id, op, a]);
+}
+
+Val glsl_op2(mut SpvBuilder* b, u32 op, u32 ty, u32 a, u32 c) {
+    return inst(b, OP_EXT_INST, ty, [b.glsl_ext_id, op, a, c]);
+}
+
+Val glsl_op3(mut SpvBuilder* b, u32 op, u32 ty, u32 a, u32 c, u32 d) {
+    return inst(b, OP_EXT_INST, ty, [b.glsl_ext_id, op, a, c, d]);
+}
+
+Val load(mut SpvBuilder* b, u32 ty, u32 ptr) {
+    return inst1(b, OP_LOAD, ty, ptr);
+}
+
+void store(mut SpvBuilder* b, u32 ptr, u32 value) {
+    push_inst(&mut b.body, OP_STORE, [ptr, value]);
+}
+
+void label(mut SpvBuilder* b, u32 id) {
+    push_inst(&mut b.body, OP_LABEL, [id]);
+    b.cur_label = id;
+    b.terminated = false;
+}
+
+void branch(mut SpvBuilder* b, u32 target) {
+    push_inst(&mut b.body, OP_BRANCH, [target]);
+}
+
+void branch_cond(mut SpvBuilder* b, u32 cond, u32 yes, u32 no) {
+    push_inst(&mut b.body, OP_BRANCH_COND, [cond, yes, no]);
+}
+
+void selection_merge(mut SpvBuilder* b, u32 merge) {
+    push_inst(&mut b.body, OP_SELECTION_MERGE, [merge, 0]);
+}
+
+void add_cap(mut SpvBuilder* b, u32 cap) {
+    for (c in b.cap_ids.items()) {
+        if (c == cap) return;
+    }
+    _ = b.cap_ids.push(cap);
+    push_inst(&mut b.caps, OP_CAPABILITY, [cap]);
+}
+
+void add_ext(mut SpvBuilder* b, string name) {
+    for (n in b.ext_names.items()) {
+        if (n == name) return;
+    }
+    _ = b.ext_names.push(name);
+    u32 wc = 1 + str_word_count(name);
+    _ = b.exts.push((wc << 16) | OP_EXTENSION);
+    push_str_words(&mut b.exts, name);
+}
+
+// ----- Types -----
+
+void add_info(mut SpvBuilder* b, u32 id, TK kind, u32 elem, u32 count) {
+    _ = b.infos.push(TyInfo { id: id, kind: kind, elem: elem, count: count });
+}
+
+TyInfo info_of(SpvBuilder* b, u32 ty) {
+    for (i in b.infos.items()) {
+        if (i.id == ty) return i;
+    }
+    return TyInfo { id: ty, kind: TK.Opaque };
+}
+
+u32 find_type(SpvBuilder* b, TK kind, u32 elem, u32 count) {
+    for (i in b.infos.items()) {
+        if (i.kind == kind && i.elem == elem && i.count == count) return i.id;
+    }
+    return 0;
+}
+
+u32 vec_type(mut SpvBuilder* b, u32 elem, u32 lanes) {
+    u32 found = find_type(b, TK.Vector, elem, lanes);
+    if (found != 0) return found;
+    u32 id = alloc_id(b);
+    push_inst(&mut b.types, OP_TYPE_VECTOR, [id, elem, lanes]);
+    add_info(b, id, TK.Vector, elem, lanes);
+    return id;
+}
+
+u32 mat_type(mut SpvBuilder* b, u32 dim) {
+    mut u32 col = b.t_vec3;
+    if (dim == 4) col = b.t_vec4;
+    u32 found = find_type(b, TK.Matrix, col, dim);
+    if (found != 0) return found;
+    u32 id = alloc_id(b);
+    push_inst(&mut b.types, OP_TYPE_MATRIX, [id, col, dim]);
+    add_info(b, id, TK.Matrix, col, dim);
+    return id;
+}
+
+u32 array_type(mut SpvBuilder* b, u32 elem, u32 len) {
+    u32 found = find_type(b, TK.Array, elem, len);
+    if (found != 0) return found;
+    u32 len_c = const_u32(b, len);
+    u32 id = alloc_id(b);
+    push_inst(&mut b.types, OP_TYPE_ARRAY, [id, elem, len_c]);
+    add_info(b, id, TK.Array, elem, len);
+    return id;
+}
+
+u32 struct_type(mut SpvBuilder* b, string[] names, u32[] tys) {
+    u32 id = alloc_id(b);
+    _ = b.types.push((((2 + tys.len) as u32) << 16) | OP_TYPE_STRUCT);
+    _ = b.types.push(id);
+    for (t in tys) _ = b.types.push(t);
+    add_info(b, id, TK.Struct, 0, tys.len as u32);
+    for (i, t in tys) {
+        _ = b.members.push(Member { owner: id, index: i as u32, name: names[i], ty: t });
+    }
+    return id;
+}
+
+bool find_member(SpvBuilder* b, u32 owner, string name, mut Member* out) {
+    for (mem in b.members.items()) {
+        if (mem.owner == owner && mem.name == name) {
+            *out = mem;
+            return true;
+        }
+    }
+    return false;
+}
+
+u32 member_type(SpvBuilder* b, u32 owner, u32 index) {
+    for (mem in b.members.items()) {
+        if (mem.owner == owner && mem.index == index) return mem.ty;
+    }
+    return 0;
+}
+
+u32 ray_type(mut SpvBuilder* b) {
+    if (b.t_ray == 0) b.t_ray = struct_type(b, ["origin", "dir"], [b.t_vec3, b.t_vec3]);
+    return b.t_ray;
+}
+
+u32 ray_hit_type(mut SpvBuilder* b) {
+    if (b.t_ray_hit == 0) {
+        b.t_ray_hit = struct_type(b,
+            ["hit", "t", "instance_id", "custom_index", "primitive_id", "barycentrics", "front_face"],
+            [b.t_bool, b.t_f32, b.t_u32, b.t_u32, b.t_u32, b.t_vec2, b.t_bool]);
+    }
+    return b.t_ray_hit;
+}
+
+u32 local_struct_type(mut SpvBuilder* b, usize local, Span span) {
+    for (c in b.structs.items()) {
+        if (c.local == local) return c.id;
+    }
+    StructIR* s = &b.m.structs[local];
+    mut List<string> names = list.create<string>(ctx.allocator);
+    mut List<u32> tys = list.create<u32>(ctx.allocator);
+    for (fl in s.fields) {
+        _ = names.push(fl.name);
+        _ = tys.push(map_type(b, fl.ty, span));
+    }
+    u32 id = struct_type(b, names.items(), tys.items());
+    names.destroy();
+    tys.destroy();
+    _ = b.structs.push(StructCache { local: local, id: id });
+    return id;
+}
+
+/// The SPIR-V value type of IR type `tid`, reporting types shaders do not have.
+u32 map_type(mut SpvBuilder* b, u32 tid, Span span) {
+    TypeIR* ty = b.m.type_at(tid);
+    if (ty.kind == TypeKind.Prim) {
+        if (ty.name == "void") return b.t_void;
+        if (ty.name == "bool") return b.t_bool;
+        if (ty.name == "i32" || ty.name == "isize") return b.t_i32;
+        if (ty.name == "u32" || ty.name == "usize") return b.t_u32;
+        if (ty.name == "f32") return b.t_f32;
+        _ = fail(b, span, concat3("type `", ty.name, "` is not supported (use 32-bit types)"));
+        return b.t_u32;
+    }
+    if (ty.kind == TypeKind.Enum) return b.t_i32;
+    if (ty.kind == TypeKind.Distinct) return map_type(b, ty.elem, span);
+    if (ty.kind == TypeKind.Array) {
+        u32 el = map_type(b, ty.elem, span);
+        return array_type(b, el, ty.len as u32);
+    }
+    if (ty.kind == TypeKind.Struct) {
+        u32 vl = reflect.vec_lanes(ty);
+        if (vl > 0) {
+            if (vl == 2) return b.t_vec2;
+            if (vl == 3) return b.t_vec3;
+            return b.t_vec4;
+        }
+        u32 md = reflect.mat_dim(ty);
+        if (md > 0) return mat_type(b, md);
+        mut u32 hk = 0;
+        if (reflect.is_handle_type(ty, &mut hk)) return b.t_u32;
+        if (ty.owner == "gpu.shader" && ty.name == "BlasHandle") return b.t_u32;
+        if (ty.owner == "std.math.geom" && ty.name == "Ray") return ray_type(b);
+        if (ty.owner == "gpu.shader" && ty.name == "RayHit") return ray_hit_type(b);
+        if (ty.local >= 0) return local_struct_type(b, ty.local as usize, span);
+    }
+    _ = fail(b, span, concat3("type `", ty.name, "` is not available in shaders"));
+    return b.t_u32;
+}
+
+u32 ptr_type(mut SpvBuilder* b, u32 sc, u32 elem) {
+    for (p in b.ptrs.items()) {
+        if (p.sc == sc && p.elem == elem) return p.id;
+    }
+    u32 id = alloc_id(b);
+    push_inst(&mut b.types, OP_TYPE_POINTER, [id, sc, elem]);
+    _ = b.ptrs.push(PtrType { sc: sc, elem: elem, id: id });
+    return id;
+}
+
+u32 fn_type(mut SpvBuilder* b, u32[] sig) {
+    for (f in b.fn_types.items()) {
+        if (f.sig.len == sig.len) {
+            mut bool same = true;
+            for (i, t in sig) {
+                if (f.sig[i] != t) same = false;
+            }
+            if (same) return f.id;
+        }
+    }
+    mut List<u32> copy = list.create<u32>(ctx.allocator);
+    for (t in sig) _ = copy.push(t);
+    u32[] owned = copy.take_items().expect("oom");
+    u32 id = alloc_id(b);
+    _ = b.types.push((((2 + sig.len) as u32) << 16) | OP_TYPE_FUNCTION);
+    _ = b.types.push(id);
+    for (t in sig) _ = b.types.push(t);
+    _ = b.fn_types.push(FnType { sig: owned, id: id });
+    return id;
+}
+
+// ----- Constants -----
+
+u32 const_bits(mut SpvBuilder* b, u32 ty, u32 bits) {
+    for (c in b.consts.items()) {
+        if (!c.is_null && c.ty == ty && c.bits == bits) return c.id;
+    }
+    u32 id = alloc_id(b);
+    push_inst(&mut b.types, OP_CONSTANT, [ty, id, bits]);
+    _ = b.consts.push(ConstEntry { ty: ty, bits: bits, id: id });
+    return id;
+}
+
+u32 const_u32(mut SpvBuilder* b, u32 v) { return const_bits(b, b.t_u32, v); }
+u32 const_i32(mut SpvBuilder* b, i32 v) { return const_bits(b, b.t_i32, v as u32); }
+u32 const_f32(mut SpvBuilder* b, f32 v) { return const_bits(b, b.t_f32, math.f32_to_bits(v)); }
+
+u32 const_null(mut SpvBuilder* b, u32 ty) {
+    for (c in b.consts.items()) {
+        if (c.is_null && c.ty == ty) return c.id;
+    }
+    u32 id = alloc_id(b);
+    push_inst(&mut b.types, OP_CONSTANT_NULL, [ty, id]);
+    _ = b.consts.push(ConstEntry { ty: ty, is_null: true, id: id });
+    return id;
+}
+
+u32 const_bool(mut SpvBuilder* b, bool v) {
+    if (v) {
+        if (b.c_true == 0) {
+            b.c_true = alloc_id(b);
+            push_inst(&mut b.types, OP_CONSTANT_TRUE, [b.t_bool, b.c_true]);
+        }
+        return b.c_true;
+    }
+    if (b.c_false == 0) {
+        b.c_false = alloc_id(b);
+        push_inst(&mut b.types, OP_CONSTANT_FALSE, [b.t_bool, b.c_false]);
+    }
+    return b.c_false;
+}
+
+Val null_val(mut SpvBuilder* b, u32 ty) {
+    return Val { id: const_null(b, ty), ty: ty };
+}
+
+Val u32_val(mut SpvBuilder* b, u32 v) {
+    return Val { id: const_u32(b, v), ty: b.t_u32 };
+}
+
+Val f32_val(mut SpvBuilder* b, f32 v) {
+    return Val { id: const_f32(b, v), ty: b.t_f32 };
+}
+
+// ----- Composites & conversions -----
+
+Val extract(mut SpvBuilder* b, u32 ty, u32 composite, u32 index) {
+    return inst2(b, OP_COMPOSITE_EXTR, ty, composite, index);
+}
+
+Val construct(mut SpvBuilder* b, u32 ty, u32[] parts) {
+    return inst(b, OP_COMPOSITE_CONSTR, ty, parts);
+}
+
+Val splat(mut SpvBuilder* b, u32 vec_ty, u32 scalar) {
+    TyInfo ti = info_of(b, vec_ty);
+    mut u32[4] parts = [scalar, scalar, scalar, scalar];
+    return construct(b, vec_ty, @slice(&parts[0], ti.count as usize));
+}
+
+TK scalar_kind(SpvBuilder* b, u32 ty) {
+    TyInfo ti = info_of(b, ty);
+    if (ti.kind == TK.Vector) return info_of(b, ti.elem).kind;
+    if (ti.kind == TK.Matrix) return TK.Float;
+    return ti.kind;
+}
+
+bool is_scalar(SpvBuilder* b, u32 ty) {
+    TK k = info_of(b, ty).kind;
+    return k == TK.Bool || k == TK.Int || k == TK.Uint || k == TK.Float;
+}
+
+/// Converts between scalar types (`as`).
+Val convert(mut SpvBuilder* b, Val v, u32 to, Span span) {
+    if (v.ty == to) return v;
+    if (!is_scalar(b, v.ty) || !is_scalar(b, to)) return fail(b, span, "this cast is not supported");
+    TK from = info_of(b, v.ty).kind;
+    TK target = info_of(b, to).kind;
+    if (from == TK.Bool) {
+        mut u32 one = 0;
+        mut u32 zero = 0;
+        if (target == TK.Float) { one = const_f32(b, 1.0); zero = const_f32(b, 0.0); }
+        else if (target == TK.Int) { one = const_i32(b, 1); zero = const_i32(b, 0); }
+        else { one = const_u32(b, 1); zero = const_u32(b, 0); }
+        return inst(b, OP_SELECT, to, [v.id, one, zero]);
+    }
+    if (target == TK.Bool) {
+        if (from == TK.Float) return inst2(b, OP_FUNORD_NEQ, to, v.id, const_f32(b, 0.0));
+        return inst2(b, OP_INOT_EQUAL, to, v.id, const_null(b, v.ty));
+    }
+    if (from == TK.Float) {
+        if (target == TK.Int) return inst1(b, OP_CONVERT_F_TO_S, to, v.id);
+        return inst1(b, OP_CONVERT_F_TO_U, to, v.id);
+    }
+    if (target == TK.Float) {
+        if (from == TK.Int) return inst1(b, OP_CONVERT_S_TO_F, to, v.id);
+        return inst1(b, OP_CONVERT_U_TO_F, to, v.id);
+    }
+    return inst1(b, OP_BITCAST, to, v.id);
+}
+
+Val as_u32(mut SpvBuilder* b, Val v, Span span) { return convert(b, v, b.t_u32, span); }
+Val as_i32(mut SpvBuilder* b, Val v, Span span) { return convert(b, v, b.t_i32, span); }
+
+// ----- Global variables -----
+
+u32 global_var(mut SpvBuilder* b, u32 sc, u32 val_ty) {
+    u32 pt = ptr_type(b, sc, val_ty);
+    u32 vid = alloc_id(b);
+    push_inst(&mut b.types, OP_VARIABLE, [pt, vid, sc]);
+    _ = b.entry_iface.push(vid);
+    return vid;
+}
+
+u32 builtin_var(mut SpvBuilder* b, u32 builtin_id, u32 val_ty) {
+    for (g in b.builtins.items()) {
+        if (g.key_a == builtin_id) return g.id;
+    }
+    u32 vid = global_var(b, SC_INPUT, val_ty);
+    push_inst(&mut b.decs, OP_DECORATE, [vid, DEC_BUILTIN, builtin_id]);
+    // Fragment-stage integer inputs must not be interpolated.
+    if (b.stage == reflect.STAGE_FRAGMENT && scalar_kind(b, val_ty) != TK.Float) {
+        push_inst(&mut b.decs, OP_DECORATE, [vid, DEC_FLAT]);
+    }
+    _ = b.builtins.push(GlobalVar { key_a: builtin_id, id: vid });
+    return vid;
+}
+
+Val load_builtin(mut SpvBuilder* b, u32 builtin_id, u32 val_ty) {
+    u32 v = builtin_var(b, builtin_id, val_ty);
+    return load(b, val_ty, v);
+}
+
+/// A function-scope variable of the current function.
+u32 func_var(mut SpvBuilder* b, u32 ty) {
+    u32 pt = ptr_type(b, SC_FUNCTION, ty);
+    u32 vid = alloc_id(b);
+    push_inst(&mut b.func_vars, OP_VARIABLE, [pt, vid, SC_FUNCTION]);
+    return vid;
+}
+
+u32 access_chain(mut SpvBuilder* b, u32 sc, u32 elem_ty, u32 base, u32[] indices) {
+    u32 pt = ptr_type(b, sc, elem_ty);
+    u32 id = alloc_id(b);
+    _ = b.body.push((((4 + indices.len) as u32) << 16) | OP_ACCESS_CHAIN);
+    _ = b.body.push(pt);
+    _ = b.body.push(id);
+    _ = b.body.push(base);
+    for (w in indices) _ = b.body.push(w);
+    return id;
+}
+
+// ----- Bindless resources (set 0: 0 = buffers, 1 = sampled images, 2 = samplers, 3 = TLAS, 4 = storage images) -----
+
+u32 handle_to_slot(mut SpvBuilder* b, u32 handle_val) {
+    u32 mask = const_u32(b, 0x00FFFFFF);
+    Val masked = inst2(b, OP_BITWISE_AND, b.t_u32, handle_val, mask);
+    u32 one = const_u32(b, 1);
+    Val slot = inst2(b, OP_ISUB, b.t_u32, masked.id, one);
+    return slot.id;
+}
+
+u32 descriptor_array(mut SpvBuilder* b, u32 sc, u32 elem_ty, u32 binding) {
+    add_cap(b, 5302); // RuntimeDescriptorArray
+    u32 arr = alloc_id(b);
+    push_inst(&mut b.types, OP_TYPE_RUNTIME_ARR, [arr, elem_ty]);
+    u32 vid = global_var(b, sc, arr);
+    push_inst(&mut b.decs, OP_DECORATE, [vid, DEC_DESC_SET, 0]);
+    push_inst(&mut b.decs, OP_DECORATE, [vid, DEC_BINDING, binding]);
+    return vid;
+}
+
+void ensure_ssbo(mut SpvBuilder* b) {
+    if (b.var_ssbo != 0) return;
+    add_cap(b, 30); // StorageBufferArrayDynamicIndexing
+    u32 words = alloc_id(b);
+    push_inst(&mut b.types, OP_TYPE_RUNTIME_ARR, [words, b.t_u32]);
+    push_inst(&mut b.decs, OP_DECORATE, [words, DEC_ARRAY_STRIDE, 4]);
+    u32 blk = alloc_id(b);
+    push_inst(&mut b.types, OP_TYPE_STRUCT, [blk, words]);
+    push_inst(&mut b.decs, OP_DECORATE, [blk, DEC_BLOCK]);
+    push_inst(&mut b.decs, OP_MEMBER_DECORATE, [blk, 0, DEC_OFFSET, 0]);
+    b.t_ssbo_block = blk;
+    b.var_ssbo = descriptor_array(b, SC_STORAGE_BUF, blk, 0);
+}
+
+u32 buffer_word_ptr(mut SpvBuilder* b, u32 slot, u32 word) {
+    u32 zero = const_u32(b, 0);
+    return access_chain(b, SC_STORAGE_BUF, b.t_u32, b.var_ssbo, [slot, zero, word]);
+}
+
+u32 image_type(mut SpvBuilder* b, u32 dim, u32 sampled) {
+    u32 id = alloc_id(b);
+    push_inst(&mut b.types, OP_TYPE_IMAGE, [id, b.t_f32, dim, 0, 0, 0, sampled, 0]);
+    return id;
+}
+
+u32 sampled_image_type_of(mut SpvBuilder* b, u32 img_ty) {
+    u32 found = find_type(b, TK.Opaque, img_ty, 1);
+    if (found != 0) return found;
+    u32 id = alloc_id(b);
+    push_inst(&mut b.types, OP_TYPE_SAMPLED_IMG, [id, img_ty]);
+    add_info(b, id, TK.Opaque, img_ty, 1);
+    return id;
+}
+
+void ensure_tex2d(mut SpvBuilder* b) {
+    if (b.var_tex2d != 0) return;
+    add_cap(b, 29); // SampledImageArrayDynamicIndexing
+    b.t_img2d = image_type(b, 1, 1);
+    b.var_tex2d = descriptor_array(b, SC_UNIFORM_CONST, b.t_img2d, 1);
+}
+
+void ensure_tex_cube(mut SpvBuilder* b) {
+    if (b.var_tex_cube != 0) return;
+    add_cap(b, 29);
+    // Aliases binding 1: a slot holds either a 2D or a cube view.
+    b.t_img_cube = image_type(b, 3, 1);
+    b.var_tex_cube = descriptor_array(b, SC_UNIFORM_CONST, b.t_img_cube, 1);
+}
+
+void ensure_storage_images(mut SpvBuilder* b) {
+    if (b.var_storage != 0) return;
+    add_cap(b, 31); // StorageImageArrayDynamicIndexing
+    b.t_img_storage = image_type(b, 1, 2);
+    b.var_storage = descriptor_array(b, SC_UNIFORM_CONST, b.t_img_storage, 4);
+}
+
+void ensure_samplers(mut SpvBuilder* b) {
+    if (b.var_smp != 0) return;
+    add_cap(b, 29);
+    b.t_smp = alloc_id(b);
+    push_inst(&mut b.types, OP_TYPE_SAMPLER, [b.t_smp]);
+    b.var_smp = descriptor_array(b, SC_UNIFORM_CONST, b.t_smp, 2);
+}
+
+/// Loads element `slot` of a bindless descriptor array.
+u32 load_descriptor(mut SpvBuilder* b, u32 var_id, u32 elem_ty, u32 handle_val) {
+    u32 slot = handle_to_slot(b, handle_val);
+    u32 p = access_chain(b, SC_UNIFORM_CONST, elem_ty, var_id, [slot]);
+    Val v = load(b, elem_ty, p);
+    return v.id;
+}
+
+void ensure_tlas(mut SpvBuilder* b) {
+    if (b.var_tlas != 0) return;
+    b.t_accel = alloc_id(b);
+    push_inst(&mut b.types, OP_TYPE_ACCEL_KHR, [b.t_accel]);
+    b.var_tlas = descriptor_array(b, SC_UNIFORM_CONST, b.t_accel, 3);
+}
+
+// ----- Storage buffer element layout -----
+
+/// True when `tid` is made of 32-bit fields only, so it can be assembled from buffer words.
+bool is_word_type(ModuleIR* m, u32 tid) {
+    TypeIR* ty = m.type_at(tid);
+    if (ty.kind == TypeKind.Prim) {
+        return ty.name == "f32" || ty.name == "i32" || ty.name == "u32";
+    }
+    if (ty.kind == TypeKind.Enum) return true;
+    if (ty.kind == TypeKind.Distinct || ty.kind == TypeKind.Array) return is_word_type(m, ty.elem);
+    if (ty.kind == TypeKind.Struct) {
+        if (reflect.vec_lanes(ty) > 0 || reflect.mat_dim(ty) > 0) return true;
+        mut u32 hk = 0;
+        if (reflect.is_handle_type(ty, &mut hk)) return true;
+        if (ty.owner == "gpu.shader" && ty.name == "BlasHandle") return true;
+        if (ty.owner == "std.math.geom" && ty.name == "Ray") return true;
+        if (ty.local >= 0) {
+            for (fl in m.structs[ty.local as usize].fields) {
+                if (!is_word_type(m, fl.ty)) return false;
+            }
+            return true;
+        }
+    }
+    return false;
+}
+
+/// Reads a value of SPIR-V type `ty` (IR type `tid`) starting `offset` words after `base`.
+Val load_words(mut SpvBuilder* b, u32 slot, u32 base, u32 offset, u32 ty, u32 tid, Span span) {
+    TyInfo ti = info_of(b, ty);
+    if (ti.kind == TK.Int || ti.kind == TK.Uint || ti.kind == TK.Float) {
+        mut u32 index = base;
+        if (offset > 0) {
+            u32 c = const_u32(b, offset);
+            Val sum = inst2(b, OP_IADD, b.t_u32, base, c);
+            index = sum.id;
+        }
+        u32 p = buffer_word_ptr(b, slot, index);
+        Val word = load(b, b.t_u32, p);
+        if (ty == b.t_u32) return word;
+        return inst1(b, OP_BITCAST, ty, word.id);
+    }
+    mut List<u32> parts = list.create<u32>(ctx.allocator);
+    if (ti.kind == TK.Vector || ti.kind == TK.Matrix) {
+        mut u32 step = 1;
+        if (ti.kind == TK.Matrix) step = ti.count;
+        for (i in 0 as u32..ti.count) {
+            Val part = load_words(b, slot, base, offset + i * step, ti.elem, tid, span);
+            _ = parts.push(part.id);
+        }
+    } else if (ti.kind == TK.Array) {
+        TypeIR* aty = b.m.type_at(tid);
+        reflect.LayoutInfo el = reflect.c_layout(b.m, aty.elem);
+        for (i in 0 as u32..ti.count) {
+            Val part = load_words(b, slot, base, offset + i * (el.size / 4), ti.elem, aty.elem, span);
+            _ = parts.push(part.id);
+        }
+    } else if (ty == b.t_ray) {
+        for (i in 0 as u32..2) {
+            Val part = load_words(b, slot, base, offset + i * 3, b.t_vec3, tid, span);
+            _ = parts.push(part.id);
+        }
+    } else {
+        TypeIR* sty = b.m.type_at(tid);
+        if (sty.kind != TypeKind.Struct || sty.local < 0) {
+            parts.destroy();
+            return fail(b, span, "this type cannot be stored in a buffer");
+        }
+        StructIR* s = &b.m.structs[sty.local as usize];
+        mut u32 off = 0;
+        for (i, fl in s.fields) {
+            reflect.LayoutInfo l = reflect.c_layout(b.m, fl.ty);
+            off = reflect.align_up(off, l.align);
+            Val part = load_words(b, slot, base, offset + off / 4, member_type(b, ty, i as u32), fl.ty, span);
+            _ = parts.push(part.id);
+            off += l.size;
+        }
+    }
+    Val out = construct(b, ty, parts.items());
+    parts.destroy();
+    return out;
+}
+
+void store_words(mut SpvBuilder* b, u32 slot, u32 base, u32 offset, Val v, u32 tid, Span span) {
+    TyInfo ti = info_of(b, v.ty);
+    if (ti.kind == TK.Int || ti.kind == TK.Uint || ti.kind == TK.Float) {
+        mut u32 index = base;
+        if (offset > 0) {
+            u32 c = const_u32(b, offset);
+            Val sum = inst2(b, OP_IADD, b.t_u32, base, c);
+            index = sum.id;
+        }
+        mut Val word = v;
+        if (v.ty != b.t_u32) word = inst1(b, OP_BITCAST, b.t_u32, v.id);
+        u32 p = buffer_word_ptr(b, slot, index);
+        store(b, p, word.id);
+        return;
+    }
+    if (ti.kind == TK.Vector || ti.kind == TK.Matrix) {
+        mut u32 step = 1;
+        if (ti.kind == TK.Matrix) step = ti.count;
+        for (i in 0 as u32..ti.count) {
+            Val part = extract(b, ti.elem, v.id, i);
+            store_words(b, slot, base, offset + i * step, part, tid, span);
+        }
+    } else if (ti.kind == TK.Array) {
+        TypeIR* aty = b.m.type_at(tid);
+        reflect.LayoutInfo el = reflect.c_layout(b.m, aty.elem);
+        for (i in 0 as u32..ti.count) {
+            Val part = extract(b, ti.elem, v.id, i);
+            store_words(b, slot, base, offset + i * (el.size / 4), part, aty.elem, span);
+        }
+    } else if (v.ty == b.t_ray) {
+        for (i in 0 as u32..2) {
+            Val part = extract(b, b.t_vec3, v.id, i);
+            store_words(b, slot, base, offset + i * 3, part, tid, span);
+        }
+    } else {
+        TypeIR* sty = b.m.type_at(tid);
+        if (sty.kind != TypeKind.Struct || sty.local < 0) {
+            _ = fail(b, span, "this type cannot be stored in a buffer");
+            return;
+        }
+        StructIR* s = &b.m.structs[sty.local as usize];
+        mut u32 off = 0;
+        for (i, fl in s.fields) {
+            reflect.LayoutInfo l = reflect.c_layout(b.m, fl.ty);
+            off = reflect.align_up(off, l.align);
+            Val part = extract(b, member_type(b, v.ty, i as u32), v.id, i as u32);
+            store_words(b, slot, base, offset + off / 4, part, fl.ty, span);
+            off += l.size;
+        }
+    }
+}
+
+/// Word index of element `index` for elements of `words` words.
+u32 element_word(mut SpvBuilder* b, Val index, u32 words, Span span) {
+    Val i = as_u32(b, index, span);
+    if (words == 1) return i.id;
+    u32 c = const_u32(b, words);
+    Val product = inst2(b, OP_IMUL, b.t_u32, i.id, c);
+    return product.id;
+}
+
+// ----- Locals & places -----
+
+bool find_local(SpvBuilder* b, string name, mut Local* out) {
+    Local[] ls = b.locals.items();
+    mut usize i = ls.len;
+    while (i > 0) {
+        i -= 1;
+        if (ls[i].name == name) {
+            *out = ls[i];
+            return true;
+        }
+    }
+    return false;
+}
+
+bool is_swizzle_name(string name, mut u32* out) {
+    if (name == "x" || name == "r") { *out = 0; return true; }
+    if (name == "y" || name == "g") { *out = 1; return true; }
+    if (name == "z" || name == "b") { *out = 2; return true; }
+    if (name == "w" || name == "a") { *out = 3; return true; }
+    return false;
+}
+
+bool is_push_field(SpvBuilder* b, ExprIR* e) {
+    if (e.kind != ExprKindIR.Field || b.push_param.len == 0) return false;
+    ExprIR* base = b.m.expr_at(e.lhs);
+    return base.kind == ExprKindIR.Local && base.text == b.push_param;
+}
+
+/// True when `eid` denotes storage (checked without emitting any code).
+bool is_place(SpvBuilder* b, u32 eid) {
+    ExprIR* e = b.m.expr_at(eid);
+    if (e.kind == ExprKindIR.Local) {
+        mut Local l = Local {};
+        return find_local(b, e.text, &mut l);
+    }
+    if (e.kind == ExprKindIR.Field) {
+        if (is_push_field(b, e)) return true;
+        return is_place(b, e.lhs);
+    }
+    if (e.kind == ExprKindIR.Index) return is_place(b, e.lhs);
+    if (e.kind == ExprKindIR.Unary && e.text == "*") return is_place(b, e.lhs);
+    return false;
+}
+
+/// The storage `eid` denotes; call only when `is_place(b, eid)`.
+Place emit_place(mut SpvBuilder* b, u32 eid) {
+    ExprIR* e = b.m.expr_at(eid);
+    if (e.kind == ExprKindIR.Local) {
+        mut Local l = Local {};
+        if (find_local(b, e.text, &mut l)) return Place { id: l.ptr, ty: l.ty, sc: l.sc };
+        _ = fail(b, e.span, concat3("`", e.text, "` cannot be used here"));
+        return Place {};
+    }
+    if (is_push_field(b, e)) {
+        mut Member mem = Member {};
+        if (!find_member(b, b.push_type_id, e.text, &mut mem)) {
+            _ = fail(b, e.span, concat3("unknown push field `", e.text, "`"));
+            return Place {};
+        }
+        u32 idx = const_u32(b, mem.index);
+        u32 p = access_chain(b, SC_PUSH_CONSTANT, mem.ty, b.push_var_id, [idx]);
+        return Place { id: p, ty: mem.ty, sc: SC_PUSH_CONSTANT };
+    }
+    if (e.kind == ExprKindIR.Unary) return emit_place(b, e.lhs);
+    Place base = emit_place(b, e.lhs);
+    if (base.id == 0) return base;
+    TyInfo ti = info_of(b, base.ty);
+    if (e.kind == ExprKindIR.Field) {
+        mut u32 comp = 0;
+        if (ti.kind == TK.Vector && is_swizzle_name(e.text, &mut comp) && comp < ti.count) {
+            u32 idx = const_u32(b, comp);
+            u32 p = access_chain(b, base.sc, ti.elem, base.id, [idx]);
+            return Place { id: p, ty: ti.elem, sc: base.sc };
+        }
+        mut Member mem = Member {};
+        if (ti.kind == TK.Struct && find_member(b, base.ty, e.text, &mut mem)) {
+            u32 idx = const_u32(b, mem.index);
+            u32 p = access_chain(b, base.sc, mem.ty, base.id, [idx]);
+            return Place { id: p, ty: mem.ty, sc: base.sc };
+        }
+        _ = fail(b, e.span, concat3("field `", e.text, "` is not supported on this type"));
+        return Place {};
+    }
+    if (ti.kind != TK.Array && ti.kind != TK.Vector && ti.kind != TK.Matrix) {
+        _ = fail(b, e.span, "only arrays, vectors and matrices can be indexed");
+        return Place {};
+    }
+    Val index = emit_expr(b, e.rhs);
+    u32 p = access_chain(b, base.sc, ti.elem, base.id, [index.id]);
+    return Place { id: p, ty: ti.elem, sc: base.sc };
+}
+
+// ----- Expressions -----
+
+Val arg(mut SpvBuilder* b, ExprIR* e, usize i) {
+    if (i >= e.args.len) return fail(b, e.span, "missing argument");
+    return emit_expr(b, e.args[i]);
+}
+
+/// Argument `i` converted to `ty`.
+Val arg_as(mut SpvBuilder* b, ExprIR* e, usize i, u32 ty) {
+    Val v = arg(b, e, i);
+    if (v.ty == ty) return v;
+    return convert(b, v, ty, e.span);
+}
+
+Val emit_binary(mut SpvBuilder* b, string op, Val l, Val r, Span span) {
+    TK k = scalar_kind(b, l.ty);
+    bool flt = k == TK.Float;
+    bool sgn = k == TK.Int;
+    TyInfo lt = info_of(b, l.ty);
+    if (lt.kind == TK.Struct || lt.kind == TK.Array) return fail(b, span, "operators on structs and arrays are not supported");
+    // Shift counts may differ in type from the shifted value; everything else matches.
+    mut Val rv = r;
+    if (rv.ty != l.ty && op != "<<" && op != ">>" && is_scalar(b, rv.ty) && is_scalar(b, l.ty)) {
+        rv = convert(b, rv, l.ty, span);
+    }
+
+    mut u32 code = 0;
+    if (op == "+") {
+        code = OP_IADD;
+        if (flt) code = OP_FADD;
+    } else if (op == "-") {
+        code = OP_ISUB;
+        if (flt) code = OP_FSUB;
+    } else if (op == "*") {
+        code = OP_IMUL;
+        if (flt) code = OP_FMUL;
+    } else if (op == "/") {
+        code = OP_UDIV;
+        if (flt) code = OP_FDIV;
+        else if (sgn) code = OP_SDIV;
+    } else if (op == "%") {
+        // Vulkan leaves `OpSRem` undefined for negative operands: compute `a - b * (a / b)`.
+        if (sgn) {
+            Val quotient = inst2(b, OP_SDIV, l.ty, l.id, rv.id);
+            Val product = inst2(b, OP_IMUL, l.ty, rv.id, quotient.id);
+            return inst2(b, OP_ISUB, l.ty, l.id, product.id);
+        }
+        code = OP_UMOD;
+        if (flt) code = OP_FREM;
+    } else if (op == "&") {
+        code = OP_BITWISE_AND;
+    } else if (op == "|") {
+        code = OP_BITWISE_OR;
+    } else if (op == "^") {
+        code = OP_BITWISE_XOR;
+    } else if (op == "<<") {
+        code = OP_SHL_LOGICAL;
+    } else if (op == ">>") {
+        code = OP_SHR_LOGICAL;
+        if (sgn) code = OP_SHR_ARITH;
+    }
+    if (code != 0) {
+        bool bitwise = op == "&" || op == "|" || op == "^" || op == "<<" || op == ">>";
+        if (k == TK.Bool || (bitwise && flt) || lt.kind == TK.Matrix) {
+            return fail(b, span, concat3("operator `", op, "` is not supported on this type"));
+        }
+        return inst2(b, code, l.ty, l.id, rv.id);
+    }
+
+    if (!is_scalar(b, l.ty)) return fail(b, span, concat3("operator `", op, "` is not supported on this type"));
+    if (op == "==") {
+        code = OP_IEQUAL;
+        if (flt) code = OP_FORD_EQUAL;
+        else if (k == TK.Bool) code = OP_LOGICAL_EQUAL;
+    } else if (op == "!=") {
+        code = OP_INOT_EQUAL;
+        if (flt) code = OP_FUNORD_NEQ;
+        else if (k == TK.Bool) code = OP_LOGICAL_NOT_EQUAL;
+    } else if (op == "<") {
+        code = OP_ULESS_THAN;
+        if (flt) code = OP_FORD_LT;
+        else if (sgn) code = OP_SLESS_THAN;
+    } else if (op == "<=") {
+        code = OP_ULESS_EQ;
+        if (flt) code = OP_FORD_LE;
+        else if (sgn) code = OP_SLESS_EQ;
+    } else if (op == ">") {
+        code = OP_UGREATER_THAN;
+        if (flt) code = OP_FORD_GT;
+        else if (sgn) code = OP_SGREATER_THAN;
+    } else if (op == ">=") {
+        code = OP_UGREATER_EQ;
+        if (flt) code = OP_FORD_GE;
+        else if (sgn) code = OP_SGREATER_EQ;
+    }
+    if (code == 0) return fail(b, span, concat3("operator `", op, "` is not supported"));
+    return inst2(b, code, b.t_bool, l.id, rv.id);
+}
+
+/// `&&` / `||`: the right side only runs when it decides the result.
+Val emit_short_circuit(mut SpvBuilder* b, ExprIR* e) {
+    bool is_and = e.text == "&&";
+    Val l = emit_expr(b, e.lhs);
+    u32 lhs_end = b.cur_label;
+    u32 rhs_lbl = alloc_id(b);
+    u32 merge_lbl = alloc_id(b);
+    selection_merge(b, merge_lbl);
+    if (is_and) branch_cond(b, l.id, rhs_lbl, merge_lbl);
+    else branch_cond(b, l.id, merge_lbl, rhs_lbl);
+    label(b, rhs_lbl);
+    Val r = emit_expr(b, e.rhs);
+    u32 rhs_end = b.cur_label;
+    branch(b, merge_lbl);
+    label(b, merge_lbl);
+    return inst(b, OP_PHI, b.t_bool, [l.id, lhs_end, r.id, rhs_end]);
+}
+
+Val emit_assign(mut SpvBuilder* b, ExprIR* e) {
+    if (!is_place(b, e.lhs)) return fail(b, e.span, "cannot assign to this expression");
+    Place target = emit_place(b, e.lhs);
+    if (target.id == 0) return null_val(b, b.t_u32);
+    if (target.sc == SC_PUSH_CONSTANT) return fail(b, e.span, "push constants are read-only");
+    mut Val value = emit_expr(b, e.rhs);
+    if (e.text.len > 0 && e.text != "=") {
+        Val cur = load(b, target.ty, target.id);
+        value = emit_binary(b, e.text, cur, value, e.span);
+    }
+    if (value.ty != target.ty) value = convert(b, value, target.ty, e.span);
+    store(b, target.id, value.id);
+    return value;
+}
+
+Val emit_struct_lit(mut SpvBuilder* b, ExprIR* e) {
+    u32 ty = map_type(b, e.ty, e.span);
+    TyInfo ti = info_of(b, ty);
+    if (ti.kind != TK.Vector && ti.kind != TK.Struct) {
+        if (e.args.len == 0) return null_val(b, ty);
+        return fail(b, e.span, "this struct literal is not supported");
+    }
+    mut List<u32> parts = list.create<u32>(ctx.allocator);
+    for (i in 0 as u32..ti.count) {
+        mut u32 want = ti.elem;
+        if (ti.kind == TK.Struct) want = member_type(b, ty, i);
+        _ = parts.push(const_null(b, want));
+    }
+    // Field values are evaluated in source order.
+    for (ni, fname in e.field_names) {
+        mut u32 index = 0;
+        mut bool found = false;
+        if (ti.kind == TK.Vector) {
+            found = is_swizzle_name(fname, &mut index) && index < ti.count;
+        } else {
+            mut Member mem = Member {};
+            if (find_member(b, ty, fname, &mut mem)) {
+                index = mem.index;
+                found = true;
+            }
+        }
+        if (!found) {
+            parts.destroy();
+            return fail(b, e.span, concat3("unknown field `", fname, "`"));
+        }
+        Val v = emit_expr(b, e.args[ni]);
+        parts.set(index as usize, v.id);
+    }
+    Val out = construct(b, ty, parts.items());
+    parts.destroy();
+    return out;
+}
+
+Val emit_rvalue_member(mut SpvBuilder* b, ExprIR* e) {
+    Val base = emit_expr(b, e.lhs);
+    TyInfo ti = info_of(b, base.ty);
+    mut u32 comp = 0;
+    if (ti.kind == TK.Vector && is_swizzle_name(e.text, &mut comp) && comp < ti.count) {
+        return extract(b, ti.elem, base.id, comp);
+    }
+    mut Member mem = Member {};
+    if (ti.kind == TK.Struct && find_member(b, base.ty, e.text, &mut mem)) {
+        return extract(b, mem.ty, base.id, mem.index);
+    }
+    return fail(b, e.span, concat3("field `", e.text, "` is not supported on this type"));
+}
+
+Val emit_rvalue_index(mut SpvBuilder* b, ExprIR* e) {
+    Val base = emit_expr(b, e.lhs);
+    TyInfo ti = info_of(b, base.ty);
+    if (ti.kind != TK.Array && ti.kind != TK.Vector && ti.kind != TK.Matrix) {
+        return fail(b, e.span, "only arrays, vectors and matrices can be indexed");
+    }
+    Val index = emit_expr(b, e.rhs);
+    if (ti.kind == TK.Vector) return inst2(b, OP_VECTOR_EXTRACT, ti.elem, base.id, index.id);
+    u32 tmp = func_var(b, base.ty);
+    store(b, tmp, base.id);
+    u32 p = access_chain(b, SC_FUNCTION, ti.elem, tmp, [index.id]);
+    return load(b, ti.elem, p);
+}
+
+Val emit_expr(mut SpvBuilder* b, u32 eid) {
+    ExprIR* e = b.m.expr_at(eid);
+    match (e.kind) {
+        ExprKindIR.Int => {
+            u32 ty = map_type(b, e.ty, e.span);
+            if (ty == b.t_f32) return f32_val(b, e.uval as f32);
+            return Val { id: const_bits(b, ty, e.uval as u32), ty: ty };
+        },
+        ExprKindIR.Float => {
+            var fr = string.parse_f64(e.text);
+            if (fr.is_err()) return fail(b, e.span, "invalid float literal");
+            return f32_val(b, fr.unwrap() as f32);
+        },
+        ExprKindIR.Bool => {
+            return Val { id: const_bool(b, e.flag), ty: b.t_bool };
+        },
+        ExprKindIR.EnumVariant => {
+            return Val { id: const_i32(b, e.ival as i32), ty: b.t_i32 };
+        },
+        ExprKindIR.Local => {
+            if (!is_place(b, eid)) return fail(b, e.span, concat3("`", e.text, "` can only be used through its fields"));
+            Place p = emit_place(b, eid);
+            return load(b, p.ty, p.id);
+        },
+        ExprKindIR.Global => {
+            for (g in b.m.globals) {
+                if (g.name == e.text) {
+                    if (g.mutable || g.init < 0 || b.depth > 16) {
+                        return fail(b, e.span, concat3("global `", e.text, "` must be an immutable constant to be used in a shader"));
+                    }
+                    b.depth += 1;
+                    Val v = emit_expr(b, g.init as u32);
+                    b.depth -= 1;
+                    return v;
+                }
+            }
+            return fail(b, e.span, concat3("global `", e.text, "` is not defined in this shader module"));
+        },
+        ExprKindIR.Field => {
+            if (is_place(b, eid)) {
+                Place p = emit_place(b, eid);
+                if (p.id == 0) return null_val(b, b.t_u32);
+                return load(b, p.ty, p.id);
+            }
+            return emit_rvalue_member(b, e);
+        },
+        ExprKindIR.Index => {
+            if (is_place(b, eid)) {
+                Place p = emit_place(b, eid);
+                if (p.id == 0) return null_val(b, b.t_u32);
+                return load(b, p.ty, p.id);
+            }
+            return emit_rvalue_index(b, e);
+        },
+        ExprKindIR.Unary => {
+            if (e.text == "*") {
+                if (!is_place(b, eid)) return fail(b, e.span, "this pointer cannot be dereferenced in a shader");
+                Place p = emit_place(b, eid);
+                return load(b, p.ty, p.id);
+            }
+            Val v = emit_expr(b, e.lhs);
+            if (e.text == "-") {
+                TK k = scalar_kind(b, v.ty);
+                if (info_of(b, v.ty).kind == TK.Matrix) return inst2(b, OP_MAT_TIMES_SCALAR, v.ty, v.id, const_f32(b, -1.0));
+                if (k == TK.Float) return inst1(b, OP_FNEGATE, v.ty, v.id);
+                return inst1(b, OP_SNEGATE, v.ty, v.id);
+            }
+            if (e.text == "!") return inst1(b, OP_LOGICAL_NOT, b.t_bool, v.id);
+            if (e.text == "~") return inst1(b, OP_NOT, v.ty, v.id);
+            return fail(b, e.span, concat3("operator `", e.text, "` is not supported"));
+        },
+        ExprKindIR.Binary => {
+            if (e.text == "&&" || e.text == "||") return emit_short_circuit(b, e);
+            Val l = emit_expr(b, e.lhs);
+            Val r = emit_expr(b, e.rhs);
+            return emit_binary(b, e.text, l, r, e.span);
+        },
+        ExprKindIR.Cast => {
+            Val v = emit_expr(b, e.lhs);
+            u32 to = map_type(b, e.ty, e.span);
+            return convert(b, v, to, e.span);
+        },
+        ExprKindIR.Assign => {
+            return emit_assign(b, e);
+        },
+        ExprKindIR.StructLit => {
+            return emit_struct_lit(b, e);
+        },
+        ExprKindIR.ArrayLit => {
+            u32 ty = map_type(b, e.ty, e.span);
+            TyInfo ti = info_of(b, ty);
+            if (ti.kind != TK.Array || (ti.count as usize) != e.args.len) return fail(b, e.span, "this array literal is not supported");
+            mut List<u32> parts = list.create<u32>(ctx.allocator);
+            for (a in e.args) {
+                Val v = emit_expr(b, a);
+                _ = parts.push(v.id);
+            }
+            Val out = construct(b, ty, parts.items());
+            parts.destroy();
+            return out;
+        },
+        ExprKindIR.Call => {
+            return emit_call(b, e);
+        },
+        else => {
+            return fail(b, e.span, "this expression is not supported");
+        },
+    }
+}
+
+// ----- Helper function calls -----
+
+Val call_helper(mut SpvBuilder* b, ExprIR* e, string c_name, bool has_receiver) {
+    for (fi, f in b.m.funcs) {
+        if (f.c_name != c_name) continue;
+        if (reflect.func_stage(&f) != reflect.STAGE_NONE) return fail(b, e.span, "shader entry points cannot be called");
+        mut List<u32> ops = list.create<u32>(ctx.allocator);
+        mut u32 fn_id = 0;
+        for (h in b.helpers.items()) {
+            if (h.func == fi) fn_id = h.id;
+        }
+        if (fn_id == 0) {
+            fn_id = alloc_id(b);
+            _ = b.helpers.push(HelperFn { func: fi, id: fn_id });
+        }
+        _ = b.calls.push(CallEdge { caller: b.cur_func, callee: fi });
+        _ = ops.push(fn_id);
+        mut usize pi = 0;
+        if (has_receiver) {
+            if (f.params.len == 0) return fail(b, e.span, "invalid method call");
+            Val recv = emit_expr(b, e.lhs);
+            _ = ops.push(recv.id);
+            pi = 1;
+        }
+        for (a in e.args) {
+            if (pi >= f.params.len) break;
+            u32 want = map_type(b, f.params[pi].ty, e.span);
+            mut Val v = emit_expr(b, a);
+            if (v.ty != want) v = convert(b, v, want, e.span);
+            _ = ops.push(v.id);
+            pi += 1;
+        }
+        u32 ret = map_type(b, f.ret, e.span);
+        Val out = inst(b, OP_FUNCTION_CALL, ret, ops.items());
+        ops.destroy();
+        return out;
+    }
+    return fail(b, e.span, "this function is not available in shaders (only functions of the same `gpu module`)");
+}
+
+// ----- std.math -----
+
+Val math_call(mut SpvBuilder* b, ExprIR* e, string name) {
+    mut u32 op = 0;
+    mut usize arity = 1;
+    if (name == "sqrt") op = GL_SQRT;
+    else if (name == "sin") op = GL_SIN;
+    else if (name == "cos") op = GL_COS;
+    else if (name == "tan") op = GL_TAN;
+    else if (name == "asin") op = GL_ASIN;
+    else if (name == "acos") op = GL_ACOS;
+    else if (name == "atan") op = GL_ATAN;
+    else if (name == "exp") op = GL_EXP;
+    else if (name == "log") op = GL_LOG;
+    else if (name == "log2") op = GL_LOG2;
+    else if (name == "floor") op = GL_FLOOR;
+    else if (name == "ceil") op = GL_CEIL;
+    else if (name == "round") op = GL_ROUND;
+    else if (name == "trunc") op = GL_TRUNC;
+    else if (name == "abs_f") op = GL_FABS;
+    else if (name == "sign_f") op = GL_FSIGN;
+    else if (name == "deg_to_rad") op = GL_RADIANS;
+    else if (name == "rad_to_deg") op = GL_DEGREES;
+    else {
+        arity = 2;
+        if (name == "pow") op = GL_POW;
+        else if (name == "atan2") op = GL_ATAN2;
+        else if (name == "min_f") op = GL_FMIN;
+        else if (name == "max_f") op = GL_FMAX;
+        else {
+            arity = 3;
+            if (name == "clamp_f") op = GL_FCLAMP;
+            else if (name == "lerp") op = GL_FMIX;
+            else if (name == "smoothstep") op = GL_SMOOTHSTEP;
+        }
+    }
+    if (op != 0) {
+        Val a = arg_as(b, e, 0, b.t_f32);
+        if (arity == 1) return glsl_op1(b, op, b.t_f32, a.id);
+        Val c = arg_as(b, e, 1, b.t_f32);
+        if (arity == 2) return glsl_op2(b, op, b.t_f32, a.id, c.id);
+        Val d = arg_as(b, e, 2, b.t_f32);
+        return glsl_op3(b, op, b.t_f32, a.id, c.id, d.id);
+    }
+    if (name == "fmod") {
+        Val a = arg_as(b, e, 0, b.t_f32);
+        Val c = arg_as(b, e, 1, b.t_f32);
+        return inst2(b, OP_FREM, b.t_f32, a.id, c.id);
+    }
+    if (name == "log10") {
+        Val a = arg_as(b, e, 0, b.t_f32);
+        Val l2 = glsl_op1(b, GL_LOG2, b.t_f32, a.id);
+        return inst2(b, OP_FMUL, b.t_f32, l2.id, const_f32(b, 0.30102999566));
+    }
+    return fail(b, e.span, concat3("`std.math.", name, "` is not available in shaders"));
+}
+
+Val vec_constructor(mut SpvBuilder* b, ExprIR* e, string name) {
+    mut u32 ty = b.t_vec4;
+    if (string.starts_with(name, "vec2")) ty = b.t_vec2;
+    else if (string.starts_with(name, "vec3")) ty = b.t_vec3;
+    if (name == "vec2" || name == "vec3" || name == "vec4") {
+        mut List<u32> parts = list.create<u32>(ctx.allocator);
+        for (i in 0 as usize..e.args.len) {
+            Val v = arg_as(b, e, i, b.t_f32);
+            _ = parts.push(v.id);
+        }
+        Val out = construct(b, ty, parts.items());
+        parts.destroy();
+        return out;
+    }
+    if (string.ends_with(name, "_zero")) return null_val(b, ty);
+    if (string.ends_with(name, "_one")) return splat(b, ty, const_f32(b, 1.0));
+    if (string.ends_with(name, "_splat")) {
+        Val v = arg_as(b, e, 0, b.t_f32);
+        return splat(b, ty, v.id);
+    }
+    if (name == "from_vec3") {
+        Val v = arg(b, e, 0);
+        Val w = arg_as(b, e, 1, b.t_f32);
+        Val x = extract(b, b.t_f32, v.id, 0);
+        Val y = extract(b, b.t_f32, v.id, 1);
+        Val z = extract(b, b.t_f32, v.id, 2);
+        return construct(b, b.t_vec4, [x.id, y.id, z.id, w.id]);
+    }
+    return fail(b, e.span, concat3("`std.math.vec.", name, "` is not available in shaders"));
+}
+
+Val vec_method(mut SpvBuilder* b, ExprIR* e) {
+    Val self_v = emit_expr(b, e.lhs);
+    u32 ty = self_v.ty;
+    string name = e.text;
+    if (name == "neg") return inst1(b, OP_FNEGATE, ty, self_v.id);
+    if (name == "abs") return glsl_op1(b, GL_FABS, ty, self_v.id);
+    if (name == "normalize") return glsl_op1(b, GL_NORMALIZE, ty, self_v.id);
+    if (name == "length") return glsl_op1(b, GL_LENGTH, b.t_f32, self_v.id);
+    if (name == "length_sq") return inst2(b, OP_DOT, b.t_f32, self_v.id, self_v.id);
+    if (name == "xyz") return inst(b, OP_VECTOR_SHUFFLE, b.t_vec3, [self_v.id, self_v.id, 0, 1, 2]);
+    if (name == "scale") {
+        Val k = arg_as(b, e, 0, b.t_f32);
+        return inst2(b, OP_VEC_TIMES_SCALAR, ty, self_v.id, k.id);
+    }
+    Val o = arg(b, e, 0);
+    if (name == "add") return inst2(b, OP_FADD, ty, self_v.id, o.id);
+    if (name == "sub") return inst2(b, OP_FSUB, ty, self_v.id, o.id);
+    if (name == "mul") return inst2(b, OP_FMUL, ty, self_v.id, o.id);
+    if (name == "dot") return inst2(b, OP_DOT, b.t_f32, self_v.id, o.id);
+    if (name == "cross") {
+        if (ty == b.t_vec3) return glsl_op2(b, GL_CROSS, ty, self_v.id, o.id);
+        // `Vec2.cross` is the scalar z of the 3D cross product.
+        Val ax = extract(b, b.t_f32, self_v.id, 0);
+        Val ay = extract(b, b.t_f32, self_v.id, 1);
+        Val bx = extract(b, b.t_f32, o.id, 0);
+        Val by = extract(b, b.t_f32, o.id, 1);
+        Val l = inst2(b, OP_FMUL, b.t_f32, ax.id, by.id);
+        Val r = inst2(b, OP_FMUL, b.t_f32, ay.id, bx.id);
+        return inst2(b, OP_FSUB, b.t_f32, l.id, r.id);
+    }
+    if (name == "distance") return glsl_op2(b, GL_DISTANCE, b.t_f32, self_v.id, o.id);
+    if (name == "distance_sq") {
+        Val d = inst2(b, OP_FSUB, ty, self_v.id, o.id);
+        return inst2(b, OP_DOT, b.t_f32, d.id, d.id);
+    }
+    if (name == "min") return glsl_op2(b, GL_FMIN, ty, self_v.id, o.id);
+    if (name == "max") return glsl_op2(b, GL_FMAX, ty, self_v.id, o.id);
+    if (name == "reflect") return glsl_op2(b, GL_REFLECT, ty, self_v.id, o.id);
+    if (name == "lerp") {
+        Val t = arg_as(b, e, 1, b.t_f32);
+        Val tv = splat(b, ty, t.id);
+        return glsl_op3(b, GL_FMIX, ty, self_v.id, o.id, tv.id);
+    }
+    if (name == "project") {
+        Val num = inst2(b, OP_DOT, b.t_f32, self_v.id, o.id);
+        Val den = inst2(b, OP_DOT, b.t_f32, o.id, o.id);
+        Val k = inst2(b, OP_FDIV, b.t_f32, num.id, den.id);
+        return inst2(b, OP_VEC_TIMES_SCALAR, ty, o.id, k.id);
+    }
+    return fail(b, e.span, concat3("vector method `", name, "` is not available in shaders"));
+}
+
+Val identity_matrix(mut SpvBuilder* b, u32 dim) {
+    u32 ty = mat_type(b, dim);
+    u32 col_ty = info_of(b, ty).elem;
+    mut u32[4] cols;
+    for (c in 0 as u32..dim) {
+        mut u32[4] comps;
+        for (r in 0 as u32..dim) {
+            mut f32 v = 0.0;
+            if (r == c) v = 1.0;
+            comps[r as usize] = const_f32(b, v);
+        }
+        Val col = construct(b, col_ty, @slice(&comps[0], dim as usize));
+        cols[c as usize] = col.id;
+    }
+    return construct(b, ty, @slice(&cols[0], dim as usize));
+}
+
+Val mat_method(mut SpvBuilder* b, ExprIR* e) {
+    Val self_v = emit_expr(b, e.lhs);
+    TyInfo ti = info_of(b, self_v.ty);
+    if (ti.kind != TK.Matrix) return fail(b, e.span, "expected a matrix");
+    string name = e.text;
+    if (name == "transpose") return inst1(b, OP_TRANSPOSE, self_v.ty, self_v.id);
+    if (name == "determinant") return glsl_op1(b, GL_DETERMINANT, b.t_f32, self_v.id);
+    if (name == "mul") {
+        Val o = arg(b, e, 0);
+        return inst2(b, OP_MAT_TIMES_MAT, self_v.ty, self_v.id, o.id);
+    }
+    if (name == "mul_vec4" || name == "mul_vec3") {
+        Val o = arg(b, e, 0);
+        return inst2(b, OP_MAT_TIMES_VEC, ti.elem, self_v.id, o.id);
+    }
+    if ((name == "transform_point" || name == "transform_vector") && ti.count == 4) {
+        Val v = arg(b, e, 0);
+        mut f32 w = 0.0;
+        if (name == "transform_point") w = 1.0;
+        Val x = extract(b, b.t_f32, v.id, 0);
+        Val y = extract(b, b.t_f32, v.id, 1);
+        Val z = extract(b, b.t_f32, v.id, 2);
+        Val v4 = construct(b, b.t_vec4, [x.id, y.id, z.id, const_f32(b, w)]);
+        Val r = inst2(b, OP_MAT_TIMES_VEC, b.t_vec4, self_v.id, v4.id);
+        return inst(b, OP_VECTOR_SHUFFLE, b.t_vec3, [r.id, r.id, 0, 1, 2]);
+    }
+    return fail(b, e.span, concat3("matrix method `", name, "` is not available in shaders"));
+}
+
+// ----- gpu intrinsics -----
+
+bool require_stage(mut SpvBuilder* b, Span span, string name, bool ok_here) {
+    if (ok_here) return true;
+    _ = fail(b, span, concat3("`gpu.", name, "` is not available in this shader stage"));
+    return false;
+}
+
+bool is_rt_stage(u32 stage) {
+    return stage == reflect.STAGE_RAY_GEN || stage == reflect.STAGE_MISS ||
+        stage == reflect.STAGE_CLOSEST_HIT || stage == reflect.STAGE_ANY_HIT;
+}
+
+bool is_hit_stage(u32 stage) {
+    return stage == reflect.STAGE_CLOSEST_HIT || stage == reflect.STAGE_ANY_HIT;
+}
+
+/// `global_id(dim)` and friends: one component of a `uvec3` built-in.
+Val builtin_component(mut SpvBuilder* b, ExprIR* e, u32 builtin_id) {
+    u32 uvec3 = vec_type(b, b.t_u32, 3);
+    Val v = load_builtin(b, builtin_id, uvec3);
+    ExprIR* dim = b.m.expr_at(e.args[0]);
+    if (dim.kind == ExprKindIR.Int && dim.uval < 3) return extract(b, b.t_u32, v.id, dim.uval as u32);
+    Val d = arg(b, e, 0);
+    return inst2(b, OP_VECTOR_EXTRACT, b.t_u32, v.id, d.id);
+}
+
+Val signed_builtin_as_u32(mut SpvBuilder* b, u32 builtin_id) {
+    Val v = load_builtin(b, builtin_id, b.t_i32);
+    return inst1(b, OP_BITCAST, b.t_u32, v.id);
+}
+
+/// The element type a typed buffer intrinsic works on, or -1 after reporting why it cannot.
+bool check_buffer_elem(mut SpvBuilder* b, u32 tid, Span span) {
+    if (is_word_type(b.m, tid)) return true;
+    _ = fail(b, span, concat3("buffer element type `", b.m.type_at(tid).name, "` must be made of 32-bit fields"));
+    return false;
+}
+
+Val emit_atomic(mut SpvBuilder* b, ExprIR* e, string name) {
+    ensure_ssbo(b);
+    Val handle = arg(b, e, 0);
+    Val index = arg(b, e, 1);
+    u32 word = element_word(b, index, 1, e.span);
+    u32 slot = handle_to_slot(b, handle.id);
+    u32 p = buffer_word_ptr(b, slot, word);
+    u32 scope_device = const_u32(b, 1);
+    u32 relaxed = const_u32(b, 0);
+    if (name == "atomic_cas_u32") {
+        Val expected = arg_as(b, e, 2, b.t_u32);
+        Val desired = arg_as(b, e, 3, b.t_u32);
+        return inst(b, OP_ATOMIC_CAS, b.t_u32, [p, scope_device, relaxed, relaxed, desired.id, expected.id]);
+    }
+    Val value = arg(b, e, 2);
+    Val uv = as_u32(b, value, e.span);
+    mut u32 op = 0;
+    if (name == "atomic_add_u32" || name == "atomic_add_i32") op = OP_ATOMIC_IADD;
+    else if (name == "atomic_min_u32") op = OP_ATOMIC_UMIN;
+    else if (name == "atomic_max_u32") op = OP_ATOMIC_UMAX;
+    else if (name == "atomic_exch_u32") op = OP_ATOMIC_EXCHANGE;
+    else return fail(b, e.span, concat3("`gpu.", name, "` is not supported"));
+    Val old = inst(b, op, b.t_u32, [p, scope_device, relaxed, uv.id]);
+    if (name == "atomic_add_i32") return inst1(b, OP_BITCAST, b.t_i32, old.id);
+    return old;
+}
+
+Val ivec2_arg(mut SpvBuilder* b, ExprIR* e, usize first) {
+    Val x = arg_as(b, e, first, b.t_i32);
+    Val y = arg_as(b, e, first + 1, b.t_i32);
+    u32 ivec2 = vec_type(b, b.t_i32, 2);
+    return construct(b, ivec2, [x.id, y.id]);
+}
+
+Val emit_sample(mut SpvBuilder* b, ExprIR* e, string name) {
+    bool cube = name == "sample_cube";
+    if (cube) ensure_tex_cube(b);
+    else ensure_tex2d(b);
+    ensure_samplers(b);
+    mut u32 img_ty = b.t_img2d;
+    mut u32 img_var = b.var_tex2d;
+    if (cube) {
+        img_ty = b.t_img_cube;
+        img_var = b.var_tex_cube;
+    }
+    Val th = arg(b, e, 0);
+    Val sh = arg(b, e, 1);
+    Val uv = arg(b, e, 2);
+    u32 img = load_descriptor(b, img_var, img_ty, th.id);
+    u32 smp = load_descriptor(b, b.var_smp, b.t_smp, sh.id);
+    u32 si_ty = sampled_image_type_of(b, img_ty);
+    Val si = inst2(b, OP_SAMPLED_IMAGE, si_ty, img, smp);
+    if (name == "sample_lod") {
+        Val lod = arg_as(b, e, 3, b.t_f32);
+        return inst(b, OP_IMG_SAMPLE_EXPL, b.t_vec4, [si.id, uv.id, 2, lod.id]);
+    }
+    // Implicit mip selection needs derivatives, which only fragment shaders have.
+    if (b.stage != reflect.STAGE_FRAGMENT) {
+        u32 zero = const_f32(b, 0.0);
+        return inst(b, OP_IMG_SAMPLE_EXPL, b.t_vec4, [si.id, uv.id, 2, zero]);
+    }
+    return inst2(b, OP_IMG_SAMPLE_IMPL, b.t_vec4, si.id, uv.id);
+}
+
+Val rq_get(mut SpvBuilder* b, u32 op, u32 ty, u32 rq_var) {
+    u32 committed = const_u32(b, 1);
+    return inst2(b, op, ty, rq_var, committed);
+}
+
+/// Inline ray query: `trace_ray_any` (bool) and `trace_ray_closest` (`RayHit`).
+Val emit_ray_query(mut SpvBuilder* b, ExprIR* e, bool closest) {
+    ensure_tlas(b);
+    add_cap(b, 4472); // RayQueryKHR
+    add_ext(b, "SPV_KHR_ray_query");
+    if (b.t_ray_query == 0) {
+        b.t_ray_query = alloc_id(b);
+        push_inst(&mut b.types, OP_TYPE_RAY_QUERY, [b.t_ray_query]);
+    }
+    Val ah = arg(b, e, 0);
+    Val ray_v = arg(b, e, 1);
+    Val orig = extract(b, b.t_vec3, ray_v.id, 0);
+    Val dir = extract(b, b.t_vec3, ray_v.id, 1);
+    Val tmin = arg_as(b, e, 2, b.t_f32);
+    Val tmax = arg_as(b, e, 3, b.t_f32);
+    u32 accel = load_descriptor(b, b.var_tlas, b.t_accel, ah.id);
+    u32 rq_var = func_var(b, b.t_ray_query);
+    mut u32 flags = 5; // Opaque | TerminateOnFirstHit
+    if (closest) flags = 1;
+    u32 rflags = const_u32(b, flags);
+    u32 cull_mask = const_u32(b, 0xFF);
+    push_inst(&mut b.body, OP_RQ_INITIALIZE, [rq_var, accel, rflags, cull_mask, orig.id, tmin.id, dir.id, tmax.id]);
+
+    // while (OpRayQueryProceedKHR(rq)) {}
+    u32 hdr = alloc_id(b);
+    u32 check = alloc_id(b);
+    u32 cont = alloc_id(b);
+    u32 merge = alloc_id(b);
+    branch(b, hdr);
+    label(b, hdr);
+    push_inst(&mut b.body, OP_LOOP_MERGE, [merge, cont, 0]);
+    branch(b, check);
+    label(b, check);
+    Val proceed = inst1(b, OP_RQ_PROCEED, b.t_bool, rq_var);
+    branch_cond(b, proceed.id, cont, merge);
+    label(b, cont);
+    branch(b, hdr);
+    label(b, merge);
+
+    Val kind = rq_get(b, OP_RQ_GET_INTERSECT, b.t_u32, rq_var);
+    u32 zero = const_u32(b, 0);
+    Val is_hit = inst2(b, OP_INOT_EQUAL, b.t_bool, kind.id, zero);
+    if (!closest) return is_hit;
+
+    u32 ht = ray_hit_type(b);
+    u32 hit_var = func_var(b, ht);
+    u32 miss_value = const_null(b, ht);
+    store(b, hit_var, miss_value);
+    u32 then_lbl = alloc_id(b);
+    u32 done = alloc_id(b);
+    selection_merge(b, done);
+    branch_cond(b, is_hit.id, then_lbl, done);
+    label(b, then_lbl);
+    Val h_t = rq_get(b, OP_RQ_GET_T, b.t_f32, rq_var);
+    Val h_iid = rq_get(b, OP_RQ_GET_INST_ID, b.t_u32, rq_var);
+    Val h_cid = rq_get(b, OP_RQ_GET_CUSTOM, b.t_u32, rq_var);
+    Val h_pid = rq_get(b, OP_RQ_GET_PRIM_ID, b.t_u32, rq_var);
+    Val h_bary = rq_get(b, OP_RQ_GET_BARY, b.t_vec2, rq_var);
+    Val h_front = rq_get(b, OP_RQ_GET_FRONT, b.t_bool, rq_var);
+    Val hit = construct(b, ht, [const_bool(b, true), h_t.id, h_iid.id, h_cid.id, h_pid.id, h_bary.id, h_front.id]);
+    store(b, hit_var, hit.id);
+    branch(b, done);
+    label(b, done);
+    return load(b, ht, hit_var);
+}
+
+/// `gpu.trace_ray(tlas, flags, mask, sbt_offset, sbt_stride, miss_index, ray, t_min, t_max, &mut payload)`.
+Val emit_trace_ray(mut SpvBuilder* b, ExprIR* e) {
+    bool allowed = b.stage == reflect.STAGE_RAY_GEN || b.stage == reflect.STAGE_CLOSEST_HIT || b.stage == reflect.STAGE_MISS;
+    if (!require_stage(b, e.span, "trace_ray", allowed)) return null_val(b, b.t_u32);
+    if (e.args.len != 10) return fail(b, e.span, "`gpu.trace_ray` takes 10 arguments");
+    ensure_tlas(b);
+    Val ah = arg(b, e, 0);
+    Val flags = arg_as(b, e, 1, b.t_u32);
+    Val mask = arg_as(b, e, 2, b.t_u32);
+    Val sbt_offset = arg_as(b, e, 3, b.t_u32);
+    Val sbt_stride = arg_as(b, e, 4, b.t_u32);
+    Val miss_index = arg_as(b, e, 5, b.t_u32);
+    Val ray_v = arg(b, e, 6);
+    Val orig = extract(b, b.t_vec3, ray_v.id, 0);
+    Val dir = extract(b, b.t_vec3, ray_v.id, 1);
+    Val tmin = arg_as(b, e, 7, b.t_f32);
+    Val tmax = arg_as(b, e, 8, b.t_f32);
+
+    ExprIR* payload = b.m.expr_at(e.args[9]);
+    mut u32 operand = e.args[9];
+    if (payload.kind == ExprKindIR.AddrOf) operand = payload.lhs;
+    if (!is_place(b, operand)) return fail(b, e.span, "the payload argument must be `&mut` a variable");
+    Place user = emit_place(b, operand);
+    if (user.id == 0) return null_val(b, b.t_u32);
+
+    mut u32 rp = 0;
+    for (g in b.payloads.items()) {
+        if (g.key_a == user.ty) rp = g.id;
+    }
+    if (rp == 0) {
+        rp = global_var(b, SC_RAY_PAYLOAD, user.ty);
+        _ = b.payloads.push(GlobalVar { key_a: user.ty, id: rp });
+    }
+    Val before = load(b, user.ty, user.id);
+    store(b, rp, before.id);
+    u32 accel = load_descriptor(b, b.var_tlas, b.t_accel, ah.id);
+    push_inst(&mut b.body, OP_TRACE_RAY, [accel, flags.id, mask.id, sbt_offset.id, sbt_stride.id,
+        miss_index.id, orig.id, tmin.id, dir.id, tmax.id, rp]);
+    Val after = load(b, user.ty, rp);
+    store(b, user.id, after.id);
+    return null_val(b, b.t_u32);
+}
+
+Val emit_intrinsic(mut SpvBuilder* b, ExprIR* e, string name, u32 result_ir_ty) {
+    if (name == "global_id" || name == "local_id" || name == "group_id" || name == "num_groups") {
+        if (!require_stage(b, e.span, name, b.stage == reflect.STAGE_COMPUTE)) return null_val(b, b.t_u32);
+        mut u32 bi = BI_GLOBAL_INV_ID;
+        if (name == "local_id") bi = BI_LOCAL_INV_ID;
+        else if (name == "group_id") bi = BI_WORKGROUP_ID;
+        else if (name == "num_groups") bi = BI_NUM_WORKGROUPS;
+        return builtin_component(b, e, bi);
+    }
+    if (name == "vertex_index" || name == "instance_index") {
+        if (!require_stage(b, e.span, name, b.stage == reflect.STAGE_VERTEX)) return null_val(b, b.t_u32);
+        mut u32 bi = BI_VERTEX_INDEX;
+        if (name == "instance_index") bi = BI_INSTANCE_INDEX;
+        return signed_builtin_as_u32(b, bi);
+    }
+    if (name == "barrier") {
+        if (!require_stage(b, e.span, name, b.stage == reflect.STAGE_COMPUTE)) return null_val(b, b.t_u32);
+        u32 workgroup = const_u32(b, 2);
+        u32 semantics = const_u32(b, 0x148); // AcquireRelease | UniformMemory | WorkgroupMemory
+        push_inst(&mut b.body, OP_CONTROL_BARRIER, [workgroup, workgroup, semantics]);
+        return Val { id: 0, ty: b.t_void };
+    }
+    if (name == "discard") {
+        if (!require_stage(b, e.span, name, b.stage == reflect.STAGE_FRAGMENT)) return null_val(b, b.t_u32);
+        push_inst0(&mut b.body, OP_KILL);
+        b.terminated = true;
+        return Val { id: 0, ty: b.t_void };
+    }
+    if (string.starts_with(name, "ddx") || string.starts_with(name, "ddy")) {
+        if (!require_stage(b, e.span, name, b.stage == reflect.STAGE_FRAGMENT)) return null_val(b, b.t_u32);
+        Val v = arg(b, e, 0);
+        mut u32 op = OP_DPDX;
+        if (string.starts_with(name, "ddy")) op = OP_DPDY;
+        return inst1(b, op, v.ty, v.id);
+    }
+    if (string.starts_with(name, "buffer_load")) {
+        if (!check_buffer_elem(b, result_ir_ty, e.span)) return null_val(b, b.t_u32);
+        u32 ty = map_type(b, result_ir_ty, e.span);
+        ensure_ssbo(b);
+        Val handle = arg(b, e, 0);
+        Val index = arg(b, e, 1);
+        reflect.LayoutInfo l = reflect.c_layout(b.m, result_ir_ty);
+        u32 base = element_word(b, index, l.size / 4, e.span);
+        u32 slot = handle_to_slot(b, handle.id);
+        return load_words(b, slot, base, 0, ty, result_ir_ty, e.span);
+    }
+    if (string.starts_with(name, "buffer_store")) {
+        if (e.args.len != 3) return fail(b, e.span, "`gpu.buffer_store` takes 3 arguments");
+        u32 tid = b.m.expr_at(e.args[2]).ty;
+        if (!check_buffer_elem(b, tid, e.span)) return null_val(b, b.t_u32);
+        ensure_ssbo(b);
+        Val handle = arg(b, e, 0);
+        Val index = arg(b, e, 1);
+        Val value = arg(b, e, 2);
+        reflect.LayoutInfo l = reflect.c_layout(b.m, tid);
+        u32 base = element_word(b, index, l.size / 4, e.span);
+        u32 slot = handle_to_slot(b, handle.id);
+        store_words(b, slot, base, 0, value, tid, e.span);
+        return Val { id: 0, ty: b.t_void };
+    }
+    if (string.starts_with(name, "buffer_len")) {
+        i64 elem = reflect.buffer_len_elem(b.m, e);
+        if (elem < 0) return fail(b, e.span, "`gpu.buffer_len` needs its element type: `gpu.buffer_len<T>(buf)`");
+        if (!check_buffer_elem(b, elem as u32, e.span)) return null_val(b, b.t_u32);
+        ensure_ssbo(b);
+        Val handle = arg(b, e, 0);
+        u32 slot = handle_to_slot(b, handle.id);
+        u32 block_ptr = access_chain(b, SC_STORAGE_BUF, b.t_ssbo_block, b.var_ssbo, [slot]);
+        Val words = inst2(b, OP_ARRAY_LENGTH, b.t_u32, block_ptr, 0);
+        reflect.LayoutInfo l = reflect.c_layout(b.m, elem as u32);
+        if (l.size == 4) return words;
+        u32 stride = const_u32(b, l.size / 4);
+        return inst2(b, OP_UDIV, b.t_u32, words.id, stride);
+    }
+    if (name == "sample" || name == "sample_lod" || name == "sample_cube") return emit_sample(b, e, name);
+    if (name == "texel_fetch") {
+        ensure_tex2d(b);
+        Val th = arg(b, e, 0);
+        Val coord = ivec2_arg(b, e, 1);
+        Val lod = arg_as(b, e, 3, b.t_i32);
+        u32 img = load_descriptor(b, b.var_tex2d, b.t_img2d, th.id);
+        return inst(b, OP_IMG_FETCH, b.t_vec4, [img, coord.id, 2, lod.id]);
+    }
+    if (name == "image_load") {
+        ensure_storage_images(b);
+        add_cap(b, 55); // StorageImageReadWithoutFormat
+        Val th = arg(b, e, 0);
+        Val coord = ivec2_arg(b, e, 1);
+        u32 img = load_descriptor(b, b.var_storage, b.t_img_storage, th.id);
+        return inst2(b, OP_IMG_READ, b.t_vec4, img, coord.id);
+    }
+    if (name == "image_store") {
+        ensure_storage_images(b);
+        add_cap(b, 56); // StorageImageWriteWithoutFormat
+        Val th = arg(b, e, 0);
+        Val coord = ivec2_arg(b, e, 1);
+        Val value = arg_as(b, e, 3, b.t_vec4);
+        u32 img = load_descriptor(b, b.var_storage, b.t_img_storage, th.id);
+        push_inst(&mut b.body, OP_IMG_WRITE, [img, coord.id, value.id]);
+        return Val { id: 0, ty: b.t_void };
+    }
+    if (string.starts_with(name, "atomic_")) return emit_atomic(b, e, name);
+    if (name == "trace_ray_any") return emit_ray_query(b, e, false);
+    if (name == "trace_ray_closest") return emit_ray_query(b, e, true);
+    if (string.starts_with(name, "trace_ray")) return emit_trace_ray(b, e);
+    if (name == "launch_id" || name == "launch_size") {
+        if (!require_stage(b, e.span, name, is_rt_stage(b.stage))) return null_val(b, b.t_u32);
+        mut u32 bi = BI_LAUNCH_ID;
+        if (name == "launch_size") bi = BI_LAUNCH_SIZE;
+        return builtin_component(b, e, bi);
+    }
+    if (name == "world_ray_origin" || name == "world_ray_direction") {
+        bool allowed = is_hit_stage(b.stage) || b.stage == reflect.STAGE_MISS;
+        if (!require_stage(b, e.span, name, allowed)) return null_val(b, b.t_vec3);
+        mut u32 bi = BI_WORLD_RAY_ORIGIN;
+        if (name == "world_ray_direction") bi = BI_WORLD_RAY_DIR;
+        return load_builtin(b, bi, b.t_vec3);
+    }
+    if (name == "ray_t_min" || name == "ray_t_max") {
+        bool allowed = is_hit_stage(b.stage) || b.stage == reflect.STAGE_MISS;
+        if (!require_stage(b, e.span, name, allowed)) return null_val(b, b.t_f32);
+        mut u32 bi = BI_RAY_TMIN;
+        if (name == "ray_t_max") bi = BI_RAY_TMAX;
+        return load_builtin(b, bi, b.t_f32);
+    }
+    if (name == "instance_id" || name == "instance_custom_index" || name == "primitive_id" || name == "hit_kind") {
+        if (!require_stage(b, e.span, name, is_hit_stage(b.stage))) return null_val(b, b.t_u32);
+        if (name == "instance_id") return signed_builtin_as_u32(b, BI_INSTANCE_ID);
+        if (name == "instance_custom_index") return signed_builtin_as_u32(b, BI_INSTANCE_CUSTOM);
+        if (name == "primitive_id") return signed_builtin_as_u32(b, BI_PRIMITIVE_ID);
+        return load_builtin(b, BI_HIT_KIND, b.t_u32);
+    }
+    if (name == "ignore_intersection" || name == "terminate_ray") {
+        if (!require_stage(b, e.span, name, b.stage == reflect.STAGE_ANY_HIT)) return null_val(b, b.t_u32);
+        mut u32 op = OP_IGNORE_HIT;
+        if (name == "terminate_ray") op = OP_TERMINATE_RAY;
+        push_inst0(&mut b.body, op);
+        b.terminated = true;
+        return Val { id: 0, ty: b.t_void };
+    }
+    if (name == "pack_handle") {
+        Val idx = arg_as(b, e, 0, b.t_u32);
+        Val gen = arg_as(b, e, 1, b.t_u32);
+        u32 byte_mask = const_u32(b, 0xFF);
+        u32 shift = const_u32(b, 24);
+        u32 low_mask = const_u32(b, 0x00FFFFFF);
+        Val g = inst2(b, OP_BITWISE_AND, b.t_u32, gen.id, byte_mask);
+        Val hi = inst2(b, OP_SHL_LOGICAL, b.t_u32, g.id, shift);
+        Val lo = inst2(b, OP_BITWISE_AND, b.t_u32, idx.id, low_mask);
+        return inst2(b, OP_BITWISE_OR, b.t_u32, hi.id, lo.id);
+    }
+    return fail(b, e.span, concat3("`gpu.", name, "` is not supported"));
+}
+
+/// Methods of the handle types (`is_valid`, `index`, `generation`).
+Val handle_method(mut SpvBuilder* b, ExprIR* e) {
+    Val h = emit_expr(b, e.lhs);
+    if (e.text == "is_valid") {
+        u32 zero = const_u32(b, 0);
+        return inst2(b, OP_INOT_EQUAL, b.t_bool, h.id, zero);
+    }
+    if (e.text == "index") {
+        u32 mask = const_u32(b, 0x00FFFFFF);
+        return inst2(b, OP_BITWISE_AND, b.t_u32, h.id, mask);
+    }
+    if (e.text == "generation") {
+        u32 shift = const_u32(b, 24);
+        Val hi = inst2(b, OP_SHR_LOGICAL, b.t_u32, h.id, shift);
+        u32 mask = const_u32(b, 0xFF);
+        return inst2(b, OP_BITWISE_AND, b.t_u32, hi.id, mask);
+    }
+    return fail(b, e.span, concat3("handle method `", e.text, "` is not available in shaders"));
+}
+
+Val emit_call(mut SpvBuilder* b, ExprIR* e) {
+    // Method calls: `e.text` is the method name, `e.owner` its module, `e.lhs` the receiver.
+    if (e.text.len > 0) {
+        if (e.owner == "std.math.vec") return vec_method(b, e);
+        if (e.owner == "std.math.mat") return mat_method(b, e);
+        if (e.owner == "gpu.shader") return handle_method(b, e);
+        if (e.owner == "std.math.geom" && e.text == "at") {
+            Val r = emit_expr(b, e.lhs);
+            Val t = arg_as(b, e, 0, b.t_f32);
+            Val origin = extract(b, b.t_vec3, r.id, 0);
+            Val dir = extract(b, b.t_vec3, r.id, 1);
+            Val scaled = inst2(b, OP_VEC_TIMES_SCALAR, b.t_vec3, dir.id, t.id);
+            return inst2(b, OP_FADD, b.t_vec3, origin.id, scaled.id);
+        }
+        if (e.owner == b.m.path) return call_helper(b, e, e.c_name, true);
+        return fail(b, e.span, concat3("method `", e.text, "` is not available in shaders"));
+    }
+    ExprIR* callee = b.m.expr_at(e.lhs);
+    if (callee.kind != ExprKindIR.Func) return fail(b, e.span, "only direct function calls are supported");
+    if (callee.owner == "std.math.vec") return vec_constructor(b, e, callee.text);
+    if (callee.owner == "std.math") return math_call(b, e, callee.text);
+    if (callee.owner == "std.math.mat") {
+        if (callee.text == "identity") return identity_matrix(b, 4);
+        if (callee.text == "mat3_identity") return identity_matrix(b, 3);
+        return fail(b, e.span, concat3("`std.math.mat.", callee.text, "` is not available in shaders (build matrices on the CPU)"));
+    }
+    if (callee.owner == "gpu.shader") return emit_intrinsic(b, e, callee.text, e.ty);
+    if (callee.owner == b.m.path) return call_helper(b, e, callee.c_name, false);
+    return fail(b, e.span, concat3("function `", callee.text, "` is not available in shaders"));
+}
+
+// ----- Statements -----
+
+void emit_store_outputs(mut SpvBuilder* b, Val v, Span span) {
+    if (info_of(b, v.ty).kind != TK.Struct) {
+        _ = fail(b, span, "a vertex shader must return its output struct");
+        return;
+    }
+    for (ov in b.out_vars.items()) {
+        Val part = extract(b, ov.ty, v.id, ov.member);
+        store(b, ov.var_id, part.id);
+    }
+}
+
+void emit_return(mut SpvBuilder* b, StmtIR* s) {
+    if (b.cur_func >= 0) {
+        if (s.expr >= 0) {
+            mut Val v = emit_expr(b, s.expr as u32);
+            if (v.ty != b.cur_ret) v = convert(b, v, b.cur_ret, s.span);
+            push_inst(&mut b.body, OP_RETURN_VALUE, [v.id]);
+        } else {
+            push_inst0(&mut b.body, OP_RETURN);
+        }
+    } else {
+        if (s.expr >= 0) {
+            Val v = emit_expr(b, s.expr as u32);
+            if (b.stage == reflect.STAGE_VERTEX) {
+                emit_store_outputs(b, v, s.span);
+            } else if (b.stage == reflect.STAGE_FRAGMENT && b.var_frag_out != 0) {
+                if (v.ty == b.t_vec4) store(b, b.var_frag_out, v.id);
+                else _ = fail(b, s.span, "a fragment shader must return `Vec4`");
+            }
+        }
+        push_inst0(&mut b.body, OP_RETURN);
+    }
+    b.terminated = true;
+}
+
+void emit_if(mut SpvBuilder* b, StmtIR* s) {
+    Val cond = emit_expr(b, s.expr as u32);
+    u32 then_lbl = alloc_id(b);
+    u32 merge_lbl = alloc_id(b);
+    mut u32 else_lbl = merge_lbl;
+    if (s.other_stmt >= 0) else_lbl = alloc_id(b);
+    selection_merge(b, merge_lbl);
+    branch_cond(b, cond.id, then_lbl, else_lbl);
+    label(b, then_lbl);
+    emit_scoped(b, s.body as u32);
+    bool then_done = b.terminated;
+    if (!then_done) branch(b, merge_lbl);
+    mut bool else_done = false;
+    if (s.other_stmt >= 0) {
+        label(b, else_lbl);
+        emit_scoped(b, s.other_stmt as u32);
+        else_done = b.terminated;
+        if (!else_done) branch(b, merge_lbl);
+    }
+    label(b, merge_lbl);
+    if (then_done && else_done) {
+        push_inst0(&mut b.body, OP_UNREACHABLE);
+        b.terminated = true;
+    }
+}
+
+/// A loop with an optional condition (`cond` < 0 = forever) and an optional step expression.
+/// `range_var` != 0 makes it a `for i in a..b` loop over that variable with end value `range_end`.
+void emit_loop(mut SpvBuilder* b, i64 cond, u32 body_stmt, i64 step, u32 range_var, u32 range_ty, u32 range_end, Span span) {
+    u32 hdr = alloc_id(b);
+    u32 check = alloc_id(b);
+    u32 body_lbl = alloc_id(b);
+    u32 cont = alloc_id(b);
+    u32 merge = alloc_id(b);
+    branch(b, hdr);
+    label(b, hdr);
+    push_inst(&mut b.body, OP_LOOP_MERGE, [merge, cont, 0]);
+    branch(b, check);
+    label(b, check);
+    if (range_var != 0) {
+        Val cur = load(b, range_ty, range_var);
+        Val limit = Val { id: range_end, ty: range_ty };
+        Val more = emit_binary(b, "<", cur, limit, span);
+        branch_cond(b, more.id, body_lbl, merge);
+    } else if (cond >= 0) {
+        Val c = emit_expr(b, cond as u32);
+        branch_cond(b, c.id, body_lbl, merge);
+    } else {
+        branch_cond(b, const_bool(b, true), body_lbl, merge);
+    }
+    label(b, body_lbl);
+    _ = b.loops.push(LoopLabels { merge: merge, cont: cont });
+    emit_scoped(b, body_stmt);
+    _ = b.loops.pop();
+    if (!b.terminated) branch(b, cont);
+    label(b, cont);
+    if (range_var != 0) {
+        Val cur = load(b, range_ty, range_var);
+        mut u32 one = 0;
+        if (range_ty == b.t_i32) one = const_i32(b, 1);
+        else one = const_u32(b, 1);
+        Val next = inst2(b, OP_IADD, range_ty, cur.id, one);
+        store(b, range_var, next.id);
+    } else if (step >= 0) {
+        _ = emit_expr(b, step as u32);
+    }
+    branch(b, hdr);
+    label(b, merge);
+}
+
+/// Arm `first` onwards as nested `if` / `else`, the only structured shape that keeps `break` and
+/// `continue` meaning the enclosing loop.
+void emit_match_arms(mut SpvBuilder* b, StmtIR* s, usize first, Val scrutinee) {
+    if (first >= s.arms.len) return;
+    MatchArmIR a = s.arms[first];
+    if (a.pat_kind == 0) {
+        emit_scoped(b, a.body);
+        return;
+    }
+    mut Val pat = Val {};
+    if (a.pat_kind == 1) {
+        pat = Val { id: const_bits(b, scrutinee.ty, a.pat_val as u32), ty: scrutinee.ty };
+    } else {
+        pat = emit_expr(b, a.pat_val as u32);
+    }
+    Val is_match = emit_binary(b, "==", scrutinee, pat, s.span);
+    u32 arm_lbl = alloc_id(b);
+    u32 else_lbl = alloc_id(b);
+    u32 merge_lbl = alloc_id(b);
+    selection_merge(b, merge_lbl);
+    branch_cond(b, is_match.id, arm_lbl, else_lbl);
+    label(b, arm_lbl);
+    emit_scoped(b, a.body);
+    bool arm_done = b.terminated;
+    if (!arm_done) branch(b, merge_lbl);
+    label(b, else_lbl);
+    emit_match_arms(b, s, first + 1, scrutinee);
+    bool rest_done = b.terminated;
+    if (!rest_done) branch(b, merge_lbl);
+    label(b, merge_lbl);
+    if (arm_done && rest_done) {
+        push_inst0(&mut b.body, OP_UNREACHABLE);
+        b.terminated = true;
+    }
+}
+
+void emit_match(mut SpvBuilder* b, StmtIR* s) {
+    Val scrutinee = emit_expr(b, s.expr as u32);
+    emit_match_arms(b, s, 0, scrutinee);
+}
+
+/// Emits `sid` in its own scope for local names.
+void emit_scoped(mut SpvBuilder* b, u32 sid) {
+    usize mark = b.locals.len();
+    emit_stmt(b, sid);
+    b.locals.truncate(mark);
+}
+
+/// The labels of the innermost loop, all zero outside a loop.
+LoopLabels innermost_loop(SpvBuilder* b) {
+    LoopLabels[] ls = b.loops.items();
+    if (ls.len == 0) return LoopLabels {};
+    return ls[ls.len - 1];
+}
+
+void emit_stmt(mut SpvBuilder* b, u32 sid) {
+    if (b.terminated || b.failed) return;
+    StmtIR* s = b.m.stmt_at(sid);
+    match (s.kind) {
+        StmtKindIR.Block => {
+            usize mark = b.locals.len();
+            for (sub in s.stmts) {
+                emit_stmt(b, sub);
+                if (b.terminated) break;
+            }
+            b.locals.truncate(mark);
+        },
+        StmtKindIR.Var => {
+            u32 vty = map_type(b, s.var_ty, s.span);
+            u32 vid = func_var(b, vty);
+            if (s.expr >= 0) {
+                mut Val init = emit_expr(b, s.expr as u32);
+                if (init.ty != vty) init = convert(b, init, vty, s.span);
+                store(b, vid, init.id);
+            } else {
+                // Re-zeroed every time the declaration runs, as in Vex on the CPU.
+                u32 zero = const_null(b, vty);
+                store(b, vid, zero);
+            }
+            _ = b.locals.push(Local { name: s.name, ptr: vid, ty: vty, sc: SC_FUNCTION });
+        },
+        StmtKindIR.Expr => {
+            _ = emit_expr(b, s.expr as u32);
+        },
+        StmtKindIR.Discard => {
+            _ = emit_expr(b, s.expr as u32);
+        },
+        StmtKindIR.Return => {
+            emit_return(b, s);
+        },
+        StmtKindIR.If => {
+            emit_if(b, s);
+        },
+        StmtKindIR.While => {
+            emit_loop(b, s.expr, s.body as u32, -1, 0, 0, 0, s.span);
+        },
+        StmtKindIR.ForRange => {
+            u32 vty = map_type(b, s.var_ty, s.span);
+            mut Val start = emit_expr(b, s.expr as u32);
+            if (start.ty != vty) start = convert(b, start, vty, s.span);
+            mut Val stop = emit_expr(b, s.expr2 as u32);
+            if (stop.ty != vty) stop = convert(b, stop, vty, s.span);
+            u32 vid = func_var(b, vty);
+            store(b, vid, start.id);
+            usize mark = b.locals.len();
+            _ = b.locals.push(Local { name: s.name, ptr: vid, ty: vty, sc: SC_FUNCTION });
+            emit_loop(b, -1, s.body as u32, -1, vid, vty, stop.id, s.span);
+            b.locals.truncate(mark);
+        },
+        StmtKindIR.ForC => {
+            usize mark = b.locals.len();
+            if (s.other_stmt >= 0) emit_stmt(b, s.other_stmt as u32);
+            emit_loop(b, s.expr, s.body as u32, s.expr2, 0, 0, 0, s.span);
+            b.locals.truncate(mark);
+        },
+        StmtKindIR.Break => {
+            LoopLabels top = innermost_loop(b);
+            if (top.merge == 0) {
+                _ = fail(b, s.span, "`break` outside of a loop");
+            } else {
+                branch(b, top.merge);
+                b.terminated = true;
+            }
+        },
+        StmtKindIR.Continue => {
+            LoopLabels top = innermost_loop(b);
+            if (top.merge == 0) {
+                _ = fail(b, s.span, "`continue` outside of a loop");
+            } else {
+                branch(b, top.cont);
+                b.terminated = true;
+            }
+        },
+        StmtKindIR.Match => {
+            emit_match(b, s);
+        },
+        else => {
+            _ = fail(b, s.span, "this statement is not supported (`defer`, `with` and `if` unwrapping are CPU only)");
+        },
+    }
+}
+
+// ----- Functions -----
+
+void append_all(mut List<u32>* dst, u32[] src) {
+    for (w in src) _ = dst.push(w);
+}
+
+/// Moves the finished function into `funcs_out`: header words, entry label, variables, body.
+void finish_function(mut SpvBuilder* b, u32[] header, u32 entry_label) {
+    append_all(&mut b.funcs_out, header);
+    push_inst(&mut b.funcs_out, OP_LABEL, [entry_label]);
+    append_all(&mut b.funcs_out, b.func_vars.items());
+    append_all(&mut b.funcs_out, b.body.items());
+    push_inst0(&mut b.funcs_out, OP_FUNCTION_END);
+    b.func_vars.clear();
+    b.body.clear();
+}
+
+void emit_helper(mut SpvBuilder* b, usize func, u32 fn_id) {
+    FuncIR* f = &b.m.funcs[func];
+    b.locals.clear();
+    b.cur_func = func as i64;
+    u32 ret = map_type(b, f.ret, f.span);
+    b.cur_ret = ret;
+    mut List<u32> sig = list.create<u32>(ctx.allocator);
+    _ = sig.push(ret);
+    for (p in f.params) {
+        if (b.m.type_at(p.ty).kind == TypeKind.Ptr) {
+            _ = fail(b, f.span, concat3("helper function `", f.name, "` takes a pointer; shader helpers take values only"));
+            sig.destroy();
+            return;
+        }
+        _ = sig.push(map_type(b, p.ty, f.span));
+    }
+    u32 ftype = fn_type(b, sig.items());
+    mut List<u32> header = list.create<u32>(ctx.allocator);
+    push_inst(&mut header, OP_FUNCTION, [ret, fn_id, 0, ftype]);
+    mut List<u32> param_ids = list.create<u32>(ctx.allocator);
+    for (pi, p in f.params) {
+        u32 pid = alloc_id(b);
+        _ = param_ids.push(pid);
+        push_inst(&mut header, OP_FUNCTION_PARAM, [sig.items()[pi + 1], pid]);
+        _ = p;
+    }
+    u32 entry_label = alloc_id(b);
+    b.cur_label = entry_label;
+    b.terminated = false;
+    for (pi, p in f.params) {
+        u32 pty = sig.items()[pi + 1];
+        u32 vid = func_var(b, pty);
+        store(b, vid, param_ids.items()[pi]);
+        _ = b.locals.push(Local { name: p.name, ptr: vid, ty: pty, sc: SC_FUNCTION });
+    }
+    if (f.body >= 0) emit_stmt(b, f.body as u32);
+    if (!b.terminated) {
+        if (ret == b.t_void) push_inst0(&mut b.body, OP_RETURN);
+        else push_inst0(&mut b.body, OP_UNREACHABLE);
+    }
+    finish_function(b, header.items(), entry_label);
+    header.destroy();
+    param_ids.destroy();
+    sig.destroy();
+}
+
+/// SPIR-V forbids recursion: follows the call edges from `func` looking for itself.
+bool reaches(SpvBuilder* b, i64 from, usize target, u32 depth) {
+    if (depth > 64) return true;
+    for (c in b.calls.items()) {
+        if (c.caller != from) continue;
+        if (c.callee == target) return true;
+        if (reaches(b, c.callee as i64, target, depth + 1)) return true;
+    }
+    return false;
+}
+
+// ----- Entry points -----
+
+void declare_push_block(mut SpvBuilder* b, usize local, Span span) {
+    StructIR* ps = &b.m.structs[local];
+    bool auto_pad = reflect.has_attr(ps.attrs, "auto_pad");
+    mut List<string> names = list.create<string>(ctx.allocator);
+    mut List<u32> tys = list.create<u32>(ctx.allocator);
+    for (fl in ps.fields) {
+        u32 t = map_type(b, fl.ty, span);
+        TyInfo ti = info_of(b, t);
+        bool matrix_ok = ti.kind != TK.Matrix || ti.count == 4;
+        if (ti.kind == TK.Bool || ti.kind == TK.Struct || ti.kind == TK.Array || !matrix_ok) {
+            _ = fail(b, ps.span, concat3("push field `", fl.name, "` must be a 32-bit scalar, vector, `Mat4` or resource handle"));
+        }
+        _ = names.push(fl.name);
+        _ = tys.push(t);
+    }
+    // A distinct type from the struct's value type: only this one carries offsets.
+    u32 block = struct_type(b, names.items(), tys.items());
+    mut u32 off = 0;
+    for (fi, fl in ps.fields) {
+        mut reflect.LayoutInfo cl = reflect.c_layout(b.m, fl.ty);
+        if (auto_pad) cl = reflect.gpu_std430_layout(b.m, fl.ty);
+        off = reflect.align_up(off, cl.align);
+        push_inst(&mut b.decs, OP_MEMBER_DECORATE, [block, fi as u32, DEC_OFFSET, off]);
+        if (info_of(b, tys.items()[fi]).kind == TK.Matrix) {
+            push_inst(&mut b.decs, OP_MEMBER_DECORATE, [block, fi as u32, DEC_COL_MAJOR]);
+            push_inst(&mut b.decs, OP_MEMBER_DECORATE, [block, fi as u32, DEC_MATRIX_STRIDE, 16]);
+        }
+        off += cl.size;
+    }
+    names.destroy();
+    tys.destroy();
+    push_inst(&mut b.decs, OP_DECORATE, [block, DEC_BLOCK]);
+    b.push_type_id = block;
+    b.push_var_id = global_var(b, SC_PUSH_CONSTANT, block);
+}
+
+/// Declares the stage input struct and copies the inputs into a local named like the parameter.
+void declare_stage_input(mut SpvBuilder* b, string param, usize local, u32 tid, Span span) {
+    StructIR* vin = &b.m.structs[local];
+    u32 ty = map_type(b, tid, span);
+    mut List<u32> parts = list.create<u32>(ctx.allocator);
+    mut u32 next_loc = 0;
+    for (fi, fl in vin.fields) {
+        u32 fty = member_type(b, ty, fi as u32);
+        var bi = reflect.get_attr_arg(fl.attrs, "builtin", "name");
+        if (bi.is_some()) {
+            if (bi.unwrap() == "position" && b.stage == reflect.STAGE_FRAGMENT) {
+                Val coord = load_builtin(b, BI_FRAG_COORD, b.t_vec4);
+                _ = parts.push(coord.id);
+            } else {
+                _ = parts.push(const_null(b, fty));
+            }
+            continue;
+        }
+        var la = reflect.get_attr_arg(fl.attrs, "location", "slot");
+        mut u32 loc = next_loc;
+        if (la.is_some()) loc = reflect.parse_u32_or(la.unwrap(), next_loc);
+        next_loc = loc + 1;
+        u32 vid = global_var(b, SC_INPUT, fty);
+        push_inst(&mut b.decs, OP_DECORATE, [vid, DEC_LOCATION, loc]);
+        if (b.stage == reflect.STAGE_FRAGMENT && scalar_kind(b, fty) != TK.Float) {
+            push_inst(&mut b.decs, OP_DECORATE, [vid, DEC_FLAT]);
+        }
+        Val v = load(b, fty, vid);
+        _ = parts.push(v.id);
+    }
+    Val whole = construct(b, ty, parts.items());
+    parts.destroy();
+    u32 var_id = func_var(b, ty);
+    store(b, var_id, whole.id);
+    _ = b.locals.push(Local { name: param, ptr: var_id, ty: ty, sc: SC_FUNCTION });
+}
+
+void declare_vertex_outputs(mut SpvBuilder* b, u32 ret_tid, Span span) {
+    TypeIR* ret = b.m.type_at(ret_tid);
+    if (ret.kind != TypeKind.Struct || ret.local < 0) {
+        _ = fail(b, span, "a vertex shader must return its output struct");
+        return;
+    }
+    StructIR* vout = &b.m.structs[ret.local as usize];
+    u32 ty = map_type(b, ret_tid, span);
+    mut u32 next_loc = 0;
+    for (fi, fl in vout.fields) {
+        u32 fty = member_type(b, ty, fi as u32);
+        var bi = reflect.get_attr_arg(fl.attrs, "builtin", "name");
+        if (bi.is_some()) {
+            if (bi.unwrap() != "position") continue;
+            u32 vid = global_var(b, SC_OUTPUT, b.t_vec4);
+            push_inst(&mut b.decs, OP_DECORATE, [vid, DEC_BUILTIN, BI_POSITION]);
+            _ = b.out_vars.push(IoVar { member: fi as u32, var_id: vid, ty: b.t_vec4 });
+            continue;
+        }
+        var la = reflect.get_attr_arg(fl.attrs, "location", "slot");
+        mut u32 loc = next_loc;
+        if (la.is_some()) loc = reflect.parse_u32_or(la.unwrap(), next_loc);
+        next_loc = loc + 1;
+        u32 vid = global_var(b, SC_OUTPUT, fty);
+        push_inst(&mut b.decs, OP_DECORATE, [vid, DEC_LOCATION, loc]);
+        if (scalar_kind(b, fty) != TK.Float) push_inst(&mut b.decs, OP_DECORATE, [vid, DEC_FLAT]);
+        _ = b.out_vars.push(IoVar { member: fi as u32, var_id: vid, ty: fty });
+    }
+}
+
+void declare_entry_params(mut SpvBuilder* b, FuncIR* f) {
+    // The push block first: inputs below need no code, but diagnostics read in source order.
+    for (p in f.params) {
+        TypeIR* pt = b.m.type_at(p.ty);
+        mut u32 struct_tid = p.ty;
+        bool by_ptr = pt.kind == TypeKind.Ptr;
+        if (by_ptr) struct_tid = pt.elem;
+        TypeIR* st = b.m.type_at(struct_tid);
+        if (st.kind != TypeKind.Struct || st.local < 0) {
+            _ = fail(b, f.span, concat3("entry parameter `", p.name, "` must be a struct of this module (push, stage input, payload or hit attributes)"));
+            return;
+        }
+        usize local = st.local as usize;
+        StructIR* s = &b.m.structs[local];
+        if (reflect.has_attr(s.attrs, "push")) {
+            b.push_param = p.name;
+            declare_push_block(b, local, f.span);
+        } else if (reflect.has_attr(s.attrs, "payload")) {
+            bool allowed = b.stage == reflect.STAGE_MISS || is_hit_stage(b.stage);
+            if (!allowed || !by_ptr) {
+                _ = fail(b, f.span, "a payload parameter is `mut Payload*` on a miss or hit shader");
+                return;
+            }
+            u32 ty = map_type(b, struct_tid, f.span);
+            u32 vid = global_var(b, SC_INCOMING_PAYLOAD, ty);
+            _ = b.locals.push(Local { name: p.name, ptr: vid, ty: ty, sc: SC_INCOMING_PAYLOAD });
+        } else if (reflect.has_attr(s.attrs, "hit_attrib")) {
+            if (!is_hit_stage(b.stage)) {
+                _ = fail(b, f.span, "hit attributes are only available to hit shaders");
+                return;
+            }
+            u32 ty = map_type(b, struct_tid, f.span);
+            u32 vid = global_var(b, SC_HIT_ATTRIB, ty);
+            _ = b.locals.push(Local { name: p.name, ptr: vid, ty: ty, sc: SC_HIT_ATTRIB });
+        } else {
+            bool allowed = b.stage == reflect.STAGE_VERTEX || b.stage == reflect.STAGE_FRAGMENT;
+            if (!allowed || by_ptr) {
+                _ = fail(b, f.span, concat3("entry parameter `", p.name, "` is not a `@gpu.push` struct"));
+                return;
+            }
+            declare_stage_input(b, p.name, local, struct_tid, f.span);
+        }
+    }
+}
+
+u32 core_type(mut SpvBuilder* b, u32 opcode, TK kind, u32[] extra) {
+    u32 id = alloc_id(b);
+    _ = b.types.push((((2 + extra.len) as u32) << 16) | opcode);
+    _ = b.types.push(id);
+    for (w in extra) _ = b.types.push(w);
+    add_info(b, id, kind, 0, 0);
+    return id;
+}
+
+/// Emits SPIR-V 1.6 binary words + a short summary for one shader entry. Lowering failures are
+/// reported on `ec` and yield no words.
+pub SpirvOutput emit_entry(ModuleIR* m, FuncIR* f, u32 stage, u32 local_x, u32 local_y, u32 local_z, mut EmitCtx* ec) {
+    mut SpvBuilder b = SpvBuilder {
+        m: m,
+        ec: ec,
+        stage: stage,
+        next_id: 1,
+        cur_func: -1,
+        caps: list.create<u32>(ctx.allocator),
+        cap_ids: list.create<u32>(ctx.allocator),
+        exts: list.create<u32>(ctx.allocator),
+        ext_names: list.create<string>(ctx.allocator),
+        entry_iface: list.create<u32>(ctx.allocator),
+        decs: list.create<u32>(ctx.allocator),
+        types: list.create<u32>(ctx.allocator),
+        funcs_out: list.create<u32>(ctx.allocator),
+        func_vars: list.create<u32>(ctx.allocator),
+        body: list.create<u32>(ctx.allocator),
+        infos: list.create<TyInfo>(ctx.allocator),
+        members: list.create<Member>(ctx.allocator),
+        structs: list.create<StructCache>(ctx.allocator),
+        ptrs: list.create<PtrType>(ctx.allocator),
+        consts: list.create<ConstEntry>(ctx.allocator),
+        fn_types: list.create<FnType>(ctx.allocator),
+        builtins: list.create<GlobalVar>(ctx.allocator),
+        payloads: list.create<GlobalVar>(ctx.allocator),
+        out_vars: list.create<IoVar>(ctx.allocator),
+        locals: list.create<Local>(ctx.allocator),
+        loops: list.create<LoopLabels>(ctx.allocator),
+        helpers: list.create<HelperFn>(ctx.allocator),
+        calls: list.create<CallEdge>(ctx.allocator),
+    };
+
+    add_cap(&mut b, 1); // Shader
+    if (is_rt_stage(stage)) {
+        add_cap(&mut b, 4479); // RayTracingKHR
+        add_ext(&mut b, "SPV_KHR_ray_tracing");
+    }
+    b.glsl_ext_id = alloc_id(&mut b);
+
+    b.t_void = alloc_id(&mut b);
+    push_inst(&mut b.types, OP_TYPE_VOID, [b.t_void]);
+    add_info(&mut b, b.t_void, TK.Void, 0, 0);
+    b.t_bool = alloc_id(&mut b);
+    push_inst(&mut b.types, OP_TYPE_BOOL, [b.t_bool]);
+    add_info(&mut b, b.t_bool, TK.Bool, 0, 0);
+    b.t_i32 = core_type(&mut b, OP_TYPE_INT, TK.Int, [32, 1]);
+    b.t_u32 = core_type(&mut b, OP_TYPE_INT, TK.Uint, [32, 0]);
+    b.t_f32 = core_type(&mut b, OP_TYPE_FLOAT, TK.Float, [32]);
+    b.t_vec2 = vec_type(&mut b, b.t_f32, 2);
+    b.t_vec3 = vec_type(&mut b, b.t_f32, 3);
+    b.t_vec4 = vec_type(&mut b, b.t_f32, 4);
+
+    u32 main_fn_id = alloc_id(&mut b);
+    u32 entry_label = alloc_id(&mut b);
+    b.cur_label = entry_label;
+
+    if (stage == reflect.STAGE_VERTEX) {
+        declare_vertex_outputs(&mut b, f.ret, f.span);
+    } else if (stage == reflect.STAGE_FRAGMENT) {
+        TypeIR* ret = m.type_at(f.ret);
+        if (!(ret.kind == TypeKind.Prim && ret.name == "void")) {
+            if (map_type(&mut b, f.ret, f.span) == b.t_vec4) {
+                b.var_frag_out = global_var(&mut b, SC_OUTPUT, b.t_vec4);
+                push_inst(&mut b.decs, OP_DECORATE, [b.var_frag_out, DEC_LOCATION, 0]);
+            } else {
+                _ = fail(&mut b, f.span, "a fragment shader returns `Vec4` or `void`");
+            }
+        }
+    }
+    declare_entry_params(&mut b, f);
+
+    if (f.body >= 0) emit_stmt(&mut b, f.body as u32);
+    if (!b.terminated) push_inst0(&mut b.body, OP_RETURN);
+
+    u32 main_type = fn_type(&mut b, [b.t_void]);
+    mut List<u32> main_header = list.create<u32>(ctx.allocator);
+    push_inst(&mut main_header, OP_FUNCTION, [b.t_void, main_fn_id, 0, main_type]);
+    finish_function(&mut b, main_header.items(), entry_label);
+    main_header.destroy();
+
+    // Helpers discovered while emitting (including by other helpers).
+    mut usize next_helper = 0;
+    while (next_helper < b.helpers.len() && !b.failed) {
+        HelperFn h = b.helpers.items()[next_helper];
+        emit_helper(&mut b, h.func, h.id);
+        next_helper += 1;
+    }
+    for (h in b.helpers.items()) {
+        if (!b.failed && reaches(&b, h.func as i64, h.func, 0)) {
+            _ = fail(&mut b, m.funcs[h.func].span, "recursion is not supported in shaders");
+        }
+    }
+
+    // Assemble the module.
+    mut List<u32> words = list.create<u32>(ctx.allocator);
+    _ = words.push(0x07230203); // magic
+    _ = words.push(0x00010600); // SPIR-V 1.6
+    _ = words.push(0x00564558); // generator ("VEX")
+    _ = words.push(b.next_id);  // bound
+    _ = words.push(0);          // schema
+    append_all(&mut words, b.caps.items());
+    append_all(&mut words, b.exts.items());
+
+    string ext_name = "GLSL.std.450";
+    u32 ext_wc = 2 + str_word_count(ext_name);
+    _ = words.push((ext_wc << 16) | OP_EXT_INST_IMPORT);
+    _ = words.push(b.glsl_ext_id);
+    push_str_words(&mut words, ext_name);
+
+    push_inst(&mut words, OP_MEMORY_MODEL, [0, 1]); // Logical GLSL450
+
+    mut u32 exec_model = EXEC_VERTEX;
+    if (stage == reflect.STAGE_FRAGMENT) exec_model = EXEC_FRAGMENT;
+    else if (stage == reflect.STAGE_COMPUTE) exec_model = EXEC_GLCOMPUTE;
+    else if (stage == reflect.STAGE_RAY_GEN) exec_model = EXEC_RAY_GEN;
+    else if (stage == reflect.STAGE_MISS) exec_model = EXEC_MISS;
+    else if (stage == reflect.STAGE_CLOSEST_HIT) exec_model = EXEC_CLOSEST_HIT;
+    else if (stage == reflect.STAGE_ANY_HIT) exec_model = EXEC_ANY_HIT;
+
+    string ep_name = "main";
+    u32[] ifaces = b.entry_iface.items();
+    u32 ep_wc = 3 + str_word_count(ep_name) + (ifaces.len as u32);
+    _ = words.push((ep_wc << 16) | OP_ENTRY_POINT);
+    _ = words.push(exec_model);
+    _ = words.push(main_fn_id);
+    push_str_words(&mut words, ep_name);
+    append_all(&mut words, ifaces);
+
+    if (stage == reflect.STAGE_FRAGMENT) {
+        push_inst(&mut words, OP_EXECUTION_MODE, [main_fn_id, 7]); // OriginUpperLeft
+    } else if (stage == reflect.STAGE_COMPUTE) {
+        push_inst(&mut words, OP_EXECUTION_MODE, [main_fn_id, 17, local_x, local_y, local_z]); // LocalSize
+    }
+
+    push_inst(&mut words, OP_SOURCE, [2, 450]);
+    append_all(&mut words, b.decs.items());
+    append_all(&mut words, b.types.items());
+    append_all(&mut words, b.funcs_out.items());
+
+    mut StringBuilder asm = builder.create(ctx.allocator);
+    _ = asm.append("; SPIR-V 1.6 generated by Vex `gpu` module kind\n");
+    _ = asm.append("; Entry: ");
+    _ = asm.append(m.path);
+    _ = asm.append(".");
+    _ = asm.append(f.name);
+    _ = asm.append(" (");
+    reflect.append_u64(&mut asm, words.len() as u64);
+    _ = asm.append(" words, bound = ");
+    reflect.append_u64(&mut asm, b.next_id as u64);
+    _ = asm.append(")\n");
+
+    if (b.failed) words.clear();
+    b.caps.destroy();
+    b.cap_ids.destroy();
+    b.exts.destroy();
+    b.ext_names.destroy();
+    b.entry_iface.destroy();
+    b.decs.destroy();
+    b.types.destroy();
+    b.funcs_out.destroy();
+    b.func_vars.destroy();
+    b.body.destroy();
+    b.infos.destroy();
+    b.members.destroy();
+    b.structs.destroy();
+    b.ptrs.destroy();
+    b.consts.destroy();
+    b.fn_types.destroy();
+    b.builtins.destroy();
+    b.payloads.destroy();
+    b.out_vars.destroy();
+    b.locals.destroy();
+    b.loops.destroy();
+    b.helpers.destroy();
+    b.calls.destroy();
+
+    return SpirvOutput {
+        words: words.take_items().expect("oom"),
+        disasm: asm.finish(),
+    };
+}

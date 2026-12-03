@@ -1,0 +1,214 @@
+module sync_test;
+
+import std.core.*;
+import std.sync;
+import std.sync.Channel;
+import std.sync.ChannelError;
+import std.sync.CondVar;
+import std.sync.Lock;
+import std.sync.RwLock;
+import std.sync.WaitGroup;
+import std.thread;
+import std.thread.Thread;
+import std.time;
+
+// ----- Lock + CondVar -----
+
+struct Flag {
+    Lock lock;
+    CondVar cv;
+    bool ready;
+    int value;
+}
+
+void set_flag(mut void* arg) {
+    mut Flag* f = arg as mut Flag*;
+    f.lock.lock();
+    f.value = 42;
+    f.ready = true;
+    f.cv.notify_all();
+    f.lock.unlock();
+}
+
+test "Lock try_lock reflects ownership" {
+    mut Lock l = sync.create_lock(ctx.allocator).unwrap();
+    defer l.destroy();
+    assert(l.try_lock());
+    l.unlock();
+    l.lock();
+    l.unlock();
+}
+
+test "CondVar wakes a waiting thread" {
+    mut Flag f = Flag {
+        lock: sync.create_lock(ctx.allocator).unwrap(),
+        cv: sync.create_cond_var(ctx.allocator).unwrap(),
+    };
+    defer f.lock.destroy();
+    defer f.cv.destroy();
+    mut Thread t = thread.spawn(ctx.allocator, set_flag, &mut f).unwrap();
+    f.lock.lock();
+    while (!f.ready) { f.cv.wait(&f.lock); }
+    int v = f.value;
+    f.lock.unlock();
+    t.join();
+    assert_eq(v, 42);
+}
+
+test "CondVar wait_timeout times out" {
+    mut Lock l = sync.create_lock(ctx.allocator).unwrap();
+    defer l.destroy();
+    mut CondVar cv = sync.create_cond_var(ctx.allocator).unwrap();
+    defer cv.destroy();
+    var t0 = time.now();
+    l.lock();
+    mut bool woke = cv.wait_timeout(&l, time.from_ms(20));
+    mut int guard = 0;
+    while (woke && guard < 100) {           // spurious wake-ups: wait again
+        woke = cv.wait_timeout(&l, time.from_ms(20));
+        guard += 1;
+    }
+    l.unlock();
+    assert(!woke);
+    assert(t0.elapsed().as_ms() >= 15);
+}
+
+// ----- RwLock -----
+
+struct Totals { u64 sum; }
+
+struct RwShared {
+    RwLock<Totals> totals;
+}
+
+void add_many(mut void* arg) {
+    RwShared* s = arg as RwShared*;
+    for (_ in 0..1000) {
+        mut Totals* t = s.totals.write();
+        t.sum += 1;
+        s.totals.write_unlock();
+    }
+}
+
+test "RwLock serializes writers" {
+    mut RwShared s = RwShared { totals: sync.create_rw_lock<Totals>(ctx.allocator, Totals { sum: 5 }).unwrap() };
+    defer s.totals.destroy();
+    mut Thread[4] ts = [];
+    for (i in 0..4) { ts[i] = thread.spawn(ctx.allocator, add_many, &mut s).unwrap(); }
+    for (i in 0..4) { ts[i].join(); }
+    Totals* r = s.totals.read();
+    u64 sum = r.sum;
+    s.totals.read_unlock();
+    assert_eq(sum, 4005 as u64);
+}
+
+test "RwLock allows several readers but no writer meanwhile" {
+    mut RwLock<int> rw = sync.create_rw_lock<int>(ctx.allocator, 1).unwrap();
+    defer rw.destroy();
+    int* a = rw.read();
+    assert(rw.try_read() != null);
+    rw.read_unlock();
+    assert(rw.try_write() == null);
+    assert_eq(*a, 1);
+    rw.read_unlock();
+    if (mut int* w = rw.try_write()) {
+        *w = 2;
+        rw.write_unlock();
+    } else {
+        panic("try_write should succeed with no readers");
+    }
+    int* b = rw.read();
+    assert_eq(*b, 2);
+    rw.read_unlock();
+}
+
+// ----- WaitGroup -----
+
+struct WgShared {
+    WaitGroup wg;
+    atomic<u64> hits;
+}
+
+void hit(mut void* arg) {
+    WgShared* s = arg as WgShared*;
+    _ = s.hits.add(1);
+    s.wg.done();
+}
+
+test "WaitGroup waits for every task" {
+    mut WgShared s = WgShared { wg: sync.create_wait_group(ctx.allocator).unwrap() };
+    defer s.wg.destroy();
+    s.wg.add(8);
+    assert_eq(s.wg.count(), 8 as usize);
+    for (_ in 0..8) {
+        mut Thread t = thread.spawn(ctx.allocator, hit, &mut s).unwrap();
+        t.detach();
+    }
+    s.wg.wait();
+    assert_eq(s.wg.count(), 0 as usize);
+    assert_eq(s.hits.load(), 8 as u64);
+}
+
+test "WaitGroup done without add panics" should_panic("more often than add") {
+    mut WaitGroup wg = sync.create_wait_group(ctx.allocator).unwrap();
+    wg.done();
+}
+
+// ----- Channel -----
+
+void produce(mut void* arg) {
+    Channel<int>* ch = arg as Channel<int>*;
+    for (i in 1..101) { ch.send(i).unwrap(); }
+}
+
+test "Channel passes values in order between threads" {
+    mut Channel<int> ch = sync.create_channel<int>(ctx.allocator, 3).unwrap();
+    defer ch.destroy();
+    assert_eq(ch.capacity(), 3 as usize);
+    mut Thread t = thread.spawn(ctx.allocator, produce, &mut ch).unwrap();
+    mut int expected = 1;
+    mut bool in_order = true;
+    for (_ in 0..100) {
+        int v = ch.recv().unwrap();
+        if (v != expected) in_order = false;
+        expected += 1;
+    }
+    t.join();
+    assert(in_order);
+    assert_eq(ch.len(), 0 as usize);
+}
+
+test "Channel try_send / try_recv / close" {
+    mut Channel<u8> ch = sync.create_channel<u8>(ctx.allocator, 2).unwrap();
+    defer ch.destroy();
+    assert_eq(ch.try_recv().unwrap_err(), ChannelError.Empty);
+    ch.try_send(1).unwrap();
+    ch.try_send(2).unwrap();
+    assert_eq(ch.try_send(3).unwrap_err(), ChannelError.Full);
+    assert_eq(ch.len(), 2 as usize);
+    ch.close();
+    assert(ch.is_closed());
+    assert_eq(ch.send(4).unwrap_err(), ChannelError.Closed);
+    assert_eq(ch.try_recv().unwrap(), 1 as u8);
+    assert_eq(ch.recv().unwrap(), 2 as u8);
+    assert(ch.recv().is_none());
+    assert_eq(ch.try_recv().unwrap_err(), ChannelError.Closed);
+}
+
+test "Channel timeouts" {
+    mut Channel<int> ch = sync.create_channel<int>(ctx.allocator, 1).unwrap();
+    defer ch.destroy();
+    assert_eq(ch.recv_timeout(time.from_ms(5)).unwrap_err(), ChannelError.Timeout);
+    ch.send_timeout(7, time.from_ms(5)).unwrap();
+    assert_eq(ch.send_timeout(8, time.from_ms(5)).unwrap_err(), ChannelError.Timeout);
+    assert_eq(ch.recv_timeout(time.from_ms(5)).unwrap(), 7);
+}
+
+test "error names" {
+    assert_eq(sync.error_name(sync.SyncError.OutOfMemory), "OutOfMemory");
+    assert_eq(sync.channel_error_name(ChannelError.Timeout), "Timeout");
+}
+
+test "zero-capacity channel panics" should_panic("capacity must be > 0") {
+    _ = sync.create_channel<int>(ctx.allocator, 0);
+}

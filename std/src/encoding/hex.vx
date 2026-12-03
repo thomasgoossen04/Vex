@@ -1,0 +1,120 @@
+/// Hexadecimal (base 16) encoding and decoding of byte slices.
+///
+/// ```vex
+/// import std.encoding.hex;
+/// import std.string;
+///
+/// mut u8[8] out = [];
+/// string s = hex.encode(string.as_bytes("Vex"), &mut out);
+/// assert_eq(s, "566578");
+/// mut u8[3] back = [];
+/// usize n = hex.decode("566578", &mut back).unwrap();
+/// assert_eq(string.from_bytes(back[0..n]), "Vex");
+/// ```
+module std.encoding.hex;
+
+import std.core.*;
+import std.encoding.EncodingError;
+import std.mem;
+import std.mem.Allocator;
+import std.mem.AllocError;
+import std.string;
+import std.string.builder.StringBuilder;
+
+/// Lower-case digit alphabet.
+string LOWER = "0123456789abcdef";
+/// Upper-case digit alphabet.
+string UPPER = "0123456789ABCDEF";
+
+/// Returns the encoded length of `n` bytes (`2 * n`).
+pub usize encoded_len(usize n) {
+    return n * 2;
+}
+
+/// Returns the decoded length of `n` hex digits (`n / 2`).
+pub usize decoded_len(usize n) {
+    return n / 2;
+}
+
+/// Writes `src` as hex digits from `digits` into `dst`, returning the written prefix as a string.
+string encode_with(u8[] src, mut u8[] dst, string digits) {
+    assert(dst.len >= encoded_len(src.len), "hex.encode: destination too small");
+    assert(digits.len == 16, "hex alphabet has 16 digits");
+    for (i, b in src) {
+        dst[2 * i] = digits[(b >> 4) as usize];
+        dst[2 * i + 1] = digits[(b & 0x0f) as usize];
+    }
+    return string.from_bytes(dst[0..encoded_len(src.len)]);
+}
+
+/// Encodes `src` as lower-case hex into `dst` and returns the encoded text (a view of `dst`).
+///
+/// # Panics
+///
+/// Panics if `dst.len < encoded_len(src.len)`.
+pub string encode(u8[] src, mut u8[] dst) {
+    return encode_with(src, dst, LOWER);
+}
+
+/// Encodes `src` as upper-case hex into `dst` and returns the encoded text (a view of `dst`).
+///
+/// # Panics
+///
+/// Panics if `dst.len < encoded_len(src.len)`.
+pub string encode_upper(u8[] src, mut u8[] dst) {
+    return encode_with(src, dst, UPPER);
+}
+
+/// Appends `src` as lower-case hex to `sb`.
+pub Status<AllocError> append(mut StringBuilder* sb, u8[] src) {
+    try sb.reserve(encoded_len(src.len));
+    for (b in src) {
+        _ = sb.append_byte(LOWER[(b >> 4) as usize]);
+        _ = sb.append_byte(LOWER[(b & 0x0f) as usize]);
+    }
+    return Status.Ok;
+}
+
+/// Encodes `src` as lower-case hex into a new string allocated from `alloc` (free it with
+/// `mem.free_slice`). Empty input gives `""` without allocating.
+pub Result<string, AllocError> encode_alloc(mut Allocator alloc, u8[] src) {
+    if (src.len == 0) return ok("");
+    mut u8[] out = try mem.alloc_slice<u8>(alloc, encoded_len(src.len));
+    return ok(encode(src, out));
+}
+
+/// Returns the value (0-15) of hex digit `c` (either case), or 255 when `c` is not a hex digit.
+pub u8 digit_value(u8 c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return 255;
+}
+
+/// Decodes the hex text `src` (either case) into `dst`, returning the number of bytes written.
+/// Fails with `InvalidLength` for an odd number of digits, `InvalidChar` for a non-hex byte and
+/// `BufferTooSmall` when `dst.len < decoded_len(src.len)`.
+pub Result<usize, EncodingError> decode(string src, mut u8[] dst) {
+    if (src.len % 2 != 0) return err(EncodingError.InvalidLength);
+    usize n = decoded_len(src.len);
+    if (dst.len < n) return err(EncodingError.BufferTooSmall);
+    for (i in 0..n) {
+        u8 hi = digit_value(src[2 * i]);
+        u8 lo = digit_value(src[2 * i + 1]);
+        if (hi == 255 || lo == 255) return err(EncodingError.InvalidChar);
+        dst[i] = (hi << 4) | lo;
+    }
+    return ok(n);
+}
+
+/// Decodes the hex text `src` into a new byte slice allocated from `alloc` (free it with
+/// `mem.free_slice`). Empty input gives an empty slice without allocating.
+pub Result<mut u8[], EncodingError> decode_alloc(mut Allocator alloc, string src) {
+    if (src.len % 2 != 0) return err(EncodingError.InvalidLength);
+    usize n = decoded_len(src.len);
+    if (n == 0) return ok(@slice(src.ptr as mut u8*, 0));
+    mut u8[] out = mem.alloc_slice<u8>(alloc, n) catch return err(EncodingError.OutOfMemory);
+    errdefer mem.free_slice<u8>(alloc, out);
+    _ = try decode(src, out);
+    return ok(out);
+}

@@ -1,0 +1,104 @@
+module std.tests.http_test;
+
+import std.core.*;
+import std.http;
+import std.http.ChunkedReader;
+import std.http.ChunkedWriter;
+import std.http.Headers;
+import std.http.HttpError;
+import std.http.Method;
+import std.http.Request;
+import std.http.Response;
+import std.io;
+import std.mem;
+import std.string;
+import std.string.builder;
+import std.string.builder.StringBuilder;
+
+test "http request parse and serialize" {
+    string wire = "POST /api/items?x=1 HTTP/1.1\r\nHost: api.local\r\nContent-Type: text/plain\r\nContent-Length: 5\r\n\r\nhello";
+    mut io.BufferReader br = io.BufferReader { data: string.as_bytes(wire) };
+    mut Request req = http.read_request(ctx.allocator, &mut br, http.default_limits()).unwrap();
+    defer req.destroy(ctx.allocator);
+
+    assert_eq(req.method, Method.Post);
+    assert_eq(req.target, "/api/items?x=1");
+    assert_eq(req.version.major, 1 as u8);
+    assert_eq(req.version.minor, 1 as u8);
+    assert_eq(req.headers.get("host").unwrap(), "api.local");
+    assert_eq(req.headers.get("CONTENT-TYPE").unwrap(), "text/plain");
+    assert_eq(string.from_bytes(req.body), "hello");
+
+    mut StringBuilder out = builder.create(ctx.allocator);
+    defer out.destroy();
+    http.write_request(&mut out, &req).unwrap();
+    assert(string.starts_with(out.view(), "POST /api/items?x=1 HTTP/1.1\r\n"));
+    assert(string.ends_with(out.view(), "\r\n\r\nhello"));
+}
+
+test "http response parse and serialize" {
+    mut Headers hs = http.headers_create(ctx.allocator);
+    hs.set("Content-Type", "application/json").unwrap();
+    hs.set("content-type", "text/plain").unwrap();
+    assert_eq(hs.len(), 1 as usize);
+
+    mut u8[4] payload = ['o', 'k', '!', '\n'];
+    mut Response resp = Response {
+        version: http.HTTP_1_1,
+        status: http.STATUS_OK,
+        reason: "",
+        headers: hs,
+        body: &mut payload,
+    };
+    defer resp.headers.destroy();
+
+    mut StringBuilder wire = builder.create(ctx.allocator);
+    defer wire.destroy();
+    http.write_response(&mut wire, &resp).unwrap();
+
+    mut io.BufferReader br = io.BufferReader { data: string.as_bytes(wire.view()) };
+    mut Response parsed = http.read_response(ctx.allocator, &mut br, http.default_limits()).unwrap();
+    defer parsed.destroy(ctx.allocator);
+
+    assert_eq(parsed.status.code, 200 as u16);
+    assert(parsed.status.is_success());
+    assert_eq(parsed.reason, "OK");
+    assert_eq(parsed.headers.get("content-type").unwrap(), "text/plain");
+    assert_eq(string.from_bytes(parsed.body), "ok!\n");
+}
+
+test "http chunked transfer encoding round-trip" {
+    mut StringBuilder wire = builder.create(ctx.allocator);
+    defer wire.destroy();
+
+    io.write_str(&mut wire, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n").unwrap();
+    mut ChunkedWriter cw = http.chunked_writer(&mut wire);
+    _ = cw.write(string.as_bytes("Hello, ")).unwrap();
+    _ = cw.write(string.as_bytes("chunked world!")).unwrap();
+    cw.finish().unwrap();
+
+    mut io.BufferReader br = io.BufferReader { data: string.as_bytes(wire.view()) };
+    mut Response resp = http.read_response(ctx.allocator, &mut br, http.default_limits()).unwrap();
+    defer resp.destroy(ctx.allocator);
+    assert_eq(string.from_bytes(resp.body), "Hello, chunked world!");
+
+    // Direct ChunkedReader test
+    mut io.BufferReader cr_in = io.BufferReader { data: string.as_bytes("4\r\nWiki\r\n5\r\npedia\r\n0\r\n\r\n") };
+    mut ChunkedReader cr = http.chunked_reader(&mut cr_in);
+    mut u8[] decoded = io.read_all(&mut cr, ctx.allocator).unwrap();
+    defer mem.free_slice(ctx.allocator, decoded);
+    assert_eq(string.from_bytes(decoded), "Wikipedia");
+}
+
+test "http limits and errors" {
+    string bad = "BOGUS / HTTP/1.1\r\n\r\n";
+    mut io.BufferReader r1 = io.BufferReader { data: string.as_bytes(bad) };
+    Result<Request, HttpError> r1_res = http.read_request(ctx.allocator, &mut r1, http.default_limits());
+    assert_eq(r1_res.unwrap_err(), HttpError.InvalidMethod);
+
+    string big = "GET / HTTP/1.1\r\nHost: a\r\nContent-Length: 100\r\n\r\n";
+    mut io.BufferReader r2 = io.BufferReader { data: string.as_bytes(big) };
+    http.Limits tight = http.Limits { max_header_bytes: 1024, max_headers: 8, max_body_bytes: 10 };
+    Result<Request, HttpError> r2_res = http.read_request(ctx.allocator, &mut r2, tight);
+    assert_eq(r2_res.unwrap_err(), HttpError.BodyTooLarge);
+}

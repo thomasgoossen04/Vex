@@ -1,0 +1,152 @@
+/// Quaternions (`Quat`) for 3D rotations: axis-angle, Euler angles, Hamilton product, vector rotation,
+/// spherical linear interpolation (`slerp`), and conversion to `Mat4`.
+module std.math.quat;
+
+import std.math;
+@if (define("VEX_MATH_BACKEND") == "scalar" || !(target.arch == "x86_64" || target.arch == "aarch64")) {
+    import std.math.backend.scalar as backend;
+} @else {
+    import std.math.backend.simd as backend;
+}
+import std.math.backend.scalar.F4;
+import std.math.mat.Mat4;
+import std.math.vec.Vec3;
+
+/// A rotation quaternion `{ x, y, z, w }` where `w` is the scalar part (`identity = { 0, 0, 0, 1 }`).
+pub struct Quat {
+    pub f32 x;
+    pub f32 y;
+    pub f32 z;
+    pub f32 w;
+}
+
+/// Returns the identity quaternion `{ 0, 0, 0, 1 }`.
+pub Quat identity() {
+    return Quat { x: 0.0, y: 0.0, z: 0.0, w: 1.0 };
+}
+
+/// Constructs a unit quaternion from a rotation of `angle_rad` radians around `axis`.
+pub Quat from_axis_angle(Vec3 axis, f32 angle_rad) {
+    Vec3 n = axis.normalize();
+    f32 half = angle_rad * 0.5;
+    f32 s = math.sin(half);
+    return Quat {
+        x: n.x * s,
+        y: n.y * s,
+        z: n.z * s,
+        w: math.cos(half),
+    };
+}
+
+/// Constructs a unit quaternion from Euler angles `(pitch_x, yaw_y, roll_z)` in radians (ZYX intrinsic order).
+pub Quat from_euler(f32 pitch_x, f32 yaw_y, f32 roll_z) {
+    f32 cx = math.cos(pitch_x * 0.5);
+    f32 sx = math.sin(pitch_x * 0.5);
+    f32 cy = math.cos(yaw_y * 0.5);
+    f32 sy = math.sin(yaw_y * 0.5);
+    f32 cz = math.cos(roll_z * 0.5);
+    f32 sz = math.sin(roll_z * 0.5);
+
+    return Quat {
+        x: sx * cy * cz - cx * sy * sz,
+        y: cx * sy * cz + sx * cy * sz,
+        z: cx * cy * sz - sx * sy * cz,
+        w: cx * cy * cz + sx * sy * sz,
+    };
+}
+
+/// Dot product of two quaternions.
+pub f32 dot(Quat* self, Quat* other) {
+    return self.x * other.x + self.y * other.y + self.z * other.z + self.w * other.w;
+}
+
+/// Euclidean norm of `self`.
+pub f32 length(Quat* self) {
+    return math.sqrt(self.dot(self));
+}
+
+/// Returns `self` normalized to unit length.
+pub Quat normalize(Quat* self) {
+    f32 len = self.length();
+    if (len <= 0.0) return identity();
+    f32 inv = 1.0 / len;
+    return Quat {
+        x: self.x * inv,
+        y: self.y * inv,
+        z: self.z * inv,
+        w: self.w * inv,
+    };
+}
+
+/// Returns the conjugate of `self` (the inverse for unit quaternions).
+pub Quat conjugate(Quat* self) {
+    return Quat { x: -self.x, y: -self.y, z: -self.z, w: self.w };
+}
+
+/// Hamilton product `self * other` (dispatched through backend).
+pub Quat mul(Quat* self, Quat* other) {
+    F4 r = backend.quat_mul(
+        F4 { x: self.x, y: self.y, z: self.z, w: self.w },
+        F4 { x: other.x, y: other.y, z: other.z, w: other.w }
+    );
+    return Quat { x: r.x, y: r.y, z: r.z, w: r.w };
+}
+
+/// Rotates 3D vector `v` by unit quaternion `self` (`q * v * q^-1`).
+pub Vec3 rotate_vec3(Quat* self, Vec3 v) {
+    Vec3 u = Vec3 { x: self.x, y: self.y, z: self.z };
+    Vec3 uv = u.cross(v);
+    Vec3 uuv = u.cross(uv);
+    return v.add(uv.scale(2.0 * self.w)).add(uuv.scale(2.0));
+}
+
+/// Spherical linear interpolation between unit quaternions `self` and `other` at `t` in `[0, 1]`.
+pub Quat slerp(Quat* self, Quat* other, f32 t) {
+    mut f32 cos_theta = self.dot(other);
+    mut Quat end = *other;
+    if (cos_theta < 0.0) {
+        cos_theta = -cos_theta;
+        end = Quat { x: -other.x, y: -other.y, z: -other.z, w: -other.w };
+    }
+    if (cos_theta > 0.9995) {
+        Quat lin = Quat {
+            x: math.lerp(self.x, end.x, t),
+            y: math.lerp(self.y, end.y, t),
+            z: math.lerp(self.z, end.z, t),
+            w: math.lerp(self.w, end.w, t),
+        };
+        return lin.normalize();
+    }
+    f32 theta = math.acos(math.clamp_f(cos_theta, -1.0, 1.0));
+    f32 sin_theta = math.sqrt(1.0 - cos_theta * cos_theta);
+    f32 w1 = math.sin((1.0 - t) * theta) / sin_theta;
+    f32 w2 = math.sin(t * theta) / sin_theta;
+    return Quat {
+        x: self.x * w1 + end.x * w2,
+        y: self.y * w1 + end.y * w2,
+        z: self.z * w1 + end.z * w2,
+        w: self.w * w1 + end.w * w2,
+    };
+}
+
+/// Converts unit quaternion `self` to a column-major 4x4 rotation matrix.
+pub Mat4 to_mat4(Quat* self) {
+    f32 xx = self.x * self.x;
+    f32 yy = self.y * self.y;
+    f32 zz = self.z * self.z;
+    f32 xy = self.x * self.y;
+    f32 xz = self.x * self.z;
+    f32 yz = self.y * self.z;
+    f32 wx = self.w * self.x;
+    f32 wy = self.w * self.y;
+    f32 wz = self.w * self.z;
+
+    return Mat4 {
+        m: [
+            1.0 - 2.0 * (yy + zz), 2.0 * (xy + wz),       2.0 * (xz - wy),       0.0,
+            2.0 * (xy - wz),       1.0 - 2.0 * (xx + zz), 2.0 * (yz + wx),       0.0,
+            2.0 * (xz + wy),       2.0 * (yz - wx),       1.0 - 2.0 * (xx + yy), 0.0,
+            0.0,                   0.0,                   0.0,                   1.0,
+        ],
+    };
+}

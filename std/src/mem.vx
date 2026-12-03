@@ -1,0 +1,171 @@
+/// Memory: the `Allocator` interface, typed allocation helpers on top of it, and alignment math.
+///
+/// Concrete allocators live in submodules, e.g. `std.mem.heap_allocator`:
+///
+/// ```vex
+/// import std.mem;
+/// import std.mem.heap_allocator.HeapAllocator;
+///
+/// mut HeapAllocator heap = HeapAllocator {};
+/// mut int[] xs = mem.alloc_slice<int>(&mut heap, 16).expect("out of memory");
+/// defer mem.free_slice(&mut heap, xs);
+/// ```
+module std.mem;
+
+import std.core.*;
+import std.math.*;
+import std.mem.heap_allocator.HeapAllocator;
+
+mut HeapAllocator default_heap = HeapAllocator {};
+
+/// By default ctx gets a heap allocator
+pub context {
+    mut Allocator allocator = &mut default_heap;
+}
+
+/// Why an allocation failed.
+pub enum AllocError {
+    /// The allocator could not provide the memory.
+    OutOfMemory,
+    /// The request is malformed: a zero size or count, or an alignment that is not a power of two.
+    InvalidLayout,
+    /// Computing the size in bytes (`count * @sizeof(T)`, rounding up to the alignment) overflowed `usize`.
+    Overflow
+}
+
+/// A source of raw memory.
+///
+/// Contract for implementations:
+///
+/// - `alloc(size, align)` returns `size` bytes (contents unspecified) whose address is a multiple of
+///   `align`. A zero `size` or an `align` that is not a power of two is `AllocError.InvalidLayout`.
+/// - `realloc(old_buf, new_size, align)` resizes a buffer from this allocator, keeping the first
+///   `min(old_buf.len, new_size)` bytes; the result may move. An empty `old_buf` behaves like `alloc`.
+///   On error `old_buf` is untouched and still owned by the caller.
+/// - `free(buf, align)` releases a buffer from this allocator; an empty `buf` is ignored.
+///
+/// `realloc` and `free` must receive the same `align` the buffer was allocated with, and the full
+/// buffer `alloc`/`realloc` returned.
+pub interface Allocator {
+    Result<mut u8[], AllocError> alloc(mut self, usize size, usize align);
+    Result<mut u8[], AllocError> realloc(
+        mut self,
+        mut u8[] old_buf,
+        usize new_size,
+        usize align
+    );
+    void free(mut self, mut u8[] buf, usize align);
+}
+
+// ----- alignment -----
+
+/// Returns `true` if `value` is a multiple of `align`.
+///
+/// # Panics
+///
+/// Panics if `align` is not a power of two.
+pub bool is_aligned(usize value, usize align) {
+    assert(is_power_of_two(align), "alignment must be a power of 2");
+    return (value & (align - 1)) == 0;
+}
+
+/// Rounds `value` down to the nearest multiple of `align`.
+///
+/// # Panics
+///
+/// Panics if `align` is not a power of two.
+pub usize align_down(usize value, usize align) {
+    assert(is_power_of_two(align), "alignment must be a power of 2");
+    return value & ~(align - 1);
+}
+
+/// Rounds `value` up to the nearest multiple of `align`, or `Option.None` if that overflows `usize`.
+///
+/// # Panics
+///
+/// Panics if `align` is not a power of two.
+pub Option<usize> checked_align_up(usize value, usize align) {
+    assert(is_power_of_two(align), "alignment must be a power of 2");
+    usize mask = align - 1;
+    if (value > USIZE_MAX - mask) return none();
+    return some((value + mask) & ~mask);
+}
+
+/// Rounds `value` up to the nearest multiple of `align`.
+///
+/// # Panics
+///
+/// Panics if `align` is not a power of two, or if the result overflows `usize`
+/// (use `checked_align_up` to handle that case).
+pub usize align_up(usize value, usize align) {
+    return checked_align_up(value, align).expect("align_up overflow");
+}
+
+// ----- typed allocation -----
+
+/// Allocates uninitialized memory for one `T` from `a`. Release it with `destroy`.
+pub Result<mut T*, AllocError> create<T>(mut Allocator a) {
+    var res = a.alloc(@sizeof(T), @alignof(T));
+    match (res) {
+        Result.Ok { value } => return ok(value.ptr as mut T*);
+        Result.Err { error } => return err(error);
+    }
+}
+
+/// Releases a `T` obtained from `create` with the same allocator.
+pub void destroy<T>(mut Allocator a, mut T* ptr) {
+    a.free(@slice(ptr as mut u8*, @sizeof(T)), @alignof(T));
+}
+
+/// Allocates an uninitialized slice of `count` elements from `a`. Release it with `free_slice`.
+///
+/// A zero `count` is `AllocError.InvalidLayout`; a byte size that overflows `usize` is
+/// `AllocError.Overflow`.
+pub Result<mut T[], AllocError> alloc_slice<T>(mut Allocator a, usize count) {
+    if (count == 0) return err(AllocError.InvalidLayout);
+
+    Option<usize> bytes_opt = checked_mul(count, @sizeof(T));
+    if (bytes_opt.is_none()) return err(AllocError.Overflow);
+
+    var res = a.alloc(bytes_opt.unwrap(), @alignof(T));
+    match (res) {
+        Result.Ok { value } => {
+            mut T[] typed = @slice(value.ptr as mut T*, count);
+            return ok(typed);
+        };
+        Result.Err { error } => return err(error);
+    }
+}
+
+/// Resizes a slice from `alloc_slice` (or an empty slice) to `new_count` elements, keeping the first
+/// `min(old.len, new_count)` elements. The result may move; on error `old` is untouched.
+///
+/// A zero `new_count` is `AllocError.InvalidLayout`; use `free_slice` to release instead.
+pub Result<mut T[], AllocError> realloc_slice<T>(
+    mut Allocator a,
+    mut T[] old,
+    usize new_count
+) {
+    if (new_count == 0) return err(AllocError.InvalidLayout);
+
+    var old_bytes = checked_mul(old.len, @sizeof(T));
+    var new_bytes = checked_mul(new_count, @sizeof(T));
+    if (old_bytes.is_none() || new_bytes.is_none()) return err(AllocError.Overflow);
+
+    mut u8[] old_raw = @slice(old.ptr as mut u8*, old_bytes.unwrap());
+    var res = a.realloc(old_raw, new_bytes.unwrap(), @alignof(T));
+    match (res) {
+        Result.Ok { value } => {
+            mut T[] typed = @slice(value.ptr as mut T*, new_count);
+            return ok(typed);
+        };
+        Result.Err { error } => return err(error);
+    }
+}
+
+/// Releases a slice obtained from `alloc_slice` / `realloc_slice` with the same allocator.
+/// An empty slice is ignored.
+pub void free_slice<T>(mut Allocator a, mut T[] buf) {
+    if (buf.len == 0) return;
+    a.free(@slice(buf.ptr as mut u8*, buf.len * @sizeof(T)), @alignof(T));
+}

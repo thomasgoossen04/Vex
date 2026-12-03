@@ -1,0 +1,315 @@
+/// Pseudorandom number generators (`Rng` interface, `SplitMix64`, `Pcg32`, `Xoshiro256pp`),
+/// OS entropy seeding (`os_seed`), and sampling helpers (unbiased bounded integers, floats,
+/// normal distribution, `shuffle`, `pick`, `weighted_index`, unit vectors).
+///
+/// There is intentionally no global or context RNG: sharing a generator pointer across `parallel for`
+/// jobs would cause a data race. Instead, give each thread/job its own `Xoshiro256pp` stream via `.jump()`.
+///
+/// ```vex
+/// import std.rand;
+/// import std.rand.Xoshiro256pp;
+///
+/// mut Xoshiro256pp rng = rand.seeded(42);
+/// i64 roll = rand.range_i64(&mut rng, 1, 6);
+/// ```
+module std.rand;
+
+import std.core.*;
+import std.math;
+import std.math.vec.Vec2;
+import std.math.vec.Vec3;
+@c_import("vx_sys.h") as sys;
+
+/// A source of 64-bit pseudorandom numbers.
+pub interface Rng {
+    u64 next_u64(mut self);
+}
+
+/// Returns a 64-bit seed drawn from the operating system's CSPRNG (`/dev/urandom`, `arc4random_buf`, or `rand_s`),
+/// falling back to a mixed timestamp + stack address + counter if unavailable.
+pub u64 os_seed() {
+    return sys.vx_os_seed();
+}
+
+// ----- SplitMix64 -----
+
+/// Fast 64-bit state generator used for seeding larger generators (`Xoshiro256pp`, `Pcg32`).
+pub struct SplitMix64 : Rng {
+    pub u64 state;
+}
+
+/// Advances `self` and returns the next 64-bit pseudorandom integer.
+pub u64 next_u64(mut SplitMix64* self) {
+    self.state += 0x9e3779b97f4a7c15;
+    mut u64 z = self.state;
+    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9;
+    z = (z ^ (z >> 27)) * 0x94d049bb133111eb;
+    return z ^ (z >> 31);
+}
+
+// ----- Pcg32 -----
+
+/// PCG-XSH-RR 32-bit generator with 64-bit state and 64-bit stream increment (`inc` must be odd).
+pub struct Pcg32 : Rng {
+    pub u64 state;
+    pub u64 inc;
+}
+
+/// Creates a `Pcg32` generator initialized from `seed` and `stream`.
+pub Pcg32 pcg32_seeded(u64 seed, u64 stream) {
+    mut Pcg32 p = Pcg32 { state: 0, inc: (stream << 1) | 1 };
+    _ = p.next_u32();
+    p.state += seed;
+    _ = p.next_u32();
+    return p;
+}
+
+/// Generates a 32-bit pseudorandom integer from `self`.
+pub u32 next_u32(mut Pcg32* self) {
+    u64 old = self.state;
+    self.state = old * 6364136223846793005 + (self.inc | 1);
+    u32 xorshifted = (((old >> 18) ^ old) >> 27) as u32;
+    u32 rot = (old >> 59) as u32;
+    return (xorshifted >> rot) | (xorshifted << ((0 - rot) & 31));
+}
+
+/// Generates a 64-bit pseudorandom integer from two 32-bit PCG steps.
+pub u64 next_u64(mut Pcg32* self) {
+    u64 hi = self.next_u32() as u64;
+    u64 lo = self.next_u32() as u64;
+    return (hi << 32) | lo;
+}
+
+// ----- Xoshiro256pp (default generator) -----
+
+u64 rotl64(u64 x, u32 k) {
+    return (x << (k as u64)) | (x >> ((64 - k) as u64));
+}
+
+/// `xoshiro256++` 1.0 all-purpose, rock-solid 256-bit state generator with `.jump()` for parallel streams.
+pub struct Xoshiro256pp : Rng {
+    pub u64[4] s;
+}
+
+/// Creates a `Xoshiro256pp` generator seeded from a 64-bit `seed` via `SplitMix64`.
+pub Xoshiro256pp seeded(u64 seed) {
+    mut SplitMix64 sm = SplitMix64 { state: seed };
+    return Xoshiro256pp {
+        s: [sm.next_u64(), sm.next_u64(), sm.next_u64(), sm.next_u64()],
+    };
+}
+
+/// Advances `self` and returns the next 64-bit pseudorandom value.
+pub u64 next_u64(mut Xoshiro256pp* self) {
+    u64 result = rotl64(self.s[0] + self.s[3], 23) + self.s[0];
+    u64 t = self.s[1] << 17;
+
+    self.s[2] ^= self.s[0];
+    self.s[3] ^= self.s[1];
+    self.s[1] ^= self.s[2];
+    self.s[0] ^= self.s[3];
+    self.s[2] ^= t;
+    self.s[3] = rotl64(self.s[3], 45);
+
+    return result;
+}
+
+/// Advances `self` by 2^128 steps, producing a non-overlapping stream for parallel workers.
+pub void jump(mut Xoshiro256pp* self) {
+    u64[4] jmp = [
+        0x180ec6d33cfd0aba,
+        0xd5a61266f0c9392c,
+        0xa9582618e03fc9aa,
+        0x39abdc4529b1661c,
+    ];
+    mut u64 s0 = 0;
+    mut u64 s1 = 0;
+    mut u64 s2 = 0;
+    mut u64 s3 = 0;
+    mut usize i = 0;
+    while (i < 4) {
+        mut u32 b = 0;
+        while (b < 64) {
+            if ((jmp[i] & ((1 as u64) << (b as u64))) != 0) {
+                s0 ^= self.s[0];
+                s1 ^= self.s[1];
+                s2 ^= self.s[2];
+                s3 ^= self.s[3];
+            }
+            _ = self.next_u64();
+            b += 1;
+        }
+        i += 1;
+    }
+    self.s[0] = s0;
+    self.s[1] = s1;
+    self.s[2] = s2;
+    self.s[3] = s3;
+}
+
+// ----- Sampling helpers over `mut Rng` -----
+
+/// Returns an unbiased uniform integer in `0..n` (`[0, n)`) using Lemire's nearly-divisionless method.
+///
+/// # Panics
+///
+/// Panics if `n == 0`.
+pub u32 u32_below(mut Rng rng, u32 n) {
+    assert(n > 0, "rand.u32_below requires n > 0");
+    u64 n64 = n as u64;
+    mut u64 x = (rng.next_u64() >> 32);
+    mut u64 m = x * n64;
+    mut u32 l = m as u32;
+    if (l < n) {
+        u32 thresh = ((0 as u32) - n) % n;
+        while (l < thresh) {
+            x = (rng.next_u64() >> 32);
+            m = x * n64;
+            l = m as u32;
+        }
+    }
+    return (m >> 32) as u32;
+}
+
+/// Returns an unbiased uniform `u64` in `0..n` (`[0, n)`).
+///
+/// # Panics
+///
+/// Panics if `n == 0`.
+pub u64 u64_below(mut Rng rng, u64 n) {
+    assert(n > 0, "rand.u64_below requires n > 0");
+    u64 thresh = ((0 as u64) - n) % n;
+    while (true) {
+        u64 r = rng.next_u64();
+        if (r >= thresh) return r % n;
+    }
+    return 0;
+}
+
+/// Returns an unbiased uniform integer in the inclusive range `[lo, hi]`.
+///
+/// # Panics
+///
+/// Panics if `lo > hi`.
+pub i64 range_i64(mut Rng rng, i64 lo, i64 hi) {
+    assert(lo <= hi, "rand.range_i64 requires lo <= hi");
+    u64 span = (hi as u64) - (lo as u64);
+    if (span == U64_MAX) {
+        return rng.next_u64() as i64;
+    }
+    u64 off = u64_below(rng, span + 1);
+    return ((lo as u64) + off) as i64;
+}
+
+/// Returns a uniform `f32` in `[0.0, 1.0)` using the top 24 bits.
+pub f32 f32_unit(mut Rng rng) {
+    u32 top24 = (rng.next_u64() >> 40) as u32;
+    return (top24 as f32) * (1.0 / 16777216.0);
+}
+
+/// Returns a uniform `f64` in `[0.0, 1.0)` using the top 53 bits.
+pub f64 f64_unit(mut Rng rng) {
+    u64 top53 = rng.next_u64() >> 11;
+    return (top53 as f64) * (1.0 / 9007199254740992.0);
+}
+
+/// Returns a uniform `f32` in `[lo, hi)`.
+///
+/// # Panics
+///
+/// Panics if `lo > hi`.
+pub f32 range_f32(mut Rng rng, f32 lo, f32 hi) {
+    assert(lo <= hi, "rand.range_f32 requires lo <= hi");
+    return lo + (hi - lo) * f32_unit(rng);
+}
+
+/// Returns a uniform `bool` (`true` with probability 0.5).
+pub bool bool_(mut Rng rng) {
+    return (rng.next_u64() >> 63) != 0;
+}
+
+/// Returns `true` with probability `p` (`p <= 0.0` always false, `p >= 1.0` always true).
+pub bool chance(mut Rng rng, f32 p) {
+    if (p <= 0.0) return false;
+    if (p >= 1.0) return true;
+    return f32_unit(rng) < p;
+}
+
+/// Shuffles `items` in place using the Fisher–Yates algorithm.
+pub void shuffle<T>(mut Rng rng, mut T[] items) {
+    if (items.len <= 1) return;
+    mut usize i = items.len - 1;
+    while (i > 0) {
+        usize j = u64_below(rng, (i + 1) as u64) as usize;
+        swap(&mut items[i], &mut items[j]);
+        i -= 1;
+    }
+}
+
+/// Picks a uniformly random element from `items`, or returns `Option.None` if `items` is empty.
+pub Option<T> pick<T>(mut Rng rng, T[] items) {
+    if (items.len == 0) return none();
+    usize idx = u64_below(rng, items.len as u64) as usize;
+    return some(items[idx]);
+}
+
+/// Samples an index `0..weights.len` with probability proportional to `weights[i]` (negative weights are treated as 0).
+/// Returns `Option.None` if `weights` is empty or the total weight is `<= 0`.
+pub Option<usize> weighted_index(mut Rng rng, f32[] weights) {
+    if (weights.len == 0) return none();
+    mut f32 total = 0.0;
+    for (w in weights) {
+        if (w > 0.0) total += w;
+    }
+    if (total <= 0.0) return none();
+    mut f32 target = f32_unit(rng) * total;
+    mut usize last_valid = 0;
+    mut usize i = 0;
+    while (i < weights.len) {
+        f32 w = weights[i];
+        if (w > 0.0) {
+            last_valid = i;
+            if (target < w) return some(i);
+            target -= w;
+        }
+        i += 1;
+    }
+    return some(last_valid);
+}
+
+/// Samples a normal (Gaussian) distribution with `mean` and standard deviation `sd` (Box–Muller transform).
+pub f32 normal(mut Rng rng, f32 mean, f32 sd) {
+    mut f32 u1 = f32_unit(rng);
+    while (u1 <= 1.0e-7) {
+        u1 = f32_unit(rng);
+    }
+    f32 u2 = f32_unit(rng);
+    f32 mag = sd * math.sqrt(-2.0 * math.log(u1));
+    f32 z0 = mag * math.cos(math.TAU * u2);
+    return mean + z0;
+}
+
+/// Returns a uniformly distributed unit 2D vector on the unit circle.
+pub Vec2 unit_vec2(mut Rng rng) {
+    f32 angle = f32_unit(rng) * math.TAU;
+    return Vec2 { x: math.cos(angle), y: math.sin(angle) };
+}
+
+/// Returns a uniformly distributed point inside the 2D unit disk (`x^2 + y^2 <= 1`).
+pub Vec2 in_unit_circle(mut Rng rng) {
+    f32 r = math.sqrt(f32_unit(rng));
+    f32 angle = f32_unit(rng) * math.TAU;
+    return Vec2 { x: r * math.cos(angle), y: r * math.sin(angle) };
+}
+
+/// Returns a uniformly distributed unit 3D vector on the unit sphere.
+pub Vec3 unit_vec3(mut Rng rng) {
+    f32 z = range_f32(rng, -1.0, 1.0);
+    f32 angle = f32_unit(rng) * math.TAU;
+    f32 r = math.sqrt(math.max_f(0.0, 1.0 - z * z));
+    return Vec3 {
+        x: r * math.cos(angle),
+        y: r * math.sin(angle),
+        z: z,
+    };
+}

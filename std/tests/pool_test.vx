@@ -1,0 +1,97 @@
+module pool_test;
+
+import std.collections.pool;
+import std.collections.pool.Pool;
+import std.collections.pool.Handle;
+
+struct Enemy {
+    int hp;
+    int speed;
+}
+
+test "spawn get get_mut despawn reuse" {
+    mut Pool<Enemy> p = pool.with_capacity<Enemy>(ctx.allocator, 2).unwrap();
+    defer p.destroy();
+
+    assert(p.is_empty());
+    assert_eq(p.len(), 0 as u32);
+    assert_eq(p.capacity(), 2 as u32);
+
+    Handle<Enemy> a = p.spawn(Enemy { hp: 10, speed: 5 }).unwrap();
+    Handle<Enemy> b = p.spawn(Enemy { hp: 20, speed: 3 }).unwrap();
+    // Triggers growth beyond initial capacity 2.
+    Handle<Enemy> c = p.spawn(Enemy { hp: 30, speed: 7 }).unwrap();
+
+    assert_eq(p.len(), 3 as u32);
+    assert(p.capacity() >= 3);
+    assert(a == a);
+    assert(a != b);
+    assert_eq(a, a);
+
+    if (Enemy* ea = p.get(a)) {
+        assert_eq(ea.hp, 10);
+    } else {
+        assert(false, "a should be live");
+    }
+
+    if (mut Enemy* eb = p.get_mut(b)) {
+        eb.hp = 99;
+    } else {
+        assert(false, "b should be live");
+    }
+    if (Enemy* eb = p.get(b)) {
+        assert_eq(eb.hp, 99);
+    }
+
+    bool d1 = p.despawn(b);
+    assert(d1);
+    bool d2 = p.despawn(b);
+    assert(!d2);
+    assert(!p.is_alive(b));
+    assert(p.get(b) == null);
+    assert_eq(p.len(), 2 as u32);
+
+    // Reuses slot of `b` with a new generation.
+    Handle<Enemy> d = p.spawn(Enemy { hp: 42, speed: 9 }).unwrap();
+    assert_eq(d.index, b.index);
+    assert(d.generation != b.generation);
+    assert(d != b);
+    assert(p.get(b) == null);
+    if (Enemy* ed = p.get(d)) {
+        assert_eq(ed.hp, 42);
+    } else {
+        assert(false, "d should be live");
+    }
+    if (Enemy* ec = p.get(c)) {
+        assert_eq(ec.hp, 30);
+    }
+}
+
+test "zero handle is invalid and clear invalidates live handles" {
+    mut Pool<int> p = pool.create<int>(ctx.allocator);
+    defer p.destroy();
+
+    Handle<int> zero = Handle<int> {};
+    assert(!p.is_alive(zero));
+    assert(p.get(zero) == null);
+    bool d0 = p.despawn(zero);
+    assert(!d0);
+
+    Handle<int> h1 = p.spawn(1).unwrap();
+    Handle<int> h2 = p.spawn(2).unwrap();
+    assert_eq(p.len(), 2 as u32);
+
+    p.clear();
+    assert(p.is_empty());
+    assert(!p.is_alive(h1));
+    assert(!p.is_alive(h2));
+    assert(p.get(h1) == null);
+    assert(p.get(h2) == null);
+
+    Handle<int> h3 = p.spawn(3).unwrap();
+    assert(h3 != h1);
+    assert(h3 != h2);
+    if (int* v = p.get(h3)) {
+        assert_eq(*v, 3);
+    }
+}

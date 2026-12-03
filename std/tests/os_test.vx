@@ -1,0 +1,19 @@
+module os_test;
+
+import std.os;
+
+test "args, env, set_env, unset_env, OS, ARCH, cpu_count" {
+    string[] argv = os.args();
+    assert(argv.len >= 1);
+    assert(argv[0].len > 0);
+
+    assert(os.OS == "linux" || os.OS == "windows" || os.OS == "macos" || os.OS == "other");
+    assert(os.ARCH == "x86_64" || os.ARCH == "aarch64" || os.ARCH == "other");
+    assert(os.cpu_count() >= 1);
+
+    os.set_env("VEX_STD_OS_TEST_VAR", "vex_value").unwrap();
+    assert_eq(os.env("VEX_STD_OS_TEST_VAR").unwrap(), "vex_value");
+    os.unset_env("VEX_STD_OS_TEST_VAR").unwrap();
+    var after = os.env("VEX_STD_OS_TEST_VAR");
+    assert(after.is_none() || after.unwrap() == "");
+}

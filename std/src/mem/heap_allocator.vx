@@ -1,0 +1,140 @@
+/// `HeapAllocator`: a general-purpose `Allocator` backed by the C heap.
+///
+/// Alignments up to what `malloc` guarantees go straight to `malloc` / `realloc` / `free`.
+/// Larger alignments use `aligned_alloc` (POSIX) or `_aligned_malloc` (Windows); since C has no
+/// aligned `realloc` outside Windows, growing such a buffer allocates, copies and frees.
+///
+/// ```vex
+/// import std.mem;
+/// import std.mem.heap_allocator.HeapAllocator;
+///
+/// struct Particle { f32 x; f32 y; }
+///
+/// mut HeapAllocator heap = HeapAllocator {};
+/// mut Particle* p = mem.create<Particle>(&mut heap).expect("out of memory");
+/// defer mem.destroy(&mut heap, p);
+/// ```
+///
+/// In a program with a `gc module` (build define `VEX_GC`, set by the `gc` module kind) the heap is
+/// garbage collected instead: `alloc` / `realloc` return zeroed blocks from `std.gc`, and `free` does
+/// nothing (blocks are reclaimed when unreachable), so a stale pointer can never see reused memory.
+module std.mem.heap_allocator;
+
+import std.core.*;
+import std.math.*;
+import std.mem.*;
+
+@c_import("stdlib.h") as stdlib;
+@c_import("string.h") as cstring;
+@if (target.os == "windows") @c_import("malloc.h") as winmalloc;
+@if (define("VEX_GC")) import std.gc;
+
+/// Allocator backed by the C heap. It has no state: create one with `HeapAllocator {}` wherever it
+/// is needed; every instance allocates from the same process heap.
+pub struct HeapAllocator : Allocator {}
+
+/// Largest alignment `malloc` guarantees on every supported target: `2 * @sizeof(usize)`
+/// (16 bytes on 64-bit targets, 8 on 32-bit ones, matching glibc, musl, macOS, Windows and wasm).
+usize malloc_align() {
+    return 2 * @sizeof(usize);
+}
+
+@if (define("VEX_GC")) {
+    /// Allocates `size` zeroed bytes aligned to `align` from the garbage-collected heap.
+    pub Result<mut u8[], AllocError> alloc(mut HeapAllocator* self, usize size, usize align) {
+        if (size == 0 || !is_power_of_two(align)) return err(AllocError.InvalidLayout);
+        if (mut u8* p = gc.alloc_bytes(size, align)) return ok(@slice(p, size));
+        return err(AllocError.OutOfMemory);
+    }
+
+    /// Moves `old_buf` into a new zeroed block of `new_size` bytes; the old block stays valid until
+    /// nothing refers to it.
+    pub Result<mut u8[], AllocError> realloc(
+        mut HeapAllocator* self,
+        mut u8[] old_buf,
+        usize new_size,
+        usize align
+    ) {
+        if (new_size == 0 || !is_power_of_two(align)) return err(AllocError.InvalidLayout);
+        var fresh = self.alloc(new_size, align);
+        match (fresh) {
+            Result.Ok { value } => {
+                if (old_buf.len > 0) _ = cstring.memcpy(value.ptr, old_buf.ptr, min(old_buf.len, new_size));
+                return ok(value);
+            };
+            Result.Err { error } => return err(error);
+        }
+    }
+
+    /// Does nothing: the collector reclaims blocks once they are unreachable.
+    pub void free(mut HeapAllocator* self, mut u8[] buf, usize align) {}
+} @else {
+    /// Allocates `size` bytes aligned to `align` from the C heap. See `Allocator` for the contract.
+    pub Result<mut u8[], AllocError> alloc(mut HeapAllocator* self, usize size, usize align) {
+        if (size == 0 || !is_power_of_two(align)) return err(AllocError.InvalidLayout);
+
+        mut void? raw = null;
+        if (align <= malloc_align()) {
+            raw = stdlib.malloc(size);
+        } else {
+            @if (target.os == "windows") {
+                raw = winmalloc._aligned_malloc(size, align);
+            } @else {
+                // C11 `aligned_alloc` requires the size to be a multiple of the alignment.
+                Option<usize> rounded = checked_align_up(size, align);
+                if (rounded.is_none()) return err(AllocError.Overflow);
+                raw = stdlib.aligned_alloc(align, rounded.unwrap());
+            }
+        }
+        if (mut void* p = raw) return ok(@slice(p as mut u8*, size));
+        return err(AllocError.OutOfMemory);
+    }
+
+    /// Resizes `old_buf` (from this allocator, allocated with `align`) to `new_size` bytes, keeping its
+    /// contents up to the smaller size. On error `old_buf` is still valid. See `Allocator`.
+    pub Result<mut u8[], AllocError> realloc(
+        mut HeapAllocator* self,
+        mut u8[] old_buf,
+        usize new_size,
+        usize align
+    ) {
+        if (new_size == 0 || !is_power_of_two(align)) return err(AllocError.InvalidLayout);
+        if (old_buf.len == 0) return self.alloc(new_size, align);
+
+        mut void? raw = null;
+        if (align <= malloc_align()) {
+            raw = stdlib.realloc(old_buf.ptr, new_size);
+        } else {
+            @if (target.os == "windows") {
+                raw = winmalloc._aligned_realloc(old_buf.ptr, new_size, align);
+            } @else {
+                // No aligned realloc in C: allocate, copy, free.
+                var fresh = self.alloc(new_size, align);
+                match (fresh) {
+                    Result.Ok { value } => {
+                        _ = cstring.memcpy(value.ptr, old_buf.ptr, min(old_buf.len, new_size));
+                        self.free(old_buf, align);
+                        return ok(value);
+                    };
+                    Result.Err { error } => return err(error);
+                }
+            }
+        }
+        if (mut void* p = raw) return ok(@slice(p as mut u8*, new_size));
+        return err(AllocError.OutOfMemory);
+    }
+
+    /// Releases `buf` (from this allocator, allocated with `align`). An empty `buf` is ignored.
+    pub void free(mut HeapAllocator* self, mut u8[] buf, usize align) {
+        if (buf.len == 0) return;
+        if (align <= malloc_align()) {
+            stdlib.free(buf.ptr);
+            return;
+        }
+        @if (target.os == "windows") {
+            winmalloc._aligned_free(buf.ptr);
+        } @else {
+            stdlib.free(buf.ptr);
+        }
+    }
+}

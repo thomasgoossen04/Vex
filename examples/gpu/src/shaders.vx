@@ -1,0 +1,38 @@
+gpu module shaders;
+
+import std.math;
+import std.math.vec.*;
+import std.math.mat.Mat4;
+
+@gpu.push
+@auto_pad
+pub struct FrameUniforms {
+    pub Mat4 mvp;
+    pub Vec4 tint;
+    pub f32 time;
+}
+
+pub struct Vertex {
+    @gpu.location(0) pub Vec3 pos;
+    @gpu.location(1) pub Vec3 color;
+}
+
+pub struct Varyings {
+    @gpu.builtin("position") pub Vec4 pos;
+    @gpu.location(0) pub Vec3 color;
+}
+
+@gpu.vertex
+pub Varyings vs_main(Vertex v, FrameUniforms* u) {
+    return Varyings {
+        pos: u.mvp.mul_vec4(vec4(v.pos.x, v.pos.y, v.pos.z, 1.0)),
+        color: v.color,
+    };
+}
+
+@gpu.fragment
+pub Vec4 fs_main(Varyings inp, FrameUniforms* u) {
+    f32 glow = 0.75 + 0.25 * math.sin(u.time);
+    Vec3 c = inp.color.scale(glow);
+    return vec4(c.x * u.tint.x, c.y * u.tint.y, c.z * u.tint.z, u.tint.w);
+}

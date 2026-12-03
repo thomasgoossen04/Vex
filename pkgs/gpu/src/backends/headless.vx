@@ -1,0 +1,975 @@
+/// Headless software/no-op GPU backend for unit tests and CI environments without a GPU.
+///
+/// Tracks resource lifetimes with generational handles, backs buffers and textures with CPU
+/// memory so `write`/`read_into` round-trips work identically to a real GPU, and records command
+/// submission statistics for verification.
+module gpu.backends.headless;
+
+import std.core.*;
+import std.mem;
+import std.bytes;
+import std.collections.list;
+import std.collections.list.List;
+import gpu.shader.BufferHandle;
+import gpu.shader.TextureHandle;
+import gpu.shader.SamplerHandle;
+import gpu.shader.BlasHandle;
+import gpu.shader.TlasHandle;
+import gpu.shader.pack_handle;
+import gpu.backend.*;
+
+struct NullBuffer {
+    bool alive;
+    u32 gen;
+    mut u8[] data;
+    u32 usage;
+    MemoryLocation loc;
+}
+
+struct NullTexture {
+    bool alive;
+    u32 gen;
+    TextureDesc desc;
+    u32 layers;
+    u32 depth;
+    u32 mips;
+    /// Every subresource, tightly packed: layer-major, then mip.
+    mut u8[] pixels;
+}
+
+struct NullQuerySet {
+    bool alive;
+    mut u64[] values;
+}
+
+struct NullSlot {
+    bool alive;
+    u32 gen;
+}
+
+struct NullSurface {
+    bool alive;
+    u32 gen;
+    u32 width;
+    u32 height;
+    TextureHandle backbuffer;
+    u32 frame_idx;
+}
+
+/// Statistics captured by `NullBackend` for assertions in tests.
+pub struct NullStats {
+    pub u64 draws;
+    pub u64 dispatches;
+    pub u64 ray_traces;
+    pub u64 blas_builds;
+    pub u64 tlas_builds;
+    pub u64 submits;
+    pub u64 presents;
+    pub u64 barriers;
+    /// Per-resource transitions recorded with `texture_barrier` / `buffer_barrier` / `barriers`.
+    pub u64 resource_barriers;
+    /// Draws issued through `draw_indirect*` (counted per draw, using the GPU count when given).
+    pub u64 indirect_draws;
+    pub u64 copies;
+    pub u64 mip_generations;
+    pub u64 timestamps;
+    /// Debug groups currently open across all command lists.
+    pub i64 open_debug_groups;
+    pub u64 debug_markers;
+    pub u64 discarded_lists;
+}
+
+/// Headless `Backend` implementation that requires no GPU driver.
+pub struct NullBackend : Backend {
+    List<NullBuffer> buffers;
+    List<NullTexture> textures;
+    List<NullSlot> samplers;
+    List<NullSlot> pipelines;
+    List<NullSlot> blases;
+    List<NullSlot> tlases;
+    List<NullSurface> surfaces;
+    List<NullQuerySet> query_sets;
+    u32 next_cmd;
+    u64 submitted;
+    u64 clock_ns;
+    pub NullStats stats;
+}
+
+/// Creates a new `NullBackend` instance.
+pub NullBackend create() {
+    return NullBackend {
+        buffers: list.create<NullBuffer>(ctx.allocator),
+        textures: list.create<NullTexture>(ctx.allocator),
+        samplers: list.create<NullSlot>(ctx.allocator),
+        pipelines: list.create<NullSlot>(ctx.allocator),
+        blases: list.create<NullSlot>(ctx.allocator),
+        tlases: list.create<NullSlot>(ctx.allocator),
+        surfaces: list.create<NullSurface>(ctx.allocator),
+        query_sets: list.create<NullQuerySet>(ctx.allocator),
+        next_cmd: 1,
+        submitted: 0,
+        clock_ns: 0,
+        stats: NullStats {},
+    };
+}
+
+pub Capabilities capabilities(NullBackend* self) {
+    _ = self;
+    return Capabilities {
+        backend: BackendKind.Null,
+        device_name: "Vex Null GPU (Headless)",
+        compute: true,
+        raytracing_pipeline: true,
+        ray_query: true,
+        float16: true,
+        int64: true,
+        max_push_constant_size: 256,
+        max_texture_dimension_2d: 16384,
+        parallel_recording: false,
+        multi_draw_indirect: true,
+        indirect_count: true,
+        texture_compression_bc: true,
+        texture_compression_astc: true,
+        max_sample_count: 8,
+        timestamp_queries: true,
+        debug_labels: false,
+    };
+}
+
+pub void destroy(mut NullBackend* self) {
+    mut NullBuffer[] bufs = self.buffers.items_mut();
+    for (i in 0 as usize..bufs.len) {
+        if (bufs[i].alive && bufs[i].data.len > 0) {
+            mem.free_slice(ctx.allocator, bufs[i].data);
+        }
+    }
+    self.buffers.destroy();
+
+    mut NullTexture[] texs = self.textures.items_mut();
+    for (i in 0 as usize..texs.len) {
+        if (texs[i].alive && texs[i].pixels.len > 0) {
+            mem.free_slice(ctx.allocator, texs[i].pixels);
+        }
+    }
+    self.textures.destroy();
+    self.samplers.destroy();
+    self.pipelines.destroy();
+    self.blases.destroy();
+    self.tlases.destroy();
+    self.surfaces.destroy();
+
+    mut NullQuerySet[] qsets = self.query_sets.items_mut();
+    for (i in 0 as usize..qsets.len) {
+        if (qsets[i].alive && qsets[i].values.len > 0) {
+            mem.free_slice(ctx.allocator, qsets[i].values);
+        }
+    }
+    self.query_sets.destroy();
+}
+
+pub void wait_idle(mut NullBackend* self) {
+    _ = self;
+}
+
+pub void release_thread(mut NullBackend* self) {
+    _ = self;
+}
+
+/// The Null backend executes work as it is recorded, so every submission is complete at once.
+pub u64 completed_submission(mut NullBackend* self) {
+    return self.submitted;
+}
+
+pub Status<GpuError> wait_submission(mut NullBackend* self, u64 value, u64 timeout_ns) {
+    _ = timeout_ns;
+    if (value > self.submitted) return Status.Err { error: GpuError.InvalidArgument };
+    return Status.Ok;
+}
+
+// ----- Buffers -----
+
+pub Result<BufferHandle, GpuError> create_buffer(mut NullBackend* self, usize size_bytes, u32 usage, MemoryLocation loc) {
+    mut u8[] storage;
+    if (size_bytes > 0) {
+        storage = mem.alloc_slice<u8>(ctx.allocator, size_bytes) catch {
+            return err(GpuError.OutOfMemory);
+        };
+        bytes.fill(storage, 0);
+    }
+    errdefer if (storage.len > 0) mem.free_slice(ctx.allocator, storage);
+    u32 idx = (self.buffers.len() as u32) + 1;
+    u32 gen = 1;
+    self.buffers.push(NullBuffer { alive: true, gen: gen, data: storage, usage: usage, loc: loc }) catch {
+        return err(GpuError.OutOfMemory);
+    }
+    return ok(BufferHandle { id: pack_handle(idx, gen) });
+}
+
+pub void destroy_buffer(mut NullBackend* self, BufferHandle h) {
+    if (!h.is_valid()) return;
+    usize idx = (h.index() - 1) as usize;
+    if (mut NullBuffer* b = self.buffers.get_mut(idx)) {
+        if (b.alive && b.gen == h.generation()) {
+            if (b.data.len > 0) {
+                mem.free_slice(ctx.allocator, b.data);
+                mut u8[] empty;
+                b.data = empty;
+            }
+            b.alive = false;
+            b.gen = (b.gen + 1) & 0xFF;
+            if (b.gen == 0) b.gen = 1;
+        }
+    }
+}
+
+pub Status<GpuError> write_buffer(mut NullBackend* self, BufferHandle h, usize offset, u8[] data) {
+    if (!h.is_valid()) return Status.Err { error: GpuError.InvalidHandle };
+    usize idx = (h.index() - 1) as usize;
+    if (mut NullBuffer* b = self.buffers.get_mut(idx)) {
+        if (!b.alive || b.gen != h.generation()) return Status.Err { error: GpuError.InvalidHandle };
+        if (offset + data.len > b.data.len) return Status.Err { error: GpuError.InvalidArgument };
+        if (data.len > 0) {
+            mut u8[] dst = @slice(&mut b.data[offset], data.len);
+            _ = bytes.copy(dst, data);
+        }
+        return Status.Ok;
+    }
+    return Status.Err { error: GpuError.InvalidHandle };
+}
+
+pub Status<GpuError> read_buffer(mut NullBackend* self, BufferHandle h, usize offset, mut u8[] dst) {
+    if (!h.is_valid()) return Status.Err { error: GpuError.InvalidHandle };
+    usize idx = (h.index() - 1) as usize;
+    if (NullBuffer* b = self.buffers.get(idx)) {
+        if (!b.alive || b.gen != h.generation()) return Status.Err { error: GpuError.InvalidHandle };
+        if (offset + dst.len > b.data.len) return Status.Err { error: GpuError.InvalidArgument };
+        if (dst.len > 0) {
+            u8[] src = b.data[offset..(offset + dst.len)];
+            _ = bytes.copy(dst, src);
+        }
+        return Status.Ok;
+    }
+    return Status.Err { error: GpuError.InvalidHandle };
+}
+
+// ----- Textures & Samplers -----
+
+u32 one_if_zero(u32 v) {
+    if (v == 0) return 1;
+    return v;
+}
+
+/// Byte offset and size of subresource (`mip`, `layer`) inside `NullTexture.pixels`.
+usize sub_offset(NullTexture* t, u32 mip, u32 layer) {
+    mut usize off = 0;
+    for (l in 0..t.layers) {
+        for (m in 0..t.mips) {
+            if (l == layer && m == mip) return off;
+            off += sub_size(t, m);
+        }
+    }
+    return off;
+}
+
+usize sub_size(NullTexture* t, u32 mip) {
+    return texture_data_size(t.desc.format, mip_extent(t.desc.width, mip), mip_extent(t.desc.height, mip), mip_extent(t.depth, mip));
+}
+
+pub Result<TextureHandle, GpuError> create_texture(mut NullBackend* self, TextureDesc desc) {
+    if (desc.width == 0 || desc.height == 0) return err(GpuError.InvalidArgument);
+    mut NullTexture t = NullTexture { alive: true, gen: 1, desc: desc, layers: 1, depth: 1, mips: one_if_zero(desc.mip_levels) };
+    match (desc.dimension) {
+        TextureDimension.D2 => {},
+        TextureDimension.D3 => t.depth = one_if_zero(desc.depth_or_layers),
+        TextureDimension.Cube => {
+            t.layers = one_if_zero(desc.depth_or_layers);
+            if (t.layers < 6) t.layers = 6;
+        },
+        TextureDimension.D2Array => t.layers = one_if_zero(desc.depth_or_layers),
+    }
+    if (t.mips > full_mip_count(desc.width, desc.height)) return err(GpuError.InvalidArgument);
+    mut usize total = 0;
+    for (m in 0..t.mips) total += sub_size(&t, m);
+    total = total * (t.layers as usize);
+    mut u8[] pix;
+    if (total > 0) {
+        pix = mem.alloc_slice<u8>(ctx.allocator, total) catch {
+            return err(GpuError.OutOfMemory);
+        };
+        bytes.fill(pix, 0);
+    }
+    errdefer if (pix.len > 0) mem.free_slice(ctx.allocator, pix);
+    t.pixels = pix;
+    u32 idx = (self.textures.len() as u32) + 1;
+    self.textures.push(t) catch {
+        return err(GpuError.OutOfMemory);
+    }
+    return ok(TextureHandle { id: pack_handle(idx, 1) });
+}
+
+/// A copy of the live texture record for `h`; its `pixels` slice still points at the texture's
+/// storage, so writes through it update the texture.
+Option<NullTexture> tex_copy(NullBackend* self, TextureHandle h) {
+    if (!h.is_valid()) return none();
+    usize idx = (h.index() - 1) as usize;
+    if (NullTexture* t = self.textures.get(idx)) {
+        if (t.alive && t.gen == h.generation()) return some(*t);
+    }
+    return none();
+}
+
+pub void destroy_texture(mut NullBackend* self, TextureHandle h) {
+    if (!h.is_valid()) return;
+    usize idx = (h.index() - 1) as usize;
+    if (mut NullTexture* t = self.textures.get_mut(idx)) {
+        if (t.alive && t.gen == h.generation()) {
+            if (t.pixels.len > 0) {
+                mem.free_slice(ctx.allocator, t.pixels);
+                mut u8[] empty;
+                t.pixels = empty;
+            }
+            t.alive = false;
+        }
+    }
+}
+
+pub Status<GpuError> write_texture(mut NullBackend* self, TextureHandle h, u32 mip, u32 layer, u8[] data) {
+    if (!h.is_valid()) return Status.Err { error: GpuError.InvalidHandle };
+    usize idx = (h.index() - 1) as usize;
+    if (mut NullTexture* t = self.textures.get_mut(idx)) {
+        if (!t.alive || t.gen != h.generation()) return Status.Err { error: GpuError.InvalidHandle };
+        if (mip >= t.mips || layer >= t.layers) return Status.Err { error: GpuError.InvalidArgument };
+        usize off = sub_offset(t, mip, layer);
+        mut usize n = sub_size(t, mip);
+        if (data.len < n) n = data.len;
+        if (n > 0) {
+            mut u8[] dst = @slice(&mut t.pixels[off], n);
+            _ = bytes.copy(dst, data[0..n]);
+        }
+        return Status.Ok;
+    }
+    return Status.Err { error: GpuError.InvalidHandle };
+}
+
+pub Status<GpuError> read_texture(mut NullBackend* self, TextureHandle h, u32 mip, u32 layer, mut u8[] dst) {
+    Option<NullTexture> ot = tex_copy(self, h);
+    if (ot.is_some()) {
+        mut NullTexture tv = ot.unwrap();
+        mut NullTexture* t = &mut tv;
+        if (mip >= t.mips || layer >= t.layers) return Status.Err { error: GpuError.InvalidArgument };
+        usize off = sub_offset(t, mip, layer);
+        mut usize n = sub_size(t, mip);
+        if (dst.len < n) n = dst.len;
+        if (n > 0) {
+            _ = bytes.copy(@slice(&mut dst[0], n), t.pixels[off..(off + n)]);
+        }
+        return Status.Ok;
+    }
+    return Status.Err { error: GpuError.InvalidHandle };
+}
+
+pub Result<SamplerHandle, GpuError> create_sampler(mut NullBackend* self, SamplerDesc desc) {
+    _ = desc;
+    u32 idx = (self.samplers.len() as u32) + 1;
+    self.samplers.push(NullSlot { alive: true, gen: 1 }) catch {
+        return err(GpuError.OutOfMemory);
+    }
+    return ok(SamplerHandle { id: pack_handle(idx, 1) });
+}
+
+pub void destroy_sampler(mut NullBackend* self, SamplerHandle h) {
+    if (!h.is_valid()) return;
+    usize idx = (h.index() - 1) as usize;
+    if (mut NullSlot* s = self.samplers.get_mut(idx)) {
+        s.alive = false;
+    }
+}
+
+// ----- Pipelines -----
+
+Result<PipelineHandle, GpuError> alloc_pipeline(mut NullBackend* self) {
+    u32 idx = (self.pipelines.len() as u32) + 1;
+    self.pipelines.push(NullSlot { alive: true, gen: 1 }) catch {
+        return err(GpuError.OutOfMemory);
+    }
+    return ok(PipelineHandle { id: pack_handle(idx, 1) });
+}
+
+pub Result<PipelineHandle, GpuError> create_raster_pipeline(mut NullBackend* self, RasterPipelineDesc desc) {
+    _ = desc;
+    return alloc_pipeline(self);
+}
+
+pub Result<PipelineHandle, GpuError> create_compute_pipeline(mut NullBackend* self, ShaderEntry shader) {
+    _ = shader;
+    return alloc_pipeline(self);
+}
+
+pub Result<PipelineHandle, GpuError> create_rt_pipeline(mut NullBackend* self, RtPipelineDesc desc) {
+    _ = desc;
+    return alloc_pipeline(self);
+}
+
+pub void destroy_pipeline(mut NullBackend* self, PipelineHandle h) {
+    if (!h.is_valid()) return;
+    usize idx = ((h.id & 0x00FFFFFF) - 1) as usize;
+    if (mut NullSlot* p = self.pipelines.get_mut(idx)) {
+        p.alive = false;
+    }
+}
+
+// ----- Acceleration Structures -----
+
+pub Result<BlasHandle, GpuError> create_blas(mut NullBackend* self, BlasDesc desc) {
+    _ = desc;
+    u32 idx = (self.blases.len() as u32) + 1;
+    self.blases.push(NullSlot { alive: true, gen: 1 }) catch {
+        return err(GpuError.OutOfMemory);
+    }
+    return ok(BlasHandle { id: pack_handle(idx, 1) });
+}
+
+pub void destroy_blas(mut NullBackend* self, BlasHandle h) {
+    if (!h.is_valid()) return;
+    usize idx = (h.index() - 1) as usize;
+    if (mut NullSlot* b = self.blases.get_mut(idx)) {
+        b.alive = false;
+    }
+}
+
+pub Result<TlasHandle, GpuError> create_tlas(mut NullBackend* self, TlasDesc desc) {
+    _ = desc;
+    u32 idx = (self.tlases.len() as u32) + 1;
+    self.tlases.push(NullSlot { alive: true, gen: 1 }) catch {
+        return err(GpuError.OutOfMemory);
+    }
+    return ok(TlasHandle { id: pack_handle(idx, 1) });
+}
+
+pub void destroy_tlas(mut NullBackend* self, TlasHandle h) {
+    if (!h.is_valid()) return;
+    usize idx = (h.index() - 1) as usize;
+    if (mut NullSlot* t = self.tlases.get_mut(idx)) {
+        t.alive = false;
+    }
+}
+
+// ----- Queries -----
+
+pub Result<QuerySetHandle, GpuError> create_query_set(mut NullBackend* self, QueryKind kind, u32 count) {
+    _ = kind;
+    mut u64[] vals = mem.alloc_slice<u64>(ctx.allocator, count as usize) catch {
+        return err(GpuError.OutOfMemory);
+    };
+    for (i in 0..vals.len) vals[i] = 0;
+    errdefer mem.free_slice(ctx.allocator, vals);
+    u32 idx = (self.query_sets.len() as u32) + 1;
+    self.query_sets.push(NullQuerySet { alive: true, values: vals }) catch {
+        return err(GpuError.OutOfMemory);
+    }
+    return ok(QuerySetHandle { id: pack_handle(idx, 1) });
+}
+
+pub void destroy_query_set(mut NullBackend* self, QuerySetHandle h) {
+    if (!h.is_valid()) return;
+    usize idx = ((h.id & 0x00FFFFFF) - 1) as usize;
+    if (mut NullQuerySet* q = self.query_sets.get_mut(idx)) {
+        if (q.alive) {
+            mem.free_slice(ctx.allocator, q.values);
+            q.alive = false;
+        }
+    }
+}
+
+pub Status<GpuError> read_query_results(mut NullBackend* self, QuerySetHandle h, u32 first, mut u64[] dst) {
+    if (!h.is_valid()) return Status.Err { error: GpuError.InvalidHandle };
+    usize idx = ((h.id & 0x00FFFFFF) - 1) as usize;
+    if (NullQuerySet* q = self.query_sets.get(idx)) {
+        if (!q.alive) return Status.Err { error: GpuError.InvalidHandle };
+        if ((first as usize) + dst.len > q.values.len) return Status.Err { error: GpuError.InvalidArgument };
+        for (i in 0..dst.len) dst[i] = q.values[(first as usize) + i];
+        return Status.Ok;
+    }
+    return Status.Err { error: GpuError.InvalidHandle };
+}
+
+// ----- Surfaces -----
+
+pub Result<SurfaceHandle, GpuError> create_surface(mut NullBackend* self, NativeSurface native, SurfaceConfig cfg) {
+    mut u32 w = 640;
+    if (cfg.width > 0) { w = cfg.width; } else if (native.width > 0) { w = native.width; }
+    mut u32 h = 480;
+    if (cfg.height > 0) { h = cfg.height; } else if (native.height > 0) { h = native.height; }
+    TextureHandle backbuffer = try self.create_texture(TextureDesc { width: w, height: h, format: cfg.format, usage: TEX_COLOR_ATTACHMENT });
+    errdefer self.destroy_texture(backbuffer);
+    u32 idx = (self.surfaces.len() as u32) + 1;
+    self.surfaces.push(NullSurface { alive: true, gen: 1, width: w, height: h, backbuffer: backbuffer, frame_idx: 0 }) catch {
+        return err(GpuError.OutOfMemory);
+    }
+    return ok(SurfaceHandle { id: pack_handle(idx, 1) });
+}
+
+pub Status<GpuError> resize_surface(mut NullBackend* self, SurfaceHandle s, u32 width, u32 height) {
+    if (!s.is_valid()) return Status.Err { error: GpuError.InvalidHandle };
+    usize idx = ((s.id & 0x00FFFFFF) - 1) as usize;
+    if (mut NullSurface* surf = self.surfaces.get_mut(idx)) {
+        if (!surf.alive) return Status.Err { error: GpuError.InvalidHandle };
+        surf.width = width;
+        surf.height = height;
+        return Status.Ok;
+    }
+    return Status.Err { error: GpuError.InvalidHandle };
+}
+
+pub Result<Frame, GpuError> acquire_frame(mut NullBackend* self, SurfaceHandle s) {
+    if (!s.is_valid()) return err(GpuError.InvalidHandle);
+    usize idx = ((s.id & 0x00FFFFFF) - 1) as usize;
+    if (mut NullSurface* surf = self.surfaces.get_mut(idx)) {
+        if (!surf.alive) return err(GpuError.InvalidHandle);
+        u32 fi = surf.frame_idx;
+        surf.frame_idx += 1;
+        return ok(Frame { surface: s, texture: surf.backbuffer, image_index: fi, width: surf.width, height: surf.height });
+    }
+    return err(GpuError.InvalidHandle);
+}
+
+pub Status<GpuError> present_frame(mut NullBackend* self, Frame frame) {
+    _ = frame;
+    self.stats.presents += 1;
+    return Status.Ok;
+}
+
+pub TextureFormat surface_format(mut NullBackend* self, SurfaceHandle s) {
+    _ = self; _ = s;
+    return TextureFormat.RGBA8_UNorm;
+}
+
+pub void destroy_surface(mut NullBackend* self, SurfaceHandle s) {
+    if (!s.is_valid()) return;
+    usize idx = ((s.id & 0x00FFFFFF) - 1) as usize;
+    mut TextureHandle bb = TextureHandle {};
+    if (mut NullSurface* surf = self.surfaces.get_mut(idx)) {
+        if (surf.alive) {
+            bb = surf.backbuffer;
+            surf.alive = false;
+        }
+    }
+    if (bb.is_valid()) self.destroy_texture(bb);
+}
+
+// ----- Commands -----
+
+pub u32 cmd_begin(mut NullBackend* self) {
+    u32 id = self.next_cmd;
+    self.next_cmd += 1;
+    return id;
+}
+
+pub void cmd_begin_render_pass(mut NullBackend* self, u32 cmd, RenderPassDesc desc) {
+    _ = self; _ = cmd; _ = desc;
+}
+
+pub void cmd_end_render_pass(mut NullBackend* self, u32 cmd) {
+    _ = self; _ = cmd;
+}
+
+pub void cmd_set_viewport(mut NullBackend* self, u32 cmd, f32 x, f32 y, f32 w, f32 h, f32 min_depth, f32 max_depth) {
+    _ = self; _ = cmd; _ = x; _ = y; _ = w; _ = h; _ = min_depth; _ = max_depth;
+}
+
+pub void cmd_set_scissor(mut NullBackend* self, u32 cmd, i32 x, i32 y, u32 w, u32 h) {
+    _ = self; _ = cmd; _ = x; _ = y; _ = w; _ = h;
+}
+
+pub void cmd_bind_raster_pipeline(mut NullBackend* self, u32 cmd, PipelineHandle pipe) {
+    _ = self; _ = cmd; _ = pipe;
+}
+
+pub void cmd_bind_compute_pipeline(mut NullBackend* self, u32 cmd, PipelineHandle pipe) {
+    _ = self; _ = cmd; _ = pipe;
+}
+
+pub void cmd_bind_rt_pipeline(mut NullBackend* self, u32 cmd, PipelineHandle pipe) {
+    _ = self; _ = cmd; _ = pipe;
+}
+
+pub void cmd_push_constants(mut NullBackend* self, u32 cmd, u8[] data) {
+    _ = self; _ = cmd; _ = data;
+}
+
+pub void cmd_bind_vertex_buffer(mut NullBackend* self, u32 cmd, u32 slot, BufferHandle buf, usize offset) {
+    _ = self; _ = cmd; _ = slot; _ = buf; _ = offset;
+}
+
+pub void cmd_bind_index_buffer(mut NullBackend* self, u32 cmd, BufferHandle buf, usize offset, IndexType idx_type) {
+    _ = self; _ = cmd; _ = buf; _ = offset; _ = idx_type;
+}
+
+pub void cmd_draw(mut NullBackend* self, u32 cmd, u32 vertex_count, u32 instance_count, u32 first_vertex, u32 first_instance) {
+    _ = cmd; _ = vertex_count; _ = instance_count; _ = first_vertex; _ = first_instance;
+    self.stats.draws += 1;
+}
+
+pub void cmd_draw_indexed(mut NullBackend* self, u32 cmd, u32 index_count, u32 instance_count, u32 first_index, i32 vertex_offset, u32 first_instance) {
+    _ = cmd; _ = index_count; _ = instance_count; _ = first_index; _ = vertex_offset; _ = first_instance;
+    self.stats.draws += 1;
+}
+
+pub void cmd_dispatch(mut NullBackend* self, u32 cmd, u32 group_x, u32 group_y, u32 group_z) {
+    _ = cmd; _ = group_x; _ = group_y; _ = group_z;
+    self.stats.dispatches += 1;
+}
+
+pub void cmd_build_blas(mut NullBackend* self, u32 cmd, BlasHandle blas) {
+    _ = cmd; _ = blas;
+    self.stats.blas_builds += 1;
+}
+
+pub void cmd_build_tlas(mut NullBackend* self, u32 cmd, TlasHandle tlas, RtInstance[] instances) {
+    _ = cmd; _ = tlas; _ = instances;
+    self.stats.tlas_builds += 1;
+}
+
+pub void cmd_trace_rays(mut NullBackend* self, u32 cmd, u32 width, u32 height, u32 depth) {
+    _ = cmd; _ = width; _ = height; _ = depth;
+    self.stats.ray_traces += 1;
+}
+
+pub void cmd_copy_buffer(mut NullBackend* self, u32 cmd, BufferHandle src, usize src_off, BufferHandle dst, usize dst_off, usize size) {
+    _ = cmd;
+    if (size == 0 || !src.is_valid() || !dst.is_valid()) return;
+    usize si = (src.index() - 1) as usize;
+    usize di = (dst.index() - 1) as usize;
+    if (si == di) return;
+    mut u8[] tmp = mem.alloc_slice<u8>(ctx.allocator, size) catch { return; };
+    defer mem.free_slice(ctx.allocator, tmp);
+    if (self.read_buffer(src, src_off, tmp).is_ok()) {
+        _ = self.write_buffer(dst, dst_off, tmp);
+    }
+}
+
+pub void cmd_barrier(mut NullBackend* self, u32 cmd, Barrier barrier) {
+    _ = cmd; _ = barrier;
+    self.stats.barriers += 1;
+}
+
+pub void cmd_discard(mut NullBackend* self, u32 cmd) {
+    _ = cmd;
+    self.stats.discarded_lists += 1;
+}
+
+pub void cmd_resource_barriers(mut NullBackend* self, u32 cmd, TextureBarrier[] textures, BufferBarrier[] buffers) {
+    _ = cmd;
+    self.stats.resource_barriers += (textures.len + buffers.len) as u64;
+}
+
+pub void cmd_set_stencil_reference(mut NullBackend* self, u32 cmd, u32 reference) {
+    _ = self; _ = cmd; _ = reference;
+}
+
+pub void cmd_draw_indirect(mut NullBackend* self, u32 cmd, bool indexed, BufferHandle args, usize offset, u32 draw_count, u32 stride, BufferHandle count, usize count_offset) {
+    _ = cmd; _ = indexed; _ = args; _ = offset; _ = stride;
+    mut u32 n = draw_count;
+    if (count.is_valid()) {
+        mut u8[4] raw;
+        if (self.read_buffer(count, count_offset, &mut raw).is_ok()) {
+            u32 gpu_n = (raw[0] as u32) | ((raw[1] as u32) << 8) | ((raw[2] as u32) << 16) | ((raw[3] as u32) << 24);
+            if (gpu_n < n) n = gpu_n;
+        }
+    }
+    self.stats.draws += n as u64;
+    self.stats.indirect_draws += n as u64;
+}
+
+pub void cmd_dispatch_indirect(mut NullBackend* self, u32 cmd, BufferHandle args, usize offset) {
+    _ = cmd; _ = args; _ = offset;
+    self.stats.dispatches += 1;
+}
+
+/// Resolves a `TextureRegion` against texture `t` into block-unit origin and extent.
+struct Span {
+    u32 bx;
+    u32 by;
+    u32 z;
+    u32 bw;
+    u32 bh;
+    u32 d;
+    u32 layers;
+    u32 mip_bw;
+    u32 mip_bh;
+    u32 mip_d;
+}
+
+Span span_of(NullTexture* t, TextureRegion r) {
+    FormatInfo fi = format_info(t.desc.format);
+    u32 mw = mip_extent(t.desc.width, r.mip);
+    u32 mh = mip_extent(t.desc.height, r.mip);
+    u32 md = mip_extent(t.depth, r.mip);
+    mut u32 w = r.width;
+    if (w == 0 && mw > r.x) w = mw - r.x;
+    mut u32 h = r.height;
+    if (h == 0 && mh > r.y) h = mh - r.y;
+    mut u32 d = r.depth;
+    if (d == 0 && md > r.z) d = md - r.z;
+    return Span {
+        bx: r.x / fi.block_width,
+        by: r.y / fi.block_height,
+        z: r.z,
+        bw: (w + fi.block_width - 1) / fi.block_width,
+        bh: (h + fi.block_height - 1) / fi.block_height,
+        d: d,
+        layers: one_if_zero(r.layer_count),
+        mip_bw: (mw + fi.block_width - 1) / fi.block_width,
+        mip_bh: (mh + fi.block_height - 1) / fi.block_height,
+        mip_d: md,
+    };
+}
+
+bool span_fits(NullTexture* t, TextureRegion r, Span sp) {
+    if (r.mip >= t.mips || r.base_layer + sp.layers > t.layers) return false;
+    return sp.bx + sp.bw <= sp.mip_bw && sp.by + sp.bh <= sp.mip_bh && sp.z + sp.d <= sp.mip_d;
+}
+
+/// Byte offset of block (`bx`, `by`) of slice `z` of `layer` at the region's mip.
+usize texel_offset(NullTexture* t, TextureRegion r, Span sp, u32 layer, u32 z, u32 by) {
+    usize bpb = format_info(t.desc.format).block_bytes as usize;
+    usize row = (sp.mip_bw as usize) * bpb;
+    return sub_offset(t, r.mip, layer) + ((z as usize) * (sp.mip_bh as usize) + (by as usize)) * row + (sp.bx as usize) * bpb;
+}
+
+pub void cmd_copy_buffer_to_texture(mut NullBackend* self, u32 cmd, BufferTextureLayout src, TextureHandle dst, TextureRegion region) {
+    _ = cmd;
+    Option<NullTexture> ot = tex_copy(self, dst);
+    if (ot.is_some()) {
+        mut NullTexture tv = ot.unwrap();
+        mut NullTexture* t = &mut tv;
+        Span sp = span_of(t, region);
+        if (!span_fits(t, region, sp)) return;
+        usize bpb = format_info(t.desc.format).block_bytes as usize;
+        usize row_bytes = (sp.bw as usize) * bpb;
+        mut usize pitch = src.bytes_per_row as usize;
+        if (pitch == 0) pitch = row_bytes;
+        mut usize rows_img = src.rows_per_image as usize;
+        if (rows_img == 0) rows_img = sp.bh as usize;
+        for (l in 0..sp.layers) {
+            for (z in 0..sp.d) {
+                for (y in 0..sp.bh) {
+                    usize slice_idx = (l as usize) * (sp.d as usize) + (z as usize);
+                    usize boff = src.offset + (slice_idx * rows_img + (y as usize)) * pitch;
+                    usize toff = texel_offset(t, region, sp, region.base_layer + l, sp.z + z, sp.by + y);
+                    mut u8[] dst_row = t.pixels[toff..(toff + row_bytes)];
+                    _ = self.read_buffer(src.buffer, boff, dst_row);
+                }
+            }
+        }
+        self.stats.copies += 1;
+    }
+}
+
+pub void cmd_copy_texture_to_buffer(mut NullBackend* self, u32 cmd, TextureHandle src, TextureRegion region, BufferTextureLayout dst) {
+    _ = cmd;
+    Option<NullTexture> ot = tex_copy(self, src);
+    if (ot.is_some()) {
+        mut NullTexture tv = ot.unwrap();
+        mut NullTexture* t = &mut tv;
+        Span sp = span_of(t, region);
+        if (!span_fits(t, region, sp)) return;
+        usize bpb = format_info(t.desc.format).block_bytes as usize;
+        usize row_bytes = (sp.bw as usize) * bpb;
+        mut usize pitch = dst.bytes_per_row as usize;
+        if (pitch == 0) pitch = row_bytes;
+        mut usize rows_img = dst.rows_per_image as usize;
+        if (rows_img == 0) rows_img = sp.bh as usize;
+        for (l in 0..sp.layers) {
+            for (z in 0..sp.d) {
+                for (y in 0..sp.bh) {
+                    usize slice_idx = (l as usize) * (sp.d as usize) + (z as usize);
+                    usize boff = dst.offset + (slice_idx * rows_img + (y as usize)) * pitch;
+                    usize toff = texel_offset(t, region, sp, region.base_layer + l, sp.z + z, sp.by + y);
+                    _ = self.write_buffer(dst.buffer, boff, t.pixels[toff..(toff + row_bytes)]);
+                }
+            }
+        }
+        self.stats.copies += 1;
+    }
+}
+
+pub void cmd_copy_texture(mut NullBackend* self, u32 cmd, TextureHandle src, TextureRegion src_region, TextureHandle dst, TextureRegion dst_region) {
+    _ = cmd;
+    Option<NullTexture> os = tex_copy(self, src);
+    Option<NullTexture> od = tex_copy(self, dst);
+    if (os.is_some() && od.is_some()) {
+        NullTexture sv = os.unwrap();
+        mut NullTexture dv = od.unwrap();
+        NullTexture* s = &sv;
+        mut NullTexture* d = &mut dv;
+        {
+            if (format_info(s.desc.format).block_bytes != format_info(d.desc.format).block_bytes) return;
+            Span ss = span_of(s, src_region);
+            mut TextureRegion dr = dst_region;
+            FormatInfo dfi = format_info(d.desc.format);
+            dr.width = ss.bw * dfi.block_width;
+            dr.height = ss.bh * dfi.block_height;
+            dr.depth = ss.d;
+            dr.layer_count = ss.layers;
+            Span ds = span_of(d, dr);
+            if (!span_fits(s, src_region, ss) || !span_fits(d, dr, ds)) return;
+            usize row_bytes = (ss.bw as usize) * (dfi.block_bytes as usize);
+            mut u8[] tmp = mem.alloc_slice<u8>(ctx.allocator, row_bytes) catch { return; };
+            defer mem.free_slice(ctx.allocator, tmp);
+            for (l in 0..ss.layers) {
+                for (z in 0..ss.d) {
+                    for (y in 0..ss.bh) {
+                        usize so = texel_offset(s, src_region, ss, src_region.base_layer + l, ss.z + z, ss.by + y);
+                        usize dof = texel_offset(d, dr, ds, dr.base_layer + l, ds.z + z, ds.by + y);
+                        _ = bytes.copy(tmp, s.pixels[so..(so + row_bytes)]);
+                        _ = bytes.copy(d.pixels[dof..(dof + row_bytes)], tmp);
+                    }
+                }
+            }
+            self.stats.copies += 1;
+        }
+    }
+}
+
+/// True for formats whose texels are 8-bit unsigned channels, which the Null backend can filter.
+bool byte_channels(TextureFormat f) {
+    match (f) {
+        TextureFormat.RGBA8_UNorm => return true,
+        TextureFormat.RGBA8_sRGB => return true,
+        TextureFormat.BGRA8_UNorm => return true,
+        TextureFormat.BGRA8_sRGB => return true,
+        TextureFormat.R8_UNorm => return true,
+        TextureFormat.RG8_UNorm => return true,
+        else => return false,
+    }
+}
+
+pub void cmd_blit_texture(mut NullBackend* self, u32 cmd, TextureHandle src, TextureRegion src_region, TextureHandle dst, TextureRegion dst_region, Filter filter) {
+    _ = cmd; _ = filter;
+    Option<NullTexture> os = tex_copy(self, src);
+    Option<NullTexture> od = tex_copy(self, dst);
+    if (os.is_some() && od.is_some()) {
+        NullTexture sv = os.unwrap();
+        mut NullTexture dv = od.unwrap();
+        NullTexture* s = &sv;
+        mut NullTexture* d = &mut dv;
+        {
+            FormatInfo fi = format_info(s.desc.format);
+            if (fi.compressed || fi.block_bytes != format_info(d.desc.format).block_bytes) return;
+            Span ss = span_of(s, src_region);
+            Span ds = span_of(d, dst_region);
+            if (!span_fits(s, src_region, ss) || !span_fits(d, dst_region, ds)) return;
+            if (ss.bw == 0 || ss.bh == 0 || ds.bw == 0 || ds.bh == 0) return;
+            usize bpp = fi.block_bytes as usize;
+            // Nearest-neighbour scaling, one layer / slice at a time.
+            for (y in 0..ds.bh) {
+                u32 sy = ss.by + (y * ss.bh) / ds.bh;
+                usize so_row = texel_offset(s, src_region, ss, src_region.base_layer, ss.z, sy) - (ss.bx as usize) * bpp;
+                usize do_row = texel_offset(d, dst_region, ds, dst_region.base_layer, ds.z, ds.by + y);
+                for (x in 0..ds.bw) {
+                    u32 sx = ss.bx + (x * ss.bw) / ds.bw;
+                    usize so = so_row + (sx as usize) * bpp;
+                    usize dof = do_row + (x as usize) * bpp;
+                    for (b in 0..bpp) d.pixels[dof + b] = s.pixels[so + b];
+                }
+            }
+            self.stats.copies += 1;
+        }
+    }
+}
+
+pub void cmd_generate_mipmaps(mut NullBackend* self, u32 cmd, TextureHandle tex) {
+    _ = cmd;
+    Option<NullTexture> ot = tex_copy(self, tex);
+    if (ot.is_some()) {
+        mut NullTexture tv = ot.unwrap();
+        mut NullTexture* t = &mut tv;
+        FormatInfo fi = format_info(t.desc.format);
+        if (fi.compressed || fi.depth) return;
+        usize bpp = fi.block_bytes as usize;
+        bool filter = byte_channels(t.desc.format);
+        for (l in 0..t.layers) {
+            for (m in 1..t.mips) {
+                u32 sw = mip_extent(t.desc.width, m - 1);
+                u32 sh = mip_extent(t.desc.height, m - 1);
+                u32 dw = mip_extent(t.desc.width, m);
+                u32 dh = mip_extent(t.desc.height, m);
+                usize so = sub_offset(t, m - 1, l);
+                usize dof = sub_offset(t, m, l);
+                for (y in 0..dh) {
+                    for (x in 0..dw) {
+                        u32 x0 = x * 2;
+                        u32 y0 = y * 2;
+                        mut u32 x1 = x0 + 1;
+                        if (x1 >= sw) x1 = x0;
+                        mut u32 y1 = y0 + 1;
+                        if (y1 >= sh) y1 = y0;
+                        usize o00 = so + ((y0 * sw + x0) as usize) * bpp;
+                        usize o10 = so + ((y0 * sw + x1) as usize) * bpp;
+                        usize o01 = so + ((y1 * sw + x0) as usize) * bpp;
+                        usize o11 = so + ((y1 * sw + x1) as usize) * bpp;
+                        usize od = dof + ((y * dw + x) as usize) * bpp;
+                        for (b in 0..bpp) {
+                            if (filter) {
+                                u32 sum = (t.pixels[o00 + b] as u32) + (t.pixels[o10 + b] as u32) + (t.pixels[o01 + b] as u32) + (t.pixels[o11 + b] as u32);
+                                t.pixels[od + b] = ((sum + 2) / 4) as u8;
+                            } else {
+                                t.pixels[od + b] = t.pixels[o00 + b];
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        self.stats.mip_generations += 1;
+    }
+}
+
+pub void cmd_reset_queries(mut NullBackend* self, u32 cmd, QuerySetHandle qs, u32 first, u32 count) {
+    _ = cmd;
+    if (!qs.is_valid()) return;
+    usize idx = ((qs.id & 0x00FFFFFF) - 1) as usize;
+    if (mut NullQuerySet* q = self.query_sets.get_mut(idx)) {
+        for (i in first..(first + count)) {
+            if ((i as usize) < q.values.len) q.values[i] = 0;
+        }
+    }
+}
+
+pub void cmd_write_timestamp(mut NullBackend* self, u32 cmd, QuerySetHandle qs, u32 index) {
+    _ = cmd;
+    if (!qs.is_valid()) return;
+    usize idx = ((qs.id & 0x00FFFFFF) - 1) as usize;
+    // A fake GPU clock: 1 microsecond per recorded timestamp, strictly increasing.
+    self.clock_ns += 1000;
+    if (mut NullQuerySet* q = self.query_sets.get_mut(idx)) {
+        if ((index as usize) < q.values.len) q.values[index] = self.clock_ns;
+    }
+    self.stats.timestamps += 1;
+}
+
+pub void cmd_push_debug_group(mut NullBackend* self, u32 cmd, string label) {
+    _ = cmd; _ = label;
+    self.stats.open_debug_groups += 1;
+}
+
+pub void cmd_pop_debug_group(mut NullBackend* self, u32 cmd) {
+    _ = cmd;
+    self.stats.open_debug_groups -= 1;
+}
+
+pub void cmd_insert_debug_marker(mut NullBackend* self, u32 cmd, string label) {
+    _ = cmd; _ = label;
+    self.stats.debug_markers += 1;
+}
+
+pub Result<u64, GpuError> cmd_submit(mut NullBackend* self, u32[] cmds, bool wait) {
+    _ = wait;
+    for (i in 0..cmds.len) {
+        if (cmds[i] == 0) return err(GpuError.InvalidArgument);
+    }
+    self.stats.submits += 1;
+    self.submitted += 1;
+    return ok(self.submitted);
+}

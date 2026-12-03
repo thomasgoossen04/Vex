@@ -1,0 +1,448 @@
+/// Cross-platform windowing, event loop, and keyboard/mouse input (`gpu.window`).
+///
+/// Uses zero compile-time OS SDK dependencies (`vx_window.h` dynamically loads X11 on Linux,
+/// uses Win32 on Windows, and provides a headless mode for CI tests).
+module gpu.window;
+
+import std.core.*;
+import std.math.vec.Vec2;
+import std.math.vec.vec2;
+import std.time.Duration;
+import gpu.backend.NativeSurface;
+@c_import("vx_window.h") as wsys;
+
+/// 2D pixel dimensions.
+pub struct Extent2D {
+    pub u32 width;
+    pub u32 height;
+}
+
+/// Window creation errors.
+pub enum WindowError {
+    CreateFailed,
+    OutOfMemory,
+    /// The platform cannot do this: see the `set_*` function that returned it.
+    Unsupported
+}
+
+/// Keyboard keys.
+pub enum Key {
+    Unknown,
+    A, B, C, D, E, F, G, H, I, J, K, L, M,
+    N, O, P, Q, R, S, T, U, V, W, X, Y, Z,
+    Num0, Num1, Num2, Num3, Num4, Num5, Num6, Num7, Num8, Num9,
+    Escape, Enter, Space, Tab, Backspace,
+    Left, Right, Up, Down,
+    LShift, RShift, LCtrl, RCtrl, LAlt, RAlt,
+    F1, F2, F3, F4, F5, F6, F7, F8, F9, F10, F11, F12
+}
+
+/// Mouse buttons.
+pub enum MouseButton {
+    Left,
+    Right,
+    Middle,
+    X1,
+    X2
+}
+
+/// Active keyboard modifier keys.
+pub struct Modifiers {
+    pub bool shift;
+    pub bool ctrl;
+    pub bool alt;
+    pub bool super_key;
+}
+
+/// Standard OS cursor icons.
+pub enum CursorIcon {
+    Default,
+    Pointer,
+    Text,
+    Crosshair,
+    Move,
+    ResizeNS,
+    ResizeEW,
+    NotAllowed
+}
+
+/// Window and input events returned by `win.poll_events()`.
+pub enum Event {
+    Closed,
+    Resized { u32 width, u32 height },
+    Moved { i32 x, i32 y },
+    Focused { bool focused },
+    KeyDown { Key key, Modifiers mods, bool repeat },
+    KeyUp { Key key, Modifiers mods },
+    CharInput { u32 codepoint },
+    /// While the cursor is locked, `x`/`y` stay put and `dx`/`dy` are raw, unaccelerated mouse
+    /// motion. Otherwise they are the change in position.
+    MouseMove { f32 x, f32 y, f32 dx, f32 dy },
+    MouseDown { MouseButton button, f32 x, f32 y },
+    MouseUp { MouseButton button, f32 x, f32 y },
+    MouseWheel { f32 dx, f32 dy }
+}
+
+/// Window creation descriptor. Use `window.open("Title", 1280, 720)` for quick defaults.
+///
+/// VSync is not a window setting: choose it with `SurfaceConfig.present_mode` (`PresentMode.Fifo`,
+/// the default, is VSync). The zero value of every flag is the usual window: resizable and
+/// decorated, opaque, at the desktop's logical resolution.
+///
+/// `fixed_size`, `borderless`, `transparent` and `high_dpi` work on Linux; Windows and macOS ignore
+/// them for now. They are requests: a window manager may override the first two, and GNOME's
+/// Wayland compositor never draws decorations.
+pub struct WindowDesc {
+    pub string title;
+    pub u32 width;
+    pub u32 height;
+    /// The user cannot resize the window. `set_fullscreen` still works.
+    pub bool fixed_size;
+    /// No title bar or borders.
+    pub bool borderless;
+    /// Start fullscreen. Check `is_fullscreen()`: it stays `false` where unsupported.
+    pub bool fullscreen;
+    /// Render at the display's full resolution on scaled desktops: size the swapchain with
+    /// `framebuffer_size()`, not `size()`. On Wayland `framebuffer_size()` is `size()` times
+    /// `scale_factor()` (an integer output scale); on X11 sizes are pixels already and
+    /// `scale_factor()` reports the desktop's UI scale (`Xft.dpi`).
+    pub bool high_dpi;
+    /// The desktop shows through where the rendered alpha is below 1 (premultiplied colors). Also
+    /// set `SurfaceConfig.transparent`. Needs a compositor.
+    pub bool transparent;
+    pub bool headless;
+}
+
+/// An OS (or headless) window with input state and event queue.
+pub struct Window {
+    mut wsys.vx_window? raw;
+    Event[256] events_buf;
+    usize event_len;
+    bool cursor_locked;
+    bool cursor_hidden;
+    bool fullscreen;
+}
+
+/// Opens a standard resizable, decorated window.
+pub Result<Window, WindowError> open(string title, u32 width, u32 height) {
+    return create(WindowDesc { title: title, width: width, height: height });
+}
+
+/// Opens a headless virtual window (ideal for automated tests and CI).
+pub Result<Window, WindowError> open_headless(u32 width, u32 height) {
+    return create(WindowDesc {
+        title: "headless",
+        width: width,
+        height: height,
+        headless: true,
+    });
+}
+
+/// Creates a window from a full `WindowDesc`.
+pub Result<Window, WindowError> create(WindowDesc desc) {
+    mut u8[256] title_buf;
+    mut usize n = desc.title.len;
+    if (n > 255) n = 255;
+    for (i in 0 as usize..n) title_buf[i] = desc.title[i];
+    title_buf[n] = 0;
+    u32 w = desc.width;
+    u32 h = desc.height;
+    mut u32 flags = 0;
+    if (desc.fixed_size) flags |= 1;
+    if (desc.borderless) flags |= 2;
+    if (desc.transparent) flags |= 4;
+    if (desc.high_dpi) flags |= 8;
+    mut wsys.vx_window? raw = wsys.vx_window_create(&title_buf[0] as char*, w, h, desc.headless, flags);
+    if (raw == null) return err(WindowError.CreateFailed);
+    mut Window win = Window { raw: raw };
+    if (desc.fullscreen) {
+        // Where unsupported the window stays windowed, which `is_fullscreen` reports.
+        _ = win.set_fullscreen(true);
+    }
+    return ok(win);
+}
+
+/// Destroys the window and releases its OS resources.
+pub void destroy(mut Window* self) {
+    if (mut wsys.vx_window* w = self.raw) {
+        wsys.vx_window_destroy(w);
+        self.raw = null;
+    }
+}
+
+pub bool is_open(Window* self) {
+    if (wsys.vx_window* w = self.raw) return w.open;
+    return false;
+}
+
+pub void close(mut Window* self) {
+    if (mut wsys.vx_window* w = self.raw) {
+        w.open = false;
+    }
+}
+
+pub Extent2D size(Window* self) {
+    if (wsys.vx_window* w = self.raw) return Extent2D { width: w.width, height: w.height };
+    return Extent2D {};
+}
+
+/// The size in pixels of the window's content, what a swapchain should be created with. It differs
+/// from `size()` only for `high_dpi` windows on a scaled Wayland output.
+pub Extent2D framebuffer_size(Window* self) {
+    if (wsys.vx_window* w = self.raw) {
+        return Extent2D { width: w.width * w.fb_scale, height: w.height * w.fb_scale };
+    }
+    return Extent2D {};
+}
+
+pub f32 scale_factor(Window* self) {
+    if (wsys.vx_window* w = self.raw) return w.scale_factor;
+    return 1.0;
+}
+
+pub void set_title(mut Window* self, string title) {
+    if (mut wsys.vx_window* w = self.raw) {
+        mut u8[256] buf;
+        mut usize n = title.len;
+        if (n > 255) n = 255;
+        for (i in 0 as usize..n) buf[i] = title[i];
+        buf[n] = 0;
+        wsys.vx_window_set_title(w, &buf[0] as char*);
+    }
+}
+
+Status<WindowError> platform_status(bool done) {
+    if (done) return Status.Ok;
+    return Status.Err { error: WindowError.Unsupported };
+}
+
+/// Locks the cursor in place for mouse look: it cannot leave the window, and `MouseMove.dx`/`dy`
+/// report raw motion. This does not hide it; also call `set_cursor_visible(false)`.
+///
+/// The lock is released while the window is unfocused and taken again afterwards.
+///
+/// `WindowError.Unsupported` on macOS (not implemented yet), on X11 without XInput2, and on Wayland
+/// compositors without the pointer-constraints and relative-pointer protocols.
+pub Status<WindowError> set_cursor_locked(mut Window* self, bool locked) {
+    if (mut wsys.vx_window* w = self.raw) {
+        bool done = wsys.vx_window_set_cursor_locked(w, locked);
+        if (done) self.cursor_locked = locked;
+        return platform_status(done);
+    }
+    return platform_status(false);
+}
+
+/// Shows or hides the cursor while it is over the window.
+///
+/// `WindowError.Unsupported` on macOS (not implemented yet) and on Wayland compositors without the
+/// cursor-shape protocol.
+pub Status<WindowError> set_cursor_visible(mut Window* self, bool visible) {
+    if (mut wsys.vx_window* w = self.raw) {
+        bool done = wsys.vx_window_set_cursor_visible(w, visible);
+        if (done) self.cursor_hidden = !visible;
+        return platform_status(done);
+    }
+    return platform_status(false);
+}
+
+/// Sets the cursor shown over the window. Unsupported in the same cases as `set_cursor_visible`.
+pub Status<WindowError> set_cursor_icon(mut Window* self, CursorIcon icon) {
+    if (mut wsys.vx_window* w = self.raw) {
+        return platform_status(wsys.vx_window_set_cursor_icon(w, icon as u32));
+    }
+    return platform_status(false);
+}
+
+/// Switches between windowed and borderless fullscreen on the current monitor. The new size arrives
+/// later as an `Event.Resized`.
+///
+/// `WindowError.Unsupported` on macOS (not implemented yet).
+pub Status<WindowError> set_fullscreen(mut Window* self, bool fullscreen) {
+    if (mut wsys.vx_window* w = self.raw) {
+        bool done = wsys.vx_window_set_fullscreen(w, fullscreen);
+        if (done) self.fullscreen = fullscreen;
+        return platform_status(done);
+    }
+    return platform_status(false);
+}
+
+/// Whether the cursor is locked, as last set with `set_cursor_locked`.
+pub bool is_cursor_locked(Window* self) { return self.cursor_locked; }
+
+/// Whether the cursor is shown, as last set with `set_cursor_visible`.
+pub bool is_cursor_visible(Window* self) { return !self.cursor_hidden; }
+
+/// Whether the window is fullscreen, as last set with `set_fullscreen` or `WindowDesc.fullscreen`.
+pub bool is_fullscreen(Window* self) { return self.fullscreen; }
+
+pub void request_redraw(mut Window* self) {
+    if (mut wsys.vx_window* w = self.raw) w.redraw_requested = true;
+}
+
+u32 key_to_u32(Key k) {
+    match (k) {
+        Key.Unknown => return 0,
+        Key.A => return 1, Key.B => return 2, Key.C => return 3, Key.D => return 4,
+        Key.E => return 5, Key.F => return 6, Key.G => return 7, Key.H => return 8,
+        Key.I => return 9, Key.J => return 10, Key.K => return 11, Key.L => return 12,
+        Key.M => return 13, Key.N => return 14, Key.O => return 15, Key.P => return 16,
+        Key.Q => return 17, Key.R => return 18, Key.S => return 19, Key.T => return 20,
+        Key.U => return 21, Key.V => return 22, Key.W => return 23, Key.X => return 24,
+        Key.Y => return 25, Key.Z => return 26,
+        Key.Num0 => return 27, Key.Num1 => return 28, Key.Num2 => return 29, Key.Num3 => return 30,
+        Key.Num4 => return 31, Key.Num5 => return 32, Key.Num6 => return 33, Key.Num7 => return 34,
+        Key.Num8 => return 35, Key.Num9 => return 36,
+        Key.Escape => return 37, Key.Enter => return 38, Key.Space => return 39,
+        Key.Tab => return 40, Key.Backspace => return 41,
+        Key.Left => return 42, Key.Right => return 43, Key.Up => return 44, Key.Down => return 45,
+        Key.LShift => return 46, Key.RShift => return 47, Key.LCtrl => return 48, Key.RCtrl => return 49,
+        Key.LAlt => return 50, Key.RAlt => return 51,
+        Key.F1 => return 52, Key.F2 => return 53, Key.F3 => return 54, Key.F4 => return 55,
+        Key.F5 => return 56, Key.F6 => return 57, Key.F7 => return 58, Key.F8 => return 59,
+        Key.F9 => return 60, Key.F10 => return 61, Key.F11 => return 62, Key.F12 => return 63,
+    }
+}
+
+Key u32_to_key(u32 v) {
+    if (v == 1) return Key.A; if (v == 2) return Key.B; if (v == 3) return Key.C; if (v == 4) return Key.D;
+    if (v == 5) return Key.E; if (v == 6) return Key.F; if (v == 7) return Key.G; if (v == 8) return Key.H;
+    if (v == 9) return Key.I; if (v == 10) return Key.J; if (v == 11) return Key.K; if (v == 12) return Key.L;
+    if (v == 13) return Key.M; if (v == 14) return Key.N; if (v == 15) return Key.O; if (v == 16) return Key.P;
+    if (v == 17) return Key.Q; if (v == 18) return Key.R; if (v == 19) return Key.S; if (v == 20) return Key.T;
+    if (v == 21) return Key.U; if (v == 22) return Key.V; if (v == 23) return Key.W; if (v == 24) return Key.X;
+    if (v == 25) return Key.Y; if (v == 26) return Key.Z;
+    if (v == 27) return Key.Num0; if (v == 28) return Key.Num1; if (v == 29) return Key.Num2;
+    if (v == 30) return Key.Num3; if (v == 31) return Key.Num4; if (v == 32) return Key.Num5;
+    if (v == 33) return Key.Num6; if (v == 34) return Key.Num7; if (v == 35) return Key.Num8;
+    if (v == 36) return Key.Num9;
+    if (v == 37) return Key.Escape; if (v == 38) return Key.Enter; if (v == 39) return Key.Space;
+    if (v == 40) return Key.Tab; if (v == 41) return Key.Backspace;
+    if (v == 42) return Key.Left; if (v == 43) return Key.Right; if (v == 44) return Key.Up; if (v == 45) return Key.Down;
+    if (v == 46) return Key.LShift; if (v == 47) return Key.RShift; if (v == 48) return Key.LCtrl; if (v == 49) return Key.RCtrl;
+    if (v == 50) return Key.LAlt; if (v == 51) return Key.RAlt;
+    if (v == 52) return Key.F1; if (v == 53) return Key.F2; if (v == 54) return Key.F3; if (v == 55) return Key.F4;
+    if (v == 56) return Key.F5; if (v == 57) return Key.F6; if (v == 58) return Key.F7; if (v == 59) return Key.F8;
+    if (v == 60) return Key.F9; if (v == 61) return Key.F10; if (v == 62) return Key.F11; if (v == 63) return Key.F12;
+    return Key.Unknown;
+}
+
+MouseButton u32_to_mouse_btn(u32 v) {
+    if (v == 0) return MouseButton.Left;
+    if (v == 1) return MouseButton.Right;
+    if (v == 2) return MouseButton.Middle;
+    if (v == 3) return MouseButton.X1;
+    return MouseButton.X2;
+}
+
+Modifiers mods_from_mask(u32 mask) {
+    return Modifiers {
+        shift: (mask & 1) != 0,
+        ctrl: (mask & 4) != 0,
+        alt: (mask & 8) != 0,
+        super_key: (mask & 64) != 0,
+    };
+}
+
+/// Copies the platform's queued events into the window.
+void collect_events(mut Window* self, usize count) {
+    self.event_len = 0;
+    if (mut wsys.vx_window* w = self.raw) {
+        mut usize n = count;
+        if (n > 256) n = 256;
+        for (i in 0 as usize..n) {
+            wsys.vx_win_event e = wsys.vx_window_event_at(w, i);
+            if (e.kind == 1) { self.events_buf[self.event_len] = Event.Closed; self.event_len += 1; }
+            else if (e.kind == 2) { self.events_buf[self.event_len] = Event.Resized { width: e.u0, height: e.u1 }; self.event_len += 1; }
+            else if (e.kind == 3) { self.events_buf[self.event_len] = Event.Moved { x: e.i0, y: e.i1 }; self.event_len += 1; }
+            else if (e.kind == 4) { self.events_buf[self.event_len] = Event.Focused { focused: e.u0 != 0 }; self.event_len += 1; }
+            else if (e.kind == 5) { self.events_buf[self.event_len] = Event.KeyDown { key: u32_to_key(e.u0), mods: mods_from_mask(e.u1), repeat: e.i0 != 0 }; self.event_len += 1; }
+            else if (e.kind == 6) { self.events_buf[self.event_len] = Event.KeyUp { key: u32_to_key(e.u0), mods: mods_from_mask(e.u1) }; self.event_len += 1; }
+            else if (e.kind == 7) { self.events_buf[self.event_len] = Event.CharInput { codepoint: e.u0 }; self.event_len += 1; }
+            else if (e.kind == 8) { self.events_buf[self.event_len] = Event.MouseMove { x: e.f0, y: e.f1, dx: e.f2, dy: e.f3 }; self.event_len += 1; }
+            else if (e.kind == 9) { self.events_buf[self.event_len] = Event.MouseDown { button: u32_to_mouse_btn(e.u0), x: e.f0, y: e.f1 }; self.event_len += 1; }
+            else if (e.kind == 10) { self.events_buf[self.event_len] = Event.MouseUp { button: u32_to_mouse_btn(e.u0), x: e.f0, y: e.f1 }; self.event_len += 1; }
+            else if (e.kind == 11) { self.events_buf[self.event_len] = Event.MouseWheel { dx: e.f0, dy: e.f1 }; self.event_len += 1; }
+        }
+    }
+}
+
+/// Polls all pending OS events and returns a zero-allocation view of events received since the last call.
+@view
+pub Event[] poll_events(mut Window* self) {
+    mut usize n = 0;
+    if (mut wsys.vx_window* w = self.raw) n = wsys.vx_window_poll(w);
+    self.collect_events(n);
+    return @slice(&self.events_buf[0], self.event_len);
+}
+
+/// Like `poll_events`, but sleeps until there is at least one event: the loop of an application
+/// that only redraws on input. A headless window never receives input, so this returns at once.
+///
+/// It may return no events when the window was closed with `close()`. Waiting does not use the CPU
+/// on Linux and Windows; macOS checks for input every few milliseconds.
+@view
+pub Event[] wait_events(mut Window* self) {
+    mut usize n = 0;
+    if (mut wsys.vx_window* w = self.raw) n = wsys.vx_window_wait(w, -1);
+    self.collect_events(n);
+    return @slice(&self.events_buf[0], self.event_len);
+}
+
+/// `wait_events` that gives up after `timeout`, returning no events: for redrawing on input and
+/// also at a regular interval. Timeouts have millisecond resolution, rounded up.
+@view
+pub Event[] wait_events_timeout(mut Window* self, Duration timeout) {
+    i64 ns = timeout.as_ns();
+    mut i64 ms = 0;
+    if (ns > 0) {
+        ms = ns / 1_000_000;
+        if (ns % 1_000_000 != 0) ms += 1;
+    }
+    mut usize n = 0;
+    if (mut wsys.vx_window* w = self.raw) n = wsys.vx_window_wait(w, ms);
+    self.collect_events(n);
+    return @slice(&self.events_buf[0], self.event_len);
+}
+
+pub bool key_down(Window* self, Key key) {
+    if (wsys.vx_window* w = self.raw) {
+        u32 idx = key_to_u32(key);
+        if (idx < 256) return w.keys[idx as usize];
+    }
+    return false;
+}
+
+pub bool mouse_down(Window* self, MouseButton btn) {
+    if (wsys.vx_window* w = self.raw) {
+        mut usize idx = 0;
+        match (btn) {
+            MouseButton.Left => idx = 0,
+            MouseButton.Right => idx = 1,
+            MouseButton.Middle => idx = 2,
+            MouseButton.X1 => idx = 3,
+            MouseButton.X2 => idx = 4,
+        }
+        return w.mouse_buttons[idx];
+    }
+    return false;
+}
+
+pub Vec2 mouse_pos(Window* self) {
+    if (wsys.vx_window* w = self.raw) return vec2(w.mouse_x, w.mouse_y);
+    return vec2(0.0, 0.0);
+}
+
+/// Returns the native OS surface handle to pass into `dev.create_surface(...)`.
+pub NativeSurface native_surface(Window* self) {
+    if (wsys.vx_window* w = self.raw) {
+        wsys.vx_win_native ns = wsys.vx_window_native_surface(w);
+        return NativeSurface {
+            kind: ns.kind,
+            display: ns.display,
+            window: ns.window,
+            width: ns.width,
+            height: ns.height,
+        };
+    }
+    return NativeSurface {};
+}

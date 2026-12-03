@@ -1,0 +1,198 @@
+/// Base64 encoding and decoding (RFC 4648): the standard alphabet (`+/`) and the URL- and
+/// filename-safe alphabet (`-_`), each with or without `=` padding.
+///
+/// ```vex
+/// import std.encoding.base64;
+/// import std.encoding.base64.Variant;
+/// import std.string;
+///
+/// mut u8[16] out = [];
+/// string s = base64.encode(string.as_bytes("hello"), &mut out, Variant.Standard);
+/// assert_eq(s, "aGVsbG8=");
+/// mut u8[16] back = [];
+/// usize n = base64.decode(s, &mut back, Variant.Standard).unwrap();
+/// assert_eq(string.from_bytes(back[0..n]), "hello");
+/// ```
+module std.encoding.base64;
+
+import std.core.*;
+import std.encoding.EncodingError;
+import std.mem;
+import std.mem.Allocator;
+import std.mem.AllocError;
+import std.string;
+import std.string.builder.StringBuilder;
+
+/// Alphabet and padding choice.
+pub enum Variant {
+    /// `A-Z a-z 0-9 + /` with `=` padding (MIME, PEM, most protocols).
+    Standard,
+    /// `A-Z a-z 0-9 + /` without padding.
+    StandardNoPad,
+    /// `A-Z a-z 0-9 - _` with `=` padding.
+    UrlSafe,
+    /// `A-Z a-z 0-9 - _` without padding (JWT, URLs, file names).
+    UrlSafeNoPad,
+}
+
+string STD_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+string URL_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+
+/// Returns the 64-character alphabet of `v`.
+string alphabet(Variant v) {
+    match (v) {
+        Variant.Standard => return STD_ALPHABET;
+        Variant.StandardNoPad => return STD_ALPHABET;
+        else => return URL_ALPHABET;
+    }
+}
+
+/// Returns `true` if `v` writes `=` padding.
+bool padded(Variant v) {
+    match (v) {
+        Variant.Standard => return true;
+        Variant.UrlSafe => return true;
+        else => return false;
+    }
+}
+
+/// Returns the encoded length of `n` bytes under `v`.
+pub usize encoded_len(usize n, Variant v) {
+    if (padded(v)) return (n + 2) / 3 * 4;
+    return n / 3 * 4 + (n % 3 * 4 + 2) / 3;
+}
+
+/// Returns an upper bound for the decoded length of `n` base64 characters.
+pub usize decoded_len_max(usize n) {
+    return (n + 3) / 4 * 3;
+}
+
+/// Encodes `src` into `dst` and returns the encoded text (a view of `dst`).
+///
+/// # Panics
+///
+/// Panics if `dst.len < encoded_len(src.len, v)`.
+pub string encode(u8[] src, mut u8[] dst, Variant v) {
+    usize total = encoded_len(src.len, v);
+    assert(dst.len >= total, "base64.encode: destination too small");
+    string abc = alphabet(v);
+    mut usize o = 0;
+    usize full = src.len / 3 * 3;
+    for (mut usize i = 0; i < full; i += 3) {
+        u32 x = ((src[i] as u32) << 16) | ((src[i + 1] as u32) << 8) | (src[i + 2] as u32);
+        dst[o] = abc[((x >> 18) & 63) as usize];
+        dst[o + 1] = abc[((x >> 12) & 63) as usize];
+        dst[o + 2] = abc[((x >> 6) & 63) as usize];
+        dst[o + 3] = abc[(x & 63) as usize];
+        o += 4;
+    }
+    usize rest = src.len - full;
+    if (rest > 0) {
+        mut u32 x = (src[full] as u32) << 16;
+        if (rest == 2) x |= (src[full + 1] as u32) << 8;
+        dst[o] = abc[((x >> 18) & 63) as usize];
+        dst[o + 1] = abc[((x >> 12) & 63) as usize];
+        o += 2;
+        if (rest == 2) {
+            dst[o] = abc[((x >> 6) & 63) as usize];
+            o += 1;
+        }
+        if (padded(v)) {
+            while (o % 4 != 0) {
+                dst[o] = '=';
+                o += 1;
+            }
+        }
+    }
+    assert(o == total, "base64.encode wrote the computed length");
+    return string.from_bytes(dst[0..o]);
+}
+
+/// Appends the encoding of `src` to `sb`.
+pub Status<AllocError> append(mut StringBuilder* sb, u8[] src, Variant v) {
+    mut u8[64] chunk = [];
+    mut usize i = 0;
+    while (i < src.len) {
+        // 45 input bytes -> 60 output characters; only the final chunk may be partial (padding).
+        usize hi = min(i + 45, src.len);
+        string part = encode(src[i..hi], &mut chunk, v);
+        try sb.append(part);
+        i = hi;
+    }
+    return Status.Ok;
+}
+
+/// Encodes `src` into a new string allocated from `alloc` (free it with `mem.free_slice`). Empty
+/// input gives `""` without allocating.
+pub Result<string, AllocError> encode_alloc(mut Allocator alloc, u8[] src, Variant v) {
+    usize n = encoded_len(src.len, v);
+    if (n == 0) return ok("");
+    mut u8[] out = try mem.alloc_slice<u8>(alloc, n);
+    return ok(encode(src, out, v));
+}
+
+/// Returns the 6-bit value of `c` in the alphabet of `v`, or 255 when `c` is not part of it.
+u8 sextet(u8 c, Variant v) {
+    if (c >= 'A' && c <= 'Z') return c - 'A';
+    if (c >= 'a' && c <= 'z') return c - 'a' + 26;
+    if (c >= '0' && c <= '9') return c - '0' + 52;
+    bool url = alphabet(v) == URL_ALPHABET;
+    if (!url && c == '+') return 62;
+    if (!url && c == '/') return 63;
+    if (url && c == '-') return 62;
+    if (url && c == '_') return 63;
+    return 255;
+}
+
+/// Decodes `src` into `dst`, returning the number of bytes written. Padding is optional for every
+/// variant but must be correct when present; non-canonical trailing bits are rejected.
+pub Result<usize, EncodingError> decode(string src, mut u8[] dst, Variant v) {
+    // Strip up to two `=` padding characters, which must complete a 4-character group.
+    mut usize n = src.len;
+    mut usize pad = 0;
+    while (n > 0 && pad < 2 && src[n - 1] == '=') {
+        n -= 1;
+        pad += 1;
+    }
+    if (pad > 0 && (src.len % 4 != 0 || n % 4 + pad != 4)) return err(EncodingError.InvalidLength);
+    if (n % 4 == 1) return err(EncodingError.InvalidLength);
+    usize out_len = n / 4 * 3 + (n % 4 * 3) / 4;
+    if (dst.len < out_len) return err(EncodingError.BufferTooSmall);
+
+    mut usize o = 0;
+    mut u32 acc = 0;
+    mut usize bits = 0;
+    for (i in 0..n) {
+        u8 s = sextet(src[i], v);
+        if (s == 255) return err(EncodingError.InvalidChar);
+        acc = ((acc << 6) | (s as u32)) & 0xffffff;
+        bits += 6;
+        if (bits >= 8) {
+            bits -= 8;
+            dst[o] = ((acc >> (bits as u32)) & 0xff) as u8;
+            o += 1;
+        }
+    }
+    // Leftover bits of the final partial group must be zero (canonical encoding).
+    if (bits > 0 && (acc & ((1 << (bits as u32)) - 1)) != 0) return err(EncodingError.InvalidChar);
+    assert(o == out_len, "base64.decode wrote the computed length");
+    return ok(o);
+}
+
+/// Decodes `src` into a new byte slice allocated from `alloc` (free it with `mem.free_slice`).
+/// Empty input gives an empty slice without allocating.
+pub Result<mut u8[], EncodingError> decode_alloc(mut Allocator alloc, string src, Variant v) {
+    usize cap = decoded_len_max(src.len);
+    if (cap == 0) return ok(@slice(src.ptr as mut u8*, 0));
+    mut u8[] out = mem.alloc_slice<u8>(alloc, cap) catch return err(EncodingError.OutOfMemory);
+    errdefer mem.free_slice<u8>(alloc, out);
+    usize n = try decode(src, out, v);
+    if (n == 0) {
+        mem.free_slice<u8>(alloc, out);
+        return ok(@slice(src.ptr as mut u8*, 0));
+    }
+    if (n < cap) {
+        return ok(mem.realloc_slice<u8>(alloc, out, n) catch return err(EncodingError.OutOfMemory));
+    }
+    return ok(out);
+}

@@ -1,0 +1,562 @@
+/// The wire (network) format of `std.pack`: a bit-packed encoding for snapshots and messages.
+/// Both sides must use the same type (there is no schema in the data; compare `pack.layout_hash` of
+/// `pack.schema_of<T>()` during the handshake).
+///
+/// - `bool` is one bit; 8-bit integers are 8 bits; wider integers are varints (signed ones zig-zag
+///   encoded); floats are their 32 / 64 bits; enum and union tags use as few bits as their variant
+///   count needs; strings and slices are a varint length plus their elements.
+/// - `@Quant(bits, min, max)` stores a number in `bits` bits: floats are clamped to `[min, max]` and
+///   quantized uniformly, integers are stored as `value - min`. On an array, slice or struct field it
+///   applies to every number inside that has no `@Quant` of its own (`@Quant(..) Vec3 pos`).
+/// - `write_delta` / `read_delta` encode a value against a baseline both sides already have: one bit
+///   per struct field says whether it changed (nested structs recursively), and only changed fields
+///   are written.
+/// - `@Skip` fields are not sent; reading leaves them unchanged.
+///
+/// ```vex
+/// import std.pack;
+/// import std.pack.*;
+/// import std.pack.wire;
+/// import std.mem.arena_allocator.ArenaAllocator;
+/// import std.mem.heap_allocator.HeapAllocator;
+///
+/// struct Player {
+///     u32 id;
+///     @Quant(bits: 12, min: -100, max: 100) f32[2] pos;
+///     @Quant(bits: 7, min: 0, max: 100) u8 hp;
+///     bool crouching;
+/// }
+///
+/// mut HeapAllocator heap = HeapAllocator {};
+/// mut ArenaAllocator arena = ArenaAllocator { child: &mut heap };
+/// defer arena.destroy();
+/// mut pack.Buffer buf = pack.buffer(&mut heap);
+/// defer buf.destroy();
+///
+/// Player before = Player { id: 7, pos: [10, -20], hp: 90 };
+/// Player now = Player { id: 7, pos: [10, -20], hp: 85, crouching: true };
+/// mut wire.BitWriter w = wire.bit_writer(&mut buf);
+/// wire.write_delta(&mut w, &before, &now).unwrap();
+/// w.flush().unwrap();
+/// assert(buf.len <= 2);                          // 4 change bits + 7 bits of hp + 1 bit
+///
+/// mut Player got = Player {};
+/// mut wire.BitReader r = wire.bit_reader(buf.view());
+/// wire.read_delta(&mut r, &before, &mut got, &mut arena).unwrap();
+/// assert_eq(got.hp, 85 as u8);
+/// assert(got.crouching);
+/// ```
+module std.pack.wire;
+
+import std.core.*;
+import std.math;
+import std.mem.Allocator;
+import std.pack;
+import std.pack.*;
+import std.string;
+
+// ----- Bit streams -----
+
+/// Appends bits (least significant first) to a `Buffer`. Call `flush` when done.
+pub struct BitWriter {
+    mut Buffer* out;
+    u64 acc;
+    u32 count;
+}
+
+/// A bit writer appending to `out`.
+pub BitWriter bit_writer(mut Buffer* out) {
+    return BitWriter { out: out };
+}
+
+/// Writes the low `bits` bits of `v` (`bits` <= 64).
+pub Status<Error> write_bits(mut BitWriter* self, u64 v, u32 bits) {
+    mut u64 x = v;
+    mut u32 left = bits;
+    while (left > 0) {
+        mut u32 take_n = left;
+        if (take_n > 32) take_n = 32;
+        u64 mask = ((1 as u64) << (take_n as u64)) - 1;
+        self.acc = self.acc | ((x & mask) << (self.count as u64));
+        self.count += take_n;
+        if (take_n == 64) x = 0; else x = x >> (take_n as u64);
+        left -= take_n;
+        while (self.count >= 8) {
+            try self.out.append_byte((self.acc & 0xff) as u8);
+            self.acc = self.acc >> 8;
+            self.count -= 8;
+        }
+    }
+    return Status.Ok;
+}
+
+/// Writes the last partial byte (zero padded).
+pub Status<Error> flush(mut BitWriter* self) {
+    if (self.count > 0) {
+        try self.out.append_byte((self.acc & 0xff) as u8);
+        self.acc = 0;
+        self.count = 0;
+    }
+    return Status.Ok;
+}
+
+/// Reads bits written by a `BitWriter`.
+pub struct BitReader {
+    u8[] data;
+    /// Position in bits.
+    pub usize pos;
+}
+
+/// A bit reader over `data`.
+pub BitReader bit_reader(u8[] data) {
+    return BitReader { data: data };
+}
+
+/// Bits not read yet.
+pub usize bits_left(BitReader* self) {
+    return self.data.len * 8 - self.pos;
+}
+
+/// Reads `bits` bits (`bits` <= 64).
+pub Result<u64, Error> read_bits(mut BitReader* self, u32 bits) {
+    if ((bits as usize) > self.bits_left()) return err(Error { kind: ErrorKind.UnexpectedEof, offset: self.data.len });
+    mut u64 v = 0;
+    mut u32 got = 0;
+    while (got < bits) {
+        usize byte = self.pos / 8;
+        u32 shift = (self.pos % 8) as u32;
+        mut u32 n = 8 - shift;
+        if (n > bits - got) n = bits - got;
+        u64 part = ((self.data[byte] >> (shift as u8)) as u64) & (((1 as u64) << (n as u64)) - 1);
+        v = v | (part << (got as u64));
+        got += n;
+        self.pos += n as usize;
+    }
+    return ok(v);
+}
+
+Status<Error> write_varint(mut BitWriter* w, u64 v) {
+    mut u64 x = v;
+    while (x >= 0x80) {
+        try w.write_bits((x & 0x7f) | 0x80, 8);
+        x = x >> 7;
+    }
+    return w.write_bits(x, 8);
+}
+
+Result<u64, Error> read_varint(mut BitReader* r) {
+    mut u64 v = 0;
+    mut u64 shift = 0;
+    while (true) {
+        u64 b = try r.read_bits(8);
+        if (shift == 63 && b > 1) return err(Error { kind: ErrorKind.BadData, offset: r.pos / 8 });
+        v = v | ((b & 0x7f) << shift);
+        if ((b & 0x80) == 0) break;
+        shift += 7;
+        if (shift > 63) return err(Error { kind: ErrorKind.BadData, offset: r.pos / 8 });
+    }
+    return ok(v);
+}
+
+/// Bits needed to store an index below `n`.
+u32 index_bits(u32 n) {
+    mut u32 b = 0;
+    while (b < 32 && ((1 as u64) << (b as u64)) < (n as u64)) {
+        b += 1;
+    }
+    return b;
+}
+
+// ----- Values -----
+
+/// Writes `value`.
+pub Status<Error> write<T>(mut BitWriter* w, T* value) {
+    Schema s = pack.schema_of<T>();
+    return write_value(w, &s, @slice(value as u8*, @sizeof(T)));
+}
+
+/// Writes `value` as the changes from `base`.
+pub Status<Error> write_delta<T>(mut BitWriter* w, T* base, T* value) {
+    Schema s = pack.schema_of<T>();
+    return write_delta_value(w, &s, @slice(base as u8*, @sizeof(T)), @slice(value as u8*, @sizeof(T)));
+}
+
+/// Reads a value written by `write` into `out` (strings and slices are allocated from `alloc`).
+pub Status<Error> read<T>(mut BitReader* r, mut T* out, mut Allocator alloc) {
+    Schema s = pack.schema_of<T>();
+    return read_value(r, &s, @slice(out as mut u8*, @sizeof(T)), alloc);
+}
+
+/// Reads a value written by `write_delta` against the same `base`. Unchanged strings and slices of
+/// `out` share `base`'s memory.
+pub Status<Error> read_delta<T>(mut BitReader* r, T* base, mut T* out, mut Allocator alloc) {
+    Schema s = pack.schema_of<T>();
+    return read_delta_value(r, &s, @slice(base as u8*, @sizeof(T)), @slice(out as mut u8*, @sizeof(T)), alloc);
+}
+
+/// `write` for a value of schema `s` (root type 0) whose bytes are `value`.
+pub Status<Error> write_value(mut BitWriter* w, Schema* s, u8[] value) {
+    mut Enc e = Enc { s: s, w: w };
+    return e.value(0, value, null, 0);
+}
+
+/// `write_delta` for values of schema `s`.
+pub Status<Error> write_delta_value(mut BitWriter* w, Schema* s, u8[] base, u8[] value) {
+    mut Enc e = Enc { s: s, w: w };
+    return e.delta(0, base, value, null, 0);
+}
+
+/// `read` for a value of schema `s`.
+pub Status<Error> read_value(mut BitReader* r, Schema* s, mut u8[] out, mut Allocator alloc) {
+    mut Dec d = Dec { s: s, r: r, alloc: alloc };
+    return d.value(0, out, null, 0);
+}
+
+/// `read_delta` for values of schema `s`.
+pub Status<Error> read_delta_value(mut BitReader* r, Schema* s, u8[] base, mut u8[] out, mut Allocator alloc) {
+    copy_skipping(s, 0, base, out);
+    mut Dec d = Dec { s: s, r: r, alloc: alloc };
+    return d.delta(0, out, null, 0);
+}
+
+/// Copies `base` into `out`, leaving `@Skip` fields of structs (at any depth) as they are in `out`.
+void copy_skipping(Schema* s, u32 t, u8[] base, mut u8[] out) {
+    SchemaType* ty = &s.types[t];
+    if (ty.kind != KIND_STRUCT) {
+        for (i in 0..ty.size) {
+            out[i] = base[i];
+        }
+        return;
+    }
+    for (i in ty.first..ty.first + ty.count) {
+        SchemaField* f = &s.fields[i];
+        if (pack.is_skipped(f)) continue;
+        usize fs = s.types[f.type].size;
+        copy_skipping(s, f.type, pack.sub(base, f.offset, fs), pack.sub_mut(out, f.offset, fs));
+    }
+}
+
+struct Enc {
+    Schema* s;
+    mut BitWriter* w;
+}
+
+/// Writes the value of type `t` at `v`; `q` is the `@Quant` in effect (the field's or an outer one).
+Status<Error> value(mut Enc* self, u32 t, u8[] v, Quant? q, u32 depth) {
+    if (depth > MAX_DEPTH) return pack.fail(ErrorKind.TooDeep, 0);
+    SchemaType* ty = &self.s.types[t];
+    u8 k = ty.kind;
+    if (k == KIND_BOOL) {
+        mut u64 bit = 0;
+        if (v[0] != 0) bit = 1;
+        return self.w.write_bits(bit, 1);
+    }
+    if (is_scalar(k)) {
+        Scalar x = pack.load(k, v);
+        if (Quant* qq = q) {
+            if (qq.bits > 0 && qq.bits <= 64) return self.w.write_bits(quantize(k, x, qq), qq.bits);
+        }
+        if (k == KIND_F32) return self.w.write_bits(math.f32_to_bits(*(v.ptr as f32*)) as u64, 32);
+        if (k == KIND_F64) return self.w.write_bits(math.f64_to_bits(*(v.ptr as f64*)), 64);
+        if (k == KIND_I8 || k == KIND_U8) return self.w.write_bits(v[0] as u64, 8);
+        if (pack.is_signed(k)) return write_varint(self.w, zigzag(pack.as_i64(x)));
+        return write_varint(self.w, pack.as_u64(x));
+    }
+    if (k == KIND_ENUM) {
+        i64 d = pack.as_i64(pack.load(KIND_ENUM, v));
+        for (vi in ty.first..ty.first + ty.count) {
+            if (self.s.variants[vi].discr == d) return self.w.write_bits((vi - ty.first) as u64, index_bits(ty.count));
+        }
+        return pack.fail(ErrorKind.BadData, 0);
+    }
+    if (k == KIND_STRING) {
+        string str = *(v.ptr as string*);
+        try write_varint(self.w, str.len as u64);
+        for (c in str) {
+            try self.w.write_bits(c as u64, 8);
+        }
+        return Status.Ok;
+    }
+    if (k == KIND_ARRAY || k == KIND_SLICE) {
+        SchemaType* el = &self.s.types[ty.elem];
+        mut usize n = ty.len;
+        u8[] mut data = v;
+        if (k == KIND_SLICE) {
+            n = pack.slice_len(v);
+            data = pack.slice_data(v, el.size);
+            try write_varint(self.w, n as u64);
+        }
+        for (i in 0..n) {
+            try self.value(ty.elem, pack.sub(data, i * el.size, el.size), q, depth + 1);
+        }
+        return Status.Ok;
+    }
+    if (k == KIND_STRUCT) {
+        for (i in ty.first..ty.first + ty.count) {
+            SchemaField* f = &self.s.fields[i];
+            if (pack.is_skipped(f)) continue;
+            try self.value(f.type, pack.sub(v, f.offset, self.s.types[f.type].size), inherit(pack.quant_of(f), q), depth + 1);
+        }
+        return Status.Ok;
+    }
+    if (k == KIND_UNION) {
+        u32 tag = *(v.ptr as u32*);
+        if (tag >= ty.count) return pack.fail(ErrorKind.BadData, 0);
+        try self.w.write_bits(tag as u64, index_bits(ty.count));
+        SchemaVariant* vr = &self.s.variants[ty.first + tag];
+        for (i in vr.first..vr.first + vr.count) {
+            SchemaField* f = &self.s.fields[i];
+            try self.value(f.type, pack.sub(v, f.offset, self.s.types[f.type].size), null, depth + 1);
+        }
+        return Status.Ok;
+    }
+    return pack.fail(ErrorKind.Unsupported, 0);
+}
+
+Status<Error> delta(mut Enc* self, u32 t, u8[] base, u8[] v, Quant? q, u32 depth) {
+    if (depth > MAX_DEPTH) return pack.fail(ErrorKind.TooDeep, 0);
+    SchemaType* ty = &self.s.types[t];
+    if (ty.kind != KIND_STRUCT) {
+        if (equal(self.s, t, base, v, 0)) return self.w.write_bits(0, 1);
+        try self.w.write_bits(1, 1);
+        return self.value(t, v, q, depth);
+    }
+    for (i in ty.first..ty.first + ty.count) {
+        SchemaField* f = &self.s.fields[i];
+        if (pack.is_skipped(f)) continue;
+        usize fs = self.s.types[f.type].size;
+        try self.delta(f.type, pack.sub(base, f.offset, fs), pack.sub(v, f.offset, fs), inherit(pack.quant_of(f), q), depth + 1);
+    }
+    return Status.Ok;
+}
+
+/// True if `a` and `b` (of type `t`) hold the same data (`@Skip` fields ignored).
+pub bool equal(Schema* s, u32 t, u8[] a, u8[] b, u32 depth) {
+    if (depth > MAX_DEPTH) return false;
+    SchemaType* ty = &s.types[t];
+    u8 k = ty.kind;
+    if (is_scalar(k) || k == KIND_ENUM) {
+        for (i in 0..ty.size) {
+            if (a[i] != b[i]) return false;
+        }
+        return true;
+    }
+    if (k == KIND_STRING) return *(a.ptr as string*) == *(b.ptr as string*);
+    if (k == KIND_ARRAY || k == KIND_SLICE) {
+        usize es = s.types[ty.elem].size;
+        mut usize n = ty.len;
+        u8[] mut da = a;
+        u8[] mut db = b;
+        if (k == KIND_SLICE) {
+            n = pack.slice_len(a);
+            if (n != pack.slice_len(b)) return false;
+            da = pack.slice_data(a, es);
+            db = pack.slice_data(b, es);
+        }
+        for (i in 0..n) {
+            if (!equal(s, ty.elem, pack.sub(da, i * es, es), pack.sub(db, i * es, es), depth + 1)) return false;
+        }
+        return true;
+    }
+    if (k == KIND_STRUCT) {
+        for (i in ty.first..ty.first + ty.count) {
+            SchemaField* f = &s.fields[i];
+            if (pack.is_skipped(f)) continue;
+            usize fs = s.types[f.type].size;
+            if (!equal(s, f.type, pack.sub(a, f.offset, fs), pack.sub(b, f.offset, fs), depth + 1)) return false;
+        }
+        return true;
+    }
+    if (k == KIND_UNION) {
+        u32 tag = *(a.ptr as u32*);
+        if (tag != *(b.ptr as u32*) || tag >= ty.count) return false;
+        SchemaVariant* vr = &s.variants[ty.first + tag];
+        for (i in vr.first..vr.first + vr.count) {
+            SchemaField* f = &s.fields[i];
+            usize fs = s.types[f.type].size;
+            if (!equal(s, f.type, pack.sub(a, f.offset, fs), pack.sub(b, f.offset, fs), depth + 1)) return false;
+        }
+        return true;
+    }
+    return false;
+}
+
+/// A field's own `@Quant`, else the one of the field containing it.
+Quant? inherit(Quant? own, Quant? outer) {
+    if (Quant* o = own) return o;
+    return outer;
+}
+
+u64 zigzag(i64 v) {
+    return ((v << 1) ^ (v >> 63)) as u64;
+}
+
+i64 unzigzag(u64 u) {
+    return ((u >> 1) as i64) ^ (0 - ((u & 1) as i64));
+}
+
+/// The `bits`-bit code of number `x` under `q`.
+u64 quantize(u8 k, Scalar x, Quant* q) {
+    u64 top = max_code(q.bits);
+    if (k == KIND_F32 || k == KIND_F64) {
+        f64 range = q.max - q.min;
+        if (!(range > 0.0)) return 0;
+        f64 f = pack.as_f64(x);
+        mut f64 norm = (f - q.min) / range;
+        if (!(norm > 0.0)) norm = 0.0;
+        if (norm > 1.0) norm = 1.0;
+        return math.round_f64(norm * (top as f64)) as u64;
+    }
+    i64 lo = q.min as i64;
+    mut i64 d = 0;
+    if (pack.is_signed(k)) {
+        d = pack.as_i64(x) - lo;
+    } else {
+        d = (pack.as_u64(x) - (lo as u64)) as i64;
+    }
+    if (d < 0) return 0;
+    if ((d as u64) > top) return top;
+    return d as u64;
+}
+
+/// The number for `bits`-bit code `c` under `q`.
+Scalar dequantize(u8 k, u64 c, Quant* q) {
+    if (k == KIND_F32 || k == KIND_F64) {
+        u64 top = max_code(q.bits);
+        if (top == 0) return Scalar.Float { value: q.min };
+        return Scalar.Float { value: q.min + (c as f64) / (top as f64) * (q.max - q.min) };
+    }
+    i64 lo = q.min as i64;
+    if (pack.is_signed(k)) return Scalar.Int { value: lo + (c as i64) };
+    return Scalar.UInt { value: (lo as u64) + c };
+}
+
+u64 max_code(u32 bits) {
+    if (bits >= 64) return U64_MAX;
+    return ((1 as u64) << (bits as u64)) - 1;
+}
+
+struct Dec {
+    Schema* s;
+    mut BitReader* r;
+    mut Allocator alloc;
+}
+
+Status<Error> value(mut Dec* self, u32 t, mut u8[] v, Quant? q, u32 depth) {
+    if (depth > MAX_DEPTH) return pack.fail(ErrorKind.TooDeep, self.r.pos / 8);
+    SchemaType* ty = &self.s.types[t];
+    u8 k = ty.kind;
+    if (k == KIND_BOOL) {
+        u64 bit = try self.r.read_bits(1);
+        v[0] = bit as u8;
+        return Status.Ok;
+    }
+    if (is_scalar(k)) {
+        if (Quant* qq = q) {
+            if (qq.bits > 0 && qq.bits <= 64) {
+                u64 c = try self.r.read_bits(qq.bits);
+                pack.store(k, v, dequantize(k, c, qq));
+                return Status.Ok;
+            }
+        }
+        if (k == KIND_F32) {
+            u64 b = try self.r.read_bits(32);
+            *(v.ptr as mut f32*) = math.f32_from_bits(b as u32);
+        } else if (k == KIND_F64) {
+            u64 b = try self.r.read_bits(64);
+            *(v.ptr as mut f64*) = math.f64_from_bits(b);
+        } else if (k == KIND_I8 || k == KIND_U8) {
+            u64 b = try self.r.read_bits(8);
+            v[0] = b as u8;
+        } else if (pack.is_signed(k)) {
+            u64 u = try read_varint(self.r);
+            pack.store(k, v, Scalar.Int { value: unzigzag(u) });
+        } else {
+            u64 u = try read_varint(self.r);
+            pack.store(k, v, Scalar.UInt { value: u });
+        }
+        return Status.Ok;
+    }
+    if (k == KIND_ENUM) {
+        u64 idx = try self.r.read_bits(index_bits(ty.count));
+        if (idx >= ty.count as u64) return pack.fail(ErrorKind.BadData, self.r.pos / 8);
+        pack.store(KIND_ENUM, v, Scalar.Int { value: self.s.variants[ty.first + idx as u32].discr });
+        return Status.Ok;
+    }
+    if (k == KIND_STRING) {
+        usize n = try self.length(1);
+        if (n == 0) {
+            *(v.ptr as mut string*) = "";
+            return Status.Ok;
+        }
+        mut u8[] dst = pack.alloc_zeroed(self.alloc, n, 1, 1) catch (e) return Status.Err { error: e };
+        for (i in 0..n) {
+            u64 c = try self.r.read_bits(8);
+            dst[i] = c as u8;
+        }
+        *(v.ptr as mut string*) = string.from_bytes(dst);
+        return Status.Ok;
+    }
+    if (k == KIND_ARRAY || k == KIND_SLICE) {
+        SchemaType* el = &self.s.types[ty.elem];
+        mut usize n = ty.len;
+        mut u8[] dst = v;
+        if (k == KIND_SLICE) {
+            n = try self.length(1);
+            if (n == 0) {
+                pack.zero(v);
+                return Status.Ok;
+            }
+            dst = pack.alloc_zeroed(self.alloc, n, el.size, el.align) catch (e) return Status.Err { error: e };
+        }
+        for (i in 0..n) {
+            try self.value(ty.elem, pack.sub_mut(dst, i * el.size, el.size), q, depth + 1);
+        }
+        if (k == KIND_SLICE) pack.set_slice(v, dst, n);
+        return Status.Ok;
+    }
+    if (k == KIND_STRUCT) {
+        for (i in ty.first..ty.first + ty.count) {
+            SchemaField* f = &self.s.fields[i];
+            if (pack.is_skipped(f)) continue;
+            try self.value(f.type, pack.sub_mut(v, f.offset, self.s.types[f.type].size), inherit(pack.quant_of(f), q), depth + 1);
+        }
+        return Status.Ok;
+    }
+    if (k == KIND_UNION) {
+        u64 tag = try self.r.read_bits(index_bits(ty.count));
+        if (tag >= ty.count as u64) return pack.fail(ErrorKind.BadData, self.r.pos / 8);
+        pack.zero(pack.sub_mut(v, 4, ty.size - 4));
+        *(v.ptr as mut u32*) = tag as u32;
+        SchemaVariant* vr = &self.s.variants[ty.first + tag as u32];
+        for (i in vr.first..vr.first + vr.count) {
+            SchemaField* f = &self.s.fields[i];
+            try self.value(f.type, pack.sub_mut(v, f.offset, self.s.types[f.type].size), null, depth + 1);
+        }
+        return Status.Ok;
+    }
+    return pack.fail(ErrorKind.Unsupported, self.r.pos / 8);
+}
+
+/// Reads a length; each unit takes at least `unit_bits` bits, so it must fit the rest of the data.
+Result<usize, Error> length(mut Dec* self, usize unit_bits) {
+    u64 n = try read_varint(self.r);
+    if (n > (self.r.bits_left() / unit_bits) as u64) return err(Error { kind: ErrorKind.BadData, offset: self.r.pos / 8 });
+    return ok(n as usize);
+}
+
+Status<Error> delta(mut Dec* self, u32 t, mut u8[] v, Quant? q, u32 depth) {
+    if (depth > MAX_DEPTH) return pack.fail(ErrorKind.TooDeep, self.r.pos / 8);
+    SchemaType* ty = &self.s.types[t];
+    if (ty.kind != KIND_STRUCT) {
+        u64 changed = try self.r.read_bits(1);
+        if (changed == 0) return Status.Ok;
+        return self.value(t, v, q, depth);
+    }
+    for (i in ty.first..ty.first + ty.count) {
+        SchemaField* f = &self.s.fields[i];
+        if (pack.is_skipped(f)) continue;
+        try self.delta(f.type, pack.sub_mut(v, f.offset, self.s.types[f.type].size), inherit(pack.quant_of(f), q), depth + 1);
+    }
+    return Status.Ok;
+}

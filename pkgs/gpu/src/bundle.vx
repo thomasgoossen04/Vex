@@ -1,0 +1,264 @@
+/// Shader bundles: `gpu module` shaders loaded at runtime, for shader hot reload in editors.
+///
+/// Every `gpu module` build also writes `<module>.vxshaders` next to the executable (or wherever
+/// `vex artifacts` puts it): all of the module's entry points with SPIR-V, GLSL, HLSL, MSL and the
+/// reflection the backends need. Rebuild it after editing a shader, load it with
+/// `bundle.load_shader_bundle_file`, create new pipelines from `bundle.shader("entry")`, and destroy
+/// the old pipelines (and, once no pipeline uses it, the old bundle) after the GPU finished the
+/// frames that used them.
+module gpu.bundle;
+
+import std.core.*;
+import std.mem;
+import std.mem.arena_allocator.ArenaAllocator;
+import std.string;
+import std.fs;
+import gpu.backend.*;
+@c_import("vx_gpu_registry.h") as reg;
+
+/// Shader entries parsed from a `.vxshaders` bundle. Entries (and pipelines created from them, on
+/// backends that keep the reflection) point into the bundle: keep it alive while they are used.
+pub struct ShaderBundle {
+    mut ArenaAllocator? arena;
+    pub ShaderEntry[] entries;
+}
+
+/// Looks up an entry point by function name.
+pub Option<ShaderEntry> shader(ShaderBundle* self, string entry_name) {
+    for (e in self.entries) {
+        if (e.entry_name == entry_name) return some(e);
+    }
+    return none();
+}
+
+/// Frees every entry of the bundle.
+pub void destroy(mut ShaderBundle* self) {
+    if (mut ArenaAllocator* a = self.arena) {
+        a.destroy();
+        mem.destroy(ctx.allocator, a);
+        self.arena = null;
+        mut ShaderEntry[] empty;
+        self.entries = empty;
+    }
+}
+
+struct Cursor {
+    u8[] data;
+    usize pos;
+}
+
+bool is_space(u8 b) {
+    return b == 32 || b == 10 || b == 13 || b == 9;
+}
+
+void skip_ws(mut Cursor* c) {
+    while (c.pos < c.data.len && is_space(c.data[c.pos])) c.pos += 1;
+}
+
+/// Next whitespace-delimited token.
+string word(mut Cursor* c) {
+    skip_ws(c);
+    usize start = c.pos;
+    while (c.pos < c.data.len && !is_space(c.data[c.pos])) c.pos += 1;
+    return string.from_bytes(c.data[start..c.pos]);
+}
+
+Option<u64> number(mut Cursor* c) {
+    string w = word(c);
+    if (w.len == 0) return none();
+    mut u64 v = 0;
+    for (ch in string.as_bytes(w)) {
+        if (ch < 48 || ch > 57) return none();
+        v = v * 10 + ((ch - 48) as u64);
+    }
+    return some(v);
+}
+
+Option<u32> hex_word(mut Cursor* c) {
+    string w = word(c);
+    if (w.len == 0 || w.len > 8) return none();
+    mut u32 v = 0;
+    for (ch in string.as_bytes(w)) {
+        mut u32 d = 0;
+        if (ch >= 48 && ch <= 57) d = (ch - 48) as u32;
+        else if (ch >= 97 && ch <= 102) d = (ch - 87) as u32;
+        else return none();
+        v = (v << 4) | d;
+    }
+    return some(v);
+}
+
+/// A `<len>:<bytes>` string.
+Option<u8[]> blob(mut Cursor* c) {
+    skip_ws(c);
+    mut u64 n = 0;
+    mut bool digits = false;
+    while (c.pos < c.data.len && c.data[c.pos] >= 48 && c.data[c.pos] <= 57) {
+        n = n * 10 + ((c.data[c.pos] - 48) as u64);
+        c.pos += 1;
+        digits = true;
+    }
+    if (!digits || c.pos >= c.data.len || c.data[c.pos] != 58) return none();
+    c.pos += 1;
+    if ((n as usize) > c.data.len - c.pos) return none();
+    usize start = c.pos;
+    c.pos += n as usize;
+    return some(c.data[start..c.pos]);
+}
+
+bool expect_word(mut Cursor* c, string w) {
+    return word(c) == w;
+}
+
+/// Copies `bytes` into the arena with a terminating NUL (C strings in the registry descriptor).
+Result<mut u8[], GpuError> c_string(mut ArenaAllocator* a, u8[] bytes) {
+    mut u8[] buf = mem.alloc_slice<u8>(a, bytes.len + 1) catch { return err(GpuError.OutOfMemory); };
+    for (i in 0..bytes.len) buf[i] = bytes[i];
+    buf[bytes.len] = 0;
+    return ok(buf);
+}
+
+ShaderStage stage_of(u64 s) {
+    if (s == 0) return ShaderStage.Vertex;
+    if (s == 1) return ShaderStage.Fragment;
+    if (s == 2) return ShaderStage.Compute;
+    if (s == 3) return ShaderStage.RayGen;
+    if (s == 4) return ShaderStage.Miss;
+    if (s == 5) return ShaderStage.ClosestHit;
+    return ShaderStage.AnyHit;
+}
+
+Result<ShaderEntry, GpuError> parse_entry(mut Cursor* c, mut ArenaAllocator* a) {
+    u8[] module_b = blob(c) catch return err(GpuError.InvalidArgument);
+    u8[] entry_b = blob(c) catch return err(GpuError.InvalidArgument);
+    mut u64[6] nums;
+    for (i in 0..6) nums[i] = number(c) catch return err(GpuError.InvalidArgument);
+
+    if (!expect_word(c, "spirv")) return err(GpuError.InvalidArgument);
+    u64 nwords = number(c) catch return err(GpuError.InvalidArgument);
+    mut u32[] words;
+    if (nwords > 0) words = mem.alloc_slice<u32>(a, nwords as usize) catch { return err(GpuError.OutOfMemory); };
+    for (i in 0..words.len) words[i] = hex_word(c) catch return err(GpuError.InvalidArgument);
+
+    if (!expect_word(c, "glsl")) return err(GpuError.InvalidArgument);
+    u8[] glsl_b = blob(c) catch return err(GpuError.InvalidArgument);
+    if (!expect_word(c, "hlsl")) return err(GpuError.InvalidArgument);
+    u8[] hlsl_b = blob(c) catch return err(GpuError.InvalidArgument);
+    if (!expect_word(c, "msl")) return err(GpuError.InvalidArgument);
+    u8[] msl_b = blob(c) catch return err(GpuError.InvalidArgument);
+
+    if (!expect_word(c, "bindings")) return err(GpuError.InvalidArgument);
+    u64 nb = number(c) catch return err(GpuError.InvalidArgument);
+    mut reg.vx_gpu_handle_binding[] binds;
+    if (nb > 0) binds = mem.alloc_slice<reg.vx_gpu_handle_binding>(a, nb as usize) catch { return err(GpuError.OutOfMemory); };
+    for (i in 0..binds.len) {
+        u64 off = number(c) catch return err(GpuError.InvalidArgument);
+        u64 kind = number(c) catch return err(GpuError.InvalidArgument);
+        u64 slot = number(c) catch return err(GpuError.InvalidArgument);
+        binds[i] = reg.vx_gpu_handle_binding { offset: off as u32, kind: kind as u32, slot: slot as u32, pad: 0 };
+    }
+
+    if (!expect_word(c, "vattrs")) return err(GpuError.InvalidArgument);
+    u64 nv = number(c) catch return err(GpuError.InvalidArgument);
+    mut reg.vx_gpu_vertex_attr[] attrs;
+    if (nv > 0) attrs = mem.alloc_slice<reg.vx_gpu_vertex_attr>(a, nv as usize) catch { return err(GpuError.OutOfMemory); };
+    for (i in 0..attrs.len) {
+        u64 loc = number(c) catch return err(GpuError.InvalidArgument);
+        u64 off = number(c) catch return err(GpuError.InvalidArgument);
+        u64 comps = number(c) catch return err(GpuError.InvalidArgument);
+        u64 fmt = number(c) catch return err(GpuError.InvalidArgument);
+        attrs[i] = reg.vx_gpu_vertex_attr { location: loc as u32, offset: off as u32, components: comps as u32, format: fmt as u32 };
+    }
+    if (!expect_word(c, "end")) return err(GpuError.InvalidArgument);
+
+    // NUL-terminated copies: the registry descriptor holds C strings.
+    u8[] module_s = try c_string(a, module_b);
+    u8[] entry_s = try c_string(a, entry_b);
+    u8[] glsl_s = try c_string(a, glsl_b);
+    u8[] hlsl_s = try c_string(a, hlsl_b);
+    u8[] msl_s = try c_string(a, msl_b);
+
+    mut reg.vx_gpu_shader_desc* d = mem.create<reg.vx_gpu_shader_desc>(a) catch { return err(GpuError.OutOfMemory); };
+    *d = reg.vx_gpu_shader_desc {
+        module_name: module_s.ptr as char*,
+        entry_name: entry_s.ptr as char*,
+        stage: nums[0] as u32,
+        local_x: nums[1] as u32,
+        local_y: nums[2] as u32,
+        local_z: nums[3] as u32,
+        push_size: nums[4] as u32,
+        spirv_len: words.len,
+        glsl_src: glsl_s.ptr as char*,
+        glsl_len: glsl_b.len,
+        hlsl_src: hlsl_s.ptr as char*,
+        hlsl_len: hlsl_b.len,
+        binding_count: binds.len,
+        vertex_attr_count: attrs.len,
+        vertex_stride: nums[5] as u32,
+        msl_src: msl_s.ptr as char*,
+        msl_len: msl_b.len,
+    };
+    if (words.len > 0) d.spirv_words = &words[0];
+    if (binds.len > 0) d.bindings = &binds[0];
+    if (attrs.len > 0) d.vertex_attrs = &attrs[0];
+
+    return ok(ShaderEntry {
+        module_name: string.from_bytes(module_s[0..module_b.len]),
+        entry_name: string.from_bytes(entry_s[0..entry_b.len]),
+        stage: stage_of(nums[0]),
+        local_x: nums[1] as u32,
+        local_y: nums[2] as u32,
+        local_z: nums[3] as u32,
+        push_size: nums[4] as u32,
+        spirv: words,
+        glsl: string.from_bytes(glsl_s[0..glsl_b.len]),
+        hlsl: string.from_bytes(hlsl_s[0..hlsl_b.len]),
+        msl: string.from_bytes(msl_s[0..msl_b.len]),
+        vertex_stride: nums[5] as u32,
+        raw_desc: d,
+    });
+}
+
+/// Parses a `.vxshaders` bundle. The bytes are copied, so `bytes` may be freed afterwards.
+pub Result<ShaderBundle, GpuError> load_shader_bundle(u8[] bytes) {
+    mut ArenaAllocator* a = mem.create<ArenaAllocator>(ctx.allocator) catch { return err(GpuError.OutOfMemory); };
+    *a = ArenaAllocator { child: ctx.allocator };
+    mut ShaderBundle b = ShaderBundle { arena: a };
+    errdefer b.destroy();
+
+    mut Cursor c = Cursor { data: bytes, pos: 0 };
+    if (!expect_word(&mut c, "vxshaders")) return err(GpuError.InvalidArgument);
+    u64 version = number(&mut c) catch return err(GpuError.InvalidArgument);
+    if (version != 1) return err(GpuError.Unsupported);
+
+    // Count the entries first so the entry slice is allocated once.
+    mut usize n = 0;
+    mut Cursor scan = c;
+    while (true) {
+        string w = word(&mut scan);
+        if (w.len == 0) break;
+        if (w == "entry") n += 1;
+        else if (w == "glsl" || w == "hlsl" || w == "msl") {
+            if (blob(&mut scan).is_none()) return err(GpuError.InvalidArgument);
+        }
+        if (w == "entry") {
+            if (blob(&mut scan).is_none() || blob(&mut scan).is_none()) return err(GpuError.InvalidArgument);
+        }
+    }
+
+    mut ShaderEntry[] entries;
+    if (n > 0) entries = mem.alloc_slice<ShaderEntry>(a, n) catch { return err(GpuError.OutOfMemory); };
+    for (i in 0..n) {
+        if (!expect_word(&mut c, "entry")) return err(GpuError.InvalidArgument);
+        entries[i] = try parse_entry(&mut c, a);
+    }
+    b.entries = entries;
+    return ok(b);
+}
+
+/// Reads and parses a `.vxshaders` bundle file.
+pub Result<ShaderBundle, GpuError> load_shader_bundle_file(string path) {
+    mut u8[] bytes = fs.read_all(path, ctx.allocator) catch { return err(GpuError.InvalidArgument); };
+    defer mem.free_slice(ctx.allocator, bytes);
+    return load_shader_bundle(bytes);
+}

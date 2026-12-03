@@ -1,0 +1,238 @@
+/// Procedural noise: seeded `NoiseTable`, 2D/3D value noise, 2D/3D gradient (Perlin-style) noise,
+/// 2D simplex noise, and fractal Brownian motion (`fbm2`, `fbm3`).
+module std.math.noise;
+
+import std.math;
+
+/// A seeded 512-entry permutation table for repeatable procedural noise generation.
+pub struct NoiseTable {
+    pub u8[512] perm;
+}
+
+/// Builds a `NoiseTable` shuffled deterministically from `seed` (using SplitMix64 + Fisher–Yates).
+pub NoiseTable seeded(u64 seed) {
+    mut NoiseTable tbl = NoiseTable {};
+    mut usize i = 0;
+    while (i < 256) {
+        tbl.perm[i] = i as u8;
+        i += 1;
+    }
+    mut u64 state = seed;
+    mut usize j = 255;
+    while (j > 0) {
+        state += 0x9e3779b97f4a7c15;
+        mut u64 z = state;
+        z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9;
+        z = (z ^ (z >> 27)) * 0x94d049bb133111eb;
+        z = z ^ (z >> 31);
+        usize k = (z as usize) % (j + 1);
+        u8 tmp = tbl.perm[j];
+        tbl.perm[j] = tbl.perm[k];
+        tbl.perm[k] = tmp;
+        j -= 1;
+    }
+    mut usize c = 0;
+    while (c < 256) {
+        tbl.perm[256 + c] = tbl.perm[c];
+        c += 1;
+    }
+    return tbl;
+}
+
+/// Quintic fade curve `6t^5 - 15t^4 + 10t^3`.
+f32 fade(f32 t) {
+    return t * t * t * (t * (t * 6.0 - 15.0) + 10.0);
+}
+
+f32 grad2(u8 hash, f32 x, f32 y) {
+    u8 h = hash & 7;
+    mut f32 u = y;
+    mut f32 v = x;
+    if (h < 4) {
+        u = x;
+        v = y;
+    }
+    mut f32 a = u;
+    if ((h & 1) != 0) a = -u;
+    mut f32 b = 2.0 * v;
+    if ((h & 2) != 0) b = -2.0 * v;
+    return a + b;
+}
+
+f32 grad3(u8 hash, f32 x, f32 y, f32 z) {
+    u8 h = hash & 15;
+    mut f32 u = y;
+    if (h < 8) u = x;
+    mut f32 v = z;
+    if (h < 4) {
+        v = y;
+    } else if (h == 12 || h == 14) {
+        v = x;
+    }
+    mut f32 a = u;
+    if ((h & 1) != 0) a = -u;
+    mut f32 b = v;
+    if ((h & 2) != 0) b = -v;
+    return a + b;
+}
+
+/// 2D value noise in `[0, 1]` at `(x, y)`.
+pub f32 value2(NoiseTable* self, f32 x, f32 y) {
+    f32 fx = math.floor(x);
+    f32 fy = math.floor(y);
+    usize ix = ((fx as i32) & 255) as usize;
+    usize iy = ((fy as i32) & 255) as usize;
+    f32 tx = fade(x - fx);
+    f32 ty = fade(y - fy);
+
+    usize a = (self.perm[ix] as usize) + iy;
+    usize b = (self.perm[ix + 1] as usize) + iy;
+    f32 v00 = (self.perm[a] as f32) / 255.0;
+    f32 v10 = (self.perm[b] as f32) / 255.0;
+    f32 v01 = (self.perm[a + 1] as f32) / 255.0;
+    f32 v11 = (self.perm[b + 1] as f32) / 255.0;
+
+    return math.lerp(math.lerp(v00, v10, tx), math.lerp(v01, v11, tx), ty);
+}
+
+/// 2D Perlin gradient noise in approximately `[-1, 1]` at `(x, y)`.
+pub f32 perlin2(NoiseTable* self, f32 x, f32 y) {
+    f32 fx = math.floor(x);
+    f32 fy = math.floor(y);
+    usize ix = ((fx as i32) & 255) as usize;
+    usize iy = ((fy as i32) & 255) as usize;
+    f32 xf = x - fx;
+    f32 yf = y - fy;
+    f32 u = fade(xf);
+    f32 v = fade(yf);
+
+    usize a = (self.perm[ix] as usize) + iy;
+    usize b = (self.perm[ix + 1] as usize) + iy;
+
+    f32 x1 = math.lerp(grad2(self.perm[a], xf, yf), grad2(self.perm[b], xf - 1.0, yf), u);
+    f32 x2 = math.lerp(grad2(self.perm[a + 1], xf, yf - 1.0), grad2(self.perm[b + 1], xf - 1.0, yf - 1.0), u);
+    return math.lerp(x1, x2, v) * 0.5;
+}
+
+/// 3D Perlin gradient noise in approximately `[-1, 1]` at `(x, y, z)`.
+pub f32 perlin3(NoiseTable* self, f32 x, f32 y, f32 z) {
+    f32 fx = math.floor(x);
+    f32 fy = math.floor(y);
+    f32 fz = math.floor(z);
+    usize ix = ((fx as i32) & 255) as usize;
+    usize iy = ((fy as i32) & 255) as usize;
+    usize iz = ((fz as i32) & 255) as usize;
+    f32 xf = x - fx;
+    f32 yf = y - fy;
+    f32 zf = z - fz;
+    f32 u = fade(xf);
+    f32 v = fade(yf);
+    f32 w = fade(zf);
+
+    usize a = (self.perm[ix] as usize) + iy;
+    usize aa = (self.perm[a] as usize) + iz;
+    usize ab = (self.perm[a + 1] as usize) + iz;
+    usize b = (self.perm[ix + 1] as usize) + iy;
+    usize ba = (self.perm[b] as usize) + iz;
+    usize bb = (self.perm[b + 1] as usize) + iz;
+
+    f32 x1 = math.lerp(grad3(self.perm[aa], xf, yf, zf), grad3(self.perm[ba], xf - 1.0, yf, zf), u);
+    f32 x2 = math.lerp(grad3(self.perm[ab], xf, yf - 1.0, zf), grad3(self.perm[bb], xf - 1.0, yf - 1.0, zf), u);
+    f32 y1 = math.lerp(x1, x2, v);
+
+    f32 x3 = math.lerp(grad3(self.perm[aa + 1], xf, yf, zf - 1.0), grad3(self.perm[ba + 1], xf - 1.0, yf, zf - 1.0), u);
+    f32 x4 = math.lerp(grad3(self.perm[ab + 1], xf, yf - 1.0, zf - 1.0), grad3(self.perm[bb + 1], xf - 1.0, yf - 1.0, zf - 1.0), u);
+    f32 y2 = math.lerp(x3, x4, v);
+
+    return math.lerp(y1, y2, w);
+}
+
+/// 2D simplex noise in approximately `[-1, 1]` at `(x, y)`.
+pub f32 simplex2(NoiseTable* self, f32 x, f32 y) {
+    f32 f2 = 0.36602540; // 0.5 * (sqrt(3) - 1)
+    f32 g2 = 0.21132486; // (3 - sqrt(3)) / 6
+
+    f32 s = (x + y) * f2;
+    f32 i_fl = math.floor(x + s);
+    f32 j_fl = math.floor(y + s);
+    f32 t = (i_fl + j_fl) * g2;
+    f32 x0 = x - (i_fl - t);
+    f32 y0 = y - (j_fl - t);
+
+    mut usize i1 = 0;
+    mut usize j1 = 1;
+    if (x0 > y0) {
+        i1 = 1;
+        j1 = 0;
+    }
+
+    f32 x1 = x0 - (i1 as f32) + g2;
+    f32 y1 = y0 - (j1 as f32) + g2;
+    f32 x2 = x0 - 1.0 + 2.0 * g2;
+    f32 y2 = y0 - 1.0 + 2.0 * g2;
+
+    usize ii = ((i_fl as i32) & 255) as usize;
+    usize jj = ((j_fl as i32) & 255) as usize;
+
+    mut f32 n0 = 0.0;
+    f32 t0 = 0.5 - x0 * x0 - y0 * y0;
+    if (t0 > 0.0) {
+        f32 t0_sq = t0 * t0;
+        u8 gi0 = self.perm[ii + (self.perm[jj] as usize)];
+        n0 = t0_sq * t0_sq * grad2(gi0, x0, y0);
+    }
+
+    mut f32 n1 = 0.0;
+    f32 t1 = 0.5 - x1 * x1 - y1 * y1;
+    if (t1 > 0.0) {
+        f32 t1_sq = t1 * t1;
+        u8 gi1 = self.perm[ii + i1 + (self.perm[jj + j1] as usize)];
+        n1 = t1_sq * t1_sq * grad2(gi1, x1, y1);
+    }
+
+    mut f32 n2 = 0.0;
+    f32 t2 = 0.5 - x2 * x2 - y2 * y2;
+    if (t2 > 0.0) {
+        f32 t2_sq = t2 * t2;
+        u8 gi2 = self.perm[ii + 1 + (self.perm[jj + 1] as usize)];
+        n2 = t2_sq * t2_sq * grad2(gi2, x2, y2);
+    }
+
+    return 40.0 * (n0 + n1 + n2);
+}
+
+/// 2D Fractal Brownian Motion summing `octaves` layers of `perlin2` noise.
+pub f32 fbm2(NoiseTable* self, f32 x, f32 y, u32 octaves, f32 lacunarity, f32 gain) {
+    assert(octaves > 0 && octaves <= 32, "fbm2 octaves must be in 1..=32");
+    mut f32 total = 0.0;
+    mut f32 freq = 1.0;
+    mut f32 amp = 1.0;
+    mut f32 max_amp = 0.0;
+    mut u32 i = 0;
+    while (i < octaves) {
+        total += self.perlin2(x * freq, y * freq) * amp;
+        max_amp += amp;
+        freq *= lacunarity;
+        amp *= gain;
+        i += 1;
+    }
+    return total / max_amp;
+}
+
+/// 3D Fractal Brownian Motion summing `octaves` layers of `perlin3` noise.
+pub f32 fbm3(NoiseTable* self, f32 x, f32 y, f32 z, u32 octaves, f32 lacunarity, f32 gain) {
+    assert(octaves > 0 && octaves <= 32, "fbm3 octaves must be in 1..=32");
+    mut f32 total = 0.0;
+    mut f32 freq = 1.0;
+    mut f32 amp = 1.0;
+    mut f32 max_amp = 0.0;
+    mut u32 i = 0;
+    while (i < octaves) {
+        total += self.perlin3(x * freq, y * freq, z * freq) * amp;
+        max_amp += amp;
+        freq *= lacunarity;
+        amp *= gain;
+        i += 1;
+    }
+    return total / max_amp;
+}

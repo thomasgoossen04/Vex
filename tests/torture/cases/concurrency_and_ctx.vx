@@ -1,0 +1,64 @@
+// torture: run
+// torture: expect_stdout: concurrency_and_ctx ok
+
+module concurrency_and_ctx;
+
+import std.io;
+
+pub context {
+    int factor = 2;
+}
+
+struct SharedCounter {
+    pub Mutex<int> count;
+}
+
+int scale_with_ctx(int x) {
+    return x * ctx.factor;
+}
+
+void add_locked(SharedCounter* s, int n) {
+    mut int* guard = s.count.lock();
+    defer s.count.unlock();
+    *guard += n;
+}
+
+int main() {
+    ctx.factor = 3;
+
+    mut int[64] data;
+    for (i in 0..64) {
+        data[i] = (i as int) + 1;
+    }
+
+    mut int[64] out;
+    parallel for (i, x in data) {
+        out[i] = scale_with_ctx(x);
+    }
+
+    mut int sum = 0;
+    parallel for (x in out) reduce(+: sum) {
+        sum += x;
+    }
+    // 3 * (64 * 65 / 2) = 3 * 2080 = 6240
+    assert_eq(sum, 6240);
+
+    mut atomic<u64> hits = 0;
+    mut SharedCounter counter = SharedCounter {};
+    scope {
+        spawn add_locked(&counter, 10);
+        var j = spawn scale_with_ctx(14);
+        _ = hits.add(5);
+        int jres = j.wait();
+        assert_eq(jres, 42);
+    }
+    assert_eq(hits.load(MemoryOrder.acquire), 5);
+
+    mut int* final_count = counter.count.lock();
+    int got = *final_count;
+    counter.count.unlock();
+    assert_eq(got, 10);
+
+    io.println("concurrency_and_ctx ok");
+    return 0;
+}

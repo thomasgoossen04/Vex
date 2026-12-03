@@ -1,0 +1,18 @@
+// torture: expect_fail
+// torture: expect_error: E0595
+// A view of a global's buffer cannot be kept in a local: mutations of a global are not tracked.
+
+module memsafety_view_untracked_owner;
+
+import std.string.builder;
+import std.string.builder.StringBuilder;
+
+mut StringBuilder LOG = StringBuilder {};
+
+int main() {
+    LOG = builder.create(ctx.allocator);
+    defer LOG.destroy();
+    _ = LOG.append("hello");
+    string s = LOG.view();
+    return s.len as int;
+}

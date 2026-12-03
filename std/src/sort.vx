@@ -1,0 +1,628 @@
+/// Sorting and binary search (iterative, Power-of-10 compliant: no recursion).
+///
+/// - `sort.sort(slice)`: in-place introsort (explicit stack + heapsort fallback + insertion sort) for `T: ord`.
+/// - `sort.sort_by(slice, less)` / `sort.sort_by_ctx(slice, ctx, less)`: custom comparator variants.
+/// - `sort.stable_sort_by(slice, less, alloc)`: bottom-up iterative merge sort.
+/// - `sort.binary_search`, `lower_bound`, `upper_bound`, `is_sorted`, `reverse`, `rotate`.
+/// - Concrete comparators for primitives (`less_i32`, `less_u64`, `less_f32`, `less_string`, ...).
+module std.sort;
+
+import std.core.Option;
+import std.core.Status;
+import std.core.Ordering;
+import std.core.some;
+import std.core.none;
+import std.core.min;
+import std.core.swap;
+import std.mem;
+import std.mem.Allocator;
+import std.mem.AllocError;
+import std.string;
+
+// ----- Concrete comparators (for PriorityQueue, sort_by, stable_sort_by) -----
+
+pub bool less_i8(i8* a, i8* b) { return *a < *b; }
+pub bool less_i16(i16* a, i16* b) { return *a < *b; }
+pub bool less_i32(i32* a, i32* b) { return *a < *b; }
+pub bool less_i64(i64* a, i64* b) { return *a < *b; }
+pub bool less_isize(isize* a, isize* b) { return *a < *b; }
+
+pub bool less_u8(u8* a, u8* b) { return *a < *b; }
+pub bool less_u16(u16* a, u16* b) { return *a < *b; }
+pub bool less_u32(u32* a, u32* b) { return *a < *b; }
+pub bool less_u64(u64* a, u64* b) { return *a < *b; }
+pub bool less_usize(usize* a, usize* b) { return *a < *b; }
+
+pub bool less_f32(f32* a, f32* b) { return *a < *b; }
+pub bool less_f64(f64* a, f64* b) { return *a < *b; }
+pub bool less_string(string* a, string* b) { return string.compare(*a, *b) == Ordering.Less; }
+
+// ----- Slice manipulation -----
+
+/// Reverses the elements of `items` in place.
+pub void reverse<T>(mut T[] items) {
+    if (items.len <= 1) return;
+    mut usize lo = 0;
+    mut usize hi = items.len - 1;
+    while (lo < hi) {
+        swap(&mut items[lo], &mut items[hi]);
+        lo += 1;
+        hi -= 1;
+    }
+}
+
+/// Rotates `items` left by `mid` positions in place so that `items[mid]` becomes the first element.
+///
+/// # Panics
+///
+/// Panics if `mid > items.len`.
+pub void rotate<T>(mut T[] items, usize mid) {
+    assert(mid <= items.len, "sort.rotate requires mid <= items.len");
+    if (mid == 0 || mid == items.len || items.len <= 1) return;
+    reverse(@slice(&mut items[0], mid));
+    reverse(@slice(&mut items[mid], items.len - mid));
+    reverse(items);
+}
+
+// ----- Sortedness checks -----
+
+/// Returns `true` if `items` is sorted in non-decreasing order (`items[i - 1] <= items[i]`).
+pub bool is_sorted<T: ord>(T[] items) {
+    if (items.len <= 1) return true;
+    mut usize i = 1;
+    while (i < items.len) {
+        if (items[i] < items[i - 1]) return false;
+        i += 1;
+    }
+    return true;
+}
+
+/// Returns `true` if `items` is sorted according to comparator `less`.
+pub bool is_sorted_by<T>(T[] items, fn(T*, T*) -> bool less) {
+    if (items.len <= 1) return true;
+    mut usize i = 1;
+    while (i < items.len) {
+        if (less(&items[i], &items[i - 1])) return false;
+        i += 1;
+    }
+    return true;
+}
+
+/// Returns `true` if `items` is sorted according to context comparator `less`.
+pub bool is_sorted_by_ctx<T>(T[] items, void* ctx_ptr, fn(void*, T*, T*) -> bool less) {
+    if (items.len <= 1) return true;
+    mut usize i = 1;
+    while (i < items.len) {
+        if (less(ctx_ptr, &items[i], &items[i - 1])) return false;
+        i += 1;
+    }
+    return true;
+}
+
+// ----- Heapsort & Insertion sort helpers (for T: ord) -----
+
+void sift_down_ord<T: ord>(mut T[] s, usize start, usize end) {
+    mut usize root = start;
+    while (root * 2 + 1 < end) {
+        usize child = root * 2 + 1;
+        mut usize sw = root;
+        if (s[sw] < s[child]) sw = child;
+        if (child + 1 < end && s[sw] < s[child + 1]) sw = child + 1;
+        if (sw == root) return;
+        swap(&mut s[root], &mut s[sw]);
+        root = sw;
+    }
+}
+
+void heapsort_ord<T: ord>(mut T[] s) {
+    if (s.len <= 1) return;
+    mut usize start = s.len / 2;
+    while (start > 0) {
+        start -= 1;
+        sift_down_ord(s, start, s.len);
+    }
+    mut usize end = s.len;
+    while (end > 1) {
+        end -= 1;
+        swap(&mut s[0], &mut s[end]);
+        sift_down_ord(s, 0, end);
+    }
+}
+
+void insertion_sort_ord<T: ord>(mut T[] s) {
+    if (s.len <= 1) return;
+    mut usize i = 1;
+    while (i < s.len) {
+        T val = s[i];
+        mut usize j = i;
+        while (j > 0 && val < s[j - 1]) {
+            s[j] = s[j - 1];
+            j -= 1;
+        }
+        s[j] = val;
+        i += 1;
+    }
+}
+
+/// Sorts `items` in place in ascending order using an iterative introsort (O(n log n) worst-case, O(1) auxiliary space).
+pub void sort<T: ord>(mut T[] items) {
+    if (items.len <= 1) return;
+    mut usize[64] lo_stack = [];
+    mut usize[64] hi_stack = [];
+    mut u32[64] depth_stack = [];
+    mut usize sp = 0;
+
+    // 2 * floor(log2(len)) depth limit
+    mut u32 max_depth = 0;
+    mut usize n = items.len;
+    while (n > 1) {
+        n >>= 1;
+        max_depth += 2;
+    }
+
+    lo_stack[0] = 0;
+    hi_stack[0] = items.len;
+    depth_stack[0] = max_depth;
+    sp = 1;
+
+    while (sp > 0) {
+        sp -= 1;
+        mut usize lo = lo_stack[sp];
+        mut usize hi = hi_stack[sp];
+        mut u32 depth = depth_stack[sp];
+
+        while (hi - lo > 16) {
+            usize len = hi - lo;
+            if (depth == 0 || sp + 2 >= lo_stack.len) {
+                heapsort_ord(@slice(&mut items[lo], len));
+                break;
+            }
+            depth -= 1;
+
+            // Median-of-three pivot selection
+            usize mid = lo + len / 2;
+            usize last = hi - 1;
+            if (items[mid] < items[lo]) swap(&mut items[lo], &mut items[mid]);
+            if (items[last] < items[lo]) swap(&mut items[lo], &mut items[last]);
+            if (items[last] < items[mid]) swap(&mut items[mid], &mut items[last]);
+
+            T pivot = items[mid];
+            mut usize i = lo;
+            mut usize j = last;
+            while (true) {
+                while (items[i] < pivot) i += 1;
+                while (pivot < items[j]) j -= 1;
+                if (i >= j) break;
+                swap(&mut items[i], &mut items[j]);
+                i += 1;
+                if (j > 0) j -= 1;
+            }
+
+            // Push larger partition onto stack, loop on smaller partition
+            usize left_hi = j + 1;
+            usize right_lo = i;
+            usize left_len = left_hi - lo;
+            usize right_len = hi - right_lo;
+            if (left_len > right_len) {
+                if (left_len > 1) {
+                    lo_stack[sp] = lo;
+                    hi_stack[sp] = left_hi;
+                    depth_stack[sp] = depth;
+                    sp += 1;
+                }
+                lo = right_lo;
+            } else {
+                if (right_len > 1) {
+                    lo_stack[sp] = right_lo;
+                    hi_stack[sp] = hi;
+                    depth_stack[sp] = depth;
+                    sp += 1;
+                }
+                hi = left_hi;
+            }
+        }
+        if (hi - lo > 1 && hi - lo <= 16) {
+            insertion_sort_ord(@slice(&mut items[lo], hi - lo));
+        }
+    }
+    debug_assert(is_sorted(items), "sort postcondition: items must be sorted");
+}
+
+// ----- Comparator-based introsort -----
+
+void sift_down_by<T>(mut T[] s, usize start, usize end, fn(T*, T*) -> bool less) {
+    mut usize root = start;
+    while (root * 2 + 1 < end) {
+        usize child = root * 2 + 1;
+        mut usize sw = root;
+        if (less(&s[sw], &s[child])) sw = child;
+        if (child + 1 < end && less(&s[sw], &s[child + 1])) sw = child + 1;
+        if (sw == root) return;
+        swap(&mut s[root], &mut s[sw]);
+        root = sw;
+    }
+}
+
+void heapsort_by<T>(mut T[] s, fn(T*, T*) -> bool less) {
+    if (s.len <= 1) return;
+    mut usize start = s.len / 2;
+    while (start > 0) {
+        start -= 1;
+        sift_down_by(s, start, s.len, less);
+    }
+    mut usize end = s.len;
+    while (end > 1) {
+        end -= 1;
+        swap(&mut s[0], &mut s[end]);
+        sift_down_by(s, 0, end, less);
+    }
+}
+
+void insertion_sort_by<T>(mut T[] s, fn(T*, T*) -> bool less) {
+    if (s.len <= 1) return;
+    mut usize i = 1;
+    while (i < s.len) {
+        T val = s[i];
+        mut usize j = i;
+        while (j > 0 && less(&val, &s[j - 1])) {
+            s[j] = s[j - 1];
+            j -= 1;
+        }
+        s[j] = val;
+        i += 1;
+    }
+}
+
+/// Sorts `items` in place using comparator `less(a, b)` (which returns `true` when `*a` is strictly before `*b`).
+pub void sort_by<T>(mut T[] items, fn(T*, T*) -> bool less) {
+    if (items.len <= 1) return;
+    mut usize[64] lo_stack = [];
+    mut usize[64] hi_stack = [];
+    mut u32[64] depth_stack = [];
+    mut usize sp = 0;
+
+    mut u32 max_depth = 0;
+    mut usize n = items.len;
+    while (n > 1) {
+        n >>= 1;
+        max_depth += 2;
+    }
+
+    lo_stack[0] = 0;
+    hi_stack[0] = items.len;
+    depth_stack[0] = max_depth;
+    sp = 1;
+
+    while (sp > 0) {
+        sp -= 1;
+        mut usize lo = lo_stack[sp];
+        mut usize hi = hi_stack[sp];
+        mut u32 depth = depth_stack[sp];
+
+        while (hi - lo > 16) {
+            usize len = hi - lo;
+            if (depth == 0 || sp + 2 >= lo_stack.len) {
+                heapsort_by(@slice(&mut items[lo], len), less);
+                break;
+            }
+            depth -= 1;
+
+            usize mid = lo + len / 2;
+            usize last = hi - 1;
+            if (less(&items[mid], &items[lo])) swap(&mut items[lo], &mut items[mid]);
+            if (less(&items[last], &items[lo])) swap(&mut items[lo], &mut items[last]);
+            if (less(&items[last], &items[mid])) swap(&mut items[mid], &mut items[last]);
+
+            T pivot = items[mid];
+            mut usize i = lo;
+            mut usize j = last;
+            while (true) {
+                while (less(&items[i], &pivot)) i += 1;
+                while (less(&pivot, &items[j])) j -= 1;
+                if (i >= j) break;
+                swap(&mut items[i], &mut items[j]);
+                i += 1;
+                if (j > 0) j -= 1;
+            }
+
+            usize left_hi = j + 1;
+            usize right_lo = i;
+            usize left_len = left_hi - lo;
+            usize right_len = hi - right_lo;
+            if (left_len > right_len) {
+                if (left_len > 1) {
+                    lo_stack[sp] = lo;
+                    hi_stack[sp] = left_hi;
+                    depth_stack[sp] = depth;
+                    sp += 1;
+                }
+                lo = right_lo;
+            } else {
+                if (right_len > 1) {
+                    lo_stack[sp] = right_lo;
+                    hi_stack[sp] = hi;
+                    depth_stack[sp] = depth;
+                    sp += 1;
+                }
+                hi = left_hi;
+            }
+        }
+        if (hi - lo > 1 && hi - lo <= 16) {
+            insertion_sort_by(@slice(&mut items[lo], hi - lo), less);
+        }
+    }
+    debug_assert(is_sorted_by(items, less), "sort_by postcondition: items must be sorted");
+}
+
+// ----- Context comparator introsort -----
+
+void sift_down_ctx<T>(mut T[] s, usize start, usize end, void* ctx_ptr, fn(void*, T*, T*) -> bool less) {
+    mut usize root = start;
+    while (root * 2 + 1 < end) {
+        usize child = root * 2 + 1;
+        mut usize sw = root;
+        if (less(ctx_ptr, &s[sw], &s[child])) sw = child;
+        if (child + 1 < end && less(ctx_ptr, &s[sw], &s[child + 1])) sw = child + 1;
+        if (sw == root) return;
+        swap(&mut s[root], &mut s[sw]);
+        root = sw;
+    }
+}
+
+void heapsort_ctx<T>(mut T[] s, void* ctx_ptr, fn(void*, T*, T*) -> bool less) {
+    if (s.len <= 1) return;
+    mut usize start = s.len / 2;
+    while (start > 0) {
+        start -= 1;
+        sift_down_ctx(s, start, s.len, ctx_ptr, less);
+    }
+    mut usize end = s.len;
+    while (end > 1) {
+        end -= 1;
+        swap(&mut s[0], &mut s[end]);
+        sift_down_ctx(s, 0, end, ctx_ptr, less);
+    }
+}
+
+void insertion_sort_ctx<T>(mut T[] s, void* ctx_ptr, fn(void*, T*, T*) -> bool less) {
+    if (s.len <= 1) return;
+    mut usize i = 1;
+    while (i < s.len) {
+        T val = s[i];
+        mut usize j = i;
+        while (j > 0 && less(ctx_ptr, &val, &s[j - 1])) {
+            s[j] = s[j - 1];
+            j -= 1;
+        }
+        s[j] = val;
+        i += 1;
+    }
+}
+
+/// Sorts `items` in place using context comparator `less(ctx_ptr, a, b)`.
+pub void sort_by_ctx<T>(mut T[] items, void* ctx_ptr, fn(void*, T*, T*) -> bool less) {
+    if (items.len <= 1) return;
+    mut usize[64] lo_stack = [];
+    mut usize[64] hi_stack = [];
+    mut u32[64] depth_stack = [];
+    mut usize sp = 0;
+
+    mut u32 max_depth = 0;
+    mut usize n = items.len;
+    while (n > 1) {
+        n >>= 1;
+        max_depth += 2;
+    }
+
+    lo_stack[0] = 0;
+    hi_stack[0] = items.len;
+    depth_stack[0] = max_depth;
+    sp = 1;
+
+    while (sp > 0) {
+        sp -= 1;
+        mut usize lo = lo_stack[sp];
+        mut usize hi = hi_stack[sp];
+        mut u32 depth = depth_stack[sp];
+
+        while (hi - lo > 16) {
+            usize len = hi - lo;
+            if (depth == 0 || sp + 2 >= lo_stack.len) {
+                heapsort_ctx(@slice(&mut items[lo], len), ctx_ptr, less);
+                break;
+            }
+            depth -= 1;
+
+            usize mid = lo + len / 2;
+            usize last = hi - 1;
+            if (less(ctx_ptr, &items[mid], &items[lo])) swap(&mut items[lo], &mut items[mid]);
+            if (less(ctx_ptr, &items[last], &items[lo])) swap(&mut items[lo], &mut items[last]);
+            if (less(ctx_ptr, &items[last], &items[mid])) swap(&mut items[mid], &mut items[last]);
+
+            T pivot = items[mid];
+            mut usize i = lo;
+            mut usize j = last;
+            while (true) {
+                while (less(ctx_ptr, &items[i], &pivot)) i += 1;
+                while (less(ctx_ptr, &pivot, &items[j])) j -= 1;
+                if (i >= j) break;
+                swap(&mut items[i], &mut items[j]);
+                i += 1;
+                if (j > 0) j -= 1;
+            }
+
+            usize left_hi = j + 1;
+            usize right_lo = i;
+            usize left_len = left_hi - lo;
+            usize right_len = hi - right_lo;
+            if (left_len > right_len) {
+                if (left_len > 1) {
+                    lo_stack[sp] = lo;
+                    hi_stack[sp] = left_hi;
+                    depth_stack[sp] = depth;
+                    sp += 1;
+                }
+                lo = right_lo;
+            } else {
+                if (right_len > 1) {
+                    lo_stack[sp] = right_lo;
+                    hi_stack[sp] = hi;
+                    depth_stack[sp] = depth;
+                    sp += 1;
+                }
+                hi = left_hi;
+            }
+        }
+        if (hi - lo > 1 && hi - lo <= 16) {
+            insertion_sort_ctx(@slice(&mut items[lo], hi - lo), ctx_ptr, less);
+        }
+    }
+    debug_assert(is_sorted_by_ctx(items, ctx_ptr, less), "sort_by_ctx postcondition: items must be sorted");
+}
+
+// ----- Iterative bottom-up stable merge sort -----
+
+/// Stably sorts `items` using comparator `less` and a temporary buffer allocated from `alloc`.
+pub Status<AllocError> stable_sort_by<T>(mut T[] items, fn(T*, T*) -> bool less, mut Allocator alloc) {
+    if (items.len <= 1) return Status.Ok;
+    var res = mem.alloc_slice<T>(alloc, items.len);
+    match (res) {
+        Result.Err { error } => return Status.Err { error: error };
+        Result.Ok { value } => {
+            mut T[] scratch = value;
+            defer mem.free_slice<T>(alloc, scratch);
+
+            // Start with 16-element insertion-sorted runs
+            usize run_size = 16;
+            mut usize start = 0;
+            while (start < items.len) {
+                usize end = min(start + run_size, items.len);
+                insertion_sort_by(@slice(&mut items[start], end - start), less);
+                start = end;
+            }
+
+            mut usize width = run_size;
+            while (width < items.len) {
+                mut usize lo = 0;
+                while (lo < items.len) {
+                    usize mid = min(lo + width, items.len);
+                    usize hi = min(lo + width * 2, items.len);
+                    if (mid < hi) {
+                        mut usize i = lo;
+                        mut usize j = mid;
+                        mut usize k = lo;
+                        while (i < mid && j < hi) {
+                            if (less(&items[j], &items[i])) {
+                                scratch[k] = items[j];
+                                j += 1;
+                            } else {
+                                scratch[k] = items[i];
+                                i += 1;
+                            }
+                            k += 1;
+                        }
+                        while (i < mid) {
+                            scratch[k] = items[i];
+                            i += 1;
+                            k += 1;
+                        }
+                        while (j < hi) {
+                            scratch[k] = items[j];
+                            j += 1;
+                            k += 1;
+                        }
+                        mut usize c = lo;
+                        while (c < hi) {
+                            items[c] = scratch[c];
+                            c += 1;
+                        }
+                    }
+                    lo += width * 2;
+                }
+                width *= 2;
+            }
+            debug_assert(is_sorted_by(items, less), "stable_sort_by postcondition");
+            return Status.Ok;
+        };
+    }
+}
+
+// ----- Binary search -----
+
+/// Returns the first index `i` in sorted `items` where `!(items[i] < target)` (or `items.len` if all elements are `< target`).
+pub usize lower_bound<T: ord>(T[] items, T target) {
+    mut usize lo = 0;
+    mut usize hi = items.len;
+    while (lo < hi) {
+        usize mid = lo + (hi - lo) / 2;
+        if (items[mid] < target) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    return lo;
+}
+
+/// Returns the first index `i` in sorted `items` where `target < items[i]` (or `items.len` if all elements are `<= target`).
+pub usize upper_bound<T: ord>(T[] items, T target) {
+    mut usize lo = 0;
+    mut usize hi = items.len;
+    while (lo < hi) {
+        usize mid = lo + (hi - lo) / 2;
+        if (target < items[mid]) {
+            hi = mid;
+        } else {
+            lo = mid + 1;
+        }
+    }
+    return lo;
+}
+
+/// Binary searches sorted `items` for `target`, returning its index if found or `Option.None`.
+pub Option<usize> binary_search<T: ord>(T[] items, T target) {
+    usize idx = lower_bound(items, target);
+    if (idx < items.len && items[idx] == target) {
+        return some(idx);
+    }
+    return none();
+}
+
+/// Returns the first index `i` in sorted `items` where `!less(&items[i], &target)`.
+pub usize lower_bound_by<T>(T[] items, T target, fn(T*, T*) -> bool less) {
+    mut usize lo = 0;
+    mut usize hi = items.len;
+    while (lo < hi) {
+        usize mid = lo + (hi - lo) / 2;
+        if (less(&items[mid], &target)) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    return lo;
+}
+
+/// Returns the first index `i` in sorted `items` where `less(&target, &items[i])`.
+pub usize upper_bound_by<T>(T[] items, T target, fn(T*, T*) -> bool less) {
+    mut usize lo = 0;
+    mut usize hi = items.len;
+    while (lo < hi) {
+        usize mid = lo + (hi - lo) / 2;
+        if (less(&target, &items[mid])) {
+            hi = mid;
+        } else {
+            lo = mid + 1;
+        }
+    }
+    return lo;
+}
+
+/// Binary searches sorted `items` for `target` using comparator `less`.
+pub Option<usize> binary_search_by<T>(T[] items, T target, fn(T*, T*) -> bool less) {
+    usize idx = lower_bound_by(items, target, less);
+    if (idx < items.len && !less(&target, &items[idx])) {
+        return some(idx);
+    }
+    return none();
+}

@@ -1,0 +1,433 @@
+/// The `clib` module kind: normal C plus a C header (`<c_prefix>.h`) declaring the module's `pub`
+/// functions, structs, simple enums and globals, so C code can call into Vex ([clib modules](spec:module-kinds/clib-modules)).
+///
+/// A `pub` struct whose fields are all `pub` is exported with its layout; one with private fields is an
+/// opaque handle C can only use through pointers.
+///
+/// Exported names are the mangled C names (`mylib_add`) unless an item carries
+/// `@c_name("name")` (from the implicit `std.clib` prelude). Every exported signature must be
+/// C-compatible: primitives, `string` (as `vx_string`), simple enums and `pub` structs of this
+/// module by value, and pointers to C-compatible types or to any struct (an opaque handle in C).
+module clib_emitter;
+
+import std.core.*;
+import std.emit as em;
+import std.emit.*;
+import std.string;
+import std.string.builder;
+import std.string.builder.StringBuilder;
+
+struct Clib : ModuleEmitter {}
+
+KindInfo info(Clib* self) {
+    return KindInfo { mode: EmitMode.AlongsideC, policy: em.permissive(), prelude: "std.clib.*" };
+}
+
+// ----- names -----
+
+/// The `@c_name("...")` override, if any.
+Option<string> c_name_attr(AttrIR[] attrs) {
+    return em.attr_value(attrs, "c_name", "name");
+}
+
+string export_name(string c_name, AttrIR[] attrs) {
+    return c_name_attr(attrs).unwrap_or(c_name);
+}
+
+/// The C name a struct or enum type has in the header (and, after `link_name`, in the emitted C).
+string type_export_name(ModuleIR* m, TypeIR* t) {
+    if (t.local >= 0) {
+        if (t.kind == TypeKind.Struct) {
+            StructIR* s = &m.structs[t.local as usize];
+            return export_name(s.c_name, s.attrs);
+        }
+        if (t.kind == TypeKind.Enum) {
+            EnumIR* e = &m.enums[t.local as usize];
+            return export_name(e.c_name, e.attrs);
+        }
+    }
+    return t.c_name;
+}
+
+// ----- C compatibility -----
+
+/// A `pub` struct with only `pub` fields: C sees its layout. Other structs are opaque in C.
+bool transparent(StructIR* s) {
+    if (!s.is_pub) return false;
+    for (f in s.fields) {
+        if (!f.is_pub) return false;
+    }
+    return true;
+}
+
+bool is_transparent_type(ModuleIR* m, TypeIR* t) {
+    return t.kind == TypeKind.Struct && t.local >= 0 && transparent(&m.structs[t.local as usize]);
+}
+
+/// Like `abi_problem`, but fixed arrays are allowed (inside exported structs they map to C arrays).
+string field_problem(ModuleIR* m, u32 t) {
+    TypeIR* ty = m.type_at(t);
+    if (ty.kind == TypeKind.Array) return field_problem(m, ty.elem);
+    return abi_problem(m, t);
+}
+
+/// Why type `t` cannot appear by value in an exported signature or exported struct; empty when it can.
+string abi_problem(ModuleIR* m, u32 t) {
+    TypeIR* ty = m.type_at(t);
+    if (ty.kind == TypeKind.Prim || ty.kind == TypeKind.String) return "";
+    if (ty.kind == TypeKind.Distinct) return abi_problem(m, ty.elem);
+    if (ty.kind == TypeKind.Ptr) {
+        TypeIR* e = m.type_at(ty.elem);
+        // Pointers to any struct are fine: C sees an opaque handle unless the struct is exported.
+        if (e.kind == TypeKind.Struct) return "";
+        return abi_problem(m, ty.elem);
+    }
+    if (ty.kind == TypeKind.Struct) {
+        if (ty.local < 0) return "is a struct from another module; pass it by pointer or export it from a clib module";
+        StructIR* s = &m.structs[ty.local as usize];
+        if (!s.is_pub) return "is a private struct; make it `pub` to export it by value";
+        if (!transparent(s)) return "has private fields, so C only sees it as an opaque handle; pass it by pointer";
+        return "";
+    }
+    if (ty.kind == TypeKind.Enum) {
+        if (ty.local < 0) return "is an enum from another module";
+        EnumIR* e = &m.enums[ty.local as usize];
+        if (e.is_tagged) return "is a tagged union, which has no stable C layout";
+        if (!e.is_pub) return "is a private enum; make it `pub` to export it";
+        return "";
+    }
+    if (ty.kind == TypeKind.Slice) return "is a slice; take a pointer and a `usize` length instead";
+    if (ty.kind == TypeKind.Array) return "is a fixed array; wrap it in a struct or pass a pointer";
+    return "has no C representation";
+}
+
+void check_type(ModuleIR* m, mut EmitCtx* ec, u32 t, Span span, string what) {
+    mut string problem = abi_problem(m, t);
+    if (what == "field") problem = field_problem(m, t);
+    if (problem.len == 0) return;
+    mut StringBuilder msg = builder.create(ctx.allocator);
+    _ = msg.append(what);
+    _ = msg.append(" type `");
+    _ = msg.append(m.type_at(t).name);
+    _ = msg.append("` ");
+    _ = msg.append(problem);
+    ec.error(span, msg.finish());
+}
+
+void check(mut Clib* self, ModuleIR* m, mut EmitCtx* ec) {
+    for (f in m.funcs) {
+        if (!f.is_pub) continue;
+        if (f.name == "main") {
+            ec.warn(f.span, "`main` of a clib module is not exported in the header");
+            continue;
+        }
+        check_type(m, ec, f.ret, f.span, "return");
+        for (p in f.params) {
+            check_type(m, ec, p.ty, f.span, "parameter");
+        }
+    }
+    for (s in m.structs) {
+        if (!transparent(&s)) continue;
+        for (fl in s.fields) {
+            check_type(m, ec, fl.ty, s.span, "field");
+        }
+    }
+    for (g in m.globals) {
+        if (g.is_pub) check_type(m, ec, g.ty, g.span, "global");
+    }
+}
+
+// ----- header -----
+
+string prim_c(string name) {
+    if (name == "i8") return "int8_t";
+    if (name == "i16") return "int16_t";
+    if (name == "i32") return "int32_t";
+    if (name == "i64") return "int64_t";
+    if (name == "u8") return "uint8_t";
+    if (name == "u16") return "uint16_t";
+    if (name == "u32") return "uint32_t";
+    if (name == "u64") return "uint64_t";
+    if (name == "usize") return "size_t";
+    if (name == "isize") return "ptrdiff_t";
+    if (name == "f32") return "float";
+    if (name == "f64") return "double";
+    return name;
+}
+
+/// Appends the C spelling of type `t`.
+void c_type(ModuleIR* m, u32 t, mut StringBuilder* out) {
+    TypeIR* ty = m.type_at(t);
+    if (ty.kind == TypeKind.Prim) {
+        _ = out.append(prim_c(ty.name));
+    } else if (ty.kind == TypeKind.String) {
+        _ = out.append("vx_string");
+    } else if (ty.kind == TypeKind.Ptr) {
+        TypeIR* e = m.type_at(ty.elem);
+        if (e.kind == TypeKind.Ptr) {
+            c_type(m, ty.elem, out);
+            if (ty.mutable) {
+                _ = out.append("*");
+            } else {
+                _ = out.append(" const*");
+            }
+        } else {
+            if (!ty.mutable) _ = out.append("const ");
+            c_type(m, ty.elem, out);
+            _ = out.append("*");
+        }
+    } else if (ty.kind == TypeKind.Array) {
+        c_type(m, ty.elem, out);
+    } else if (ty.kind == TypeKind.Struct || ty.kind == TypeKind.Enum) {
+        _ = out.append(type_export_name(m, ty));
+    } else if (ty.kind == TypeKind.Distinct) {
+        _ = out.append(ty.c_name);
+    } else {
+        _ = out.append("void");
+    }
+}
+
+/// `[N]` suffixes of a fixed-array field (`int[2][3]` -> `[3][2]` order as Vex nests them).
+void array_suffix(ModuleIR* m, u32 t, mut StringBuilder* out) {
+    TypeIR* ty = m.type_at(t);
+    if (ty.kind != TypeKind.Array) return;
+    _ = out.append("[");
+    append_int(out, ty.len as i64);
+    _ = out.append("]");
+    array_suffix(m, ty.elem, out);
+}
+
+void doc_comment(mut StringBuilder* out, string doc, string indent) {
+    if (doc.len == 0) return;
+    _ = out.append(indent);
+    _ = out.append("/**\n");
+    mut string.SplitIter lines = string.lines(doc);
+    while (true) {
+        var line = lines.next();
+        if (line.is_none()) break;
+        _ = out.append(indent);
+        _ = out.append(" *");
+        string l = line.unwrap();
+        if (l.len > 0) {
+            _ = out.append(" ");
+            _ = out.append(l);
+        }
+        _ = out.append("\n");
+    }
+    _ = out.append(indent);
+    _ = out.append(" */\n");
+}
+
+void append_int(mut StringBuilder* out, i64 v) {
+    mut u8[24] digits;
+    mut usize n = 0;
+    mut u64 x = 0;
+    if (v < 0) {
+        _ = out.append_byte('-');
+        x = (-(v + 1)) as u64 + 1;
+    } else {
+        x = v as u64;
+    }
+    while (true) {
+        digits[n] = ('0' as u64 + x % 10) as u8;
+        n += 1;
+        x /= 10;
+        if (x == 0) break;
+    }
+    while (n > 0) {
+        n -= 1;
+        _ = out.append_byte(digits[n]);
+    }
+}
+
+/// Records every struct reached only through pointers (opaque handles in C) in `out`, once.
+void collect_opaque(ModuleIR* m, u32 t, mut StringBuilder* out, mut StringBuilder* seen) {
+    TypeIR* ty = m.type_at(t);
+    if (ty.kind != TypeKind.Ptr) return;
+    TypeIR* e = m.type_at(ty.elem);
+    if (e.kind == TypeKind.Ptr) {
+        collect_opaque(m, ty.elem, out, seen);
+        return;
+    }
+    if (e.kind != TypeKind.Struct) return;
+    if (is_transparent_type(m, e)) return;
+    string name = type_export_name(m, e);
+    // `seen` holds `|name|` markers.
+    mut StringBuilder key = builder.create(ctx.allocator);
+    _ = key.append("|");
+    _ = key.append(name);
+    _ = key.append("|");
+    if (string.contains(seen.view(), key.view())) return;
+    _ = seen.append(key.view());
+    _ = out.append("typedef struct ");
+    _ = out.append(name);
+    _ = out.append(" ");
+    _ = out.append(name);
+    _ = out.append(";\n");
+}
+
+void emit(mut Clib* self, ModuleIR* m, mut EmitCtx* ec) {
+    // Apply `@c_name` renames to the emitted C first.
+    for (f in m.funcs) {
+        var n = c_name_attr(f.attrs);
+        if (n.is_some()) ec.link_name(f.c_name, n.unwrap());
+    }
+    for (s in m.structs) {
+        var n = c_name_attr(s.attrs);
+        if (n.is_some()) ec.link_name(s.c_name, n.unwrap());
+    }
+    for (e in m.enums) {
+        var n = c_name_attr(e.attrs);
+        if (n.is_some()) ec.link_name(e.c_name, n.unwrap());
+    }
+    for (g in m.globals) {
+        var n = c_name_attr(g.attrs);
+        if (n.is_some()) ec.link_name(g.c_name, n.unwrap());
+    }
+
+    mut StringBuilder guard = builder.create(ctx.allocator);
+    for (c in m.c_prefix) {
+        _ = guard.append_byte(string.ascii_upper(c));
+    }
+    _ = guard.append("_H");
+
+    mut StringBuilder h = builder.create(ctx.allocator);
+    _ = h.append("/* Generated by vex from clib module `");
+    _ = h.append(m.path);
+    _ = h.append("`. Do not edit. */\n#ifndef ");
+    _ = h.append(guard.view());
+    _ = h.append("\n#define ");
+    _ = h.append(guard.view());
+    _ = h.append("\n\n#include <stdbool.h>\n#include <stddef.h>\n#include <stdint.h>\n\n");
+    _ = h.append("#ifdef __cplusplus\nextern \"C\" {\n#endif\n\n");
+    _ = h.append("#ifndef VX_STRING_DEFINED\n#define VX_STRING_DEFINED\n");
+    _ = h.append("/* A Vex `string`: UTF-8 bytes, not NUL-terminated. */\n");
+    _ = h.append("typedef struct vx_string {\n    const uint8_t* ptr;\n    size_t len;\n} vx_string;\n#endif\n");
+
+    // Opaque handles.
+    mut StringBuilder opaque = builder.create(ctx.allocator);
+    mut StringBuilder seen = builder.create(ctx.allocator);
+    for (f in m.funcs) {
+        if (!f.is_pub || f.name == "main") continue;
+        collect_opaque(m, f.ret, &mut opaque, &mut seen);
+        for (p in f.params) {
+            collect_opaque(m, p.ty, &mut opaque, &mut seen);
+        }
+    }
+    for (s in m.structs) {
+        if (!transparent(&s)) continue;
+        for (fl in s.fields) {
+            collect_opaque(m, fl.ty, &mut opaque, &mut seen);
+        }
+    }
+    for (g in m.globals) {
+        if (g.is_pub) collect_opaque(m, g.ty, &mut opaque, &mut seen);
+    }
+    if (opaque.len() > 0) {
+        _ = h.append("\n");
+        _ = h.append(opaque.view());
+    }
+
+    // Distinct nominal types: typedef <base> <c_name>;
+    mut bool any_distinct = false;
+    for (t in m.types) {
+        if (t.kind != TypeKind.Distinct) continue;
+        if (!any_distinct) _ = h.append("\n");
+        any_distinct = true;
+        _ = h.append("typedef ");
+        c_type(m, t.elem, &mut h);
+        _ = h.append(" ");
+        _ = h.append(t.c_name);
+        _ = h.append(";\n");
+    }
+
+    // Simple enums: a fixed `int32_t` typedef plus constants (the layout Vex uses).
+    for (e in m.enums) {
+        if (!e.is_pub || e.is_tagged) continue;
+        string name = export_name(e.c_name, e.attrs);
+        _ = h.append("\n");
+        doc_comment(&mut h, e.doc, "");
+        _ = h.append("typedef int32_t ");
+        _ = h.append(name);
+        _ = h.append(";\nenum {\n");
+        for (v in e.variants) {
+            _ = h.append("    ");
+            _ = h.append(v.c_name);
+            _ = h.append(" = ");
+            append_int(&mut h, v.discr);
+            _ = h.append(",\n");
+        }
+        _ = h.append("};\n");
+    }
+
+    // Structs, in dependency order.
+    for (s in m.structs) {
+        if (!transparent(&s)) continue;
+        string name = export_name(s.c_name, s.attrs);
+        _ = h.append("\n");
+        doc_comment(&mut h, s.doc, "");
+        _ = h.append("typedef struct ");
+        _ = h.append(name);
+        _ = h.append(" {\n");
+        for (fl in s.fields) {
+            _ = h.append("    ");
+            c_type(m, fl.ty, &mut h);
+            _ = h.append(" ");
+            _ = h.append(fl.name);
+            array_suffix(m, fl.ty, &mut h);
+            _ = h.append(";\n");
+        }
+        if (s.fields.len == 0) {
+            _ = h.append("    char vx_empty;\n");
+        }
+        _ = h.append("} ");
+        _ = h.append(name);
+        _ = h.append(";\n");
+    }
+
+    // Globals.
+    mut bool any_global = false;
+    for (g in m.globals) {
+        if (!g.is_pub) continue;
+        if (!any_global) _ = h.append("\n");
+        any_global = true;
+        doc_comment(&mut h, g.doc, "");
+        _ = h.append("extern ");
+        if (!g.mutable) _ = h.append("const ");
+        c_type(m, g.ty, &mut h);
+        _ = h.append(" ");
+        _ = h.append(export_name(g.c_name, g.attrs));
+        _ = h.append(";\n");
+    }
+
+    // Functions.
+    for (f in m.funcs) {
+        if (!f.is_pub || f.name == "main") continue;
+        _ = h.append("\n");
+        doc_comment(&mut h, f.doc, "");
+        c_type(m, f.ret, &mut h);
+        _ = h.append(" ");
+        _ = h.append(export_name(f.c_name, f.attrs));
+        _ = h.append("(");
+        if (f.params.len == 0) _ = h.append("void");
+        for (i, p in f.params) {
+            if (i > 0) _ = h.append(", ");
+            c_type(m, p.ty, &mut h);
+            _ = h.append(" ");
+            _ = h.append(p.name);
+        }
+        _ = h.append(");\n");
+    }
+
+    _ = h.append("\n#ifdef __cplusplus\n}\n#endif\n\n#endif\n");
+
+    mut StringBuilder file = builder.create(ctx.allocator);
+    _ = file.append(m.c_prefix);
+    _ = file.append(".h");
+    ec.add_file(file.view(), h.view());
+}
+
+int main() {
+    mut Clib k = Clib {};
+    return em.run(&mut k);
+}

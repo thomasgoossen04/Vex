@@ -1,0 +1,11 @@
+// torture: known_unsound
+// Pointer casts can change the pointee type: writing a big struct through a u8 overflows the stack.
+
+module memsafety_cast_type_pun;
+struct Big { i64 a; i64 b; i64 c; i64 d; }
+int main() {
+    mut u8 tiny = 0;
+    mut Big* b = &mut tiny as mut Big*;
+    b.d = 42;
+    return 0;
+}

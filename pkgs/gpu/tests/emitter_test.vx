@@ -1,0 +1,48 @@
+module emitter_test;
+
+import std.core.*;
+import std.string;
+import gpu;
+import gpu.backend.*;
+import test_shaders;
+
+test "gpu module registers vertex, fragment, and compute shaders with SPIR-V and GLSL" {
+    assert(registered_shader_count() >= 3, "expected at least 3 registered shaders");
+
+    ShaderEntry vs = gpu.shader("test_shaders", "vs_main");
+    assert_eq(vs.module_name, "test_shaders");
+    assert_eq(vs.entry_name, "vs_main");
+    assert(vs.spirv.len > 10, "vertex SPIR-V should be non-empty");
+    assert_eq(vs.spirv[0], 0x07230203 as u32);
+    assert_eq(vs.spirv[1], 0x00010600 as u32);
+    assert(string.contains(vs.glsl, "gl_Position"), "vertex GLSL should assign gl_Position");
+    assert(string.contains(vs.glsl, "gl_Position.z = 2.0 * gl_Position.z - gl_Position.w;"), "vertex GLSL should remap [0, 1] clip depth without clip control");
+    assert(string.contains(vs.hlsl, "SV_Position"), "vertex HLSL should declare SV_Position");
+    assert(string.contains(vs.hlsl, "cbuffer _vx_push_block"), "vertex HLSL should declare push cbuffer");
+    assert_eq(vs.vertex_stride, 24 as u32);
+    assert_eq(vs.push_size, 96 as u32);
+
+    ShaderEntry fs = gpu.shader("test_shaders", "fs_main");
+    assert(fs.spirv.len > 10, "fragment SPIR-V should be non-empty");
+    assert_eq(fs.spirv[0], 0x07230203 as u32);
+    assert(string.contains(fs.glsl, "_vx_frag_color"), "fragment GLSL should write _vx_frag_color");
+    assert(string.contains(fs.hlsl, "SV_Target0"), "fragment HLSL should output SV_Target0");
+
+    ShaderEntry cs = gpu.shader("test_shaders", "cs_scale");
+    assert_eq(cs.local_x, 64 as u32);
+    assert_eq(cs.local_y, 1 as u32);
+    assert_eq(cs.local_z, 1 as u32);
+    assert(cs.spirv.len > 10, "compute SPIR-V should be non-empty");
+    assert_eq(cs.spirv[0], 0x07230203 as u32);
+    assert(string.contains(cs.glsl, "gl_GlobalInvocationID.x"), "compute GLSL should use gl_GlobalInvocationID");
+    assert(string.contains(cs.glsl, "local_size_x = 64"), "compute GLSL should declare local_size_x = 64");
+    assert(string.contains(cs.hlsl, "[numthreads(64, 1, 1)]"), "compute HLSL should declare numthreads");
+
+    // Shared struct layout check: FrameUniforms is usable on CPU directly!
+    test_shaders.FrameUniforms u = test_shaders.FrameUniforms {
+        flags: 7,
+        time: 1.5,
+    };
+    assert_eq(u.flags, 7 as u32);
+    assert_eq(@sizeof(test_shaders.FrameUniforms), 96 as usize);
+}

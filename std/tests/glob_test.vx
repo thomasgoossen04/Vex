@@ -1,0 +1,92 @@
+module std.tests.glob_test;
+
+import std.collections.list.List;
+import std.core.*;
+import std.fs;
+import std.glob;
+import std.glob.GlobError;
+import std.path;
+import std.string;
+import std.string.builder;
+import std.string.builder.StringBuilder;
+
+test "glob match_str and char classes" {
+    assert(glob.match_str("*.vx", "main.vx"));
+    assert(glob.match_str("a*b*c", "aXXbYYc"));
+    assert(!glob.match_str("a*b*c", "aXXbYYd"));
+    assert(glob.match_str("file_?.txt", "file_1.txt"));
+    assert(!glob.match_str("file_?.txt", "file_12.txt"));
+    assert(glob.match_str("[a-z][0-9]", "k7"));
+    assert(!glob.match_str("[a-z][0-9]", "K7"));
+    assert(glob.match_str("[!0-9]x", "ax"));
+    assert(!glob.match_str("[!0-9]x", "5x"));
+    assert(glob.match_str("a\\*b", "a*b"));
+    assert(!glob.match_str("a\\*b", "axb"));
+}
+
+test "glob match_pattern path-aware and doublestar" {
+    assert(glob.match_pattern("src/*.vx", "src/main.vx"));
+    assert(!glob.match_pattern("src/*.vx", "src/sub/main.vx"));
+    assert(glob.match_pattern("src/**/*.vx", "src/main.vx"));
+    assert(glob.match_pattern("src/**/*.vx", "src/a/main.vx"));
+    assert(glob.match_pattern("src/**/*.vx", "src/a/b/c/main.vx"));
+    assert(!glob.match_pattern("src/**/*.vx", "other/main.vx"));
+    assert(glob.match_pattern("/etc/*.conf", "/etc/hosts.conf"));
+    assert(!glob.match_pattern("/etc/*.conf", "etc/hosts.conf"));
+}
+
+test "glob validate" {
+    assert(glob.validate("src/**/*.vx").is_ok());
+    assert_eq(glob.validate("a[b-z").unwrap_err(), GlobError.UnclosedClass);
+    assert_eq(glob.validate("abc\\").unwrap_err(), GlobError.TrailingEscape);
+}
+
+test "glob expand on filesystem" {
+    mut StringBuilder base_sb = builder.create(ctx.allocator);
+    defer base_sb.destroy();
+    _ = path.join(&mut base_sb, fs.temp_dir(), "vex_glob_test_dir").unwrap();
+    string base = base_sb.view();
+
+    mut StringBuilder sub_sb = builder.create(ctx.allocator);
+    defer sub_sb.destroy();
+    _ = path.join(&mut sub_sb, base, "sub").unwrap();
+    string sub = sub_sb.view();
+
+    fs.make_dir_all(sub).unwrap();
+
+    mut StringBuilder f1_sb = builder.create(ctx.allocator);
+    defer f1_sb.destroy();
+    _ = path.join(&mut f1_sb, base, "a.vx").unwrap();
+    string f1 = f1_sb.view();
+
+    mut StringBuilder f2_sb = builder.create(ctx.allocator);
+    defer f2_sb.destroy();
+    _ = path.join(&mut f2_sb, sub, "b.vx").unwrap();
+    string f2 = f2_sb.view();
+
+    mut StringBuilder f3_sb = builder.create(ctx.allocator);
+    defer f3_sb.destroy();
+    _ = path.join(&mut f3_sb, sub, "c.txt").unwrap();
+    string f3 = f3_sb.view();
+
+    fs.write_file(f1, string.as_bytes("1")).unwrap();
+    fs.write_file(f2, string.as_bytes("2")).unwrap();
+    fs.write_file(f3, string.as_bytes("3")).unwrap();
+    defer {
+        _ = fs.remove(f1);
+        _ = fs.remove(f2);
+        _ = fs.remove(f3);
+        _ = fs.remove_dir(sub);
+        _ = fs.remove_dir(base);
+    }
+
+    mut StringBuilder pat_sb = builder.create(ctx.allocator);
+    defer pat_sb.destroy();
+    _ = path.join(&mut pat_sb, base, "**/*.vx").unwrap();
+
+    mut List<string> found = glob.expand(ctx.allocator, pat_sb.view()).unwrap();
+    defer glob.free_matches(ctx.allocator, &mut found);
+    assert_eq(found.len(), 2 as usize);
+    assert(string.ends_with(found.items()[0], "a.vx"));
+    assert(string.ends_with(found.items()[1], "b.vx"));
+}

@@ -1,0 +1,606 @@
+/// Networking over TCP and UDP (IPv4 and IPv6): addresses (`IpAddr`, `SocketAddr`, parsing and
+/// formatting), DNS resolution (`resolve`), `TcpListener`, `TcpStream` (an `io.Reader` and
+/// `io.Writer`), and `UdpSocket`, with timeouts and non-blocking mode.
+///
+/// All calls block unless a socket was switched with `set_nonblocking(true)`, in which case an
+/// operation that would wait fails with `IoError.WouldBlock`. Failures are `io.IoError` values
+/// (`ConnectionRefused`, `TimedOut`, `AddrInUse`, ...). Close every socket with `close()`.
+///
+/// ```vex no_run
+/// import std.io;
+/// import std.net;
+///
+/// mut net.TcpStream s = net.connect_host("example.com", 80).unwrap();
+/// defer s.close();
+/// io.write_str(&mut s, "HEAD / HTTP/1.0\r\nHost: example.com\r\n\r\n").unwrap();
+/// mut u8[512] buf = [];
+/// usize n = s.read(&mut buf).unwrap();
+/// ```
+module std.net;
+
+import std.core.Option;
+import std.core.Result;
+import std.core.Status;
+import std.core.err;
+import std.core.min;
+import std.core.ok;
+import std.fmt;
+import std.fmt.Formattable;
+import std.fmt.Spec;
+import std.io;
+import std.io.IoError;
+import std.io.Reader;
+import std.io.Writer;
+import std.string;
+import std.time.Duration;
+
+@c_import("vx_net.h") as sys;
+
+// ----- Addresses -----
+
+/// Address family of an `IpAddr`.
+pub enum Family {
+    V4,
+    V6,
+}
+
+/// An IPv4 or IPv6 address. IPv4 uses `bytes[0..4]`; `scope_id` is the IPv6 zone (interface index)
+/// for link-local addresses, else 0. Implements `fmt.Formattable` (`127.0.0.1`, `::1`).
+pub struct IpAddr : Formattable {
+    pub Family family;
+    pub u8[16] bytes;
+    pub u32 scope_id;
+}
+
+/// An IP address plus a port. Implements `fmt.Formattable` (`127.0.0.1:80`, `[::1]:80`).
+pub struct SocketAddr : Formattable {
+    pub IpAddr ip;
+    pub u16 port;
+}
+
+/// Returns the IPv4 address `a.b.c.d`.
+pub IpAddr ipv4(u8 a, u8 b, u8 c, u8 d) {
+    mut IpAddr ip = IpAddr { family: Family.V4 };
+    ip.bytes[0] = a;
+    ip.bytes[1] = b;
+    ip.bytes[2] = c;
+    ip.bytes[3] = d;
+    return ip;
+}
+
+/// Returns the IPv6 address made of eight 16-bit groups (`ipv6([0, 0, 0, 0, 0, 0, 0, 1])` is `::1`).
+pub IpAddr ipv6(u16[8] groups) {
+    mut IpAddr ip = IpAddr { family: Family.V6 };
+    for (i in 0..8 as usize) {
+        ip.bytes[2 * i] = (groups[i] >> 8) as u8;
+        ip.bytes[2 * i + 1] = groups[i] as u8;
+    }
+    return ip;
+}
+
+/// `127.0.0.1`.
+pub IpAddr localhost_v4() { return ipv4(127, 0, 0, 1); }
+/// `0.0.0.0` (all IPv4 interfaces, for binding).
+pub IpAddr any_v4() { return ipv4(0, 0, 0, 0); }
+/// `::1`.
+pub IpAddr localhost_v6() { return ipv6([0, 0, 0, 0, 0, 0, 0, 1]); }
+/// `::` (all IPv6 interfaces, for binding).
+pub IpAddr any_v6() { return ipv6([0, 0, 0, 0, 0, 0, 0, 0]); }
+
+/// Returns `ip` with `port` as a `SocketAddr`.
+pub SocketAddr socket_addr(IpAddr ip, u16 port) {
+    return SocketAddr { ip: ip, port: port };
+}
+
+/// Returns `true` if both addresses have the same family, bytes and scope.
+pub bool eq(IpAddr self, IpAddr other) {
+    if (self.family != other.family || self.scope_id != other.scope_id) return false;
+    for (i in 0..16 as usize) {
+        if (self.bytes[i] != other.bytes[i]) return false;
+    }
+    return true;
+}
+
+/// Returns `true` if both socket addresses have equal IPs and ports.
+pub bool same(SocketAddr self, SocketAddr other) {
+    return self.port == other.port && self.ip.eq(other.ip);
+}
+
+/// Returns `true` for `127.0.0.0/8` and `::1`.
+pub bool is_loopback(IpAddr self) {
+    if (self.family == Family.V4) return self.bytes[0] == 127;
+    return self.eq(localhost_v6());
+}
+
+/// Returns `true` for `0.0.0.0` and `::`.
+pub bool is_unspecified(IpAddr self) {
+    usize n = family_len(self.family);
+    for (i in 0..n) {
+        if (self.bytes[i] != 0) return false;
+    }
+    return true;
+}
+
+/// Number of address bytes of family `f` (4 or 16).
+usize family_len(Family f) {
+    if (f == Family.V4) return 4;
+    return 16;
+}
+
+/// The family code the C shim uses (4 or 6).
+int family_code(Family f) {
+    if (f == Family.V4) return 4;
+    return 6;
+}
+
+/// Why `parse_ip` / `parse_socket_addr` rejected a string.
+pub enum AddrParseError {
+    /// Not a valid IPv4 or IPv6 address.
+    InvalidIp,
+    /// Missing, non-numeric or out-of-range port.
+    InvalidPort,
+}
+
+/// Copies `s` into `buf` with a terminating NUL, or returns `false` when it does not fit or
+/// contains a NUL byte.
+bool to_cstr(string s, mut u8[] buf) {
+    if (s.len + 1 > buf.len) return false;
+    for (i, b in s) {
+        if (b == 0) return false;
+        buf[i] = b;
+    }
+    buf[s.len] = 0;
+    return true;
+}
+
+/// Parses a textual IPv4 (`192.168.0.1`) or IPv6 (`fe80::1`, `::ffff:1.2.3.4`) address. An IPv6
+/// zone suffix (`%3`) must be numeric.
+pub Result<IpAddr, AddrParseError> parse_ip(string text) {
+    mut string body = text;
+    mut u32 scope = 0;
+    Option<usize> pct = string.find_byte(text, '%');
+    if (pct.is_some()) {
+        u64 z = string.parse_u64(string.slice(text, pct.unwrap() + 1, text.len), 10) catch return err(AddrParseError.InvalidIp);
+        if (z > 0xffffffff) return err(AddrParseError.InvalidIp);
+        scope = z as u32;
+        body = string.slice(text, 0, pct.unwrap());
+    }
+    mut u8[64] cbuf = [];
+    if (!to_cstr(body, &mut cbuf)) return err(AddrParseError.InvalidIp);
+    mut IpAddr ip = IpAddr { family: Family.V4 };
+    if (pct.is_none() && sys.vx_net_pton(4, &cbuf[0] as char*, &mut ip.bytes[0])) return ok(ip);
+    ip.family = Family.V6;
+    if (sys.vx_net_pton(6, &cbuf[0] as char*, &mut ip.bytes[0])) {
+        ip.scope_id = scope;
+        return ok(ip);
+    }
+    return err(AddrParseError.InvalidIp);
+}
+
+/// Parses `host:port` where host is an IPv4 address, or `[ipv6]:port`.
+pub Result<SocketAddr, AddrParseError> parse_socket_addr(string text) {
+    mut string host = "";
+    mut string port_text = "";
+    if (text.len > 0 && text[0] == '[') {
+        usize close = string.find_byte(text, ']') catch return err(AddrParseError.InvalidIp);
+        host = string.slice(text, 1, close);
+        string rest = string.slice(text, close + 1, text.len);
+        if (rest.len < 2 || rest[0] != ':') return err(AddrParseError.InvalidPort);
+        port_text = string.slice(rest, 1, rest.len);
+    } else {
+        usize colon = string.rfind_byte(text, ':') catch return err(AddrParseError.InvalidPort);
+        host = string.slice(text, 0, colon);
+        port_text = string.slice(text, colon + 1, text.len);
+    }
+    IpAddr ip = try parse_ip(host);
+    if (text[0] != '[' && ip.family == Family.V6) return err(AddrParseError.InvalidIp);
+    u64 port = string.parse_u64(port_text, 10) catch return err(AddrParseError.InvalidPort);
+    if (port > 65535) return err(AddrParseError.InvalidPort);
+    return ok(SocketAddr { ip: ip, port: port as u16 });
+}
+
+/// Writes the textual form of `self` into `buf` (at least 64 bytes) and returns it as a view.
+pub string to_text(IpAddr* self, mut u8[] buf) {
+    assert(buf.len >= 64, "IpAddr.to_text needs a 64-byte buffer");
+    int n = sys.vx_net_ntop(family_code(self.family), &self.bytes[0], &mut buf[0] as mut char*, buf.len);
+    assert(n > 0, "inet_ntop formats every address");
+    mut usize len = n as usize;
+    if (self.family == Family.V6 && self.scope_id != 0) {
+        string zone = fmt.bufprint(@slice(&mut buf[len], buf.len - len), "%{}", [fmt.u(self.scope_id as u64)]);
+        len += zone.len;
+    }
+    return string.from_bytes(buf[0..len]);
+}
+
+/// Formats the address (`spec` is ignored).
+pub Status<IoError> format(IpAddr* self, mut Writer w, Spec spec) {
+    _ = spec;
+    mut u8[64] buf = [];
+    return io.write_str(w, self.to_text(&mut buf));
+}
+
+/// Formats the socket address as `ip:port` or `[ipv6]:port` (`spec` is ignored).
+pub Status<IoError> format(SocketAddr* self, mut Writer w, Spec spec) {
+    _ = spec;
+    mut u8[64] buf = [];
+    string ip = self.ip.to_text(&mut buf);
+    if (self.ip.family == Family.V6) {
+        return fmt.write(w, "[{}]:{}", [fmt.s(ip), fmt.u(self.port as u64)]);
+    }
+    return fmt.write(w, "{}:{}", [fmt.s(ip), fmt.u(self.port as u64)]);
+}
+
+// ----- DNS -----
+
+/// Resolves `host` (a name or an address literal) and writes up to `out.len` addresses with `port`
+/// into `out`, returning how many were written (system resolver order, IPv4 and IPv6 mixed).
+/// Fails with `IoError.NotFound` for an unknown name, `WouldBlock` on a temporary DNS failure.
+pub Result<usize, IoError> resolve(string host, u16 port, mut SocketAddr[] out) {
+    if (out.len == 0) return ok(0 as usize);
+    mut u8[256] chost = [];
+    if (!to_cstr(host, &mut chost) || host.len == 0) return err(IoError.InvalidInput);
+    mut u8[256] addrs = [];
+    mut i32[16] fams = [];
+    mut u32[16] scopes = [];
+    int max = min(out.len, 16 as usize) as int;
+    sys.vx_sys_set_errno(0);
+    int n = sys.vx_net_resolve(&chost[0] as char*, &mut addrs[0], &mut fams[0], &mut scopes[0], max);
+    if (n < 0) return err(io.last_os_error());
+    assert(n <= max, "resolver respects the limit");
+    for (i in 0..(n as usize)) {
+        mut IpAddr ip = IpAddr { family: Family.V4, scope_id: scopes[i] };
+        if (fams[i] == 6) ip.family = Family.V6;
+        for (k in 0..16 as usize) { ip.bytes[k] = addrs[i * 16 + k]; }
+        out[i] = SocketAddr { ip: ip, port: port };
+    }
+    return ok(n as usize);
+}
+
+// ----- Socket helpers -----
+
+/// Maps a C shim return code to a `Status`, reading `errno` on failure.
+Status<IoError> check(int rc) {
+    if (rc != 0) return Status.Err { error: io.last_os_error() };
+    return Status.Ok;
+}
+
+/// Opens a socket of family `f`; `kind` 1 = TCP, 2 = UDP.
+Result<i64, IoError> open_socket(Family f, int kind) {
+    mut i64 h = -1;
+    sys.vx_sys_set_errno(0);
+    if (sys.vx_net_socket(family_code(f), kind, &mut h) != 0) return err(io.last_os_error());
+    assert(h >= 0, "a new socket has a valid handle");
+    return ok(h);
+}
+
+/// Reads the local (`which` 0) or peer (1) address of socket `h`.
+Result<SocketAddr, IoError> addr_of(i64 h, int which) {
+    if (h < 0) return err(IoError.InvalidInput);
+    mut i32 fam = 0;
+    mut IpAddr ip = IpAddr { family: Family.V4 };
+    mut u16 port = 0;
+    sys.vx_sys_set_errno(0);
+    if (sys.vx_net_addr_of(h, which, &mut fam, &mut ip.bytes[0], &mut port, &mut ip.scope_id) != 0) {
+        return err(io.last_os_error());
+    }
+    if (fam == 6) ip.family = Family.V6;
+    return ok(SocketAddr { ip: ip, port: port });
+}
+
+/// Applies a read (`recv`) or write timeout to socket `h`; `none` waits forever.
+Status<IoError> set_timeout(i64 h, bool recv, Option<Duration> t) {
+    if (h < 0) return Status.Err { error: IoError.InvalidInput };
+    mut i64 ns = 0;
+    if (t.is_some()) {
+        ns = t.unwrap().ns;
+        if (ns <= 0) return Status.Err { error: IoError.InvalidInput };
+    }
+    sys.vx_sys_set_errno(0);
+    return check(sys.vx_net_set_timeout(h, recv, ns));
+}
+
+/// Sends from `bytes` on connected socket `h`.
+Result<usize, IoError> send_on(i64 h, u8[] bytes, bool timeouts) {
+    if (h < 0) return err(IoError.InvalidInput);
+    if (bytes.len == 0) return ok(0 as usize);
+    mut i64 n = 0;
+    sys.vx_sys_set_errno(0);
+    if (sys.vx_net_send(h, bytes.ptr, bytes.len, &mut n) != 0) return err(timeout_error(timeouts));
+    return ok(n as usize);
+}
+
+/// Receives into `buf` from connected socket `h` (`0` = the peer closed the connection).
+Result<usize, IoError> recv_on(i64 h, mut u8[] buf, bool timeouts) {
+    if (h < 0) return err(IoError.InvalidInput);
+    if (buf.len == 0) return ok(0 as usize);
+    mut i64 n = 0;
+    sys.vx_sys_set_errno(0);
+    if (sys.vx_net_recv(h, buf.ptr, buf.len, &mut n) != 0) return err(timeout_error(timeouts));
+    return ok(n as usize);
+}
+
+/// The current OS error, with `WouldBlock` reported as `TimedOut` when the socket is blocking
+/// (a blocking socket only "would block" when its read / write timeout expired).
+IoError timeout_error(bool blocking) {
+    IoError e = io.last_os_error();
+    if (blocking && e == IoError.WouldBlock) return IoError.TimedOut;
+    return e;
+}
+
+/// How to shut down a connection with `TcpStream.shutdown`.
+pub enum Shutdown {
+    /// No more reads; pending and future reads return 0.
+    Read,
+    /// No more writes; the peer reads end-of-stream.
+    Write,
+    /// Both directions.
+    Both,
+}
+
+// ----- TcpStream -----
+
+/// A connected TCP socket. Implements `io.Reader` and `io.Writer`; wrap it in
+/// `io.BufferedReader` / `io.BufferedWriter` for line-based protocols.
+pub struct TcpStream : Reader, Writer {
+    i64 handle;
+    bool nonblocking;
+}
+
+/// Connects to `addr`, waiting as long as the OS allows.
+pub Result<TcpStream, IoError> connect(SocketAddr addr) {
+    return connect_impl(addr, -1);
+}
+
+/// Connects to `addr`, failing with `IoError.TimedOut` after `timeout`.
+pub Result<TcpStream, IoError> connect_timeout(SocketAddr addr, Duration timeout) {
+    if (timeout.ns <= 0) return err(IoError.InvalidInput);
+    return connect_impl(addr, timeout.ns);
+}
+
+/// Opens a socket and connects it to `addr` (`timeout_ns < 0`: no limit).
+Result<TcpStream, IoError> connect_impl(SocketAddr addr, i64 timeout_ns) {
+    i64 h = try open_socket(addr.ip.family, 1);
+    errdefer sys.vx_net_close(h);
+    sys.vx_sys_set_errno(0);
+    int rc = sys.vx_net_connect(h, family_code(addr.ip.family), &addr.ip.bytes[0], addr.port, addr.ip.scope_id, timeout_ns);
+    if (rc != 0) return err(io.last_os_error());
+    return ok(TcpStream { handle: h });
+}
+
+/// Resolves `host` and connects to the first address that accepts, returning the last error when
+/// none does.
+pub Result<TcpStream, IoError> connect_host(string host, u16 port) {
+    mut SocketAddr[16] addrs = [];
+    usize n = try resolve(host, port, &mut addrs);
+    mut IoError last = IoError.NotFound;
+    for (i in 0..n) {
+        var c = connect(addrs[i]);
+        if (c.is_ok()) return c;
+        last = c.unwrap_err();
+    }
+    return err(last);
+}
+
+/// Returns `true` until `close` is called.
+pub bool is_open(TcpStream* self) {
+    return self.handle >= 0;
+}
+
+/// Closes the connection. Safe to call more than once.
+pub void close(mut TcpStream* self) {
+    if (self.handle >= 0) sys.vx_net_close(self.handle);
+    self.handle = -1;
+}
+
+/// Reads up to `buf.len` bytes; `0` means the peer closed its side.
+pub Result<usize, IoError> read(mut TcpStream* self, mut u8[] buf) {
+    return recv_on(self.handle, buf, !self.nonblocking);
+}
+
+/// Writes up to `bytes.len` bytes, returning how many were sent (use `io.write_all` for all).
+pub Result<usize, IoError> write(mut TcpStream* self, u8[] bytes) {
+    return send_on(self.handle, bytes, !self.nonblocking);
+}
+
+/// Does nothing: TCP sockets have no user-space buffer (provided for `io.Writer`).
+pub Status<IoError> flush(mut TcpStream* self) {
+    if (self.handle < 0) return Status.Err { error: IoError.InvalidInput };
+    return Status.Ok;
+}
+
+/// Shuts down reading, writing or both; the socket stays open until `close`.
+pub Status<IoError> shutdown(TcpStream* self, Shutdown how) {
+    if (self.handle < 0) return Status.Err { error: IoError.InvalidInput };
+    mut int h = 2;
+    if (how == Shutdown.Read) h = 0;
+    else if (how == Shutdown.Write) h = 1;
+    sys.vx_sys_set_errno(0);
+    return check(sys.vx_net_shutdown(self.handle, h));
+}
+
+/// Makes `read` fail with `IoError.TimedOut` after waiting `t` (`none` = wait forever).
+pub Status<IoError> set_read_timeout(TcpStream* self, Option<Duration> t) {
+    return set_timeout(self.handle, true, t);
+}
+
+/// Makes `write` fail with `IoError.TimedOut` after waiting `t` (`none` = wait forever).
+pub Status<IoError> set_write_timeout(TcpStream* self, Option<Duration> t) {
+    return set_timeout(self.handle, false, t);
+}
+
+/// Switches non-blocking mode: reads and writes that would wait fail with `IoError.WouldBlock`.
+pub Status<IoError> set_nonblocking(mut TcpStream* self, bool on) {
+    if (self.handle < 0) return Status.Err { error: IoError.InvalidInput };
+    sys.vx_sys_set_errno(0);
+    var st = check(sys.vx_net_set_nonblocking(self.handle, on));
+    if (st.is_ok()) self.nonblocking = on;
+    return st;
+}
+
+/// Enables or disables `TCP_NODELAY` (Nagle's algorithm off = send small writes immediately).
+pub Status<IoError> set_nodelay(TcpStream* self, bool on) {
+    if (self.handle < 0) return Status.Err { error: IoError.InvalidInput };
+    sys.vx_sys_set_errno(0);
+    return check(sys.vx_net_set_nodelay(self.handle, on));
+}
+
+/// Returns the local address of the connection.
+pub Result<SocketAddr, IoError> local_addr(TcpStream* self) {
+    return addr_of(self.handle, 0);
+}
+
+/// Returns the remote address of the connection.
+pub Result<SocketAddr, IoError> peer_addr(TcpStream* self) {
+    return addr_of(self.handle, 1);
+}
+
+// ----- TcpListener -----
+
+/// A TCP socket listening for connections.
+pub struct TcpListener {
+    i64 handle;
+}
+
+/// Binds to `addr` (port 0 picks a free port, see `local_addr`) and starts listening with a
+/// backlog of 128. `SO_REUSEADDR` is set so a restarted server can rebind at once; an IPv6 listener
+/// accepts IPv6 only.
+pub Result<TcpListener, IoError> listen(SocketAddr addr) {
+    i64 h = try open_socket(addr.ip.family, 1);
+    errdefer sys.vx_net_close(h);
+    sys.vx_sys_set_errno(0);
+    mut int rc = sys.vx_net_set_reuseaddr(h, true);
+    if (rc == 0 && addr.ip.family == Family.V6) rc = sys.vx_net_set_v6only(h, true);
+    if (rc == 0) rc = sys.vx_net_bind(h, family_code(addr.ip.family), &addr.ip.bytes[0], addr.port, addr.ip.scope_id);
+    if (rc == 0) rc = sys.vx_net_listen(h, 128);
+    if (rc != 0) return err(io.last_os_error());
+    return ok(TcpListener { handle: h });
+}
+
+/// Waits for the next incoming connection (or fails with `WouldBlock` in non-blocking mode).
+pub Result<TcpStream, IoError> accept(TcpListener* self) {
+    if (self.handle < 0) return err(IoError.InvalidInput);
+    mut i64 h = -1;
+    sys.vx_sys_set_errno(0);
+    if (sys.vx_net_accept(self.handle, &mut h) != 0) return err(io.last_os_error());
+    return ok(TcpStream { handle: h });
+}
+
+/// Returns the bound address (with the real port after binding port 0).
+pub Result<SocketAddr, IoError> local_addr(TcpListener* self) {
+    return addr_of(self.handle, 0);
+}
+
+/// Switches non-blocking mode: `accept` fails with `IoError.WouldBlock` when nobody is waiting.
+pub Status<IoError> set_nonblocking(TcpListener* self, bool on) {
+    if (self.handle < 0) return Status.Err { error: IoError.InvalidInput };
+    sys.vx_sys_set_errno(0);
+    return check(sys.vx_net_set_nonblocking(self.handle, on));
+}
+
+/// Stops listening. Safe to call more than once.
+pub void close(mut TcpListener* self) {
+    if (self.handle >= 0) sys.vx_net_close(self.handle);
+    self.handle = -1;
+}
+
+// ----- UdpSocket -----
+
+/// One datagram received by `UdpSocket.recv_from`.
+pub struct Datagram {
+    /// Number of bytes written into the buffer (excess bytes of a longer datagram are dropped).
+    pub usize len;
+    /// Sender address.
+    pub SocketAddr from;
+}
+
+/// A UDP socket: unreliable, unordered datagrams to and from any address.
+pub struct UdpSocket {
+    i64 handle;
+    bool nonblocking;
+}
+
+/// Creates a UDP socket bound to `addr` (port 0 picks a free port).
+pub Result<UdpSocket, IoError> bind_udp(SocketAddr addr) {
+    i64 h = try open_socket(addr.ip.family, 2);
+    errdefer sys.vx_net_close(h);
+    sys.vx_sys_set_errno(0);
+    if (sys.vx_net_bind(h, family_code(addr.ip.family), &addr.ip.bytes[0], addr.port, addr.ip.scope_id) != 0) {
+        return err(io.last_os_error());
+    }
+    return ok(UdpSocket { handle: h });
+}
+
+/// Sends `bytes` as one datagram to `to`, returning the number of bytes sent.
+pub Result<usize, IoError> send_to(UdpSocket* self, u8[] bytes, SocketAddr to) {
+    if (self.handle < 0) return err(IoError.InvalidInput);
+    mut i64 n = 0;
+    sys.vx_sys_set_errno(0);
+    if (sys.vx_net_sendto(self.handle, bytes.ptr, bytes.len, family_code(to.ip.family), &to.ip.bytes[0], to.port, to.ip.scope_id, &mut n) != 0) {
+        return err(timeout_error(!self.nonblocking));
+    }
+    return ok(n as usize);
+}
+
+/// Waits for one datagram, copies it into `buf` and reports its length and sender.
+pub Result<Datagram, IoError> recv_from(UdpSocket* self, mut u8[] buf) {
+    if (self.handle < 0 || buf.len == 0) return err(IoError.InvalidInput);
+    mut i64 n = 0;
+    mut i32 fam = 0;
+    mut IpAddr ip = IpAddr { family: Family.V4 };
+    mut u16 port = 0;
+    sys.vx_sys_set_errno(0);
+    if (sys.vx_net_recvfrom(self.handle, buf.ptr, buf.len, &mut n, &mut fam, &mut ip.bytes[0], &mut port, &mut ip.scope_id) != 0) {
+        return err(timeout_error(!self.nonblocking));
+    }
+    if (fam == 6) ip.family = Family.V6;
+    return ok(Datagram { len: min(n as usize, buf.len), from: SocketAddr { ip: ip, port: port } });
+}
+
+/// Sets the default destination for `send` and filters `recv` to datagrams from `addr`.
+pub Status<IoError> connect_peer(UdpSocket* self, SocketAddr addr) {
+    if (self.handle < 0) return Status.Err { error: IoError.InvalidInput };
+    sys.vx_sys_set_errno(0);
+    return check(sys.vx_net_connect(self.handle, family_code(addr.ip.family), &addr.ip.bytes[0], addr.port, addr.ip.scope_id, -1));
+}
+
+/// Sends a datagram to the address set with `connect_peer`.
+pub Result<usize, IoError> send(UdpSocket* self, u8[] bytes) {
+    return send_on(self.handle, bytes, !self.nonblocking);
+}
+
+/// Receives a datagram from the address set with `connect_peer`.
+pub Result<usize, IoError> recv(UdpSocket* self, mut u8[] buf) {
+    return recv_on(self.handle, buf, !self.nonblocking);
+}
+
+/// Makes receives fail with `IoError.TimedOut` after waiting `t` (`none` = wait forever).
+pub Status<IoError> set_read_timeout(UdpSocket* self, Option<Duration> t) {
+    return set_timeout(self.handle, true, t);
+}
+
+/// Allows sending to broadcast addresses (`255.255.255.255`, subnet broadcasts).
+pub Status<IoError> set_broadcast(UdpSocket* self, bool on) {
+    if (self.handle < 0) return Status.Err { error: IoError.InvalidInput };
+    sys.vx_sys_set_errno(0);
+    return check(sys.vx_net_set_broadcast(self.handle, on));
+}
+
+/// Switches non-blocking mode: operations that would wait fail with `IoError.WouldBlock`.
+pub Status<IoError> set_nonblocking(mut UdpSocket* self, bool on) {
+    if (self.handle < 0) return Status.Err { error: IoError.InvalidInput };
+    sys.vx_sys_set_errno(0);
+    var st = check(sys.vx_net_set_nonblocking(self.handle, on));
+    if (st.is_ok()) self.nonblocking = on;
+    return st;
+}
+
+/// Returns the bound address (with the real port after binding port 0).
+pub Result<SocketAddr, IoError> local_addr(UdpSocket* self) {
+    return addr_of(self.handle, 0);
+}
+
+/// Closes the socket. Safe to call more than once.
+pub void close(mut UdpSocket* self) {
+    if (self.handle >= 0) sys.vx_net_close(self.handle);
+    self.handle = -1;
+}

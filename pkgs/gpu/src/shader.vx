@@ -1,0 +1,277 @@
+/// Implicit prelude for `gpu module` shader files and shared GPU resource handles.
+///
+/// Every `gpu module` imports this module automatically as `gpu`, providing stage attributes
+/// (`@gpu.vertex`, `@gpu.fragment`, `@gpu.compute`, `@gpu.ray_gen`, `@gpu.miss`, `@gpu.closest_hit`,
+/// `@gpu.any_hit`), binding attributes (`@gpu.push`, `@gpu.location`, `@gpu.builtin`, `@gpu.payload`,
+/// `@gpu.hit_attrib`), bindless resource handles (`BufferHandle`, `TextureHandle`, `SamplerHandle`,
+/// `BlasHandle`, `TlasHandle`), and GPU shader intrinsics.
+///
+/// On the host CPU side, these handle types are re-exported by `gpu` so CPU and GPU structs
+/// share identical layouts.
+module gpu.shader;
+
+import std.math.vec.*;
+import std.math.geom.*;
+
+// ----- Generational bindless resource handles (24-bit index + 8-bit generation) -----
+
+/// Packs a 24-bit slot index and an 8-bit generation into a handle id (0 is always invalid).
+pub u32 pack_handle(u32 idx, u32 gen) {
+    return ((gen & 0xFF) << 24) | (idx & 0x00FFFFFF);
+}
+
+/// Bindless handle to a GPU buffer.
+pub struct BufferHandle { pub u32 id; }
+pub bool is_valid(BufferHandle self) { return self.id != 0; }
+pub u32 index(BufferHandle self) { return self.id & 0x00FFFFFF; }
+pub u32 generation(BufferHandle self) { return (self.id >> 24) & 0xFF; }
+
+/// Bindless handle to a GPU texture (sampled or storage).
+pub struct TextureHandle { pub u32 id; }
+pub bool is_valid(TextureHandle self) { return self.id != 0; }
+pub u32 index(TextureHandle self) { return self.id & 0x00FFFFFF; }
+pub u32 generation(TextureHandle self) { return (self.id >> 24) & 0xFF; }
+
+/// Bindless handle to a GPU texture sampler.
+pub struct SamplerHandle { pub u32 id; }
+pub bool is_valid(SamplerHandle self) { return self.id != 0; }
+pub u32 index(SamplerHandle self) { return self.id & 0x00FFFFFF; }
+pub u32 generation(SamplerHandle self) { return (self.id >> 24) & 0xFF; }
+
+/// Handle to a Bottom-Level Acceleration Structure (BLAS) for hardware raytracing.
+pub struct BlasHandle { pub u32 id; }
+pub bool is_valid(BlasHandle self) { return self.id != 0; }
+pub u32 index(BlasHandle self) { return self.id & 0x00FFFFFF; }
+pub u32 generation(BlasHandle self) { return (self.id >> 24) & 0xFF; }
+
+/// Bindless handle to a Top-Level Acceleration Structure (TLAS) for hardware raytracing.
+pub struct TlasHandle { pub u32 id; }
+pub bool is_valid(TlasHandle self) { return self.id != 0; }
+pub u32 index(TlasHandle self) { return self.id & 0x00FFFFFF; }
+pub u32 generation(TlasHandle self) { return (self.id >> 24) & 0xFF; }
+
+/// Result of an inline hardware ray query (`gpu.trace_ray_closest`).
+pub struct RayHit {
+    pub bool hit;
+    pub f32 t;
+    pub u32 instance_id;
+    pub u32 custom_index;
+    pub u32 primitive_id;
+    pub Vec2 barycentrics;
+    pub bool front_face;
+}
+
+// ----- Shader stage & binding attributes -----
+
+/// Marks a `pub` function in a `gpu module` as a vertex shader entry point.
+pub attribute vertex;
+
+/// Marks a `pub` function in a `gpu module` as a fragment shader entry point.
+pub attribute fragment;
+
+/// Marks a `pub` function in a `gpu module` as a compute shader entry point.
+pub attribute compute {
+    u32 local_x;
+    u32 local_y;
+    u32 local_z;
+}
+
+/// Marks a `pub` function in a `gpu module` as a ray-generation shader entry point.
+pub attribute ray_gen;
+
+/// Marks a `pub` function in a `gpu module` as a raytracing miss shader entry point.
+pub attribute miss;
+
+/// Marks a `pub` function in a `gpu module` as a raytracing closest-hit shader entry point.
+pub attribute closest_hit;
+
+/// Marks a `pub` function in a `gpu module` as a raytracing any-hit shader entry point.
+pub attribute any_hit;
+
+/// Assigns an explicit shader interface location (`layout(location = slot)`).
+pub attribute location {
+    u32 slot;
+}
+
+/// Assigns a shader built-in variable (`"position"`, `"vertex_index"`, `"frag_coord"`, etc.).
+pub attribute builtin {
+    string name;
+}
+
+/// Marks a `pub struct` as a push-constant / per-draw uniform block.
+pub attribute push;
+
+/// Marks a `pub struct` as a raytracing ray payload.
+pub attribute payload;
+
+/// Marks a `pub struct` as a raytracing hit attribute block.
+pub attribute hit_attrib;
+
+// ----- Shader intrinsics (lowered by the `gpu` emitter; never called on CPU) -----
+//
+// Vulkan (SPIR-V) supports all of them. Another target that cannot express one gives the entry
+// point no shader there and the build warns (see the "module kinds" chapter of the language
+// reference).
+
+/// Samples a 2D texture at normalized UV coordinates.
+pub Vec4 sample(TextureHandle tex, SamplerHandle smp, Vec2 uv) {
+    _ = tex; _ = smp; _ = uv;
+    return Vec4 {};
+}
+
+/// Samples a 2D texture at an explicit mipmap LOD.
+pub Vec4 sample_lod(TextureHandle tex, SamplerHandle smp, Vec2 uv, f32 lod) {
+    _ = tex; _ = smp; _ = uv; _ = lod;
+    return Vec4 {};
+}
+
+/// Samples a cube texture along direction `dir`.
+pub Vec4 sample_cube(TextureHandle tex, SamplerHandle smp, Vec3 dir) {
+    _ = tex; _ = smp; _ = dir;
+    return Vec4 {};
+}
+
+/// Fetches a single texel at integer coordinates `(x, y)` and mip `lod`.
+pub Vec4 texel_fetch(TextureHandle tex, i32 x, i32 y, i32 lod) {
+    _ = tex; _ = x; _ = y; _ = lod;
+    return Vec4 {};
+}
+
+/// Reads a texel from a storage image at integer coordinates `(x, y)`.
+pub Vec4 image_load(TextureHandle tex, i32 x, i32 y) {
+    _ = tex; _ = x; _ = y;
+    return Vec4 {};
+}
+
+/// Writes `val` to a storage image at integer coordinates `(x, y)`.
+pub void image_store(TextureHandle tex, i32 x, i32 y, Vec4 val) {
+    _ = tex; _ = x; _ = y; _ = val;
+}
+
+/// Loads element `index` from a typed bindless storage buffer.
+pub T buffer_load<T>(BufferHandle buf, usize index) {
+    _ = buf; _ = index;
+    mut T zero;
+    return zero;
+}
+
+/// Stores `val` at element `index` in a typed bindless storage buffer.
+pub void buffer_store<T>(BufferHandle buf, usize index, T val) {
+    _ = buf; _ = index; _ = val;
+}
+
+/// Returns the element count of a typed bindless storage buffer.
+pub usize buffer_len<T>(BufferHandle buf) {
+    _ = buf;
+    return 0;
+}
+
+/// Screen-space partial derivative with respect to X (fragment shaders).
+pub f32 ddx(f32 v) { _ = v; return 0.0; }
+/// Screen-space partial derivative with respect to Y (fragment shaders).
+pub f32 ddy(f32 v) { _ = v; return 0.0; }
+pub Vec2 ddx_vec2(Vec2 v) { _ = v; return Vec2 {}; }
+pub Vec2 ddy_vec2(Vec2 v) { _ = v; return Vec2 {}; }
+pub Vec3 ddx_vec3(Vec3 v) { _ = v; return Vec3 {}; }
+pub Vec3 ddy_vec3(Vec3 v) { _ = v; return Vec3 {}; }
+pub Vec4 ddx_vec4(Vec4 v) { _ = v; return Vec4 {}; }
+pub Vec4 ddy_vec4(Vec4 v) { _ = v; return Vec4 {}; }
+
+/// Discards the current fragment (fragment shaders).
+pub void discard() {}
+
+/// Global compute invocation id along dimension `dim` (0, 1, or 2).
+pub u32 global_id(u32 dim) { _ = dim; return 0; }
+/// Local workgroup invocation id along dimension `dim` (0, 1, or 2).
+pub u32 local_id(u32 dim) { _ = dim; return 0; }
+/// Workgroup id along dimension `dim` (0, 1, or 2).
+pub u32 group_id(u32 dim) { _ = dim; return 0; }
+/// Number of workgroups along dimension `dim` (0, 1, or 2).
+pub u32 num_groups(u32 dim) { _ = dim; return 0; }
+/// Current vertex index (vertex shaders).
+pub u32 vertex_index() { return 0; }
+/// Current instance index (vertex shaders).
+pub u32 instance_index() { return 0; }
+/// Workgroup execution and memory barrier (compute shaders).
+pub void barrier() {}
+
+/// Atomic fetch-add on a `u32` storage buffer element; returns the previous value.
+pub u32 atomic_add_u32(BufferHandle buf, usize index, u32 val) { _ = buf; _ = index; _ = val; return 0; }
+/// Atomic fetch-add on an `i32` storage buffer element; returns the previous value.
+pub i32 atomic_add_i32(BufferHandle buf, usize index, i32 val) { _ = buf; _ = index; _ = val; return 0; }
+/// Atomic fetch-min on a `u32` storage buffer element; returns the previous value.
+pub u32 atomic_min_u32(BufferHandle buf, usize index, u32 val) { _ = buf; _ = index; _ = val; return 0; }
+/// Atomic fetch-max on a `u32` storage buffer element; returns the previous value.
+pub u32 atomic_max_u32(BufferHandle buf, usize index, u32 val) { _ = buf; _ = index; _ = val; return 0; }
+/// Atomic compare-and-swap on a `u32` storage buffer element; returns the previous value.
+pub u32 atomic_cas_u32(BufferHandle buf, usize index, u32 expected, u32 desired) { _ = buf; _ = index; _ = expected; _ = desired; return 0; }
+/// Atomic exchange on a `u32` storage buffer element; returns the previous value.
+pub u32 atomic_exch_u32(BufferHandle buf, usize index, u32 val) { _ = buf; _ = index; _ = val; return 0; }
+
+/// Inline hardware ray query: returns `true` if `ray` hits any geometry in `tlas` within `[t_min, t_max]`.
+pub bool trace_ray_any(TlasHandle tlas, Ray ray, f32 t_min, f32 t_max) {
+    _ = tlas; _ = ray; _ = t_min; _ = t_max;
+    return false;
+}
+
+/// Inline hardware ray query: returns the closest hit along `ray` in `tlas` within `[t_min, t_max]`.
+pub RayHit trace_ray_closest(TlasHandle tlas, Ray ray, f32 t_min, f32 t_max) {
+    _ = tlas; _ = ray; _ = t_min; _ = t_max;
+    return RayHit {};
+}
+
+/// Traces a ray from a ray generation, closest hit or miss shader of a raytracing pipeline
+/// (Vulkan only). `p` is copied in, shared with the miss and hit shaders that run, and copied back.
+/// `miss_index` selects from `RtPipelineDesc.miss`; the hit group is
+/// `instance.sbt_offset + geometry * sbt_stride + sbt_offset` into `RtPipelineDesc.hit_groups`.
+pub void trace_ray<Payload>(
+    TlasHandle tlas,
+    u32 flags,
+    u32 mask,
+    u32 sbt_offset,
+    u32 sbt_stride,
+    u32 miss_index,
+    Ray ray,
+    f32 t_min,
+    f32 t_max,
+    mut Payload* p
+) {
+    _ = tlas; _ = flags; _ = mask; _ = sbt_offset; _ = sbt_stride;
+    _ = miss_index; _ = ray; _ = t_min; _ = t_max; _ = p;
+}
+
+// ----- Raytracing pipeline built-ins (Vulkan only) -----
+
+/// Flags for the `flags` argument of `trace_ray` (combine with `|`).
+pub u32 RAY_OPAQUE                  = 1;
+pub u32 RAY_NO_OPAQUE               = 2;
+pub u32 RAY_TERMINATE_ON_FIRST_HIT  = 4;
+pub u32 RAY_SKIP_CLOSEST_HIT        = 8;
+pub u32 RAY_CULL_BACK_FACING        = 16;
+pub u32 RAY_CULL_FRONT_FACING       = 32;
+
+/// Coordinate `dim` (0, 1, or 2) of this ray generation invocation within `trace_rays`.
+pub u32 launch_id(u32 dim) { _ = dim; return 0; }
+/// Size of the `trace_rays` launch along `dim` (0, 1, or 2).
+pub u32 launch_size(u32 dim) { _ = dim; return 0; }
+/// World-space origin of the current ray (miss and hit shaders).
+pub Vec3 world_ray_origin() { return Vec3 {}; }
+/// World-space direction of the current ray (miss and hit shaders).
+pub Vec3 world_ray_direction() { return Vec3 {}; }
+/// The ray's minimum distance (miss and hit shaders).
+pub f32 ray_t_min() { return 0.0; }
+/// The distance of the current hit in hit shaders, the ray's `t_max` in miss shaders.
+pub f32 ray_t_max() { return 0.0; }
+/// Index of the hit instance in the TLAS (hit shaders).
+pub u32 instance_id() { return 0; }
+/// `RtInstance.custom_index` of the hit instance (hit shaders).
+pub u32 instance_custom_index() { return 0; }
+/// Index of the hit triangle (hit shaders).
+pub u32 primitive_id() { return 0; }
+/// `254` for a front-facing triangle hit, `255` for a back-facing one (hit shaders).
+pub u32 hit_kind() { return 0; }
+/// Rejects the candidate hit and keeps tracing (any-hit shaders). Only geometry that is not
+/// opaque (`BlasDesc.opaque: false`) runs any-hit shaders.
+pub void ignore_intersection() {}
+/// Accepts the candidate hit and ends the search (any-hit shaders).
+pub void terminate_ray() {}

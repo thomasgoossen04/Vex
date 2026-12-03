@@ -1,0 +1,911 @@
+/// Cross-platform GPU graphics, compute, and hardware raytracing package (`pkgs/gpu`).
+///
+/// Opt in via `vex_packages = ["gpu"]` in `vmm.toml` (or `--pkg gpu` on `vex`).
+///
+/// Key design principles:
+/// - **Bindless-first + push constants**: pass handles (`BufferHandle`, `TextureHandle`,
+///   `SamplerHandle`, `TlasHandle`) directly inside `@gpu.push` structs shared between CPU and GPU.
+/// - **Zero boilerplate**: sensible zero-initialized defaults (`gpu.open()`, `DeviceDesc {}`,
+///   `SamplerDesc {}`), generic typed buffers (`Buffer<T>`), generic `cmd.push_constants(&u)`,
+///   and unified `std.math` types (`Vec2`/`Vec3`/`Vec4`/`Mat4`/`Ray`).
+/// - **Pluggable `Backend` interface**: runs on DirectX 12 / 11 (Windows), Metal (macOS, with inline
+///   hardware raytracing), Vulkan 1.3 (with hardware raytracing), OpenGL 4.5 / 3.3 (automatic
+///   fallback with transparent bindless emulation), or `NullBackend` for CI.
+///
+/// Clip space (the same on every backend, so one projection matrix works everywhere):
+/// - Depth range is `[0, 1]` (near = 0, far = 1), the native convention of Vulkan, Direct3D and
+///   Metal. OpenGL is normalized to match: with GL 4.5 the backend calls
+///   `glClipControl(GL_LOWER_LEFT, GL_ZERO_TO_ONE)`; on GL 3.3 the generated vertex shader remaps
+///   `[0, 1]` to GL's `[-1, 1]` (correct, but without the precision benefit of reversed-Z).
+///   Build projections with `std.math.mat.perspective_zo`, `orthographic_zo`, or (recommended
+///   with `Depth32_Float`) reversed-Z `perspective_infinite_reverse_zo` / `perspective_reverse_zo`
+///   with `CompareOp.Greater` and `clear_depth: 0.0`. `mat.perspective` / `mat.orthographic`
+///   are OpenGL-style `[-1, 1]` and clip geometry near the camera here.
+/// - +Y is up in NDC: `y = +1` is the top edge of the render target on every backend (Vulkan
+///   uses a negative-height viewport for this). `x = -1` is the left edge.
+/// - Framebuffer/texture rows: row 0 of a render target is its top row on every backend, for
+///   `read_texture`, sampling in a later pass, `frag_coord`, viewports and scissor rectangles.
+///
+/// Threading:
+/// - A `Device` and everything created from it (buffers, textures, pipelines, surfaces, command
+///   lists, query sets) is externally synchronized: it may be created on one thread and used on
+///   another, from any one thread at a time. A dedicated render thread that creates the device and
+///   does all GPU work is the intended setup.
+/// - Resource creation/destruction and command recording go through the same device and so follow
+///   the same one-thread-at-a-time rule. The exception is parallel recording: when
+///   `capabilities().parallel_recording` is true, command lists started with `begin_commands` on
+///   the device thread may each be recorded on a different worker thread at the same time, as long
+///   as nothing else uses the device until they are submitted (`submit_all`) or discarded.
+///   Automatic texture state tracking follows recording order, so in lists recorded in parallel
+///   write each texture (attachment, copy destination) from only one list and transition shared
+///   textures with explicit `texture_barrier`s.
+/// - On OpenGL the context is bound to the thread that used it last: before moving a device to a
+///   new thread, call `dev.release_thread()` on the old one. Other backends need no call.
+/// - `gpu.window` windows poll events on the thread that created them (the main thread on macOS).
+///   On macOS, `create_surface` and `Surface.resize` attach the drawable layer to the window's view,
+///   which AppKit requires on the main thread.
+module gpu;
+
+import std.core.*;
+import std.mem;
+import gpu.shader.BufferHandle;
+import gpu.shader.TextureHandle;
+import gpu.shader.SamplerHandle;
+import gpu.shader.BlasHandle;
+import gpu.shader.TlasHandle;
+import gpu.backend.*;
+import gpu.backends.headless as null_backend;
+import gpu.backends.opengl as gl_backend;
+import gpu.backends.vulkan as vk_backend;
+import gpu.backends.d3d12 as d3d12_backend;
+import gpu.backends.d3d11 as d3d11_backend;
+import gpu.backends.metal as metal_backend;
+
+// ----- Shader lookup helper -----
+
+/// Looks up a compiled `gpu module` shader entry by module name and function name.
+/// Panics with a clear message if the shader was not compiled into the program.
+pub ShaderEntry shader(string mod_name, string entry_name) {
+    return lookup_shader(mod_name, entry_name).expect("gpu.shader: shader entry not found in registry");
+}
+
+/// Fallible version of `gpu.shader`.
+pub Option<ShaderEntry> find_shader(string mod_name, string entry_name) {
+    return lookup_shader(mod_name, entry_name);
+}
+
+// ----- Device -----
+
+/// A logical GPU device wrapping a pluggable `Backend`.
+pub struct Device {
+    mut Backend backend;
+    BackendKind active_kind;
+    mut null_backend.NullBackend? owned_null;
+    mut gl_backend.OpenGLBackend? owned_gl;
+    mut vk_backend.VulkanBackend? owned_vk;
+    mut d3d12_backend.D3D12Backend? owned_d3d12;
+    mut d3d11_backend.D3D11Backend? owned_d3d11;
+    mut metal_backend.MetalBackend? owned_metal;
+}
+
+/// Opens the best available GPU device (`Auto` + `HighPerformance`).
+pub Result<Device, GpuError> open() {
+    return create_device(DeviceDesc {});
+}
+
+/// Opens a GPU device using a specific `BackendKind` (`DirectX12`, `DirectX11`, `Metal`, `Vulkan`, `OpenGL`, `Null`, or `Auto`).
+pub Result<Device, GpuError> open_with(BackendKind kind) {
+    return create_device(DeviceDesc { backend: kind });
+}
+
+Result<Device, GpuError> make_vulkan_device(DeviceDesc desc) {
+    mut vk_backend.VulkanBackend b = try vk_backend.create(desc.power, desc.adapter_index, desc.validation);
+    errdefer b.destroy();
+    mut vk_backend.VulkanBackend* vb = mem.create<vk_backend.VulkanBackend>(ctx.allocator) catch {
+        return err(GpuError.OutOfMemory);
+    };
+    *vb = b;
+    return ok(Device {
+        backend: vb,
+        active_kind: BackendKind.Vulkan,
+        owned_null: null,
+        owned_gl: null,
+        owned_vk: vb,
+        owned_d3d12: null,
+        owned_d3d11: null,
+        owned_metal: null,
+    });
+}
+
+Result<Device, GpuError> make_d3d12_device(DeviceDesc desc) {
+    mut d3d12_backend.D3D12Backend b = try d3d12_backend.create(desc.power, desc.adapter_index);
+    errdefer b.destroy();
+    mut d3d12_backend.D3D12Backend* db = mem.create<d3d12_backend.D3D12Backend>(ctx.allocator) catch {
+        return err(GpuError.OutOfMemory);
+    };
+    *db = b;
+    return ok(Device {
+        backend: db,
+        active_kind: BackendKind.DirectX12,
+        owned_null: null,
+        owned_gl: null,
+        owned_vk: null,
+        owned_d3d12: db,
+        owned_d3d11: null,
+        owned_metal: null,
+    });
+}
+
+Result<Device, GpuError> make_d3d11_device(DeviceDesc desc) {
+    mut d3d11_backend.D3D11Backend b = try d3d11_backend.create(desc.power, desc.adapter_index);
+    errdefer b.destroy();
+    mut d3d11_backend.D3D11Backend* db = mem.create<d3d11_backend.D3D11Backend>(ctx.allocator) catch {
+        return err(GpuError.OutOfMemory);
+    };
+    *db = b;
+    return ok(Device {
+        backend: db,
+        active_kind: BackendKind.DirectX11,
+        owned_null: null,
+        owned_gl: null,
+        owned_vk: null,
+        owned_d3d12: null,
+        owned_d3d11: db,
+        owned_metal: null,
+    });
+}
+
+Result<Device, GpuError> make_metal_device(DeviceDesc desc) {
+    mut metal_backend.MetalBackend b = try metal_backend.create(desc.power, desc.adapter_index);
+    errdefer b.destroy();
+    mut metal_backend.MetalBackend* mb = mem.create<metal_backend.MetalBackend>(ctx.allocator) catch {
+        return err(GpuError.OutOfMemory);
+    };
+    *mb = b;
+    return ok(Device {
+        backend: mb,
+        active_kind: BackendKind.Metal,
+        owned_null: null,
+        owned_gl: null,
+        owned_vk: null,
+        owned_d3d12: null,
+        owned_d3d11: null,
+        owned_metal: mb,
+    });
+}
+
+Result<Device, GpuError> make_opengl_device() {
+    mut gl_backend.OpenGLBackend b = try gl_backend.create();
+    errdefer b.destroy();
+    mut gl_backend.OpenGLBackend* gb = mem.create<gl_backend.OpenGLBackend>(ctx.allocator) catch {
+        return err(GpuError.OutOfMemory);
+    };
+    *gb = b;
+    return ok(Device {
+        backend: gb,
+        active_kind: BackendKind.OpenGL,
+        owned_null: null,
+        owned_gl: gb,
+        owned_vk: null,
+        owned_d3d12: null,
+        owned_d3d11: null,
+        owned_metal: null,
+    });
+}
+
+Result<Device, GpuError> make_null_device() {
+    mut null_backend.NullBackend* nb = mem.create<null_backend.NullBackend>(ctx.allocator) catch {
+        return err(GpuError.OutOfMemory);
+    };
+    *nb = null_backend.create();
+    return ok(Device {
+        backend: nb,
+        active_kind: BackendKind.Null,
+        owned_null: nb,
+        owned_gl: null,
+        owned_vk: null,
+        owned_d3d12: null,
+        owned_d3d11: null,
+        owned_metal: null,
+    });
+}
+
+/// Creates a GPU device with full control over backend, power preference, adapter, and validation.
+pub Result<Device, GpuError> create_device(DeviceDesc desc) {
+    match (desc.backend) {
+        BackendKind.Vulkan => return make_vulkan_device(desc),
+        BackendKind.DirectX12 => return make_d3d12_device(desc),
+        BackendKind.DirectX11 => return make_d3d11_device(desc),
+        BackendKind.Metal => return make_metal_device(desc),
+        BackendKind.OpenGL => return make_opengl_device(),
+        BackendKind.Null => return make_null_device(),
+        BackendKind.Auto => {
+            var dx12_r = make_d3d12_device(desc);
+            if (dx12_r.is_ok()) return dx12_r;
+            var metal_r = make_metal_device(desc);
+            if (metal_r.is_ok()) return metal_r;
+            var vk_r = make_vulkan_device(desc);
+            if (vk_r.is_ok()) return vk_r;
+            var dx11_r = make_d3d11_device(desc);
+            if (dx11_r.is_ok()) return dx11_r;
+            var gl_r = make_opengl_device();
+            if (gl_r.is_ok()) return gl_r;
+            return make_null_device();
+        },
+    }
+}
+
+/// Lists the adapters of one backend, allocated in `arena`. An adapter's `index` is what
+/// `DeviceDesc.adapter_index` selects (Vulkan; OpenGL always uses the driver's default adapter and
+/// reports just that one). `BackendKind.Auto` lists the Vulkan adapters, or else the OpenGL one.
+/// The list is empty when the backend has no driver here.
+///
+/// `GpuError.Unsupported` for `DirectX12`, `DirectX11` and `Metal` (not implemented yet).
+pub Result<mut AdapterInfo[], GpuError> enumerate_adapters(mut Arena* arena, BackendKind kind) {
+    match (kind) {
+        BackendKind.Vulkan => return ok(vk_backend.adapters(arena)),
+        BackendKind.OpenGL => return ok(gl_backend.adapters(arena)),
+        BackendKind.Null => {
+            mut AdapterInfo[] only = arena.alloc_slice<AdapterInfo>(1);
+            only[0] = AdapterInfo { name: "Null", kind: AdapterType.Other, backend: BackendKind.Null };
+            return ok(only);
+        },
+        BackendKind.Auto => {
+            mut AdapterInfo[] found = vk_backend.adapters(arena);
+            if (found.len > 0) return ok(found);
+            return ok(gl_backend.adapters(arena));
+        },
+        else => return err(GpuError.Unsupported),
+    }
+}
+
+/// Wraps a user-supplied `Backend` implementation in a `Device`.
+/// The caller retains ownership of the underlying backend storage.
+pub Device create_device_with_backend(mut Backend b) {
+    Capabilities caps = b.capabilities();
+    return Device {
+        backend: b,
+        active_kind: caps.backend,
+        owned_null: null,
+        owned_gl: null,
+        owned_vk: null,
+        owned_d3d12: null,
+        owned_d3d11: null,
+        owned_metal: null,
+    };
+}
+
+/// Destroys the device and releases its owned backend resources.
+pub void destroy(mut Device* self) {
+    self.backend.destroy();
+    if (mut null_backend.NullBackend* nb = self.owned_null) {
+        mem.destroy(ctx.allocator, nb);
+        self.owned_null = null;
+    }
+    if (mut gl_backend.OpenGLBackend* gb = self.owned_gl) {
+        mem.destroy(ctx.allocator, gb);
+        self.owned_gl = null;
+    }
+    if (mut vk_backend.VulkanBackend* vb = self.owned_vk) {
+        mem.destroy(ctx.allocator, vb);
+        self.owned_vk = null;
+    }
+    if (mut d3d12_backend.D3D12Backend* db12 = self.owned_d3d12) {
+        mem.destroy(ctx.allocator, db12);
+        self.owned_d3d12 = null;
+    }
+    if (mut d3d11_backend.D3D11Backend* db11 = self.owned_d3d11) {
+        mem.destroy(ctx.allocator, db11);
+        self.owned_d3d11 = null;
+    }
+    if (mut metal_backend.MetalBackend* mb = self.owned_metal) {
+        mem.destroy(ctx.allocator, mb);
+        self.owned_metal = null;
+    }
+}
+
+/// Returns the device's capabilities (compute, raytracing, limits, device name).
+pub Capabilities capabilities(Device* self) {
+    return self.backend.capabilities();
+}
+
+/// Waits for all queued GPU commands on this device to finish.
+pub void wait_idle(mut Device* self) {
+    self.backend.wait_idle();
+}
+
+/// Unbinds the device from the calling thread so another thread can use it next. Only OpenGL
+/// binds a device to a thread (its context); on other backends this does nothing.
+pub void release_thread(mut Device* self) {
+    self.backend.release_thread();
+}
+
+// ----- Fences (frames in flight) -----
+
+/// A point on the device's submission timeline, returned by every submit. Submissions finish in
+/// order, so once a fence is complete all earlier ones are too. `Fence {}` (value 0) is always
+/// complete.
+pub struct Fence {
+    pub u64 value;
+}
+
+/// The latest submission whose GPU work has finished.
+pub Fence completed(mut Device* self) {
+    return Fence { value: self.backend.completed_submission() };
+}
+
+/// True when the GPU finished the work of `f` (and of every earlier submission). Does not block.
+pub bool is_complete(mut Device* self, Fence f) {
+    if (f.value == 0) return true;
+    return self.backend.completed_submission() >= f.value;
+}
+
+/// Blocks until the GPU finished the work of `f`.
+pub Status<GpuError> wait(mut Device* self, Fence f) {
+    if (f.value == 0) return Status.Ok;
+    return self.backend.wait_submission(f.value, 0xFFFFFFFFFFFFFFFF);
+}
+
+/// Blocks until the GPU finished the work of `f` or `timeout_ns` passed (`GpuError.Timeout`).
+pub Status<GpuError> wait_timeout(mut Device* self, Fence f, u64 timeout_ns) {
+    if (f.value == 0) return Status.Ok;
+    return self.backend.wait_submission(f.value, timeout_ns);
+}
+
+// ----- Typed Buffer<T> -----
+
+/// A strongly-typed GPU buffer holding `len` elements of `T`.
+pub struct Buffer<T> {
+    mut Backend backend;
+    pub BufferHandle raw;
+    pub usize len;
+}
+
+/// Allocates a typed GPU buffer for `len` elements of `T`.
+pub Result<Buffer<T>, GpuError> create_buffer<T>(mut Device* self, usize len, u32 usage, MemoryLocation loc) {
+    usize byte_len = len * @sizeof(T);
+    BufferHandle raw = try self.backend.create_buffer(byte_len, usage, loc);
+    return ok(Buffer<T> { backend: self.backend, raw: raw, len: len });
+}
+
+/// Allocates a typed GPU buffer and immediately uploads `data` into it.
+pub Result<Buffer<T>, GpuError> create_buffer_from<T>(mut Device* self, T[] data, u32 usage, MemoryLocation loc) {
+    mut Buffer<T> buf = try self.create_buffer<T>(data.len, usage | USAGE_TRANSFER_DST, loc);
+    errdefer buf.destroy();
+    if (data.len > 0) {
+        try buf.write(data);
+    }
+    return ok(buf);
+}
+
+/// Returns the bindless `BufferHandle` for passing inside `@gpu.push` structs.
+pub BufferHandle handle<T>(Buffer<T>* self) {
+    return self.raw;
+}
+
+/// Uploads `src` into the start of the buffer.
+pub Status<GpuError> write<T>(mut Buffer<T>* self, T[] src) {
+    return self.write_at(0, src);
+}
+
+/// Uploads `src` starting at element index `elem_offset`.
+pub Status<GpuError> write_at<T>(mut Buffer<T>* self, usize elem_offset, T[] src) {
+    if (src.len == 0) return Status.Ok;
+    if (elem_offset + src.len > self.len) return Status.Err { error: GpuError.InvalidArgument };
+    usize byte_off = elem_offset * @sizeof(T);
+    usize byte_len = src.len * @sizeof(T);
+    u8[] raw_bytes = @slice(&src[0] as u8*, byte_len);
+    return self.backend.write_buffer(self.raw, byte_off, raw_bytes);
+}
+
+/// Downloads buffer contents into `dst`.
+pub Status<GpuError> read_into<T>(mut Buffer<T>* self, mut T[] dst) {
+    return self.read_at(0, dst);
+}
+
+/// Downloads buffer contents starting at element index `elem_offset` into `dst`.
+pub Status<GpuError> read_at<T>(mut Buffer<T>* self, usize elem_offset, mut T[] dst) {
+    if (dst.len == 0) return Status.Ok;
+    if (elem_offset + dst.len > self.len) return Status.Err { error: GpuError.InvalidArgument };
+    usize byte_off = elem_offset * @sizeof(T);
+    usize byte_len = dst.len * @sizeof(T);
+    mut u8[] raw_bytes = @slice(&mut dst[0] as mut u8*, byte_len);
+    return self.backend.read_buffer(self.raw, byte_off, raw_bytes);
+}
+
+/// Destroys the GPU buffer.
+pub void destroy<T>(mut Buffer<T>* self) {
+    if (self.raw.is_valid()) {
+        self.backend.destroy_buffer(self.raw);
+        self.raw = BufferHandle {};
+        self.len = 0;
+    }
+}
+
+// ----- Texture & Sampler -----
+
+/// A GPU texture resource.
+pub struct Texture {
+    mut Backend backend;
+    pub TextureHandle raw;
+    pub u32 width;
+    pub u32 height;
+    pub TextureFormat format;
+    /// Depth (3D) or array layer count (6 per cube), at least 1.
+    pub u32 depth_or_layers;
+    /// Mip level count, at least 1.
+    pub u32 mip_levels;
+    /// MSAA samples per pixel, at least 1.
+    pub u32 sample_count;
+}
+
+u32 at_least_one(u32 v) {
+    if (v == 0) return 1;
+    return v;
+}
+
+/// Creates a GPU texture from `desc`.
+pub Result<Texture, GpuError> create_texture(mut Device* self, TextureDesc desc) {
+    TextureHandle raw = try self.backend.create_texture(desc);
+    mut u32 layers = at_least_one(desc.depth_or_layers);
+    if (desc.dimension == TextureDimension.Cube && layers < 6) layers = 6;
+    return ok(Texture {
+        backend: self.backend,
+        raw: raw,
+        width: desc.width,
+        height: desc.height,
+        format: desc.format,
+        depth_or_layers: layers,
+        mip_levels: at_least_one(desc.mip_levels),
+        sample_count: at_least_one(desc.sample_count),
+    });
+}
+
+/// Convenience helper: creates a 2D RGBA8 texture and uploads `pixels`.
+pub Result<Texture, GpuError> create_texture_rgba8(mut Device* self, u32 width, u32 height, u8[] pixels) {
+    mut Texture tex = try self.create_texture(TextureDesc {
+        width: width,
+        height: height,
+        format: TextureFormat.RGBA8_UNorm,
+        usage: TEX_SAMPLED | TEX_TRANSFER_DST,
+    });
+    errdefer tex.destroy();
+    if (pixels.len > 0) {
+        try tex.write(pixels);
+    }
+    return ok(tex);
+}
+
+pub TextureHandle handle(Texture* self) { return self.raw; }
+
+/// Uploads tightly packed texel data into mip 0, layer 0 (blocks for compressed formats).
+pub Status<GpuError> write(mut Texture* self, u8[] data) {
+    return self.backend.write_texture(self.raw, 0, 0, data);
+}
+
+/// Uploads tightly packed texel data into one mip level of one array layer (cube face, or the
+/// whole volume of a 3D texture). Size it with `gpu.backend.texture_data_size`.
+pub Status<GpuError> write_mip(mut Texture* self, u32 mip, u32 layer, u8[] data) {
+    if (mip >= self.mip_levels) return Status.Err { error: GpuError.InvalidArgument };
+    return self.backend.write_texture(self.raw, mip, layer, data);
+}
+
+/// Downloads mip 0, layer 0 into `dst` (tightly packed).
+pub Status<GpuError> read_into(mut Texture* self, mut u8[] dst) {
+    return self.backend.read_texture(self.raw, 0, 0, dst);
+}
+
+/// Downloads one mip level of one array layer into `dst` (tightly packed).
+pub Status<GpuError> read_mip(mut Texture* self, u32 mip, u32 layer, mut u8[] dst) {
+    if (mip >= self.mip_levels) return Status.Err { error: GpuError.InvalidArgument };
+    return self.backend.read_texture(self.raw, mip, layer, dst);
+}
+
+/// Width of mip level `mip` in pixels.
+pub u32 mip_width(Texture* self, u32 mip) { return mip_extent(self.width, mip); }
+
+/// Height of mip level `mip` in pixels.
+pub u32 mip_height(Texture* self, u32 mip) { return mip_extent(self.height, mip); }
+
+pub void destroy(mut Texture* self) {
+    if (self.raw.is_valid()) {
+        self.backend.destroy_texture(self.raw);
+        self.raw = TextureHandle {};
+    }
+}
+
+/// A GPU texture sampler.
+pub struct Sampler {
+    mut Backend backend;
+    pub SamplerHandle raw;
+}
+
+pub Result<Sampler, GpuError> create_sampler(mut Device* self, SamplerDesc desc) {
+    SamplerHandle raw = try self.backend.create_sampler(desc);
+    return ok(Sampler { backend: self.backend, raw: raw });
+}
+
+pub SamplerHandle handle(Sampler* self) { return self.raw; }
+
+pub void destroy(mut Sampler* self) {
+    if (self.raw.is_valid()) {
+        self.backend.destroy_sampler(self.raw);
+        self.raw = SamplerHandle {};
+    }
+}
+
+// ----- Pipelines -----
+
+/// A compiled raster, compute, or raytracing pipeline.
+pub struct Pipeline {
+    mut Backend backend;
+    pub PipelineHandle raw;
+}
+
+pub Result<Pipeline, GpuError> create_raster_pipeline(mut Device* self, RasterPipelineDesc desc) {
+    PipelineHandle raw = try self.backend.create_raster_pipeline(desc);
+    return ok(Pipeline { backend: self.backend, raw: raw });
+}
+
+pub Result<Pipeline, GpuError> create_compute_pipeline(mut Device* self, ShaderEntry shader) {
+    PipelineHandle raw = try self.backend.create_compute_pipeline(shader);
+    return ok(Pipeline { backend: self.backend, raw: raw });
+}
+
+pub Result<Pipeline, GpuError> create_rt_pipeline(mut Device* self, RtPipelineDesc desc) {
+    PipelineHandle raw = try self.backend.create_rt_pipeline(desc);
+    return ok(Pipeline { backend: self.backend, raw: raw });
+}
+
+pub void destroy(mut Pipeline* self) {
+    if (self.raw.is_valid()) {
+        self.backend.destroy_pipeline(self.raw);
+        self.raw = PipelineHandle {};
+    }
+}
+
+// ----- Acceleration Structures -----
+
+pub Result<BlasHandle, GpuError> create_blas(mut Device* self, BlasDesc desc) {
+    return self.backend.create_blas(desc);
+}
+
+pub void destroy_blas(mut Device* self, BlasHandle h) {
+    self.backend.destroy_blas(h);
+}
+
+pub Result<TlasHandle, GpuError> create_tlas(mut Device* self, TlasDesc desc) {
+    return self.backend.create_tlas(desc);
+}
+
+pub void destroy_tlas(mut Device* self, TlasHandle h) {
+    self.backend.destroy_tlas(h);
+}
+
+// ----- Query sets -----
+
+/// A set of GPU queries (timestamps) written by command lists and read back on the CPU.
+pub struct QuerySet {
+    mut Backend backend;
+    pub QuerySetHandle raw;
+    pub u32 count;
+}
+
+/// Creates `count` queries of `kind`. Check `capabilities().timestamp_queries` first: without it
+/// creation fails with `GpuError.Unsupported`.
+pub Result<QuerySet, GpuError> create_query_set(mut Device* self, QueryKind kind, u32 count) {
+    if (count == 0) return err(GpuError.InvalidArgument);
+    QuerySetHandle raw = try self.backend.create_query_set(kind, count);
+    return ok(QuerySet { backend: self.backend, raw: raw, count: count });
+}
+
+/// Reads results `first..first + dst.len` (timestamps in nanoseconds). Wait for the fence of the
+/// submission that wrote them first, or this blocks until they are available.
+pub Status<GpuError> read_results(mut QuerySet* self, u32 first, mut u64[] dst) {
+    if (dst.len == 0) return Status.Ok;
+    if ((first as usize) + dst.len > (self.count as usize)) return Status.Err { error: GpuError.InvalidArgument };
+    return self.backend.read_query_results(self.raw, first, dst);
+}
+
+pub void destroy(mut QuerySet* self) {
+    if (self.raw.is_valid()) {
+        self.backend.destroy_query_set(self.raw);
+        self.raw = QuerySetHandle {};
+    }
+}
+
+// ----- Surface -----
+
+/// A swapchain surface attached to an OS window.
+pub struct Surface {
+    mut Backend backend;
+    pub SurfaceHandle raw;
+}
+
+pub Result<Surface, GpuError> create_surface(mut Device* self, NativeSurface native, SurfaceConfig cfg) {
+    SurfaceHandle raw = try self.backend.create_surface(native, cfg);
+    return ok(Surface { backend: self.backend, raw: raw });
+}
+
+/// The color format of the frames this surface hands out. Raster pipelines that render to the
+/// swapchain declare it (`color_formats: [surface.format()]`): it differs between backends
+/// (`BGRA8_UNorm` on most Vulkan drivers, `RGBA8_UNorm` on OpenGL and Direct3D).
+pub TextureFormat format(mut Surface* self) {
+    return self.backend.surface_format(self.raw);
+}
+
+pub Status<GpuError> resize(mut Surface* self, u32 width, u32 height) {
+    return self.backend.resize_surface(self.raw, width, height);
+}
+
+pub Result<Frame, GpuError> acquire_frame(mut Surface* self) {
+    return self.backend.acquire_frame(self.raw);
+}
+
+pub Status<GpuError> present(mut Surface* self, Frame frame) {
+    return self.backend.present_frame(frame);
+}
+
+pub void destroy(mut Surface* self) {
+    if (self.raw.is_valid()) {
+        self.backend.destroy_surface(self.raw);
+        self.raw = SurfaceHandle {};
+    }
+}
+
+// ----- CommandList -----
+
+/// Records GPU draw, compute, transfer, and raytracing commands with zero intermediate allocations.
+pub struct CommandList {
+    mut Backend backend;
+    u32 id;
+}
+
+/// Begins recording a new command list on this device. Several lists may be open at once; see
+/// the threading notes in the module docs for recording them on worker threads.
+pub CommandList begin_commands(mut Device* self) {
+    u32 id = self.backend.cmd_begin();
+    return CommandList { backend: self.backend, id: id };
+}
+
+/// Submits a recorded command list to the GPU queue without waiting. The returned fence tells
+/// when its GPU work finished (`is_complete`, `wait`), e.g. before reusing that frame's buffers.
+pub Result<Fence, GpuError> submit(mut Device* self, mut CommandList* cmd) {
+    u32[1] ids = [cmd.id];
+    u64 v = try self.backend.cmd_submit(ids, false);
+    cmd.id = 0;
+    return ok(Fence { value: v });
+}
+
+/// Submits a recorded command list and blocks until the GPU finishes executing it.
+pub Result<Fence, GpuError> submit_and_wait(mut Device* self, mut CommandList* cmd) {
+    u32[1] ids = [cmd.id];
+    u64 v = try self.backend.cmd_submit(ids, true);
+    cmd.id = 0;
+    return ok(Fence { value: v });
+}
+
+/// Submits several command lists (e.g. recorded in parallel) in order, as one batch with one fence.
+/// At most 64 lists per call.
+pub Result<Fence, GpuError> submit_all(mut Device* self, mut CommandList[] lists) {
+    if (lists.len == 0) return ok(Fence { value: self.backend.completed_submission() });
+    if (lists.len > 64) return err(GpuError.InvalidArgument);
+    mut u32[64] ids;
+    for (i in 0..lists.len) ids[i] = lists[i].id;
+    u64 v = try self.backend.cmd_submit(ids[0..lists.len], false);
+    for (i in 0..lists.len) lists[i].id = 0;
+    return ok(Fence { value: v });
+}
+
+/// Drops a recorded command list without submitting it.
+pub void discard(mut CommandList* self) {
+    if (self.id != 0) {
+        self.backend.cmd_discard(self.id);
+        self.id = 0;
+    }
+}
+
+pub void begin_render_pass(mut CommandList* self, RenderPassDesc desc) {
+    self.backend.cmd_begin_render_pass(self.id, desc);
+}
+
+pub void end_render_pass(mut CommandList* self) {
+    self.backend.cmd_end_render_pass(self.id);
+}
+
+pub void set_viewport(mut CommandList* self, f32 x, f32 y, f32 w, f32 h, f32 min_depth, f32 max_depth) {
+    self.backend.cmd_set_viewport(self.id, x, y, w, h, min_depth, max_depth);
+}
+
+pub void set_scissor(mut CommandList* self, i32 x, i32 y, u32 w, u32 h) {
+    self.backend.cmd_set_scissor(self.id, x, y, w, h);
+}
+
+pub void bind_raster_pipeline(mut CommandList* self, Pipeline* pipe) {
+    self.backend.cmd_bind_raster_pipeline(self.id, pipe.raw);
+}
+
+pub void bind_compute_pipeline(mut CommandList* self, Pipeline* pipe) {
+    self.backend.cmd_bind_compute_pipeline(self.id, pipe.raw);
+}
+
+pub void bind_rt_pipeline(mut CommandList* self, Pipeline* pipe) {
+    self.backend.cmd_bind_rt_pipeline(self.id, pipe.raw);
+}
+
+/// Pushes a `@gpu.push` struct by pointer directly to the currently bound pipeline.
+pub void push_constants<T>(mut CommandList* self, T* data) {
+    u8[] raw = @slice(data as u8*, @sizeof(T));
+    self.backend.cmd_push_constants(self.id, raw);
+}
+
+/// Pushes a `@gpu.push` struct by value directly to the currently bound pipeline.
+pub void push_data<T>(mut CommandList* self, T value) {
+    u8[] raw = @slice(&value as u8*, @sizeof(T));
+    self.backend.cmd_push_constants(self.id, raw);
+}
+
+pub void bind_vertex_buffer(mut CommandList* self, BufferHandle buf) {
+    self.backend.cmd_bind_vertex_buffer(self.id, 0, buf, 0);
+}
+
+pub void bind_vertex_buffer_at(mut CommandList* self, u32 slot, BufferHandle buf, usize offset) {
+    self.backend.cmd_bind_vertex_buffer(self.id, slot, buf, offset);
+}
+
+pub void bind_index_buffer(mut CommandList* self, BufferHandle buf) {
+    self.backend.cmd_bind_index_buffer(self.id, buf, 0, IndexType.U32);
+}
+
+pub void bind_index_buffer_u16(mut CommandList* self, BufferHandle buf, usize offset) {
+    self.backend.cmd_bind_index_buffer(self.id, buf, offset, IndexType.U16);
+}
+
+pub void draw(mut CommandList* self, u32 vertex_count, u32 instance_count, u32 first_vertex, u32 first_instance) {
+    self.backend.cmd_draw(self.id, vertex_count, instance_count, first_vertex, first_instance);
+}
+
+pub void draw_indexed(mut CommandList* self, u32 index_count, u32 instance_count, u32 first_index, i32 vertex_offset, u32 first_instance) {
+    self.backend.cmd_draw_indexed(self.id, index_count, instance_count, first_index, vertex_offset, first_instance);
+}
+
+pub void dispatch(mut CommandList* self, u32 group_x, u32 group_y, u32 group_z) {
+    self.backend.cmd_dispatch(self.id, group_x, group_y, group_z);
+}
+
+pub void build_blas(mut CommandList* self, BlasHandle blas) {
+    self.backend.cmd_build_blas(self.id, blas);
+}
+
+pub void build_tlas(mut CommandList* self, TlasHandle tlas, RtInstance[] instances) {
+    self.backend.cmd_build_tlas(self.id, tlas, instances);
+}
+
+pub void trace_rays(mut CommandList* self, u32 width, u32 height, u32 depth) {
+    self.backend.cmd_trace_rays(self.id, width, height, depth);
+}
+
+pub void copy_buffer(mut CommandList* self, BufferHandle src, usize src_off, BufferHandle dst, usize dst_off, usize size) {
+    self.backend.cmd_copy_buffer(self.id, src, src_off, dst, dst_off, size);
+}
+
+/// Coarse global barrier between two kinds of work (see `texture_barrier` for precise ones).
+pub void barrier(mut CommandList* self, Barrier b) {
+    self.backend.cmd_barrier(self.id, b);
+}
+
+/// Transitions a whole texture from `before` to `after`
+/// (e.g. `ResourceState.ColorAttachment` -> `ResourceState.ShaderRead`).
+pub void texture_barrier(mut CommandList* self, TextureHandle tex, ResourceState before, ResourceState after) {
+    TextureBarrier[1] tb = [TextureBarrier { texture: tex, before: before, after: after }];
+    mut BufferBarrier[] none_b;
+    self.backend.cmd_resource_barriers(self.id, tb, none_b);
+}
+
+/// Transitions a whole buffer from `before` to `after`
+/// (e.g. `ResourceState.ShaderWrite` -> `ResourceState.IndirectArgument`).
+pub void buffer_barrier(mut CommandList* self, BufferHandle buf, ResourceState before, ResourceState after) {
+    mut TextureBarrier[] none_t;
+    BufferBarrier[1] bb = [BufferBarrier { buffer: buf, before: before, after: after }];
+    self.backend.cmd_resource_barriers(self.id, none_t, bb);
+}
+
+/// Records several texture and buffer transitions as one barrier (mip/layer and byte ranges allowed).
+pub void barriers(mut CommandList* self, TextureBarrier[] textures, BufferBarrier[] buffers) {
+    if (textures.len == 0 && buffers.len == 0) return;
+    self.backend.cmd_resource_barriers(self.id, textures, buffers);
+}
+
+/// Sets the stencil reference value used by `StencilOp.Replace` and stencil comparisons.
+pub void set_stencil_reference(mut CommandList* self, u32 reference) {
+    self.backend.cmd_set_stencil_reference(self.id, reference);
+}
+
+/// Draws `draw_count` non-indexed draws whose `DrawIndirectArgs` the GPU reads from `args` at
+/// `offset`, `stride` bytes apart (0 = tightly packed). The buffer needs `USAGE_INDIRECT`.
+pub void draw_indirect(mut CommandList* self, BufferHandle args, usize offset, u32 draw_count, u32 stride) {
+    mut u32 st = stride;
+    if (st == 0) st = @sizeof(DrawIndirectArgs) as u32;
+    self.backend.cmd_draw_indirect(self.id, false, args, offset, draw_count, st, BufferHandle {}, 0);
+}
+
+/// Indexed variant of `draw_indirect`, reading `DrawIndexedIndirectArgs` records.
+pub void draw_indexed_indirect(mut CommandList* self, BufferHandle args, usize offset, u32 draw_count, u32 stride) {
+    mut u32 st = stride;
+    if (st == 0) st = @sizeof(DrawIndexedIndirectArgs) as u32;
+    self.backend.cmd_draw_indirect(self.id, true, args, offset, draw_count, st, BufferHandle {}, 0);
+}
+
+/// Like `draw_indirect`, but the GPU reads the number of draws (a u32, capped at `max_draws`)
+/// from `count` at `count_offset`, e.g. written by a culling compute shader.
+/// Needs `capabilities().indirect_count`.
+pub void draw_indirect_count(mut CommandList* self, BufferHandle args, usize offset, BufferHandle count, usize count_offset, u32 max_draws, u32 stride) {
+    mut u32 st = stride;
+    if (st == 0) st = @sizeof(DrawIndirectArgs) as u32;
+    self.backend.cmd_draw_indirect(self.id, false, args, offset, max_draws, st, count, count_offset);
+}
+
+/// Indexed variant of `draw_indirect_count`. Needs `capabilities().indirect_count`.
+pub void draw_indexed_indirect_count(mut CommandList* self, BufferHandle args, usize offset, BufferHandle count, usize count_offset, u32 max_draws, u32 stride) {
+    mut u32 st = stride;
+    if (st == 0) st = @sizeof(DrawIndexedIndirectArgs) as u32;
+    self.backend.cmd_draw_indirect(self.id, true, args, offset, max_draws, st, count, count_offset);
+}
+
+/// Dispatches compute workgroups whose `DispatchIndirectArgs` the GPU reads from `args` at `offset`.
+pub void dispatch_indirect(mut CommandList* self, BufferHandle args, usize offset) {
+    self.backend.cmd_dispatch_indirect(self.id, args, offset);
+}
+
+/// Copies texel data from a buffer into a texture region (upload path for streaming, compressed
+/// mips, and per-frame staging rings).
+pub void copy_buffer_to_texture(mut CommandList* self, BufferTextureLayout src, TextureHandle dst, TextureRegion region) {
+    self.backend.cmd_copy_buffer_to_texture(self.id, src, dst, region);
+}
+
+/// Copies a texture region into a buffer (readback path; use a `MemoryLocation.GpuToCpu` buffer).
+pub void copy_texture_to_buffer(mut CommandList* self, TextureHandle src, TextureRegion region, BufferTextureLayout dst) {
+    self.backend.cmd_copy_texture_to_buffer(self.id, src, region, dst);
+}
+
+/// Copies texels between two textures of compatible formats; the size comes from `src_region`.
+pub void copy_texture(mut CommandList* self, TextureHandle src, TextureRegion src_region, TextureHandle dst, TextureRegion dst_region) {
+    self.backend.cmd_copy_texture(self.id, src, src_region, dst, dst_region);
+}
+
+/// Scaled, filtered copy between two texture regions (uncompressed color formats only).
+pub void blit_texture(mut CommandList* self, TextureHandle src, TextureRegion src_region, TextureHandle dst, TextureRegion dst_region, Filter filter) {
+    self.backend.cmd_blit_texture(self.id, src, src_region, dst, dst_region, filter);
+}
+
+/// Fills mips 1.. of every layer of `tex` by repeatedly downsampling mip 0 with a linear filter
+/// (the texture needs `mip_levels > 1` and an uncompressed color format).
+pub void generate_mipmaps(mut CommandList* self, Texture* tex) {
+    if (tex.mip_levels <= 1) return;
+    self.backend.cmd_generate_mipmaps(self.id, tex.raw);
+}
+
+/// Resets queries `first..first + count` before they are written again (outside render passes).
+pub void reset_queries(mut CommandList* self, QuerySet* qs, u32 first, u32 count) {
+    self.backend.cmd_reset_queries(self.id, qs.raw, first, count);
+}
+
+/// Writes the GPU clock into query `index` once all previously recorded work has finished.
+pub void write_timestamp(mut CommandList* self, QuerySet* qs, u32 index) {
+    self.backend.cmd_write_timestamp(self.id, qs.raw, index);
+}
+
+/// Opens a named group of commands for GPU debuggers and profilers (RenderDoc, PIX, Xcode).
+/// Close it with `pop_debug_group`.
+pub void push_debug_group(mut CommandList* self, string label) {
+    self.backend.cmd_push_debug_group(self.id, label);
+}
+
+pub void pop_debug_group(mut CommandList* self) {
+    self.backend.cmd_pop_debug_group(self.id);
+}
+
+/// Inserts a single named marker into the command stream for GPU debuggers.
+pub void insert_debug_marker(mut CommandList* self, string label) {
+    self.backend.cmd_insert_debug_marker(self.id, label);
+}

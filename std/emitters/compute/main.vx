@@ -1,0 +1,869 @@
+/// The `compute` module kind ([compute modules](spec:module-kinds/compute-modules)): compiles Vex
+/// compute kernels (`@compute.kernel`) to OpenCL C (`.cl`, default) or CUDA C (`.cu`, when
+/// `[compute] backend = "cuda"` or `-D COMPUTE_BACKEND=cuda`), writes the generated source file next
+/// to the build output, and embeds + registers it in the executable for `std.compute`.
+module compute_emitter;
+
+import std.core.*;
+import std.emit as em;
+import std.emit.*;
+import std.string;
+import std.string.builder;
+import std.string.builder.StringBuilder;
+
+struct Compute : ModuleEmitter {}
+
+KindInfo info(Compute* self) {
+    mut SubsetPolicy p = em.permissive();
+    p.allow_pointer_casts = false;
+    p.allow_raw_slices = false;
+    p.allow_c_import = false;
+    p.allow_recursion = false;
+    p.allow_arena = false;
+    p.allow_ctx = false;
+    p.allow_ctx_writes = false;
+    p.allow_threads = false;
+    p.allow_tagged_unions = false;
+    p.allow_interfaces = false;
+    p.check_reachable = true;
+    return KindInfo { mode: EmitMode.ReplaceC, policy: p, prelude: "std.compute" };
+}
+
+bool is_kernel(FuncIR* f) {
+    for (a in f.attrs) {
+        if (a.name == "kernel") return true;
+    }
+    return false;
+}
+
+bool is_cuda(ModuleIR* m) {
+    var b = m.define_value("COMPUTE_BACKEND");
+    if (b.is_some() && b.unwrap() == "cuda") return true;
+    return false;
+}
+
+// ----- validation -----
+
+string gpu_type_problem(ModuleIR* m, u32 t, bool allow_slice, bool allow_ptr) {
+    TypeIR* ty = m.type_at(t);
+    if (ty.kind == TypeKind.Prim) return "";
+    if (ty.kind == TypeKind.String) return "is `string`, which is not supported on GPU; use `u8[]` instead";
+    if (ty.kind == TypeKind.Slice) {
+        if (!allow_slice) return "is a slice, which cannot be nested inside a struct or another slice on GPU";
+        return gpu_type_problem(m, ty.elem, false, false);
+    }
+    if (ty.kind == TypeKind.Ptr) {
+        if (!allow_ptr) return "is a pointer, which cannot appear in a kernel signature or GPU struct; use a slice `T[]`";
+        return gpu_type_problem(m, ty.elem, false, false);
+    }
+    if (ty.kind == TypeKind.Array) {
+        return gpu_type_problem(m, ty.elem, false, false);
+    }
+    if (ty.kind == TypeKind.Struct) {
+        if (ty.local < 0) return "is a struct from another module; define GPU structs in the `compute` module";
+        return "";
+    }
+    if (ty.kind == TypeKind.Enum) {
+        if (ty.local < 0) return "is an enum from another module";
+        EnumIR* e = &m.enums[ty.local as usize];
+        if (e.is_tagged) return "is a tagged union, which is not supported in `compute` modules";
+        return "";
+    }
+    return "is not supported in `compute` modules";
+}
+
+void check_type(ModuleIR* m, mut EmitCtx* ec, u32 t, Span span, string what, bool allow_slice, bool allow_ptr) {
+    string problem = gpu_type_problem(m, t, allow_slice, allow_ptr);
+    if (problem.len == 0) return;
+    mut StringBuilder msg = builder.create(ctx.allocator);
+    _ = msg.append(what);
+    _ = msg.append(" type `");
+    _ = msg.append(m.type_at(t).name);
+    _ = msg.append("` ");
+    _ = msg.append(problem);
+    ec.error(span, msg.finish());
+}
+
+void check(mut Compute* self, ModuleIR* m, mut EmitCtx* ec) {
+    var b = m.define_value("COMPUTE_BACKEND");
+    if (b.is_some()) {
+        string bv = b.unwrap();
+        if (bv != "opencl" && bv != "cuda") {
+            mut StringBuilder msg = builder.create(ctx.allocator);
+            _ = msg.append("unknown `COMPUTE_BACKEND` value `");
+            _ = msg.append(bv);
+            _ = msg.append("` (expected `opencl` or `cuda`)");
+            mut Span sp = Span { file: 0, start: 0, end: 0 };
+            if (m.funcs.len > 0) sp = m.funcs[0].span;
+            ec.error(sp, msg.finish());
+        }
+    }
+    for (s in m.structs) {
+        for (fl in s.fields) {
+            check_type(m, ec, fl.ty, s.span, "field", false, false);
+        }
+    }
+    for (f in m.funcs) {
+        if (is_kernel(&f)) {
+            if (!f.is_pub) {
+                ec.error(f.span, "`@compute.kernel` function must be `pub`");
+            }
+            TypeIR* ret = m.type_at(f.ret);
+            if (ret.kind != TypeKind.Prim || ret.name != "void") {
+                ec.error(f.span, "`@compute.kernel` function must return `void`");
+            }
+            for (p in f.params) {
+                check_type(m, ec, p.ty, f.span, "kernel parameter", true, false);
+            }
+        } else {
+            check_type(m, ec, f.ret, f.span, "return", false, false);
+            for (p in f.params) {
+                check_type(m, ec, p.ty, f.span, "parameter", true, true);
+            }
+        }
+    }
+}
+
+// ----- codegen helpers -----
+
+struct Codegen {
+    ModuleIR* m;
+    bool cuda;
+    StringBuilder out;
+    usize indent;
+}
+
+void pad(mut Codegen* g) {
+    for (i in 0 as usize..g.indent) {
+        _ = g.out.append("    ");
+    }
+}
+
+void append_u64(mut StringBuilder* out, u64 v) {
+    mut u8[24] digits;
+    mut usize n = 0;
+    mut u64 x = v;
+    while (true) {
+        digits[n] = ('0' as u64 + x % 10) as u8;
+        n += 1;
+        x /= 10;
+        if (x == 0) break;
+    }
+    while (n > 0) {
+        n -= 1;
+        _ = out.append_byte(digits[n]);
+    }
+}
+
+void append_i64(mut StringBuilder* out, i64 v) {
+    if (v < 0) {
+        _ = out.append_byte('-');
+        u64 x = (-(v + 1)) as u64 + 1;
+        append_u64(out, x);
+    } else {
+        append_u64(out, v as u64);
+    }
+}
+
+string prim_gpu(bool cuda, string name) {
+    if (cuda) {
+        if (name == "i8") return "vx_i8";
+        if (name == "i16") return "vx_i16";
+        if (name == "i32") return "vx_i32";
+        if (name == "i64") return "vx_i64";
+        if (name == "u8") return "vx_u8";
+        if (name == "u16") return "vx_u16";
+        if (name == "u32") return "vx_u32";
+        if (name == "u64") return "vx_u64";
+        if (name == "usize") return "vx_u64";
+        if (name == "isize") return "vx_i64";
+        if (name == "f32") return "float";
+        if (name == "f64") return "double";
+        if (name == "char") return "char";
+        return name;
+    }
+    if (name == "i8") return "char";
+    if (name == "i16") return "short";
+    if (name == "i32") return "int";
+    if (name == "i64") return "long";
+    if (name == "u8") return "uchar";
+    if (name == "u16") return "ushort";
+    if (name == "u32") return "uint";
+    if (name == "u64") return "ulong";
+    if (name == "usize") return "ulong";
+    if (name == "isize") return "long";
+    if (name == "f32") return "float";
+    if (name == "f64") return "double";
+    return name;
+}
+
+void emit_type(mut Codegen* g, u32 t) {
+    TypeIR* ty = g.m.type_at(t);
+    if (ty.kind == TypeKind.Prim) {
+        _ = g.out.append(prim_gpu(g.cuda, ty.name));
+    } else if (ty.kind == TypeKind.Ptr) {
+        if (!ty.mutable) _ = g.out.append("const ");
+        emit_type(g, ty.elem);
+        _ = g.out.append("*");
+    } else if (ty.kind == TypeKind.Array) {
+        emit_type(g, ty.elem);
+    } else if (ty.kind == TypeKind.Struct || ty.kind == TypeKind.Enum) {
+        _ = g.out.append(ty.c_name);
+    } else {
+        _ = g.out.append("void");
+    }
+}
+
+void emit_array_suffix(mut Codegen* g, u32 t) {
+    TypeIR* ty = g.m.type_at(t);
+    if (ty.kind != TypeKind.Array) return;
+    _ = g.out.append("[");
+    append_u64(&mut g.out, ty.len);
+    _ = g.out.append("]");
+    emit_array_suffix(g, ty.elem);
+}
+
+bool uses_int64_atomics(ModuleIR* m) {
+    for (e in m.exprs) {
+        if (e.kind == ExprKindIR.Func && e.owner == "std.compute") {
+            if (e.text == "atomic_add_i64" || e.text == "atomic_add_u64" || e.text == "atomic_min_i64" || e.text == "atomic_max_i64" || e.text == "atomic_cas_u64" || e.text == "atomic_cas_i64") {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+void emit_preamble(mut Codegen* g) {
+    if (g.cuda) {
+        _ = g.out.append("// Generated by vex `compute` module kind (CUDA) from `");
+        _ = g.out.append(g.m.path);
+        _ = g.out.append("`.\n");
+        _ = g.out.append("typedef signed char vx_i8;\n");
+        _ = g.out.append("typedef short vx_i16;\n");
+        _ = g.out.append("typedef int vx_i32;\n");
+        _ = g.out.append("typedef long long vx_i64;\n");
+        _ = g.out.append("typedef unsigned char vx_u8;\n");
+        _ = g.out.append("typedef unsigned short vx_u16;\n");
+        _ = g.out.append("typedef unsigned int vx_u32;\n");
+        _ = g.out.append("typedef unsigned long long vx_u64;\n\n");
+        _ = g.out.append("__device__ static inline vx_u64 vx_global_id(vx_u32 d) {\n");
+        _ = g.out.append("    if (d == 0) return (vx_u64)blockIdx.x * (vx_u64)blockDim.x + (vx_u64)threadIdx.x;\n");
+        _ = g.out.append("    if (d == 1) return (vx_u64)blockIdx.y * (vx_u64)blockDim.y + (vx_u64)threadIdx.y;\n");
+        _ = g.out.append("    return (vx_u64)blockIdx.z * (vx_u64)blockDim.z + (vx_u64)threadIdx.z;\n}\n");
+        _ = g.out.append("__device__ static inline vx_u64 vx_global_size(vx_u32 d) {\n");
+        _ = g.out.append("    if (d == 0) return (vx_u64)gridDim.x * (vx_u64)blockDim.x;\n");
+        _ = g.out.append("    if (d == 1) return (vx_u64)gridDim.y * (vx_u64)blockDim.y;\n");
+        _ = g.out.append("    return (vx_u64)gridDim.z * (vx_u64)blockDim.z;\n}\n");
+        _ = g.out.append("__device__ static inline vx_u64 vx_local_id(vx_u32 d) {\n");
+        _ = g.out.append("    return d == 0 ? (vx_u64)threadIdx.x : (d == 1 ? (vx_u64)threadIdx.y : (vx_u64)threadIdx.z);\n}\n");
+        _ = g.out.append("__device__ static inline vx_u64 vx_local_size(vx_u32 d) {\n");
+        _ = g.out.append("    return d == 0 ? (vx_u64)blockDim.x : (d == 1 ? (vx_u64)blockDim.y : (vx_u64)blockDim.z);\n}\n");
+        _ = g.out.append("__device__ static inline vx_u64 vx_group_id(vx_u32 d) {\n");
+        _ = g.out.append("    return d == 0 ? (vx_u64)blockIdx.x : (d == 1 ? (vx_u64)blockIdx.y : (vx_u64)blockIdx.z);\n}\n");
+        _ = g.out.append("__device__ static inline vx_u64 vx_num_groups(vx_u32 d) {\n");
+        _ = g.out.append("    return d == 0 ? (vx_u64)gridDim.x : (d == 1 ? (vx_u64)gridDim.y : (vx_u64)gridDim.z);\n}\n");
+        _ = g.out.append("__device__ static inline vx_i64 vx_atomic_add_i64(vx_i64* p, vx_i64 v) {\n");
+        _ = g.out.append("    return (vx_i64)atomicAdd((unsigned long long*)p, (unsigned long long)v);\n}\n");
+        _ = g.out.append("__device__ static inline vx_u64 vx_atomic_add_u64(vx_u64* p, vx_u64 v) {\n");
+        _ = g.out.append("    return (vx_u64)atomicAdd((unsigned long long*)p, (unsigned long long)v);\n}\n");
+        _ = g.out.append("__device__ static inline vx_i64 vx_atomic_min_i64(vx_i64* p, vx_i64 v) {\n");
+        _ = g.out.append("    unsigned long long* addr = (unsigned long long*)p;\n");
+        _ = g.out.append("    unsigned long long old = *addr, assumed;\n");
+        _ = g.out.append("    do { assumed = old; if ((vx_i64)assumed <= v) break; old = atomicCAS(addr, assumed, (unsigned long long)v); } while (assumed != old);\n");
+        _ = g.out.append("    return (vx_i64)old;\n}\n");
+        _ = g.out.append("__device__ static inline vx_i64 vx_atomic_max_i64(vx_i64* p, vx_i64 v) {\n");
+        _ = g.out.append("    unsigned long long* addr = (unsigned long long*)p;\n");
+        _ = g.out.append("    unsigned long long old = *addr, assumed;\n");
+        _ = g.out.append("    do { assumed = old; if ((vx_i64)assumed >= v) break; old = atomicCAS(addr, assumed, (unsigned long long)v); } while (assumed != old);\n");
+        _ = g.out.append("    return (vx_i64)old;\n}\n");
+        _ = g.out.append("__device__ static inline vx_u64 vx_atomic_cas_u64(vx_u64* p, vx_u64 e, vx_u64 d) {\n");
+        _ = g.out.append("    return (vx_u64)atomicCAS((unsigned long long*)p, (unsigned long long)e, (unsigned long long)d);\n}\n");
+        _ = g.out.append("__device__ static inline vx_i64 vx_atomic_cas_i64(vx_i64* p, vx_i64 e, vx_i64 d) {\n");
+        _ = g.out.append("    return (vx_i64)atomicCAS((unsigned long long*)p, (unsigned long long)e, (unsigned long long)d);\n}\n\n");
+    } else {
+        _ = g.out.append("// Generated by vex `compute` module kind (OpenCL) from `");
+        _ = g.out.append(g.m.path);
+        _ = g.out.append("`.\n");
+        if (uses_int64_atomics(g.m)) {
+            _ = g.out.append("#pragma OPENCL EXTENSION cl_khr_int64_base_atomics : enable\n");
+            _ = g.out.append("#pragma OPENCL EXTENSION cl_khr_int64_extended_atomics : enable\n");
+        }
+        _ = g.out.append("\n");
+    }
+}
+
+void emit_intrinsic(mut Codegen* g, string name, u32[] args) {
+    if (g.cuda) {
+        if (name == "global_id") { _ = g.out.append("vx_global_id("); emit_expr(g, args[0]); _ = g.out.append(")"); return; }
+        if (name == "global_size") { _ = g.out.append("vx_global_size("); emit_expr(g, args[0]); _ = g.out.append(")"); return; }
+        if (name == "local_id") { _ = g.out.append("vx_local_id("); emit_expr(g, args[0]); _ = g.out.append(")"); return; }
+        if (name == "local_size") { _ = g.out.append("vx_local_size("); emit_expr(g, args[0]); _ = g.out.append(")"); return; }
+        if (name == "group_id") { _ = g.out.append("vx_group_id("); emit_expr(g, args[0]); _ = g.out.append(")"); return; }
+        if (name == "num_groups") { _ = g.out.append("vx_num_groups("); emit_expr(g, args[0]); _ = g.out.append(")"); return; }
+        if (name == "barrier") { _ = g.out.append("__syncthreads()"); return; }
+        if (name == "atomic_add_i32" || name == "atomic_add_u32") {
+            _ = g.out.append("atomicAdd("); emit_expr(g, args[0]); _ = g.out.append(", "); emit_expr(g, args[1]); _ = g.out.append(")"); return;
+        }
+        if (name == "atomic_add_i64") {
+            _ = g.out.append("vx_atomic_add_i64("); emit_expr(g, args[0]); _ = g.out.append(", "); emit_expr(g, args[1]); _ = g.out.append(")"); return;
+        }
+        if (name == "atomic_add_u64") {
+            _ = g.out.append("vx_atomic_add_u64("); emit_expr(g, args[0]); _ = g.out.append(", "); emit_expr(g, args[1]); _ = g.out.append(")"); return;
+        }
+        if (name == "atomic_min_i32") {
+            _ = g.out.append("atomicMin("); emit_expr(g, args[0]); _ = g.out.append(", "); emit_expr(g, args[1]); _ = g.out.append(")"); return;
+        }
+        if (name == "atomic_min_i64") {
+            _ = g.out.append("vx_atomic_min_i64("); emit_expr(g, args[0]); _ = g.out.append(", "); emit_expr(g, args[1]); _ = g.out.append(")"); return;
+        }
+        if (name == "atomic_max_i32") {
+            _ = g.out.append("atomicMax("); emit_expr(g, args[0]); _ = g.out.append(", "); emit_expr(g, args[1]); _ = g.out.append(")"); return;
+        }
+        if (name == "atomic_max_i64") {
+            _ = g.out.append("vx_atomic_max_i64("); emit_expr(g, args[0]); _ = g.out.append(", "); emit_expr(g, args[1]); _ = g.out.append(")"); return;
+        }
+        if (name == "atomic_cas_u32" || name == "atomic_cas_i32") {
+            _ = g.out.append("atomicCAS("); emit_expr(g, args[0]); _ = g.out.append(", "); emit_expr(g, args[1]); _ = g.out.append(", "); emit_expr(g, args[2]); _ = g.out.append(")"); return;
+        }
+        if (name == "atomic_cas_u64") {
+            _ = g.out.append("vx_atomic_cas_u64("); emit_expr(g, args[0]); _ = g.out.append(", "); emit_expr(g, args[1]); _ = g.out.append(", "); emit_expr(g, args[2]); _ = g.out.append(")"); return;
+        }
+        if (name == "atomic_cas_i64") {
+            _ = g.out.append("vx_atomic_cas_i64("); emit_expr(g, args[0]); _ = g.out.append(", "); emit_expr(g, args[1]); _ = g.out.append(", "); emit_expr(g, args[2]); _ = g.out.append(")"); return;
+        }
+    } else {
+        if (name == "global_id") { _ = g.out.append("(ulong)get_global_id((uint)("); emit_expr(g, args[0]); _ = g.out.append("))"); return; }
+        if (name == "global_size") { _ = g.out.append("(ulong)get_global_size((uint)("); emit_expr(g, args[0]); _ = g.out.append("))"); return; }
+        if (name == "local_id") { _ = g.out.append("(ulong)get_local_id((uint)("); emit_expr(g, args[0]); _ = g.out.append("))"); return; }
+        if (name == "local_size") { _ = g.out.append("(ulong)get_local_size((uint)("); emit_expr(g, args[0]); _ = g.out.append("))"); return; }
+        if (name == "group_id") { _ = g.out.append("(ulong)get_group_id((uint)("); emit_expr(g, args[0]); _ = g.out.append("))"); return; }
+        if (name == "num_groups") { _ = g.out.append("(ulong)get_num_groups((uint)("); emit_expr(g, args[0]); _ = g.out.append("))"); return; }
+        if (name == "barrier") { _ = g.out.append("barrier(CLK_LOCAL_MEM_FENCE | CLK_GLOBAL_MEM_FENCE)"); return; }
+        if (name == "atomic_add_i32" || name == "atomic_add_u32") {
+            _ = g.out.append("atomic_add("); emit_expr(g, args[0]); _ = g.out.append(", "); emit_expr(g, args[1]); _ = g.out.append(")"); return;
+        }
+        if (name == "atomic_add_i64" || name == "atomic_add_u64") {
+            _ = g.out.append("atom_add("); emit_expr(g, args[0]); _ = g.out.append(", "); emit_expr(g, args[1]); _ = g.out.append(")"); return;
+        }
+        if (name == "atomic_min_i32") {
+            _ = g.out.append("atomic_min("); emit_expr(g, args[0]); _ = g.out.append(", "); emit_expr(g, args[1]); _ = g.out.append(")"); return;
+        }
+        if (name == "atomic_min_i64") {
+            _ = g.out.append("atom_min("); emit_expr(g, args[0]); _ = g.out.append(", "); emit_expr(g, args[1]); _ = g.out.append(")"); return;
+        }
+        if (name == "atomic_max_i32") {
+            _ = g.out.append("atomic_max("); emit_expr(g, args[0]); _ = g.out.append(", "); emit_expr(g, args[1]); _ = g.out.append(")"); return;
+        }
+        if (name == "atomic_max_i64") {
+            _ = g.out.append("atom_max("); emit_expr(g, args[0]); _ = g.out.append(", "); emit_expr(g, args[1]); _ = g.out.append(")"); return;
+        }
+        if (name == "atomic_cas_u32" || name == "atomic_cas_i32") {
+            _ = g.out.append("atomic_cmpxchg("); emit_expr(g, args[0]); _ = g.out.append(", "); emit_expr(g, args[1]); _ = g.out.append(", "); emit_expr(g, args[2]); _ = g.out.append(")"); return;
+        }
+        if (name == "atomic_cas_u64" || name == "atomic_cas_i64") {
+            _ = g.out.append("atom_cmpxchg("); emit_expr(g, args[0]); _ = g.out.append(", "); emit_expr(g, args[1]); _ = g.out.append(", "); emit_expr(g, args[2]); _ = g.out.append(")"); return;
+        }
+    }
+    _ = g.out.append("0");
+}
+
+void emit_expr(mut Codegen* g, u32 id) {
+    ExprIR* e = g.m.expr_at(id);
+    match (e.kind) {
+        ExprKindIR.Int => {
+            TypeIR* ty = g.m.type_at(e.ty);
+            if (ty.kind == TypeKind.Prim && (ty.name == "u64" || ty.name == "usize")) {
+                append_u64(&mut g.out, e.uval);
+                if (g.cuda) _ = g.out.append("ULL"); else _ = g.out.append("UL");
+            } else if (ty.kind == TypeKind.Prim && (ty.name == "i64" || ty.name == "isize")) {
+                append_u64(&mut g.out, e.uval);
+                if (g.cuda) _ = g.out.append("LL"); else _ = g.out.append("L");
+            } else if (ty.kind == TypeKind.Prim && ty.name == "u32") {
+                append_u64(&mut g.out, e.uval);
+                _ = g.out.append("U");
+            } else {
+                append_u64(&mut g.out, e.uval);
+            }
+        }
+        ExprKindIR.Float => {
+            _ = g.out.append(e.text);
+            TypeIR* ty = g.m.type_at(e.ty);
+            if (ty.kind == TypeKind.Prim && ty.name == "f32") _ = g.out.append("f");
+        }
+        ExprKindIR.Bool => {
+            if (e.flag) _ = g.out.append("true"); else _ = g.out.append("false");
+        }
+        ExprKindIR.Char => {
+            _ = g.out.append("((");
+            _ = g.out.append(prim_gpu(g.cuda, "u8"));
+            _ = g.out.append(")");
+            append_u64(&mut g.out, e.uval);
+            _ = g.out.append(")");
+        }
+        ExprKindIR.Null => { _ = g.out.append("0"); }
+        ExprKindIR.Local => {
+            TypeIR* ty = g.m.type_at(e.ty);
+            _ = g.out.append(e.text);
+            if (ty.kind == TypeKind.Slice) _ = g.out.append("__vx_ptr");
+        }
+        ExprKindIR.Global => { _ = g.out.append(e.c_name); }
+        ExprKindIR.Func => { _ = g.out.append(e.c_name); }
+        ExprKindIR.EnumVariant => append_i64(&mut g.out, e.ival),
+        ExprKindIR.Unary => {
+            _ = g.out.append("(");
+            _ = g.out.append(e.text);
+            emit_expr(g, e.lhs);
+            _ = g.out.append(")");
+        }
+        ExprKindIR.AddrOf => {
+            _ = g.out.append("(&");
+            emit_expr(g, e.lhs);
+            _ = g.out.append(")");
+        }
+        ExprKindIR.Binary => {
+            _ = g.out.append("(");
+            emit_expr(g, e.lhs);
+            _ = g.out.append(" ");
+            _ = g.out.append(e.text);
+            _ = g.out.append(" ");
+            emit_expr(g, e.rhs);
+            _ = g.out.append(")");
+        }
+        ExprKindIR.Assign => {
+            emit_expr(g, e.lhs);
+            _ = g.out.append(" ");
+            _ = g.out.append(e.text);
+            _ = g.out.append("= ");
+            emit_expr(g, e.rhs);
+        }
+        ExprKindIR.Cast => {
+            _ = g.out.append("((");
+            emit_type(g, e.ty);
+            _ = g.out.append(")(");
+            emit_expr(g, e.lhs);
+            _ = g.out.append("))");
+        }
+        ExprKindIR.Field => {
+            ExprIR* base = g.m.expr_at(e.lhs);
+            TypeIR* bty = g.m.type_at(base.ty);
+            if (bty.kind == TypeKind.Slice && e.text == "len") {
+                _ = g.out.append(base.text);
+                _ = g.out.append("__vx_len");
+            } else if (bty.kind == TypeKind.Array && e.text == "len") {
+                append_u64(&mut g.out, bty.len);
+                if (g.cuda) _ = g.out.append("ULL"); else _ = g.out.append("UL");
+            } else {
+                emit_expr(g, e.lhs);
+                if (e.flag) _ = g.out.append("->"); else _ = g.out.append(".");
+                _ = g.out.append(e.text);
+            }
+        }
+        ExprKindIR.Index => {
+            emit_expr(g, e.lhs);
+            _ = g.out.append("[");
+            emit_expr(g, e.rhs);
+            _ = g.out.append("]");
+        }
+        ExprKindIR.Call => {
+            if (e.text.len > 0) {
+                // Method call: `e.lhs` is the receiver.
+                _ = g.out.append(e.c_name);
+                _ = g.out.append("(");
+                if (e.uval == 1 || e.uval == 2) _ = g.out.append("&");
+                else if (e.uval == 3) _ = g.out.append("*");
+                emit_expr(g, e.lhs);
+                for (a in e.args) {
+                    _ = g.out.append(", ");
+                    emit_call_arg(g, a);
+                }
+                _ = g.out.append(")");
+            } else {
+                ExprIR* callee = g.m.expr_at(e.lhs);
+                if (callee.kind == ExprKindIR.Func && callee.owner == "std.compute") {
+                    emit_intrinsic(g, callee.text, e.args);
+                } else {
+                    emit_expr(g, e.lhs);
+                    _ = g.out.append("(");
+                    for (i, a in e.args) {
+                        if (i > 0) _ = g.out.append(", ");
+                        emit_call_arg(g, a);
+                    }
+                    _ = g.out.append(")");
+                }
+            }
+        }
+        ExprKindIR.StructLit => {
+            _ = g.out.append("(");
+            emit_type(g, e.ty);
+            _ = g.out.append("){ ");
+            if (e.args.len == 0) {
+                _ = g.out.append("0");
+            } else {
+                for (i, a in e.args) {
+                    if (i > 0) _ = g.out.append(", ");
+                    _ = g.out.append(".");
+                    _ = g.out.append(e.field_names[i]);
+                    _ = g.out.append(" = ");
+                    emit_expr(g, a);
+                }
+            }
+            _ = g.out.append(" }");
+        }
+        ExprKindIR.ArrayLit => {
+            _ = g.out.append("{ ");
+            if (e.args.len == 0) {
+                _ = g.out.append("0");
+            } else {
+                for (i, a in e.args) {
+                    if (i > 0) _ = g.out.append(", ");
+                    emit_expr(g, a);
+                }
+            }
+            _ = g.out.append(" }");
+        }
+        ExprKindIR.SizeOf => {
+            _ = g.out.append("sizeof(");
+            emit_type(g, e.lhs);
+            _ = g.out.append(")");
+        }
+        else => { _ = g.out.append("0"); }
+    }
+}
+
+void emit_call_arg(mut Codegen* g, u32 id) {
+    ExprIR* a = g.m.expr_at(id);
+    TypeIR* ty = g.m.type_at(a.ty);
+    if (ty.kind == TypeKind.Slice && a.kind == ExprKindIR.Local) {
+        _ = g.out.append(a.text);
+        _ = g.out.append("__vx_ptr, ");
+        _ = g.out.append(a.text);
+        _ = g.out.append("__vx_len");
+    } else {
+        emit_expr(g, id);
+    }
+}
+
+void emit_stmt(mut Codegen* g, u32 id) {
+    StmtIR* s = g.m.stmt_at(id);
+    match (s.kind) {
+        StmtKindIR.Block => {
+            pad(g);
+            _ = g.out.append("{\n");
+            g.indent += 1;
+            for (c in s.stmts) {
+                emit_stmt(g, c);
+            }
+            g.indent -= 1;
+            pad(g);
+            _ = g.out.append("}\n");
+        }
+        StmtKindIR.Var => {
+            pad(g);
+            TypeIR* ty = g.m.type_at(s.var_ty);
+            emit_type(g, s.var_ty);
+            _ = g.out.append(" ");
+            _ = g.out.append(s.name);
+            emit_array_suffix(g, s.var_ty);
+            if (s.expr >= 0) {
+                _ = g.out.append(" = ");
+                emit_expr(g, s.expr as u32);
+            } else if (ty.kind == TypeKind.Array || ty.kind == TypeKind.Struct) {
+                _ = g.out.append(" = { 0 }");
+            } else {
+                _ = g.out.append(" = 0");
+            }
+            _ = g.out.append(";\n");
+        }
+        StmtKindIR.Expr => {
+            pad(g);
+            emit_expr(g, s.expr as u32);
+            _ = g.out.append(";\n");
+        }
+        StmtKindIR.Discard => {
+            pad(g);
+            _ = g.out.append("(void)(");
+            emit_expr(g, s.expr as u32);
+            _ = g.out.append(");\n");
+        }
+        StmtKindIR.Return => {
+            pad(g);
+            if (s.expr >= 0) {
+                _ = g.out.append("return ");
+                emit_expr(g, s.expr as u32);
+                _ = g.out.append(";\n");
+            } else {
+                _ = g.out.append("return;\n");
+            }
+        }
+        StmtKindIR.If => {
+            pad(g);
+            _ = g.out.append("if (");
+            emit_expr(g, s.expr as u32);
+            _ = g.out.append(")\n");
+            emit_stmt(g, s.body as u32);
+            if (s.other_stmt >= 0) {
+                pad(g);
+                _ = g.out.append("else\n");
+                emit_stmt(g, s.other_stmt as u32);
+            }
+        }
+        StmtKindIR.While => {
+            pad(g);
+            _ = g.out.append("while (");
+            emit_expr(g, s.expr as u32);
+            _ = g.out.append(")\n");
+            emit_stmt(g, s.body as u32);
+        }
+        StmtKindIR.ForRange => {
+            pad(g);
+            _ = g.out.append("for (");
+            emit_type(g, s.var_ty);
+            _ = g.out.append(" ");
+            _ = g.out.append(s.name);
+            _ = g.out.append(" = ");
+            emit_expr(g, s.expr as u32);
+            _ = g.out.append("; ");
+            _ = g.out.append(s.name);
+            _ = g.out.append(" < ");
+            emit_expr(g, s.expr2 as u32);
+            _ = g.out.append("; ");
+            _ = g.out.append(s.name);
+            _ = g.out.append(" += 1)\n");
+            emit_stmt(g, s.body as u32);
+        }
+        StmtKindIR.ForC => {
+            pad(g);
+            _ = g.out.append("for (");
+            if (s.other_stmt >= 0) {
+                StmtIR* init = g.m.stmt_at(s.other_stmt as u32);
+                if (init.kind == StmtKindIR.Var) {
+                    emit_type(g, init.var_ty);
+                    _ = g.out.append(" ");
+                    _ = g.out.append(init.name);
+                    if (init.expr >= 0) {
+                        _ = g.out.append(" = ");
+                        emit_expr(g, init.expr as u32);
+                    }
+                } else if (init.kind == StmtKindIR.Expr) {
+                    emit_expr(g, init.expr as u32);
+                }
+            }
+            _ = g.out.append("; ");
+            if (s.expr >= 0) emit_expr(g, s.expr as u32);
+            _ = g.out.append("; ");
+            if (s.expr2 >= 0) emit_expr(g, s.expr2 as u32);
+            _ = g.out.append(")\n");
+            emit_stmt(g, s.body as u32);
+        }
+        StmtKindIR.Break => { pad(g); _ = g.out.append("break;\n"); }
+        StmtKindIR.Continue => { pad(g); _ = g.out.append("continue;\n"); }
+        StmtKindIR.Match => {
+            pad(g);
+            _ = g.out.append("switch (");
+            emit_expr(g, s.expr as u32);
+            _ = g.out.append(") {\n");
+            g.indent += 1;
+            for (arm in s.arms) {
+                pad(g);
+                if (arm.pat_kind == 0) {
+                    _ = g.out.append("default:\n");
+                } else if (arm.pat_kind == 1) {
+                    _ = g.out.append("case ");
+                    append_i64(&mut g.out, arm.pat_val);
+                    _ = g.out.append(":\n");
+                } else {
+                    _ = g.out.append("case ");
+                    emit_expr(g, arm.pat_val as u32);
+                    _ = g.out.append(":\n");
+                }
+                emit_stmt(g, arm.body);
+                pad(g);
+                _ = g.out.append("break;\n");
+            }
+            g.indent -= 1;
+            pad(g);
+            _ = g.out.append("}\n");
+        }
+        else => {}
+    }
+}
+
+void emit_params(mut Codegen* g, ParamIR[] params, bool kernel) {
+    if (params.len == 0) {
+        if (!g.cuda) _ = g.out.append("void");
+        return;
+    }
+    for (i, p in params) {
+        if (i > 0) _ = g.out.append(", ");
+        TypeIR* ty = g.m.type_at(p.ty);
+        if (ty.kind == TypeKind.Slice) {
+            if (!g.cuda) _ = g.out.append("__global ");
+            if (!ty.mutable) _ = g.out.append("const ");
+            emit_type(g, ty.elem);
+            _ = g.out.append("* ");
+            _ = g.out.append(p.name);
+            _ = g.out.append("__vx_ptr, ");
+            _ = g.out.append(prim_gpu(g.cuda, "u64"));
+            _ = g.out.append(" ");
+            _ = g.out.append(p.name);
+            _ = g.out.append("__vx_len");
+        } else {
+            _ = kernel;
+            emit_type(g, p.ty);
+            _ = g.out.append(" ");
+            _ = g.out.append(p.name);
+        }
+    }
+}
+
+void emit(mut Compute* self, ModuleIR* m, mut EmitCtx* ec) {
+    bool cuda = is_cuda(m);
+    mut Codegen g = Codegen {
+        m: m,
+        cuda: cuda,
+        out: builder.create(ctx.allocator),
+        indent: 0,
+    };
+
+    emit_preamble(&mut g);
+
+    // Simple enums.
+    for (e in m.enums) {
+        if (e.is_tagged) continue;
+        _ = g.out.append("typedef ");
+        _ = g.out.append(prim_gpu(cuda, "i32"));
+        _ = g.out.append(" ");
+        _ = g.out.append(e.c_name);
+        _ = g.out.append(";\n");
+        for (v in e.variants) {
+            _ = g.out.append("#define ");
+            _ = g.out.append(v.c_name);
+            _ = g.out.append(" (");
+            append_i64(&mut g.out, v.discr);
+            _ = g.out.append(")\n");
+        }
+        _ = g.out.append("\n");
+    }
+
+    // Structs (in dependency order).
+    for (s in m.structs) {
+        _ = g.out.append("typedef struct ");
+        _ = g.out.append(s.c_name);
+        _ = g.out.append(" {\n");
+        for (fl in s.fields) {
+            _ = g.out.append("    ");
+            emit_type(&mut g, fl.ty);
+            _ = g.out.append(" ");
+            _ = g.out.append(fl.name);
+            emit_array_suffix(&mut g, fl.ty);
+            _ = g.out.append(";\n");
+        }
+        if (s.fields.len == 0) _ = g.out.append("    char vx_empty;\n");
+        _ = g.out.append("} ");
+        _ = g.out.append(s.c_name);
+        _ = g.out.append(";\n\n");
+    }
+
+    // Constant globals.
+    for (gl in m.globals) {
+        if (cuda) _ = g.out.append("__device__ __constant__ ");
+        else _ = g.out.append("__constant ");
+        emit_type(&mut g, gl.ty);
+        _ = g.out.append(" ");
+        _ = g.out.append(gl.c_name);
+        emit_array_suffix(&mut g, gl.ty);
+        if (gl.init >= 0) {
+            _ = g.out.append(" = ");
+            emit_expr(&mut g, gl.init as u32);
+        }
+        _ = g.out.append(";\n");
+    }
+    if (m.globals.len > 0) _ = g.out.append("\n");
+
+    // Forward declarations for helper (non-kernel) functions.
+    for (f in m.funcs) {
+        if (is_kernel(&f)) continue;
+        if (cuda) _ = g.out.append("__device__ static ");
+        else _ = g.out.append("static ");
+        emit_type(&mut g, f.ret);
+        _ = g.out.append(" ");
+        _ = g.out.append(f.c_name);
+        _ = g.out.append("(");
+        emit_params(&mut g, f.params, false);
+        _ = g.out.append(");\n");
+    }
+
+    // Helper functions first, then kernels.
+    for (f in m.funcs) {
+        if (is_kernel(&f)) continue;
+        _ = g.out.append("\n");
+        if (cuda) _ = g.out.append("__device__ static ");
+        else _ = g.out.append("static ");
+        emit_type(&mut g, f.ret);
+        _ = g.out.append(" ");
+        _ = g.out.append(f.c_name);
+        _ = g.out.append("(");
+        emit_params(&mut g, f.params, false);
+        _ = g.out.append(")\n");
+        if (f.body >= 0) {
+            emit_stmt(&mut g, f.body as u32);
+        } else {
+            _ = g.out.append("{}\n");
+        }
+    }
+
+    for (f in m.funcs) {
+        if (!is_kernel(&f)) continue;
+        _ = g.out.append("\n");
+        if (cuda) _ = g.out.append("extern \"C\" __global__ void ");
+        else _ = g.out.append("__kernel void ");
+        _ = g.out.append(f.name);
+        _ = g.out.append("(");
+        emit_params(&mut g, f.params, true);
+        _ = g.out.append(")\n");
+        if (f.body >= 0) {
+            emit_stmt(&mut g, f.body as u32);
+        } else {
+            _ = g.out.append("{}\n");
+        }
+    }
+
+    string gpu_src = g.out.view();
+
+    // 1. Write the generated `.cl` or `.cu` file next to the build output.
+    mut StringBuilder fname = builder.create(ctx.allocator);
+    _ = fname.append(m.c_prefix);
+    if (cuda) _ = fname.append(".cu"); else _ = fname.append(".cl");
+    ec.add_file(fname.view(), gpu_src);
+
+    // 2. Embed the source and register it with `vx_compute_register` at startup.
+    mut StringBuilder reg = builder.create(ctx.allocator);
+    _ = reg.append("static const unsigned char vx_compute_src_");
+    _ = reg.append(m.c_prefix);
+    _ = reg.append("[] = {\n");
+    for (i, b in gpu_src) {
+        if (i % 16 == 0) _ = reg.append("    ");
+        append_u64(&mut reg, b as u64);
+        _ = reg.append(", ");
+        if (i % 16 == 15) _ = reg.append("\n");
+    }
+    _ = reg.append("0\n};\n");
+    _ = reg.append("__attribute__((constructor))\nstatic void vx_compute_init_");
+    _ = reg.append(m.c_prefix);
+    _ = reg.append("(void) {\n    vx_compute_register(\"");
+    _ = reg.append(m.path);
+    _ = reg.append("\", \"");
+    if (cuda) _ = reg.append("cuda"); else _ = reg.append("opencl");
+    _ = reg.append("\", (const char*)vx_compute_src_");
+    _ = reg.append(m.c_prefix);
+    _ = reg.append(", sizeof(vx_compute_src_");
+    _ = reg.append(m.c_prefix);
+    _ = reg.append(") - 1);\n}\n");
+    ec.add_c(reg.view());
+}
+
+int main() {
+    mut Compute k = Compute {};
+    return em.run(&mut k);
+}

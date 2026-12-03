@@ -1,0 +1,194 @@
+// Host driver for the max-performance GPU 1BRC implementation (`brc_gpu_fast_kernel`).
+//
+// Uses `mmap` + `madvise(MADV_SEQUENTIAL)` on POSIX to eliminate CPU `read()` copies and
+// carried-line copies, uploads in 256 MiB chunks, dispatches 65,536 GPU threads into 16
+// striped device hash tables, and merges active slots once at the end.
+module brc_gpu_fast;
+
+import std.compute;
+import std.fmt;
+import std.fs;
+import std.io;
+import std.mem;
+import std.string;
+import brc;
+import brc_gpu_fast_kernel;
+
+@if(target.os == "linux" || target.os == "macos") {
+    @c_import("fcntl.h") as cf;
+    @c_import("unistd.h") as cu;
+    @c_import("sys/mman.h") as cm;
+}
+
+usize STRIPE_COUNT = 16;
+usize STRIPE_MASK = 15;
+usize TABLE_CAP = 16384;
+usize CHUNK_CAP = 268435456; // 256 MiB
+usize GPU_THREADS = 65536;
+
+void dispatch_chunk(
+    mut compute.Kernel* kern,
+    mut compute.Buffer<u8>* d_chunk,
+    mut compute.Buffer<brc_gpu_fast_kernel.FastSlot>* d_table,
+    u8[] slice
+) {
+    usize valid = slice.len;
+    if (valid == 0) return;
+    _ = d_chunk.write(slice).expect("upload chunk");
+    mut u64 stride = ((valid as u64) + (GPU_THREADS as u64) - 1) / (GPU_THREADS as u64);
+    if (stride < 64) stride = 64;
+    usize active = (((valid as u64) + stride - 1) / stride) as usize;
+    kern.reset_args();
+    kern.push_buf(d_chunk);
+    kern.push_u64(valid as u64);
+    kern.push_u64(stride);
+    kern.push_u64(TABLE_CAP as u64);
+    kern.push_u64(STRIPE_MASK as u64);
+    kern.push_buf(d_table);
+    _ = kern.dispatch(active, 256).expect("dispatch");
+}
+
+@if(target.os == "linux" || target.os == "macos") {
+    bool stream_mmap(
+        string path,
+        u64 size,
+        mut compute.Kernel* kern,
+        mut compute.Buffer<u8>* d_chunk,
+        mut compute.Buffer<brc_gpu_fast_kernel.FastSlot>* d_table
+    ) {
+        if (size == 0) return true;
+        mut u8[1024] cpath = [];
+        if (path.len >= 1023) return false;
+        for (i, b in path) cpath[i] = b;
+        cpath[path.len] = 0;
+
+        int fd = cf.open(&cpath[0] as char*, 0); // O_RDONLY = 0
+        if (fd < 0) return false;
+        defer _ = cu.close(fd);
+
+        // PROT_READ = 1, MAP_PRIVATE = 2
+        void? mapped = cm.mmap(null, size as usize, 1, 2, fd, 0);
+        if (mapped == null) return false;
+        usize addr = mapped as usize;
+        // MAP_FAILED is (void*)-1
+        if (addr == (0 as usize) - 1) return false;
+        defer _ = cm.munmap(mapped as mut void*, size as usize);
+
+        u8[] data = @slice(mapped as u8*, size as usize);
+        mut usize off = 0;
+        usize total = size as usize;
+        while (off < total) {
+            mut usize end = off + CHUNK_CAP;
+            if (end > total) {
+                end = total;
+            } else {
+                // Cut at the last newline inside the chunk so no line straddles chunks.
+                mut usize p = end;
+                while (p > off && data[p - 1] != '\n') p -= 1;
+                if (p > off) end = p;
+            }
+            dispatch_chunk(kern, d_chunk, d_table, data[off..end]);
+            off = end;
+        }
+        return true;
+    }
+}
+
+bool stream_read(
+    string path,
+    u64 size,
+    mut compute.Kernel* kern,
+    mut compute.Buffer<u8>* d_chunk,
+    mut compute.Buffer<brc_gpu_fast_kernel.FastSlot>* d_table
+) {
+    mut usize buf_len = CHUNK_CAP;
+    if (size < buf_len as u64 && size > 0) buf_len = size as usize;
+    mut u8[] host_chunk = mem.alloc_slice<u8>(ctx.allocator, buf_len).expect("oom");
+    defer mem.free_slice(ctx.allocator, host_chunk);
+
+    mut fs.File file = fs.open(path, fs.Mode.Read) catch (e) {
+        fmt.eprintln("read error: {}", [fmt.s(io.error_name(e))]);
+        return false;
+    }
+    defer file.close();
+
+    mut usize carried = 0;
+    while (true) {
+        usize n = file.read(@slice(&mut host_chunk[carried], buf_len - carried)) catch (e) {
+            fmt.eprintln("read error: {}", [fmt.s(io.error_name(e))]);
+            return false;
+        }
+        bool eof = n == 0;
+        usize filled = carried + n;
+        if (filled == 0) break;
+
+        mut usize valid = filled;
+        if (!eof) {
+            mut usize p = filled;
+            while (p > 0 && host_chunk[p - 1] != '\n') p -= 1;
+            valid = p;
+        }
+        if (valid > 0) {
+            dispatch_chunk(kern, d_chunk, d_table, host_chunk[0..valid]);
+        }
+        if (eof) break;
+        carried = filled - valid;
+        for (mut usize i = 0; i < carried; i += 1) host_chunk[i] = host_chunk[valid + i];
+    }
+    return true;
+}
+
+/// Runs the max-performance GPU 1BRC pipeline and merges results into `out`.
+pub bool process_gpu_fast(string path, u64 size, mut brc.Table* out, mut bool* ran) {
+    mut compute.Device dev = compute.open() catch (e) {
+        fmt.eprintln("process_gpu_fast() skipped: {}", [fmt.s(e)]);
+        return true;
+    }
+    defer dev.destroy();
+
+    mut compute.Program prog = dev.load("brc_gpu_fast_kernel") catch (e) {
+        fmt.eprintln("process_gpu_fast() skipped ({}): {}", [fmt.s(dev.backend_name()), fmt.s(e)]);
+        return true;
+    }
+    *ran = true;
+    defer prog.destroy();
+    mut compute.Kernel kern = prog.get_kernel("process_chunk_fast").expect("missing process_chunk_fast kernel");
+    defer kern.destroy();
+
+    usize total_slots = STRIPE_COUNT * TABLE_CAP;
+    mut brc_gpu_fast_kernel.FastSlot[] host_table = mem.alloc_slice<brc_gpu_fast_kernel.FastSlot>(ctx.allocator, total_slots).expect("oom");
+    defer mem.free_slice(ctx.allocator, host_table);
+    for (mut s* in host_table) {
+        s.hash = 0;
+        s.min = 999999;
+        s.max = -999999;
+        s.sum = 0;
+        s.count = 0;
+        s.name_len = 0;
+    }
+
+    mut compute.Buffer<brc_gpu_fast_kernel.FastSlot> d_table = dev.alloc_from<brc_gpu_fast_kernel.FastSlot>(host_table).expect("alloc d_table");
+    defer d_table.destroy();
+
+    mut usize chunk_bytes = CHUNK_CAP;
+    if (size < chunk_bytes as u64 && size > 0) chunk_bytes = size as usize;
+    mut compute.Buffer<u8> d_chunk = dev.alloc<u8>(chunk_bytes).expect("alloc d_chunk");
+    defer d_chunk.destroy();
+
+    mut bool ok = false;
+    @if(target.os == "linux" || target.os == "macos") {
+        ok = stream_mmap(path, size, &mut kern, &mut d_chunk, &mut d_table);
+    } @else {
+        ok = stream_read(path, size, &mut kern, &mut d_chunk, &mut d_table);
+    }
+    if (!ok) return false;
+
+    _ = d_table.read_into(host_table).expect("readback table");
+    for (s in host_table) {
+        if (s.hash != 0 && s.count > 0) {
+            string name = string.from_bytes(s.name[0..s.name_len as usize]);
+            out.add(name, s.min, s.max, s.sum, s.count);
+        }
+    }
+    return true;
+}

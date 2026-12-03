@@ -1,0 +1,81 @@
+module std.tests.cli_test;
+
+import std.cli;
+import std.cli.CliError;
+import std.cli.Matches;
+import std.cli.Parser;
+import std.collections.list.List;
+import std.core.*;
+import std.mem;
+import std.string;
+
+test "cli flags options positionals and defaults" {
+    mut Parser p = cli.create(ctx.allocator, "tool", "Example CLI");
+    defer p.destroy();
+    p.flag('v', "verbose", "Verbose logging").unwrap();
+    p.flag('q', "quiet", "Quiet mode").unwrap();
+    p.option('o', "output", "FILE", "a.out", "Output file").unwrap();
+    p.option('n', "threads", "N", "4", "Worker count").unwrap();
+    p.option('I', "include", "DIR", "", "Include directory").unwrap();
+    p.positional("input", true, "Input path").unwrap();
+
+    mut Matches m = p.parse(["-vv", "--output=out.bin", "-I", "inc1", "-I=inc2", "main.vx"]).unwrap();
+    defer m.destroy();
+
+    assert(!m.help_requested());
+    assert(m.has("verbose"));
+    assert_eq(m.count("verbose"), 2 as usize);
+    assert(!m.has("quiet"));
+    assert_eq(m.get("output").unwrap(), "out.bin");
+    assert_eq(m.get_i64("threads").unwrap().unwrap(), 4 as i64);
+    assert_eq(m.get_u64("threads").unwrap().unwrap(), 4 as u64);
+    assert_eq(m.positional(0).unwrap(), "main.vx");
+    assert(m.positional(1).is_none());
+
+    mut List<string> incs = m.get_all(ctx.allocator, "include").unwrap();
+    defer incs.destroy();
+    assert_eq(incs.len(), 2 as usize);
+    assert_eq(incs.items()[0], "inc1");
+    assert_eq(incs.items()[1], "inc2");
+}
+
+test "cli subcommands double-dash and help" {
+    mut Parser p = cli.create(ctx.allocator, "vmm", "Vex module manager");
+    defer p.destroy();
+    p.flag('r', "release", "Release build").unwrap();
+    p.subcommand("build", "Build the package").unwrap();
+    p.subcommand("test", "Run tests").unwrap();
+
+    mut Matches m = p.parse(["build", "--release", "--", "--not-a-flag"]).unwrap();
+    defer m.destroy();
+    assert_eq(m.subcommand().unwrap(), "build");
+    assert(m.has("release"));
+    assert_eq(m.positional(0).unwrap(), "--not-a-flag");
+
+    mut Matches hm = p.parse(["--help"]).unwrap();
+    defer hm.destroy();
+    assert(hm.help_requested());
+
+    string help = p.format_help(ctx.allocator).unwrap();
+    defer mem.free_slice(ctx.allocator, @slice(help.ptr as mut u8*, help.len));
+    assert(string.contains(help, "Usage: vmm"));
+    assert(string.contains(help, "Commands:"));
+    assert(string.contains(help, "build"));
+    assert(string.contains(help, "--release"));
+    assert(string.contains(help, "--help"));
+}
+
+test "cli errors" {
+    mut Parser p = cli.create(ctx.allocator, "app", "");
+    defer p.destroy();
+    p.option('p', "port", "PORT", "", "Port number").unwrap();
+    p.positional("target", true, "Target").unwrap();
+
+    assert_eq(p.parse(["--unknown", "x"]).unwrap_err(), CliError.UnknownOption);
+    assert_eq(p.parse(["--port"]).unwrap_err(), CliError.MissingValue);
+    assert_eq(p.parse(["-p", "8080"]).unwrap_err(), CliError.MissingPositional);
+
+    mut Matches m = p.parse(["-p", "notanumber", "ok"]).unwrap();
+    defer m.destroy();
+    assert_eq(m.get_i64("port").unwrap_err(), CliError.InvalidNumber);
+}

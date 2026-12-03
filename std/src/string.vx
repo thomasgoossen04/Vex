@@ -1,0 +1,621 @@
+/// Strings: view operations, substring search, splitting, ASCII helpers, number parsing, and UTF-8 iteration.
+///
+/// All functions operate on `string` views without allocating; building new strings uses
+/// `std.string.builder.StringBuilder` or `std.fmt`.
+module std.string;
+
+import std.core.Option;
+import std.core.Result;
+import std.core.Ordering;
+import std.core.some;
+import std.core.none;
+import std.core.ok;
+import std.core.err;
+import std.core.min;
+import std.core.cmp;
+import std.core.U64_MAX;
+import std.core.I64_MAX;
+import std.core.I64_MIN;
+@c_import("string.h") as cstring;
+@c_import("vx_sys.h") as sys;
+
+/// Views `bytes` as a `string` without copying.
+///
+/// The result borrows `bytes`: it is only valid while that memory is alive and unchanged. The
+/// bytes are not checked to be valid UTF-8, and the result is not NUL-terminated.
+pub string from_bytes(u8[] bytes) {
+    // `string` and `u8[]` share the C layout `{ const uint8_t* ptr; size_t len; }`.
+    mut string s = "";
+    _ = cstring.memcpy(&mut s, &bytes, @sizeof(string));
+    return s;
+}
+
+/// Views the contents of `s` as read-only bytes without copying.
+pub u8[] as_bytes(string s) {
+    return @slice(s.ptr, s.len);
+}
+
+/// Returns `true` if `s` has length 0.
+pub bool is_empty(string s) {
+    return s.len == 0;
+}
+
+/// Returns `true` if `a` and `b` have identical byte contents.
+pub bool eq(string a, string b) {
+    return a == b;
+}
+
+/// Compares `a` and `b` lexicographically by byte value.
+pub Ordering compare(string a, string b) {
+    usize n = min(a.len, b.len);
+    if (n > 0) {
+        int r = cstring.memcmp(a.ptr, b.ptr, n);
+        if (r < 0) return Ordering.Less;
+        if (r > 0) return Ordering.Greater;
+    }
+    return cmp(a.len, b.len);
+}
+
+/// Converts an ASCII uppercase byte `'A'..'Z'` to lowercase, leaving other bytes unchanged.
+pub u8 ascii_lower(u8 b) {
+    if (b >= 'A' && b <= 'Z') return b + 32;
+    return b;
+}
+
+/// Converts an ASCII lowercase byte `'a'..'z'` to uppercase, leaving other bytes unchanged.
+pub u8 ascii_upper(u8 b) {
+    if (b >= 'a' && b <= 'z') return b - 32;
+    return b;
+}
+
+/// Returns `true` if `b` is an ASCII whitespace character (`' '`, `'\t'`, `'\n'`, `'\r'`, `0x0B`, `0x0C`).
+pub bool is_ascii_whitespace(u8 b) {
+    return b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 11 || b == 12;
+}
+
+/// Returns `true` if `a` and `b` are equal ignoring ASCII case (`'A'..'Z'` vs `'a'..'z'`).
+pub bool eq_ignore_ascii_case(string a, string b) {
+    if (a.len != b.len) return false;
+    for (i, ch in a) {
+        if (ascii_lower(ch) != ascii_lower(b[i])) return false;
+    }
+    return true;
+}
+
+/// Returns the sub-string of `s` in the half-open byte range `[lo, hi)`.
+///
+/// # Panics
+///
+/// Panics if `lo > hi` or `hi > s.len`.
+pub string slice(string s, usize lo, usize hi) {
+    assert(lo <= hi, "string.slice requires lo <= hi");
+    assert(hi <= s.len, "string.slice hi out of bounds");
+    usize len = hi - lo;
+    if (len == 0) return "";
+    u8[] bytes = @slice(s.ptr, s.len);
+    return from_bytes(bytes[lo..hi]);
+}
+
+/// Finds the first index of byte `needle` in `s`, or `Option.None` if absent.
+pub Option<usize> find_byte(string s, u8 needle) {
+    if (s.len == 0) return none();
+    if (void* p = cstring.memchr(s.ptr, needle as int, s.len)) {
+        usize off = (p as usize) - (s.ptr as usize);
+        assert(off < s.len, "find_byte offset in bounds");
+        return some(off);
+    }
+    return none();
+}
+
+/// Finds the last index of byte `needle` in `s`, or `Option.None` if absent.
+pub Option<usize> rfind_byte(string s, u8 needle) {
+    mut usize i = s.len;
+    while (i > 0) {
+        i -= 1;
+        if (s[i] == needle) return some(i);
+    }
+    return none();
+}
+
+/// Finds the first byte offset of substring `needle` in `s`, or `Option.None` if absent.
+/// An empty `needle` matches at offset `0`.
+pub Option<usize> find(string s, string needle) {
+    if (needle.len == 0) return some(0 as usize);
+    if (needle.len > s.len) return none();
+    if (needle.len == 1) return find_byte(s, needle[0]);
+    usize limit = s.len - needle.len + 1;
+    u8 first = needle[0];
+    u8[] sb = as_bytes(s);
+    mut usize i = 0;
+    while (i < limit) {
+        if (sb[i] == first) {
+            if (cstring.memcmp(&sb[i], needle.ptr, needle.len) == 0) {
+                return some(i);
+            }
+        }
+        i += 1;
+    }
+    return none();
+}
+
+/// Finds the last byte offset of substring `needle` in `s`, or `Option.None` if absent.
+/// An empty `needle` matches at `s.len`.
+pub Option<usize> rfind(string s, string needle) {
+    if (needle.len == 0) return some(s.len);
+    if (needle.len > s.len) return none();
+    if (needle.len == 1) return rfind_byte(s, needle[0]);
+    mut usize i = s.len - needle.len + 1;
+    u8 first = needle[0];
+    u8[] sb = as_bytes(s);
+    while (i > 0) {
+        i -= 1;
+        if (sb[i] == first) {
+            if (cstring.memcmp(&sb[i], needle.ptr, needle.len) == 0) {
+                return some(i);
+            }
+        }
+    }
+    return none();
+}
+
+/// Returns `true` if `s` contains substring `needle`.
+pub bool contains(string s, string needle) {
+    var pos = find(s, needle);
+    return pos.is_some();
+}
+
+/// Returns `true` if `s` starts with `prefix`.
+pub bool starts_with(string s, string prefix) {
+    if (prefix.len == 0) return true;
+    if (prefix.len > s.len) return false;
+    return cstring.memcmp(s.ptr, prefix.ptr, prefix.len) == 0;
+}
+
+/// Returns `true` if `s` ends with `suffix`.
+pub bool ends_with(string s, string suffix) {
+    if (suffix.len == 0) return true;
+    if (suffix.len > s.len) return false;
+    usize off = s.len - suffix.len;
+    u8[] sb = as_bytes(s);
+    return cstring.memcmp(&sb[off], suffix.ptr, suffix.len) == 0;
+}
+
+/// Removes `prefix` from the start of `s`, or returns `Option.None` if `s` does not start with `prefix`.
+pub Option<string> strip_prefix(string s, string prefix) {
+    if (!starts_with(s, prefix)) return none();
+    return some(slice(s, prefix.len, s.len));
+}
+
+/// Removes `suffix` from the end of `s`, or returns `Option.None` if `s` does not end with `suffix`.
+pub Option<string> strip_suffix(string s, string suffix) {
+    if (!ends_with(s, suffix)) return none();
+    return some(slice(s, 0, s.len - suffix.len));
+}
+
+/// Trims leading ASCII whitespace from `s`.
+pub string trim_start(string s) {
+    mut usize lo = 0;
+    while (lo < s.len && is_ascii_whitespace(s[lo])) {
+        lo += 1;
+    }
+    return slice(s, lo, s.len);
+}
+
+/// Trims trailing ASCII whitespace from `s`.
+pub string trim_end(string s) {
+    mut usize hi = s.len;
+    while (hi > 0 && is_ascii_whitespace(s[hi - 1])) {
+        hi -= 1;
+    }
+    return slice(s, 0, hi);
+}
+
+/// Trims leading and trailing ASCII whitespace from `s`.
+pub string trim(string s) {
+    return trim_end(trim_start(s));
+}
+
+/// Counts non-overlapping occurrences of non-empty `needle` in `s`.
+///
+/// # Panics
+///
+/// Panics if `needle` is empty.
+pub usize count(string s, string needle) {
+    assert(needle.len > 0, "string.count requires a non-empty needle");
+    if (needle.len > s.len) return 0;
+    mut usize total = 0;
+    mut usize pos = 0;
+    mut bool more = true;
+    while (more && pos + needle.len <= s.len) {
+        string rest = slice(s, pos, s.len);
+        var found = find(rest, needle);
+        match (found) {
+            Option.Some { value } => {
+                total += 1;
+                pos += value + needle.len;
+            };
+            Option.None => more = false;
+        }
+    }
+    return total;
+}
+
+/// Returns `true` if every byte in `s` is in the ASCII range `0..=0x7F`.
+pub bool is_ascii(string s) {
+    for (b in s) {
+        if (b >= 128) return false;
+    }
+    return true;
+}
+
+/// Writes `s` into `out` with ASCII uppercase letters converted to lowercase, and returns the
+/// resulting `string` view over `out[0..s.len]`.
+///
+/// # Panics
+///
+/// Panics if `out.len < s.len`.
+pub string to_ascii_lower(string s, mut u8[] out) {
+    assert(out.len >= s.len, "to_ascii_lower buffer too small");
+    for (i, ch in s) {
+        out[i] = ascii_lower(ch);
+    }
+    return from_bytes(out[0..s.len]);
+}
+
+/// Writes `s` into `out` with ASCII lowercase letters converted to uppercase, and returns the
+/// resulting `string` view over `out[0..s.len]`.
+///
+/// # Panics
+///
+/// Panics if `out.len < s.len`.
+pub string to_ascii_upper(string s, mut u8[] out) {
+    assert(out.len >= s.len, "to_ascii_upper buffer too small");
+    for (i, ch in s) {
+        out[i] = ascii_upper(ch);
+    }
+    return from_bytes(out[0..s.len]);
+}
+
+// ----- splitting -----
+
+/// A pair of strings returned by `split_once`.
+pub struct Pair {
+    pub string first;
+    pub string second;
+}
+
+/// Splits `s` at the first occurrence of non-empty `sep`, or returns `Option.None` if `sep` is not found.
+///
+/// # Panics
+///
+/// Panics if `sep` is empty.
+pub Option<Pair> split_once(string s, string sep) {
+    assert(sep.len > 0, "split_once requires a non-empty separator");
+    var pos = find(s, sep);
+    match (pos) {
+        Option.Some { value } => {
+            return some(Pair {
+                first: slice(s, 0, value),
+                second: slice(s, value + sep.len, s.len),
+            });
+        };
+        Option.None => return none();
+    }
+}
+
+/// Iterator over substrings separated by a delimiter or line breaks.
+pub struct SplitIter {
+    string rest;
+    string sep;
+    bool done;
+    bool line_mode;
+}
+
+/// Returns an iterator yielding substrings of `s` separated by non-empty `sep`.
+///
+/// # Panics
+///
+/// Panics if `sep` is empty.
+pub SplitIter split(string s, string sep) {
+    assert(sep.len > 0, "string.split requires a non-empty separator");
+    return SplitIter { rest: s, sep: sep, done: false, line_mode: false };
+}
+
+/// Returns an iterator over the lines of `s`, stripping `\n` and `\r\n` terminators.
+/// An empty string yields no lines; a trailing newline does not yield an extra empty line.
+pub SplitIter lines(string s) {
+    return SplitIter { rest: s, sep: "\n", done: s.len == 0, line_mode: true };
+}
+
+/// Advances the iterator and returns the next substring, or `Option.None` when finished.
+pub Option<string> next(mut SplitIter* self) {
+    if (self.done) return none();
+    if (self.line_mode) {
+        if (self.rest.len == 0) {
+            self.done = true;
+            return none();
+        }
+        var nl = find_byte(self.rest, '\n');
+        match (nl) {
+            Option.Some { value } => {
+                mut usize end = value;
+                if (end > 0 && self.rest[end - 1] == '\r') {
+                    end -= 1;
+                }
+                string line = slice(self.rest, 0, end);
+                self.rest = slice(self.rest, value + 1, self.rest.len);
+                if (self.rest.len == 0) self.done = true;
+                return some(line);
+            };
+            Option.None => {
+                mut usize end = self.rest.len;
+                if (end > 0 && self.rest[end - 1] == '\r') {
+                    end -= 1;
+                }
+                string line = slice(self.rest, 0, end);
+                self.rest = "";
+                self.done = true;
+                return some(line);
+            };
+        }
+    }
+    var found = find(self.rest, self.sep);
+    match (found) {
+        Option.Some { value } => {
+            string part = slice(self.rest, 0, value);
+            self.rest = slice(self.rest, value + self.sep.len, self.rest.len);
+            return some(part);
+        };
+        Option.None => {
+            string part = self.rest;
+            self.rest = "";
+            self.done = true;
+            return some(part);
+        };
+    }
+}
+
+// ----- parsing -----
+
+/// Why parsing a number or boolean from a string failed.
+pub enum ParseError {
+    /// The input string was empty (or had only a sign).
+    Empty,
+    /// The input contained a character that is not a valid digit for the requested type/base.
+    InvalidDigit,
+    /// The parsed value does not fit in the target type.
+    Overflow,
+}
+
+/// Converts a single ASCII digit character to its value in `0..base`, or `Option.None`.
+Option<u32> digit_val(u8 b, u32 base) {
+    mut u32 d = 36;
+    if (b >= '0' && b <= '9') {
+        d = (b - '0') as u32;
+    } else if (b >= 'a' && b <= 'z') {
+        d = (b - 'a') as u32 + 10;
+    } else if (b >= 'A' && b <= 'Z') {
+        d = (b - 'A') as u32 + 10;
+    }
+    if (d < base) return some(d);
+    return none();
+}
+
+/// Parses an unsigned 64-bit integer in `base` (`2..=36`). Leading `+` is accepted; underscores are not.
+///
+/// # Panics
+///
+/// Panics if `base < 2` or `base > 36`.
+pub Result<u64, ParseError> parse_u64(string s, u32 base) {
+    assert(base >= 2 && base <= 36, "parse_u64 requires base in 2..=36");
+    if (s.len == 0) return err(ParseError.Empty);
+    mut usize idx = 0;
+    if (s[0] == '+') {
+        idx = 1;
+        if (idx >= s.len) return err(ParseError.Empty);
+    }
+    u64 b64 = base as u64;
+    u64 max_div = U64_MAX / b64;
+    u64 max_rem = U64_MAX % b64;
+    mut u64 acc = 0;
+    while (idx < s.len) {
+        var dv = digit_val(s[idx], base);
+        if (dv.is_none()) return err(ParseError.InvalidDigit);
+        u64 d = dv.unwrap() as u64;
+        if (acc > max_div || (acc == max_div && d > max_rem)) {
+            return err(ParseError.Overflow);
+        }
+        acc = acc * b64 + d;
+        idx += 1;
+    }
+    return ok(acc);
+}
+
+/// Parses a signed 64-bit integer in `base` (`2..=36`). Leading `+` or `-` is accepted.
+///
+/// # Panics
+///
+/// Panics if `base < 2` or `base > 36`.
+pub Result<i64, ParseError> parse_i64(string s, u32 base) {
+    assert(base >= 2 && base <= 36, "parse_i64 requires base in 2..=36");
+    if (s.len == 0) return err(ParseError.Empty);
+    mut bool neg = false;
+    mut usize idx = 0;
+    if (s[0] == '-') {
+        neg = true;
+        idx = 1;
+    } else if (s[0] == '+') {
+        idx = 1;
+    }
+    if (idx >= s.len) return err(ParseError.Empty);
+    string digits = slice(s, idx, s.len);
+    if (digits.len > 0 && (digits[0] == '+' || digits[0] == '-')) {
+        return err(ParseError.InvalidDigit);
+    }
+    var ures = parse_u64(digits, base);
+    match (ures) {
+        Result.Err { error } => return err(error);
+        Result.Ok { value } => {
+            u64 lim = I64_MAX as u64;
+            if (!neg) {
+                if (value > lim) return err(ParseError.Overflow);
+                return ok(value as i64);
+            }
+            u64 neg_lim = lim + 1;
+            if (value > neg_lim) return err(ParseError.Overflow);
+            if (value == neg_lim) return ok(I64_MIN);
+            return ok(-(value as i64));
+        };
+    }
+}
+
+/// Parses a 64-bit floating-point number (`f64`). Rejects leading/trailing whitespace and unconsumed characters.
+pub Result<f64, ParseError> parse_f64(string s) {
+    if (s.len == 0) return err(ParseError.Empty);
+    if (is_ascii_whitespace(s[0]) || is_ascii_whitespace(s[s.len - 1])) {
+        return err(ParseError.InvalidDigit);
+    }
+    mut u8[64] buf = [];
+    if (s.len >= buf.len) return err(ParseError.InvalidDigit);
+    for (i, ch in s) {
+        if (ch == 0) return err(ParseError.InvalidDigit);
+        buf[i] = ch;
+    }
+    buf[s.len] = 0;
+    mut f64 out = 0.0;
+    if (!sys.vx_parse_f64(&buf[0] as char*, &mut out)) {
+        if (sys.vx_sys_errno() == sys.vx_err_erange()) {
+            return err(ParseError.Overflow);
+        }
+        return err(ParseError.InvalidDigit);
+    }
+    return ok(out);
+}
+
+/// Parses `"true"` or `"false"` into a `bool`.
+pub Result<bool, ParseError> parse_bool(string s) {
+    if (s.len == 0) return err(ParseError.Empty);
+    if (s == "true") return ok(true);
+    if (s == "false") return ok(false);
+    return err(ParseError.InvalidDigit);
+}
+
+// ----- UTF-8 -----
+
+/// Replacement character `U+FFFD` emitted for invalid UTF-8 sequences.
+pub u32 UTF8_REPLACEMENT = 0xFFFD;
+
+/// Decodes one UTF-8 codepoint starting at `s[idx]`, returning `(codepoint, byte_advance)`.
+/// Invalid sequences return `(UTF8_REPLACEMENT, 1)` (valid returns have `advance` in `1..=4`,
+/// invalid sequences return `advance | 0x80` so `utf8_valid` can distinguish them from a literal U+FFFD).
+u64 decode_utf8_at(string s, usize idx) {
+    u8 b0 = s[idx];
+    if (b0 < 0x80) {
+        return ((b0 as u64) << 8) | 1;
+    }
+    usize rem = s.len - idx;
+    if ((b0 & 0xE0) == 0xC0) {
+        if (rem < 2) return ((UTF8_REPLACEMENT as u64) << 8) | 0x81;
+        u8 b1 = s[idx + 1];
+        if ((b1 & 0xC0) != 0x80) return ((UTF8_REPLACEMENT as u64) << 8) | 0x81;
+        u32 cp = (((b0 & 0x1F) as u32) << 6) | ((b1 & 0x3F) as u32);
+        if (cp < 0x80) return ((UTF8_REPLACEMENT as u64) << 8) | 0x81;
+        return ((cp as u64) << 8) | 2;
+    }
+    if ((b0 & 0xF0) == 0xE0) {
+        if (rem < 3) return ((UTF8_REPLACEMENT as u64) << 8) | 0x81;
+        u8 b1 = s[idx + 1];
+        u8 b2 = s[idx + 2];
+        if ((b1 & 0xC0) != 0x80 || (b2 & 0xC0) != 0x80) return ((UTF8_REPLACEMENT as u64) << 8) | 0x81;
+        u32 cp = (((b0 & 0x0F) as u32) << 12) | (((b1 & 0x3F) as u32) << 6) | ((b2 & 0x3F) as u32);
+        if (cp < 0x800 || (cp >= 0xD800 && cp <= 0xDFFF)) return ((UTF8_REPLACEMENT as u64) << 8) | 0x81;
+        return ((cp as u64) << 8) | 3;
+    }
+    if ((b0 & 0xF8) == 0xF0) {
+        if (rem < 4) return ((UTF8_REPLACEMENT as u64) << 8) | 0x81;
+        u8 b1 = s[idx + 1];
+        u8 b2 = s[idx + 2];
+        u8 b3 = s[idx + 3];
+        if ((b1 & 0xC0) != 0x80 || (b2 & 0xC0) != 0x80 || (b3 & 0xC0) != 0x80) {
+            return ((UTF8_REPLACEMENT as u64) << 8) | 0x81;
+        }
+        u32 cp = (((b0 & 0x07) as u32) << 18) | (((b1 & 0x3F) as u32) << 12) | (((b2 & 0x3F) as u32) << 6) | ((b3 & 0x3F) as u32);
+        if (cp < 0x10000 || cp > 0x10FFFF) return ((UTF8_REPLACEMENT as u64) << 8) | 0x81;
+        return ((cp as u64) << 8) | 4;
+    }
+    return ((UTF8_REPLACEMENT as u64) << 8) | 0x81;
+}
+
+/// Iterator over Unicode scalar values (`u32`) of a UTF-8 string. Invalid bytes yield `U+FFFD`.
+pub struct Utf8Iter {
+    string s;
+    usize pos;
+}
+
+/// Returns an iterator over the UTF-8 codepoints of `s`.
+pub Utf8Iter utf8_chars(string s) {
+    return Utf8Iter { s: s, pos: 0 };
+}
+
+/// Advances the iterator and returns the next Unicode scalar value (`u32`), or `Option.None` at end of string.
+pub Option<u32> next(mut Utf8Iter* self) {
+    if (self.pos >= self.s.len) return none();
+    u64 packed = decode_utf8_at(self.s, self.pos);
+    u32 cp = (packed >> 8) as u32;
+    usize step = (packed & 0x7F) as usize;
+    self.pos += step;
+    return some(cp);
+}
+
+/// Returns `true` if `s` is valid UTF-8.
+pub bool utf8_valid(string s) {
+    mut usize pos = 0;
+    while (pos < s.len) {
+        u64 packed = decode_utf8_at(s, pos);
+        if ((packed & 0x80) != 0) return false;
+        pos += (packed & 0x7F) as usize;
+    }
+    return true;
+}
+
+/// Returns the number of UTF-8 codepoints in `s` (invalid bytes count as 1 each).
+pub usize utf8_len(string s) {
+    mut usize count_cp = 0;
+    mut usize pos = 0;
+    while (pos < s.len) {
+        u64 packed = decode_utf8_at(s, pos);
+        pos += (packed & 0x7F) as usize;
+        count_cp += 1;
+    }
+    return count_cp;
+}
+
+/// Encodes Unicode scalar value `cp` into `out[0..4]` as UTF-8 and returns the number of bytes written (`1..=4`).
+///
+/// # Panics
+///
+/// Panics if `out.len < 4`, or if `cp` is not a valid Unicode scalar value (`> 0x10FFFF` or surrogate `0xD800..=0xDFFF`).
+pub usize encode_utf8(u32 cp, mut u8[] out) {
+    assert(out.len >= 4, "encode_utf8 requires out.len >= 4");
+    assert(cp <= 0x10FFFF && !(cp >= 0xD800 && cp <= 0xDFFF), "encode_utf8 invalid Unicode scalar value");
+    if (cp < 0x80) {
+        out[0] = cp as u8;
+        return 1;
+    }
+    if (cp < 0x800) {
+        out[0] = (0xC0 | (cp >> 6)) as u8;
+        out[1] = (0x80 | (cp & 0x3F)) as u8;
+        return 2;
+    }
+    if (cp < 0x10000) {
+        out[0] = (0xE0 | (cp >> 12)) as u8;
+        out[1] = (0x80 | ((cp >> 6) & 0x3F)) as u8;
+        out[2] = (0x80 | (cp & 0x3F)) as u8;
+        return 3;
+    }
+    out[0] = (0xF0 | (cp >> 18)) as u8;
+    out[1] = (0x80 | ((cp >> 12) & 0x3F)) as u8;
+    out[2] = (0x80 | ((cp >> 6) & 0x3F)) as u8;
+    out[3] = (0x80 | (cp & 0x3F)) as u8;
+    return 4;
+}

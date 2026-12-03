@@ -1,0 +1,20 @@
+// torture: expect_fail
+// torture: expect_error: E0595
+// A @view may be kept in a local, but not returned: the list is destroyed on return.
+
+module memsafety_view_returned;
+
+import std.collections.list;
+import std.collections.list.List;
+
+int[] leak() {
+    mut List<int> xs = list.create<int>(ctx.allocator);
+    defer xs.destroy();
+    _ = xs.push(1);
+    int[] v = xs.items();
+    return v;
+}
+
+int main() {
+    return leak()[0];
+}

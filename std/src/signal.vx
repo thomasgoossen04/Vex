@@ -1,0 +1,122 @@
+/// OS signal handling for graceful shutdown (`SIGINT`, `SIGTERM`, `SIGHUP`, `SIGUSR1`, `SIGUSR2`).
+///
+/// Signal handlers only flip an atomic flag (async-signal-safe); your application polls `is_set`,
+/// `take`, `any_shutdown`, or `wait_timeout` from its main loop. On Windows, `Interrupt` and
+/// `Terminate` are supported via `SetConsoleCtrlHandler` and C `signal()`; POSIX-only signals
+/// (`Hangup`, `User1`, `User2`) return `IoError.Unsupported`.
+///
+/// ```vex
+/// import std.signal;
+/// import std.signal.Signal;
+///
+/// signal.install(Signal.Interrupt).unwrap();
+/// defer _ = signal.restore(Signal.Interrupt);
+/// signal.clear(Signal.Interrupt);
+/// signal.raise(Signal.Interrupt).unwrap();
+/// assert(signal.take(Signal.Interrupt));
+/// assert(!signal.is_set(Signal.Interrupt));
+/// ```
+module std.signal;
+
+import std.core.Status;
+import std.io;
+import std.io.IoError;
+import std.time;
+
+@c_import("vx_signal.h") as sig;
+
+/// Operating system signals supported by `std.signal`.
+pub enum Signal {
+    /// `SIGINT` (Ctrl+C / interactive interrupt).
+    Interrupt,
+    /// `SIGTERM` (graceful termination request).
+    Terminate,
+    /// `SIGHUP` (terminal hangup / config reload; POSIX only).
+    Hangup,
+    /// `SIGUSR1` (application-defined signal 1; POSIX only).
+    User1,
+    /// `SIGUSR2` (application-defined signal 2; POSIX only).
+    User2,
+}
+
+int signal_slot(Signal s) {
+    match (s) {
+        Signal.Interrupt => return 0,
+        Signal.Terminate => return 1,
+        Signal.Hangup => return 2,
+        Signal.User1 => return 3,
+        Signal.User2 => return 4,
+    }
+}
+
+/// Installs an async-signal-safe flag handler for `s`.
+pub Status<IoError> install(Signal s) {
+    if (sig.vx_signal_install(signal_slot(s)) != 0) {
+        return Status.Err { error: io.last_os_error() };
+    }
+    return Status.Ok;
+}
+
+/// Restores the OS default disposition for `s`.
+pub Status<IoError> restore(Signal s) {
+    if (sig.vx_signal_restore(signal_slot(s)) != 0) {
+        return Status.Err { error: io.last_os_error() };
+    }
+    return Status.Ok;
+}
+
+/// Ignores signal `s`.
+pub Status<IoError> ignore(Signal s) {
+    if (sig.vx_signal_ignore(signal_slot(s)) != 0) {
+        return Status.Err { error: io.last_os_error() };
+    }
+    return Status.Ok;
+}
+
+/// Installs handlers for both `Interrupt` and `Terminate` for graceful shutdown loops.
+pub Status<IoError> install_shutdown() {
+    try install(Signal.Interrupt);
+    return install(Signal.Terminate);
+}
+
+/// Returns `true` if `s` has been received since the last `clear` or `take`.
+pub bool is_set(Signal s) {
+    return sig.vx_signal_is_set(signal_slot(s));
+}
+
+/// Atomically returns whether `s` was set and clears its flag.
+pub bool take(Signal s) {
+    return sig.vx_signal_take(signal_slot(s));
+}
+
+/// Clears the pending flag for `s`.
+pub void clear(Signal s) {
+    sig.vx_signal_clear(signal_slot(s));
+}
+
+/// Returns `true` if either `Interrupt` or `Terminate` has been received.
+pub bool any_shutdown() {
+    return is_set(Signal.Interrupt) || is_set(Signal.Terminate);
+}
+
+/// Sends signal `s` to the current process (`raise`).
+pub Status<IoError> raise(Signal s) {
+    if (sig.vx_signal_raise(signal_slot(s)) != 0) {
+        return Status.Err { error: io.last_os_error() };
+    }
+    return Status.Ok;
+}
+
+/// Waits up to `timeout` for `s` to arrive (polling every 5 ms). Returns `true` and consumes the
+/// flag if `s` was received, or `false` if the timeout elapsed.
+pub bool wait_timeout(Signal s, time.Duration timeout) {
+    time.Instant start = time.now();
+    time.Duration step = time.from_ms(5);
+    i64 limit_ns = timeout.as_ns();
+    for (_ in 0..10_000_000) {
+        if (take(s)) return true;
+        if (start.elapsed().as_ns() >= limit_ns) return false;
+        time.sleep(step);
+    }
+    return take(s);
+}

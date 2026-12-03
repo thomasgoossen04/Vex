@@ -1,0 +1,49 @@
+module std.tests.bench_test;
+
+import std.bench;
+import std.bench.Bench;
+import std.bench.BenchResult;
+import std.bench.Options;
+import std.core.*;
+import std.string;
+import std.string.builder;
+import std.string.builder.StringBuilder;
+import std.time;
+
+void bench_sum(mut Bench* b) {
+    b.set_bytes(64);
+    mut u64 acc = 0;
+    while (b.iter()) {
+        b.pause_timer();
+        u64 x = 7;
+        b.resume_timer();
+        acc += x * 3;
+    }
+    _ = bench.black_box(acc);
+}
+
+test "bench run_with black_box and report" {
+    assert_eq(bench.black_box(42), 42);
+
+    mut Options opts = bench.default_options();
+    opts.warmup_iters = 10;
+    opts.samples = 4;
+    opts.min_sample_time = time.from_ms(1);
+
+    BenchResult res = bench.run_with("sum_64b", opts, bench_sum);
+    assert_eq(res.name, "sum_64b");
+    assert_eq(res.samples, 4 as usize);
+    assert(res.iters_per_sample > 0);
+    assert(res.min_ns <= res.median_ns);
+    assert(res.median_ns <= res.max_ns);
+    assert(res.ops_per_sec > 0.0);
+    assert(res.mb_per_sec > 0.0);
+
+    mut StringBuilder sb = builder.create(ctx.allocator);
+    defer sb.destroy();
+    BenchResult[1] arr = [res];
+    bench.report(&mut sb, arr).unwrap();
+    assert(string.contains(sb.view(), "sum_64b"));
+    assert(string.contains(sb.view(), "ns/op"));
+    assert(string.contains(sb.view(), "MB/s"));
+}

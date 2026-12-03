@@ -1,0 +1,556 @@
+/// Filesystem operations: `File` (`io.Reader` + `io.Writer`, `open`, `close`, `seek`, `tell`, `size`, `flush`,
+/// durable `sync`, `truncate`, advisory `lock_exclusive` / `lock_shared` / `try_lock_*` / `unlock`),
+/// whole-file helpers (`read_all`, `read_string`, `write_file`, `append_file`), metadata (`stat`, `exists`,
+/// `is_file`, `is_dir`), directory management (`make_dir`, `make_dir_all`, `remove_dir`, `DirIter`, `list_dir`),
+/// `remove`, `rename`, `cwd`, `set_cwd`, and `temp_dir`.
+///
+/// Note on Windows: currently uses narrow ANSI C/POSIX APIs, so non-ASCII paths may fail on systems
+/// without a UTF-8 codepage.
+module std.fs;
+
+import std.collections.list;
+import std.collections.list.List;
+import std.core.*;
+import std.io;
+import std.io.IoError;
+import std.io.Reader;
+import std.io.Writer;
+import std.mem;
+import std.mem.Allocator;
+import std.path;
+import std.string;
+import std.time;
+import std.time.Duration;
+
+@c_import("stdio.h") as stdio;
+@c_import("stdlib.h") as stdlib;
+@c_import("string.h") as cstring;
+@c_import("vx_sys.h") as sys;
+
+/// Maximum byte length for filesystem path stack buffers (excluding NUL terminator).
+pub usize MAX_PATH_LEN = 4095;
+
+/// Copies `p` into a 4096-byte NUL-terminated buffer `out`, or returns `IoError.PathTooLong` / `InvalidInput` (on embedded NUL).
+Status<IoError> to_cpath(string p, mut u8[] out) {
+    assert(out.len >= 4096, "to_cpath buffer must be >= 4096 bytes");
+    if (p.len == 0) return Status.Err { error: IoError.InvalidInput };
+    if (p.len >= out.len) return Status.Err { error: IoError.PathTooLong };
+    for (i, b in p) {
+        if (b == 0) return Status.Err { error: IoError.InvalidInput };
+        out[i] = b;
+    }
+    out[p.len] = 0;
+    return Status.Ok;
+}
+
+// ----- File -----
+
+/// Mode for opening a `File`.
+pub enum Mode {
+    /// Open existing file for reading (`"rb"`).
+    Read,
+    /// Create or truncate file for writing (`"wb"`).
+    Write,
+    /// Create or open file for appending (`"ab"`).
+    Append,
+    /// Open existing file for reading and writing (`"r+b"`).
+    ReadWrite,
+    /// Create or truncate file for reading and writing (`"w+b"`).
+    CreateReadWrite,
+}
+
+/// Origin for `File.seek`.
+pub enum SeekFrom {
+    /// Offset from the start of the file (`SEEK_SET`).
+    Start,
+    /// Offset from the current cursor position (`SEEK_CUR`).
+    Current,
+    /// Offset from the end of the file (`SEEK_END`).
+    End,
+}
+
+/// An open file handle on disk, implementing `io.Reader` and `io.Writer`.
+/// Close it with `defer f.close();`.
+pub struct File : Reader, Writer {
+    pub mut stdio.FILE? handle;
+}
+
+/// Opens the file at `file_path` in `mode`.
+pub Result<File, IoError> open(string file_path, Mode mode) {
+    mut u8[4096] cpath = [];
+    try to_cpath(file_path, &mut cpath);
+
+    sys.vx_sys_set_errno(0);
+    mut stdio.FILE? f = null;
+    match (mode) {
+        Mode.Read => f = stdio.fopen(&cpath[0] as char*, "rb");
+        Mode.Write => f = stdio.fopen(&cpath[0] as char*, "wb");
+        Mode.Append => f = stdio.fopen(&cpath[0] as char*, "ab");
+        Mode.ReadWrite => f = stdio.fopen(&cpath[0] as char*, "r+b");
+        Mode.CreateReadWrite => f = stdio.fopen(&cpath[0] as char*, "w+b");
+    }
+    if (mut stdio.FILE* opened = f) {
+        return ok(File { handle: opened });
+    }
+    return err(io.last_os_error());
+}
+
+/// Returns `true` while `self` holds an open file handle.
+pub bool is_open(File* self) {
+    return self.handle != null;
+}
+
+/// Closes `self`. Safe to call multiple times.
+pub void close(mut File* self) {
+    if (mut stdio.FILE* f = self.handle) {
+        _ = stdio.fclose(f);
+    }
+    self.handle = null;
+}
+
+/// Reads up to `buf.len` bytes from `self` (`0` at EOF).
+pub Result<usize, IoError> read(mut File* self, mut u8[] buf) {
+    if (buf.len == 0) return ok(0 as usize);
+    if (mut stdio.FILE* f = self.handle) {
+        sys.vx_sys_set_errno(0);
+        usize n = stdio.fread(buf.ptr, 1, buf.len, f);
+        if (n == 0 && stdio.ferror(f) != 0) {
+            return err(io.last_os_error());
+        }
+        return ok(n);
+    }
+    return err(IoError.InvalidInput);
+}
+
+/// Writes `bytes` to `self`.
+pub Result<usize, IoError> write(mut File* self, u8[] bytes) {
+    if (bytes.len == 0) return ok(0 as usize);
+    if (mut stdio.FILE* f = self.handle) {
+        sys.vx_sys_set_errno(0);
+        usize n = stdio.fwrite(bytes.ptr, 1, bytes.len, f);
+        if (n < bytes.len) {
+            return err(io.last_os_error());
+        }
+        return ok(n);
+    }
+    return err(IoError.InvalidInput);
+}
+
+/// Flushes buffered writes to the operating system.
+pub Status<IoError> flush(mut File* self) {
+    if (mut stdio.FILE* f = self.handle) {
+        sys.vx_sys_set_errno(0);
+        if (stdio.fflush(f) != 0) {
+            return Status.Err { error: io.last_os_error() };
+        }
+        return Status.Ok;
+    }
+    return Status.Err { error: IoError.InvalidInput };
+}
+
+/// Moves the file cursor by `offset` bytes relative to `from`.
+pub Status<IoError> seek(mut File* self, i64 offset, SeekFrom from) {
+    if (mut stdio.FILE* f = self.handle) {
+        mut int whence = sys.vx_seek_set();
+        match (from) {
+            SeekFrom.Start => whence = sys.vx_seek_set();
+            SeekFrom.Current => whence = sys.vx_seek_cur();
+            SeekFrom.End => whence = sys.vx_seek_end();
+        }
+        sys.vx_sys_set_errno(0);
+        if (sys.vx_fseek64(f, offset, whence) != 0) {
+            return Status.Err { error: io.last_os_error() };
+        }
+        return Status.Ok;
+    }
+    return Status.Err { error: IoError.InvalidInput };
+}
+
+/// Returns the current byte offset of the file cursor from the beginning of the file.
+pub Result<u64, IoError> tell(mut File* self) {
+    if (mut stdio.FILE* f = self.handle) {
+        sys.vx_sys_set_errno(0);
+        i64 pos = sys.vx_ftell64(f);
+        if (pos < 0) return err(io.last_os_error());
+        return ok(pos as u64);
+    }
+    return err(IoError.InvalidInput);
+}
+
+/// Returns the total byte size of `self` by seeking to the end and restoring the cursor position.
+pub Result<u64, IoError> size(mut File* self) {
+    u64 cur = try self.tell();
+    try self.seek(0, SeekFrom.End);
+    var end_res = self.tell();
+    _ = self.seek(cur as i64, SeekFrom.Start);
+    return end_res;
+}
+
+// ----- Durability & locking -----
+
+/// Flushes buffered writes and asks the OS to commit the file's data and metadata to stable storage
+/// (`fsync` / `FlushFileBuffers`). Returns once the device reports the data durable.
+pub Status<IoError> sync(mut File* self) {
+    if (mut stdio.FILE* f = self.handle) {
+        sys.vx_sys_set_errno(0);
+        if (sys.vx_file_sync(f) != 0) return Status.Err { error: io.last_os_error() };
+        return Status.Ok;
+    }
+    return Status.Err { error: IoError.InvalidInput };
+}
+
+/// Sets the file's length to `len` bytes, discarding data past `len` or extending the file with
+/// zero bytes (`ftruncate` / `_chsize_s`). Buffered writes are flushed first; the cursor is not moved.
+pub Status<IoError> truncate(mut File* self, u64 len) {
+    if (len > I64_MAX as u64) return Status.Err { error: IoError.InvalidInput };
+    if (mut stdio.FILE* f = self.handle) {
+        sys.vx_sys_set_errno(0);
+        if (sys.vx_file_truncate(f, len as i64) != 0) return Status.Err { error: io.last_os_error() };
+        return Status.Ok;
+    }
+    return Status.Err { error: IoError.InvalidInput };
+}
+
+/// Applies an advisory whole-file lock: `kind` 0 = unlock, 1 = shared, 2 = exclusive.
+/// Returns `false` when `nonblocking` and another process holds a conflicting lock.
+Result<bool, IoError> lock_kind(mut File* self, i32 kind, bool nonblocking) {
+    assert(kind >= 0 && kind <= 2, "lock kind in range");
+    if (mut stdio.FILE* f = self.handle) {
+        sys.vx_sys_set_errno(0);
+        int r = sys.vx_file_lock(f, kind, nonblocking);
+        if (r < 0) return err(io.last_os_error());
+        return ok(r == 0);
+    }
+    return err(IoError.InvalidInput);
+}
+
+/// Blocks until this process holds an exclusive advisory lock on the whole file (`flock(LOCK_EX)` /
+/// `LockFileEx`). Advisory locks only coordinate processes that also lock; they do not stop plain reads
+/// or writes. The lock is released by `unlock` or when the file is closed.
+pub Status<IoError> lock_exclusive(mut File* self) {
+    _ = try self.lock_kind(2, false);
+    return Status.Ok;
+}
+
+/// Blocks until this process holds a shared advisory lock on the whole file (any number of shared
+/// holders, no exclusive holder).
+pub Status<IoError> lock_shared(mut File* self) {
+    _ = try self.lock_kind(1, false);
+    return Status.Ok;
+}
+
+/// Tries to take an exclusive advisory lock without blocking: `ok(false)` if another holder exists.
+pub Result<bool, IoError> try_lock_exclusive(mut File* self) {
+    return self.lock_kind(2, true);
+}
+
+/// Tries to take a shared advisory lock without blocking: `ok(false)` if an exclusive holder exists.
+pub Result<bool, IoError> try_lock_shared(mut File* self) {
+    return self.lock_kind(1, true);
+}
+
+/// Releases an advisory lock taken with `lock_exclusive`, `lock_shared` or a `try_lock_*` call.
+pub Status<IoError> unlock(mut File* self) {
+    _ = try self.lock_kind(0, false);
+    return Status.Ok;
+}
+
+// ----- Whole-file helpers -----
+
+/// Reads the entire contents of `file_path` into a newly allocated byte slice from `alloc`.
+pub Result<mut u8[], IoError> read_all(string file_path, mut Allocator alloc) {
+    mut File f = try open(file_path, Mode.Read);
+    defer f.close();
+    return io.read_all(&mut f, alloc);
+}
+
+/// Reads the entire contents of `file_path` as a `string` backed by `alloc`.
+pub Result<string, IoError> read_string(string file_path, mut Allocator alloc) {
+    mut u8[] bytes = try read_all(file_path, alloc);
+    return ok(string.from_bytes(bytes));
+}
+
+/// Creates or truncates `file_path` and writes all of `bytes` to it.
+pub Status<IoError> write_file(string file_path, u8[] bytes) {
+    mut File f = try open(file_path, Mode.Write);
+    defer f.close();
+    try io.write_all(&mut f, bytes);
+    return f.flush();
+}
+
+/// Appends `bytes` to `file_path` (creating the file if it does not exist).
+pub Status<IoError> append_file(string file_path, u8[] bytes) {
+    mut File f = try open(file_path, Mode.Append);
+    defer f.close();
+    try io.write_all(&mut f, bytes);
+    return f.flush();
+}
+
+// ----- Metadata & queries -----
+
+/// Kind of filesystem entry.
+pub enum FileKind {
+    File,
+    Directory,
+    Symlink,
+    Other,
+}
+
+/// Filesystem metadata for a path.
+pub struct Metadata {
+    pub u64 size;
+    pub FileKind kind;
+    /// Modification time since the Unix epoch.
+    pub Duration modified;
+}
+
+/// Queries the filesystem metadata for `file_path`.
+pub Result<Metadata, IoError> metadata(string file_path) {
+    mut u8[4096] cpath = [];
+    try to_cpath(file_path, &mut cpath);
+    sys.vx_sys_set_errno(0);
+    mut u64 sz = 0;
+    mut i32 k = 0;
+    mut i64 mtime_ns = 0;
+    if (sys.vx_stat_path(&cpath[0] as char*, &mut sz, &mut k, &mut mtime_ns) != 0) {
+        return err(io.last_os_error());
+    }
+    mut FileKind kind = FileKind.Other;
+    if (k == 1) kind = FileKind.File;
+    else if (k == 2) kind = FileKind.Directory;
+    else if (k == 3) kind = FileKind.Symlink;
+    return ok(Metadata {
+        size: sz,
+        kind: kind,
+        modified: time.from_ns(mtime_ns),
+    });
+}
+
+/// Returns `true` if `file_path` exists on disk.
+pub bool exists(string file_path) {
+    var m = metadata(file_path);
+    return m.is_ok();
+}
+
+/// Returns `true` if `file_path` exists and is a regular file.
+pub bool is_file(string file_path) {
+    var m = metadata(file_path);
+    match (m) {
+        Result.Ok { value } => return value.kind == FileKind.File;
+        Result.Err => return false;
+    }
+}
+
+/// Returns `true` if `file_path` exists and is a directory.
+pub bool is_dir(string file_path) {
+    var m = metadata(file_path);
+    match (m) {
+        Result.Ok { value } => return value.kind == FileKind.Directory;
+        Result.Err => return false;
+    }
+}
+
+// ----- Mutations & Directories -----
+
+/// Deletes the file at `file_path`.
+pub Status<IoError> remove(string file_path) {
+    mut u8[4096] cpath = [];
+    try to_cpath(file_path, &mut cpath);
+    sys.vx_sys_set_errno(0);
+    if (sys.vx_unlink_path(&cpath[0] as char*) != 0) {
+        return Status.Err { error: io.last_os_error() };
+    }
+    return Status.Ok;
+}
+
+/// Renames or moves `old_path` to `new_path`.
+pub Status<IoError> rename(string old_path, string new_path) {
+    mut u8[4096] cold = [];
+    mut u8[4096] cnew = [];
+    try to_cpath(old_path, &mut cold);
+    try to_cpath(new_path, &mut cnew);
+    sys.vx_sys_set_errno(0);
+    if (stdio.rename(&cold[0] as char*, &cnew[0] as char*) != 0) {
+        return Status.Err { error: io.last_os_error() };
+    }
+    return Status.Ok;
+}
+
+/// Creates a single directory at `dir_path`.
+pub Status<IoError> make_dir(string dir_path) {
+    mut u8[4096] cpath = [];
+    try to_cpath(dir_path, &mut cpath);
+    sys.vx_sys_set_errno(0);
+    if (sys.vx_mkdir_single(&cpath[0] as char*) != 0) {
+        return Status.Err { error: io.last_os_error() };
+    }
+    return Status.Ok;
+}
+
+/// Iteratively creates `dir_path` and all of its missing parent directories.
+pub Status<IoError> make_dir_all(string dir_path) {
+    if (dir_path.len == 0) return Status.Err { error: IoError.InvalidInput };
+    if (dir_path.len >= 4096) return Status.Err { error: IoError.PathTooLong };
+    if (is_dir(dir_path)) return Status.Ok;
+
+    mut usize i = 1;
+    while (i <= dir_path.len) {
+        if (i == dir_path.len || path.is_sep(dir_path[i])) {
+            string prefix = string.slice(dir_path, 0, i);
+            @if (target.os == "windows") {
+                if (prefix.len == 2 && prefix[1] == ':') {
+                    i += 1;
+                    continue;
+                }
+            }
+            if (prefix.len > 0 && !is_dir(prefix)) {
+                var st = make_dir(prefix);
+                match (st) {
+                    Status.Ok => {};
+                    Status.Err { error } => {
+                        if (error != IoError.AlreadyExists && !is_dir(prefix)) {
+                            return Status.Err { error: error };
+                        }
+                    };
+                }
+            }
+        }
+        i += 1;
+    }
+    return Status.Ok;
+}
+
+/// Removes an empty directory at `dir_path`.
+pub Status<IoError> remove_dir(string dir_path) {
+    mut u8[4096] cpath = [];
+    try to_cpath(dir_path, &mut cpath);
+    sys.vx_sys_set_errno(0);
+    if (sys.vx_rmdir_path(&cpath[0] as char*) != 0) {
+        return Status.Err { error: io.last_os_error() };
+    }
+    return Status.Ok;
+}
+
+/// Returns the current working directory as an owned `string` allocated from `alloc`.
+pub Result<string, IoError> cwd(mut Allocator alloc) {
+    mut u8[4096] buf = [];
+    sys.vx_sys_set_errno(0);
+    if (sys.vx_getcwd_buf(&mut buf[0] as mut char*, buf.len) == null) {
+        return err(io.last_os_error());
+    }
+    usize n = cstring.strlen(&buf[0] as char*);
+    if (n == 0) return ok("");
+    mut u8[] value = mem.alloc_slice<u8>(alloc, n) catch return err(IoError.NoSpace);
+    _ = cstring.memcpy(value.ptr, &buf[0], n);
+    return ok(string.from_bytes(value));
+}
+
+/// Changes the process's current working directory to `dir_path`.
+pub Status<IoError> set_cwd(string dir_path) {
+    mut u8[4096] cpath = [];
+    try to_cpath(dir_path, &mut cpath);
+    sys.vx_sys_set_errno(0);
+    if (sys.vx_chdir_path(&cpath[0] as char*) != 0) {
+        return Status.Err { error: io.last_os_error() };
+    }
+    return Status.Ok;
+}
+
+/// Returns the platform temporary directory path (from `TMPDIR` / `TEMP` / `TMP`, or `"/tmp"`).
+/// The returned string borrows the environment variable (or static literal).
+pub string temp_dir() {
+    if (char* p = stdlib.getenv("TMPDIR")) {
+        usize n = cstring.strlen(p);
+        if (n > 0) return string.from_bytes(@slice(p as u8*, n));
+    }
+    if (char* p = stdlib.getenv("TEMP")) {
+        usize n = cstring.strlen(p);
+        if (n > 0) return string.from_bytes(@slice(p as u8*, n));
+    }
+    if (char* p = stdlib.getenv("TMP")) {
+        usize n = cstring.strlen(p);
+        if (n > 0) return string.from_bytes(@slice(p as u8*, n));
+    }
+    @if (target.os == "windows") {
+        return "C:\\Temp";
+    } @else {
+        return "/tmp";
+    }
+}
+
+// ----- Directory iteration -----
+
+/// A single entry read from a directory.
+pub struct DirEntry {
+    pub string name;
+}
+
+/// Iterator over the entries of an open directory (`opendir` / `readdir` / `closedir`), skipping `"."` and `".."`.
+/// Close it with `defer it.close();`.
+pub struct DirIter {
+    pub mut void? handle;
+}
+
+/// Opens `dir_path` for directory iteration. Release it with `close()`.
+pub Result<DirIter, IoError> open_dir(string dir_path) {
+    mut u8[4096] cpath = [];
+    try to_cpath(dir_path, &mut cpath);
+    sys.vx_sys_set_errno(0);
+    mut void? dp = sys.vx_opendir(&cpath[0] as char*);
+    if (dp != null) {
+        return ok(DirIter { handle: dp });
+    }
+    return err(io.last_os_error());
+}
+
+/// Closes the directory stream. Safe to call multiple times.
+pub void close(mut DirIter* self) {
+    if (mut void* dp = self.handle) {
+        _ = sys.vx_closedir(dp);
+    }
+    self.handle = null;
+}
+
+/// Reads the next directory entry (skipping `"."` and `".."`).
+/// Note: the returned `DirEntry.name` view borrows the C `dirent` buffer and is valid until the next `next()` or `close()`.
+pub Result<Option<DirEntry>, IoError> next(mut DirIter* self) {
+    if (mut void* dp = self.handle) {
+        while (true) {
+            mut bool had_err = false;
+            char? cname = sys.vx_readdir_name(dp, &mut had_err);
+            if (char* p = cname) {
+                usize n = cstring.strlen(p);
+                string name = string.from_bytes(@slice(p as u8*, n));
+                if (name == "." || name == "..") {
+                    continue;
+                }
+                return ok(some(DirEntry { name: name }));
+            }
+            if (had_err) {
+                return err(io.last_os_error());
+            }
+            return ok(none<DirEntry>());
+        }
+    }
+    return ok(none<DirEntry>());
+}
+
+/// Reads all entries in `dir_path` into a `List<DirEntry>` with each entry's `name` allocated from `alloc`.
+pub Result<List<DirEntry>, IoError> list_dir(string dir_path, mut Allocator alloc) {
+    mut DirIter it = try open_dir(dir_path);
+    defer it.close();
+    mut List<DirEntry> entries = list.create<DirEntry>(alloc);
+    errdefer entries.destroy();
+    while (true) {
+        Option<DirEntry> ent_opt = try it.next();
+        DirEntry ent = ent_opt catch break;
+        string borrowed = ent.name;
+        mut u8[] copy_buf = mem.alloc_slice<u8>(alloc, borrowed.len) catch return err(IoError.NoSpace);
+        _ = cstring.memcpy(copy_buf.ptr, borrowed.ptr, borrowed.len);
+        entries.push(DirEntry { name: string.from_bytes(copy_buf) }) catch {
+            mem.free_slice(alloc, copy_buf);
+            return err(IoError.NoSpace);
+        }
+    }
+    return ok(entries);
+}

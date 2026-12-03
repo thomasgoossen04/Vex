@@ -1,0 +1,65 @@
+module thread_test;
+
+import std.thread;
+import std.thread.Thread;
+import std.time;
+
+struct Counter { u64 n; }
+
+void bump(mut void* arg) {
+    mut Counter* c = arg as mut Counter*;
+    c.n += 1;
+}
+
+void sum_to_1000(mut void* arg) {
+    mut Counter* c = arg as mut Counter*;
+    for (i in 1..1001) { c.n += i as u64; }
+}
+
+test "spawn and join run the entry function" {
+    mut Counter c = Counter {};
+    mut Thread t = thread.spawn(ctx.allocator, bump, &mut c).unwrap();
+    assert(t.is_active());
+    t.join();
+    assert(!t.is_active());
+    assert_eq(c.n, 1 as u64);
+}
+
+test "several threads work on disjoint state" {
+    mut Counter[4] cs = [];
+    mut Thread[4] ts = [];
+    for (i in 0..4) { ts[i] = thread.spawn(ctx.allocator, sum_to_1000, &mut cs[i]).unwrap(); }
+    for (i in 0..4) { ts[i].join(); }
+    for (c in cs) { assert_eq(c.n, 500500 as u64); }
+}
+
+mut atomic<u64> detached_runs;
+
+void mark_done(mut void* arg) {
+    _ = detached_runs.add(1);
+}
+
+test "detach lets the thread finish on its own" {
+    mut Thread t = thread.spawn(ctx.allocator, mark_done, &mut detached_runs).unwrap();
+    t.detach();
+    assert(!t.is_active());
+    mut int tries = 0;
+    while (detached_runs.load() == 0 && tries < 2000) {
+        thread.sleep(time.from_ms(1));
+        tries += 1;
+    }
+    assert_eq(detached_runs.load(), 1 as u64);
+}
+
+test "current_id is stable and yield_now returns" {
+    assert_eq(thread.current_id(), thread.current_id());
+    thread.yield_now();
+    assert_eq(thread.error_name(thread.ThreadError.SpawnFailed), "SpawnFailed");
+}
+
+test "join twice panics" should_panic("already joined") {
+    mut Counter c = Counter {};
+    mut Thread t = thread.spawn(ctx.allocator, bump, &mut c).unwrap();
+    t.join();
+    t.join();
+}

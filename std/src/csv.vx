@@ -1,0 +1,291 @@
+/// RFC 4180 CSV reader and writer with configurable delimiter, quote character, and whitespace
+/// trimming.
+///
+/// ```vex
+/// import std.csv;
+/// import std.csv.Reader;
+/// import std.csv.Record;
+///
+/// mut Reader r = csv.reader("name,score\n\"Ada, L.\",100\nBob,95\n");
+/// mut Record h = r.next_record(ctx.allocator).unwrap().unwrap();
+/// defer h.destroy(ctx.allocator);
+/// assert_eq(h.fields.len, 2 as usize);
+/// assert_eq(h.fields[0], "name");
+/// assert_eq(h.fields[1], "score");
+/// ```
+module std.csv;
+
+import std.collections.list;
+import std.collections.list.List;
+import std.core.*;
+import std.io;
+import std.io.IoError;
+import std.mem;
+import std.mem.Allocator;
+import std.string;
+import std.string.builder;
+import std.string.builder.StringBuilder;
+
+/// Error returned when parsing malformed CSV input.
+pub enum CsvError {
+    /// A quoted field reached end-of-input without a closing quote.
+    UnterminatedQuote,
+    /// A quote character appeared unexpectedly inside an unquoted field or after a closing quote.
+    UnexpectedQuote,
+    /// Memory allocation failed.
+    OutOfMemory,
+}
+
+/// Configuration for `Reader` and `Writer`.
+pub struct Options {
+    /// Field delimiter byte (default `','`).
+    pub u8 delimiter;
+    /// Quote byte (default `'"'`).
+    pub u8 quote;
+    /// Strip leading/trailing ASCII spaces/tabs around unquoted fields.
+    pub bool trim_spaces;
+    /// Skip completely empty lines when reading.
+    pub bool skip_empty_lines;
+}
+
+/// Returns standard RFC 4180 options (`delimiter = ','`, `quote = '"'`).
+pub Options default_options() {
+    return Options {
+        delimiter: ',',
+        quote: '"',
+        trim_spaces: false,
+        skip_empty_lines: false,
+    };
+}
+
+/// A single parsed CSV row. Call `destroy(alloc)` when done (or allocate from an arena).
+pub struct Record {
+    pub mut string[] fields;
+    List<mut u8[]> owned;
+}
+
+/// Releases the field slice and any unescaped field buffers owned by `self`.
+pub void destroy(mut Record* self, mut Allocator alloc) {
+    mut u8[][] bufs = self.owned.items();
+    for (b in bufs) {
+        if (b.len > 0) mem.free_slice(alloc, b);
+    }
+    self.owned.destroy();
+    if (self.fields.len > 0) mem.free_slice(alloc, self.fields);
+}
+
+/// Streaming CSV record reader over an input `string`.
+pub struct Reader {
+    string input;
+    usize pos;
+    Options opts;
+}
+
+/// Creates a `Reader` over `input` using RFC 4180 default options.
+pub Reader reader(string input) {
+    return Reader { input: input, pos: 0, opts: default_options() };
+}
+
+/// Creates a `Reader` over `input` with custom `Options`.
+pub Reader reader_with(string input, Options opts) {
+    assert(opts.delimiter != 0, "csv.reader_with: delimiter must be non-zero");
+    assert(opts.quote != 0, "csv.reader_with: quote must be non-zero");
+    assert(opts.delimiter != opts.quote, "csv.reader_with: delimiter and quote must differ");
+    return Reader { input: input, pos: 0, opts: opts };
+}
+
+/// Returns `true` if all input bytes have been consumed.
+pub bool is_eof(Reader* self) {
+    return self.pos >= self.input.len;
+}
+
+string trim_ascii_hws(string s) {
+    mut usize lo = 0;
+    mut usize hi = s.len;
+    while (lo < hi && (s[lo] == ' ' || s[lo] == '\t')) lo += 1;
+    while (hi > lo && (s[hi - 1] == ' ' || s[hi - 1] == '\t')) hi -= 1;
+    return string.slice(s, lo, hi);
+}
+
+/// Reads the next CSV record, allocating its fields from `alloc`.
+/// Returns `ok(none())` at end-of-input.
+pub Result<Option<Record>, CsvError> next_record(mut Reader* self, mut Allocator alloc) {
+    string s = self.input;
+    u8 delim = self.opts.delimiter;
+    u8 quote = self.opts.quote;
+
+    if (self.opts.skip_empty_lines) {
+        while (self.pos < s.len && (s[self.pos] == '\r' || s[self.pos] == '\n')) {
+            self.pos += 1;
+        }
+    }
+    if (self.pos >= s.len) return ok(none<Record>());
+
+    mut List<string> fields = list.create<string>(alloc);
+    mut List<mut u8[]> owned = list.create<mut u8[]>(alloc);
+    errdefer free_temp_lists(alloc, &mut fields, &mut owned);
+
+    mut bool done_row = false;
+    while (!done_row) {
+        if (self.opts.trim_spaces) {
+            while (self.pos < s.len && (s[self.pos] == ' ' || s[self.pos] == '\t')) {
+                self.pos += 1;
+            }
+        }
+
+        if (self.pos < s.len && s[self.pos] == quote) {
+            // Quoted field
+            self.pos += 1;
+            mut StringBuilder sb = builder.create(alloc);
+            errdefer sb.destroy();
+            mut bool closed = false;
+            while (self.pos < s.len) {
+                u8 ch = s[self.pos];
+                self.pos += 1;
+                if (ch == quote) {
+                    if (self.pos < s.len && s[self.pos] == quote) {
+                        self.pos += 1;
+                        sb.append_byte(quote) catch return err(CsvError.OutOfMemory);
+                    } else {
+                        closed = true;
+                        break;
+                    }
+                } else {
+                    sb.append_byte(ch) catch return err(CsvError.OutOfMemory);
+                }
+            }
+            if (!closed) return err(CsvError.UnterminatedQuote);
+            if (self.opts.trim_spaces) {
+                while (self.pos < s.len && (s[self.pos] == ' ' || s[self.pos] == '\t')) {
+                    self.pos += 1;
+                }
+            }
+            string val = sb.finish();
+            if (val.len > 0) {
+                owned.push(@slice(val.ptr as mut u8*, val.len)) catch {
+                    mem.free_slice(alloc, @slice(val.ptr as mut u8*, val.len));
+                    return err(CsvError.OutOfMemory);
+                }
+            }
+            fields.push(val) catch return err(CsvError.OutOfMemory);
+
+            if (self.pos >= s.len) {
+                done_row = true;
+            } else if (s[self.pos] == delim) {
+                self.pos += 1;
+            } else if (s[self.pos] == '\r') {
+                self.pos += 1;
+                if (self.pos < s.len && s[self.pos] == '\n') self.pos += 1;
+                done_row = true;
+            } else if (s[self.pos] == '\n') {
+                self.pos += 1;
+                done_row = true;
+            } else {
+                return err(CsvError.UnexpectedQuote);
+            }
+        } else {
+            // Unquoted field
+            usize start = self.pos;
+            while (self.pos < s.len) {
+                u8 ch = s[self.pos];
+                if (ch == delim || ch == '\r' || ch == '\n') break;
+                if (ch == quote) return err(CsvError.UnexpectedQuote);
+                self.pos += 1;
+            }
+            mut string val = string.slice(s, start, self.pos);
+            if (self.opts.trim_spaces) val = trim_ascii_hws(val);
+            fields.push(val) catch return err(CsvError.OutOfMemory);
+            if (self.pos >= s.len) {
+                done_row = true;
+            } else if (s[self.pos] == delim) {
+                self.pos += 1;
+            } else if (s[self.pos] == '\r') {
+                self.pos += 1;
+                if (self.pos < s.len && s[self.pos] == '\n') self.pos += 1;
+                done_row = true;
+            } else if (s[self.pos] == '\n') {
+                self.pos += 1;
+                done_row = true;
+            }
+        }
+    }
+
+    mut string[] taken = fields.take_items() catch return err(CsvError.OutOfMemory);
+    return ok(some(Record { fields: taken, owned: owned }));
+}
+
+void free_temp_lists(mut Allocator alloc, mut List<string>* fields, mut List<mut u8[]>* owned) {
+    fields.destroy();
+    mut u8[][] bufs = owned.items();
+    for (b in bufs) {
+        if (b.len > 0) mem.free_slice(alloc, b);
+    }
+    owned.destroy();
+}
+
+/// Streaming CSV writer writing RFC 4180 records to an `io.Writer`.
+pub struct Writer {
+    mut io.Writer out;
+    Options opts;
+    bool in_row;
+    bool use_crlf;
+}
+
+/// Creates a `Writer` with RFC 4180 default options and LF line endings.
+pub Writer writer(mut io.Writer out) {
+    return Writer { out: out, opts: default_options(), in_row: false, use_crlf: false };
+}
+
+/// Creates a `Writer` with custom `Options`.
+pub Writer writer_with(mut io.Writer out, Options opts) {
+    assert(opts.delimiter != 0, "csv.writer_with: delimiter must be non-zero");
+    assert(opts.quote != 0, "csv.writer_with: quote must be non-zero");
+    return Writer { out: out, opts: opts, in_row: false, use_crlf: false };
+}
+
+/// Enables `\r\n` (CRLF) line endings instead of `\n`.
+pub void set_crlf(mut Writer* self, bool crlf) {
+    self.use_crlf = crlf;
+}
+
+bool needs_quoting(string field, u8 delim, u8 quote) {
+    for (b in field) {
+        if (b == delim || b == quote || b == '\r' || b == '\n') return true;
+    }
+    return false;
+}
+
+/// Writes a single field to the current row, inserting a delimiter if not the first field.
+pub Status<IoError> write_field(mut Writer* self, string field) {
+    if (self.in_row) {
+        try io.write_byte(self.out, self.opts.delimiter);
+    }
+    self.in_row = true;
+
+    if (!needs_quoting(field, self.opts.delimiter, self.opts.quote)) {
+        return io.write_str(self.out, field);
+    }
+    try io.write_byte(self.out, self.opts.quote);
+    for (b in field) {
+        if (b == self.opts.quote) {
+            try io.write_byte(self.out, self.opts.quote);
+        }
+        try io.write_byte(self.out, b);
+    }
+    return io.write_byte(self.out, self.opts.quote);
+}
+
+/// Ends the current row by writing a newline (`\n` or `\r\n`).
+pub Status<IoError> end_record(mut Writer* self) {
+    self.in_row = false;
+    if (self.use_crlf) return io.write_str(self.out, "\r\n");
+    return io.write_byte(self.out, '\n');
+}
+
+/// Writes a complete record (all fields + line ending).
+pub Status<IoError> write_record(mut Writer* self, string[] fields) {
+    for (f in fields) {
+        try self.write_field(f);
+    }
+    return self.end_record();
+}

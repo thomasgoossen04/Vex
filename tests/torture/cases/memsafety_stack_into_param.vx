@@ -1,0 +1,15 @@
+// torture: expect_fail
+// torture: expect_error: E0597
+// Storing a local's address in memory behind a parameter.
+
+module memsafety_stack_into_param;
+struct Holder { mut int? p; }
+void stash(mut Holder* h) {
+    mut int local = 5;
+    h.p = &mut local;
+}
+int main() {
+    mut Holder h = Holder { p: null };
+    stash(&mut h);
+    return 0;
+}

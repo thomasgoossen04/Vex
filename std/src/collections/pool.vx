@@ -1,0 +1,183 @@
+/// Generational handle pool (`Pool<T>` & `Handle<T>`) backed by an `Allocator`.
+///
+/// Stores `T` values in a growable array and hands out `Handle<T>`s (an index plus a generation),
+/// so handles to despawned or reused slots are detected instead of silently reading reused memory.
+/// Pointers returned by `get` and `get_mut` are annotated with `@borrow`: the compiler rejects
+/// storing them, returning them, or using them across any mutating call on the pool (E0595).
+///
+/// ```vex
+/// import std.collections.pool;
+/// import std.collections.pool.Pool;
+/// import std.collections.pool.Handle;
+///
+/// struct Enemy { int hp; }
+///
+/// mut Pool<Enemy> enemies = pool.create<Enemy>(ctx.allocator);
+/// defer enemies.destroy();
+/// Handle<Enemy> h = enemies.spawn(Enemy { hp: 3 }).unwrap();
+/// if (mut Enemy* e = enemies.get_mut(h)) { e.hp -= 1; }
+/// bool removed = enemies.despawn(h);
+/// assert(removed);
+/// assert(enemies.get(h) == null);
+/// ```
+module std.collections.pool;
+
+import std.core.*;
+import std.mem;
+import std.mem.Allocator;
+import std.mem.AllocError;
+
+/// A generational handle into a `Pool<T>`.
+///
+/// A zero-initialized `Handle<T> {}` has `generation == 0` and is always invalid.
+/// Handles are plain value structs and support `==` and `!=`.
+pub struct Handle<T> {
+    pub u32 index;
+    pub u32 generation;
+}
+
+/// A generational object pool storing `T` values and handing out `Handle<T>`s.
+pub struct Pool<T> {
+    pub mut Allocator alloc;
+    mut T[] items;
+    mut u32[] generations;
+    mut u32[] free_indices;
+    u32 slot_count;
+    u32 free_count;
+    u32 alive_count;
+}
+
+/// Creates an empty `Pool<T>` backed by `alloc`. Release it with `destroy`.
+pub Pool<T> create<T>(mut Allocator alloc) {
+    return Pool<T> {
+        alloc: alloc,
+        slot_count: 0,
+        free_count: 0,
+        alive_count: 0,
+    };
+}
+
+/// Creates an empty `Pool<T>` with space for at least `initial_cap` elements pre-allocated.
+pub Result<Pool<T>, AllocError> with_capacity<T>(mut Allocator alloc, u32 initial_cap) {
+    mut Pool<T> p = create<T>(alloc);
+    if (initial_cap > 0) {
+        try grow(&mut p, initial_cap);
+    }
+    return ok(p);
+}
+
+/// Releases all memory owned by `self` to its allocator and resets `self` to empty.
+pub void destroy<T>(mut Pool<T>* self) {
+    if (self.items.len > 0) mem.free_slice<T>(self.alloc, self.items);
+    if (self.generations.len > 0) mem.free_slice<u32>(self.alloc, self.generations);
+    if (self.free_indices.len > 0) mem.free_slice<u32>(self.alloc, self.free_indices);
+    self.items = @slice(self.items.ptr, 0);
+    self.generations = @slice(self.generations.ptr, 0);
+    self.free_indices = @slice(self.free_indices.ptr, 0);
+    self.slot_count = 0;
+    self.free_count = 0;
+    self.alive_count = 0;
+}
+
+/// Returns the number of live elements currently stored in `self`.
+pub u32 len<T>(Pool<T>* self) {
+    return self.alive_count;
+}
+
+/// Returns `true` if `self` contains no live elements.
+pub bool is_empty<T>(Pool<T>* self) {
+    return self.alive_count == 0;
+}
+
+/// Returns the number of slots currently allocated in `self`.
+pub u32 capacity<T>(Pool<T>* self) {
+    return self.items.len as u32;
+}
+
+/// Returns `true` if `h` currently refers to a live element in `self`.
+pub bool is_alive<T>(Pool<T>* self, Handle<T> h) {
+    if (h.index >= self.slot_count) return false;
+    if ((h.generation & 1) == 0) return false;
+    return self.generations[h.index as usize] == h.generation;
+}
+
+/// Inserts `val` into `self` and returns its `Handle<T>`.
+pub Result<Handle<T>, AllocError> spawn<T>(mut Pool<T>* self, T val) {
+    mut u32 idx = 0;
+    if (self.free_count > 0) {
+        self.free_count -= 1;
+        idx = self.free_indices[self.free_count as usize];
+        // Advance from even (dead) to the next odd (alive) generation.
+        self.generations[idx as usize] = self.generations[idx as usize] + 1;
+    } else {
+        if ((self.slot_count as usize) >= self.items.len) {
+            mut u32 new_cap = 16;
+            if (self.items.len > 0) {
+                if (self.items.len >= 2147483648) return err(AllocError.Overflow);
+                new_cap = (self.items.len * 2) as u32;
+            }
+            try grow(self, new_cap);
+        }
+        idx = self.slot_count;
+        self.slot_count += 1;
+        self.generations[idx as usize] = 1;
+    }
+    self.items[idx as usize] = val;
+    self.alive_count += 1;
+    return ok(Handle<T> { index: idx, generation: self.generations[idx as usize] });
+}
+
+/// Removes the element identified by `h`, invalidating `h`. Returns `true` if `h` was live.
+pub bool despawn<T>(mut Pool<T>* self, Handle<T> h) {
+    if (!self.is_alive(h)) return false;
+    // Advance from odd (alive) to even (dead) generation.
+    self.generations[h.index as usize] = self.generations[h.index as usize] + 1;
+    self.free_indices[self.free_count as usize] = h.index;
+    self.free_count += 1;
+    self.alive_count -= 1;
+    return true;
+}
+
+/// Returns a borrowed read-only pointer to the element for `h`, or `null` if `h` is stale.
+@borrow
+pub T? get<T>(Pool<T>* self, Handle<T> h) {
+    if (!self.is_alive(h)) return null;
+    return &self.items[h.index as usize];
+}
+
+/// Returns a borrowed mutable pointer to the element for `h`, or `null` if `h` is stale.
+@borrow
+pub mut T? get_mut<T>(mut Pool<T>* self, Handle<T> h) {
+    if (!self.is_alive(h)) return null;
+    return &mut self.items[h.index as usize];
+}
+
+/// Removes all live elements from `self`, invalidating all existing handles while keeping capacity.
+pub void clear<T>(mut Pool<T>* self) {
+    mut u32 i = 0;
+    while (i < self.slot_count) {
+        if ((self.generations[i as usize] & 1) == 1) {
+            self.generations[i as usize] = self.generations[i as usize] + 1;
+            self.free_indices[self.free_count as usize] = i;
+            self.free_count += 1;
+        }
+        i += 1;
+    }
+    self.alive_count = 0;
+}
+
+Status<AllocError> grow<T>(mut Pool<T>* self, u32 new_cap) {
+    usize cap = new_cap as usize;
+    usize old_cap = self.items.len;
+    self.items = try mem.realloc_slice<T>(self.alloc, self.items, cap);
+    self.generations = try mem.realloc_slice<u32>(self.alloc, self.generations, cap);
+    self.free_indices = try mem.realloc_slice<u32>(self.alloc, self.free_indices, cap);
+
+    mut usize i = old_cap;
+    while (i < cap) {
+        self.generations[i] = 0;
+        self.free_indices[i] = 0;
+        i += 1;
+    }
+    return Status.Ok;
+}

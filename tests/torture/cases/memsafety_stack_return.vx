@@ -1,0 +1,10 @@
+// torture: expect_fail
+// torture: expect_error: E0515
+// Returning a pointer to a local.
+
+module memsafety_stack_return;
+int* dangling() {
+    int x = 5;
+    return &x;
+}
+int main() { return *dangling(); }

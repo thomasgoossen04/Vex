@@ -1,0 +1,38 @@
+/// The `gc` module kind ([gc modules](spec:module-kinds/gc-modules)): normal C, plus a subset policy that makes code written in the
+/// module memory safe. Memory comes from the garbage-collected heap (`gc.new`, and every
+/// `HeapAllocator` / default `ctx.allocator` allocation through the `VEX_GC` define), so nothing is
+/// freed by hand; everything that could create a dangling, out-of-bounds or forged pointer is
+/// rejected: `@c_import`, pointer casts, `@slice`, `Arena` (also `ctx.temp`), assigning `ctx`
+/// fields, threads, and the
+/// allocators that hand out reusable memory.
+module gc_emitter;
+
+import std.emit as em;
+import std.emit.*;
+
+struct Gc : ModuleEmitter {}
+
+string[2] DENY = ["std.mem.arena_allocator.*", "std.mem.fixed_buffer_allocator.*"];
+Define[1] DEFINES = [Define { name: "VEX_GC", value: "1" }];
+
+KindInfo info(Gc* self) {
+    mut SubsetPolicy p = em.permissive();
+    p.allow_pointer_casts = false;
+    p.allow_raw_slices = false;
+    p.allow_c_import = false;
+    p.allow_arena = false;
+    p.allow_ctx_writes = false;
+    p.allow_threads = false;
+    p.single_threaded_program = true;
+    p.deny = DENY;
+    return KindInfo { mode: EmitMode.COnly, policy: p, prelude: "std.gc", defines: DEFINES };
+}
+
+void check(mut Gc* self, ModuleIR* m, mut EmitCtx* ec) {}
+
+void emit(mut Gc* self, ModuleIR* m, mut EmitCtx* ec) {}
+
+int main() {
+    mut Gc k = Gc {};
+    return em.run(&mut k);
+}

@@ -1,0 +1,998 @@
+/// Pluggable GPU backend interface (`interface Backend`), descriptors, capabilities, and errors.
+///
+/// Every enum and descriptor struct is designed so that Vex's zero-initialized struct literal
+/// defaults (`DeviceDesc {}`, `SamplerDesc {}`, `BlendState {}`, `RasterState {}`) select the
+/// most common configuration automatically.
+module gpu.backend;
+
+import std.core.*;
+import std.math.vec.Vec4;
+import std.string;
+import gpu.shader.BufferHandle;
+import gpu.shader.TextureHandle;
+import gpu.shader.SamplerHandle;
+import gpu.shader.BlasHandle;
+import gpu.shader.TlasHandle;
+@c_import("vx_gpu_registry.h") as reg;
+
+// ----- Backend selection & capabilities -----
+
+/// Graphics backend selection (default `Auto` tries DirectX 12 on Windows, Metal on macOS, Vulkan 1.3,
+/// DirectX 11, then OpenGL 4.5 / 3.3).
+pub enum BackendKind {
+    Auto,
+    Vulkan,
+    DirectX12,
+    DirectX11,
+    Metal,
+    OpenGL,
+    Null
+}
+
+/// Adapter power preference for multi-GPU systems (e.g. laptops with iGPU + dGPU).
+pub enum PowerPreference {
+    /// Prefer a discrete high-performance GPU (default).
+    HighPerformance,
+    /// Prefer an integrated low-power GPU (ideal for 2D apps and tools).
+    LowPower
+}
+
+/// Physical GPU adapter classification.
+pub enum AdapterType {
+    DiscreteGpu,
+    IntegratedGpu,
+    VirtualGpu,
+    Cpu,
+    Other
+}
+
+/// Information about an available physical GPU adapter.
+pub struct AdapterInfo {
+    pub u32 index;
+    pub string name;
+    pub AdapterType kind;
+    pub BackendKind backend;
+    pub u64 vram_bytes;
+}
+
+/// GPU error categories returned by `Device` and `Backend` operations.
+pub enum GpuError {
+    NoAdapter,
+    BackendUnavailable,
+    DeviceLost,
+    OutOfMemory,
+    InvalidHandle,
+    InvalidArgument,
+    ShaderCompilationFailed,
+    PipelineCreationFailed,
+    SurfaceLost,
+    Unsupported,
+    /// A wait (`Device.wait_timeout`) ran out of time before the GPU reached the fence.
+    Timeout,
+    Other
+}
+
+/// Human-readable name for a `GpuError`.
+pub string error_name(GpuError e) {
+    match (e) {
+        GpuError.NoAdapter => return "NoAdapter",
+        GpuError.BackendUnavailable => return "BackendUnavailable",
+        GpuError.DeviceLost => return "DeviceLost",
+        GpuError.OutOfMemory => return "OutOfMemory",
+        GpuError.InvalidHandle => return "InvalidHandle",
+        GpuError.InvalidArgument => return "InvalidArgument",
+        GpuError.ShaderCompilationFailed => return "ShaderCompilationFailed",
+        GpuError.PipelineCreationFailed => return "PipelineCreationFailed",
+        GpuError.SurfaceLost => return "SurfaceLost",
+        GpuError.Unsupported => return "Unsupported",
+        GpuError.Timeout => return "Timeout",
+        GpuError.Other => return "Other",
+    }
+}
+
+/// Feature and limit capabilities reported by an active GPU device.
+pub struct Capabilities {
+    pub BackendKind backend;
+    pub string device_name;
+    /// True on DirectX 12, DirectX 11, Metal, Vulkan, and OpenGL 4.3+ (false on OpenGL 3.3).
+    pub bool compute;
+    /// True when full hardware raytracing pipelines (`VK_KHR_ray_tracing_pipeline`) are available.
+    pub bool raytracing_pipeline;
+    /// True when inline hardware ray queries (DXR 1.1 `RayQuery`, `VK_KHR_ray_query`, or Metal
+    /// `intersector`) are available.
+    pub bool ray_query;
+    pub bool float16;
+    pub bool int64;
+    pub u32 max_push_constant_size;
+    pub u32 max_texture_dimension_2d;
+    /// True when several `CommandList`s may be recorded at the same time from different threads
+    /// (Vulkan). False where commands execute as they are recorded (OpenGL, DirectX 11) and on
+    /// DirectX 12.
+    pub bool parallel_recording;
+    /// True when `draw_indirect` / `draw_indexed_indirect` accept a `draw_count` above 1.
+    pub bool multi_draw_indirect;
+    /// True when the GPU-written draw count variants (`draw_indirect_count`,
+    /// `draw_indexed_indirect_count`) are available.
+    pub bool indirect_count;
+    /// True when BC1-BC7 block-compressed formats can be sampled (most desktop GPUs).
+    pub bool texture_compression_bc;
+    /// True when ASTC 4x4 block-compressed formats can be sampled (Apple silicon, mobile).
+    pub bool texture_compression_astc;
+    /// Highest MSAA sample count usable for color + depth attachments (1 = no MSAA).
+    pub u32 max_sample_count;
+    /// True when `CommandList.write_timestamp` records real GPU timestamps.
+    pub bool timestamp_queries;
+    /// True when debug groups and markers reach the driver (visible in RenderDoc, PIX, Xcode).
+    pub bool debug_labels;
+}
+
+/// Configuration for `gpu.create_device`. Zero-initialized (`DeviceDesc {}`) picks `Auto` + `HighPerformance`.
+pub struct DeviceDesc {
+    pub BackendKind backend;
+    pub PowerPreference power;
+    pub Option<u32> adapter_index;
+    pub bool validation;
+}
+
+// ----- Buffer & Texture descriptors -----
+
+/// Buffer usage bitflags (combine with `|`).
+pub u32 USAGE_VERTEX            = 1 << 0;
+pub u32 USAGE_INDEX             = 1 << 1;
+pub u32 USAGE_STORAGE           = 1 << 2;
+pub u32 USAGE_UNIFORM           = 1 << 3;
+pub u32 USAGE_INDIRECT          = 1 << 4;
+pub u32 USAGE_TRANSFER_SRC      = 1 << 5;
+pub u32 USAGE_TRANSFER_DST      = 1 << 6;
+pub u32 USAGE_ACCEL_BUILD_INPUT = 1 << 7;
+
+/// Memory residency hint for GPU buffers.
+pub enum MemoryLocation {
+    /// Device-local VRAM (fastest for GPU reads/writes; default).
+    GpuOnly,
+    /// Host-visible upload memory (fast CPU writes, GPU reads).
+    CpuToGpu,
+    /// Host-visible readback memory (GPU writes, CPU reads).
+    GpuToCpu
+}
+
+/// Texture pixel format.
+///
+/// Block-compressed formats (`BC*`, `ASTC*`) store 4x4 pixel blocks; check
+/// `Capabilities.texture_compression_bc` / `texture_compression_astc` before creating them.
+pub enum TextureFormat {
+    RGBA8_UNorm,
+    RGBA8_sRGB,
+    BGRA8_UNorm,
+    RGBA16_Float,
+    RGBA32_Float,
+    R32_Float,
+    RG16_Float,
+    Depth32_Float,
+    Depth24_Stencil8,
+    R8_UNorm,
+    RG8_UNorm,
+    R16_Float,
+    R32_Uint,
+    RG32_Float,
+    /// Packed HDR color without alpha (11/11/10-bit floats), the usual HDR render target.
+    R11G11B10_Float,
+    /// 10-bit RGB + 2-bit alpha.
+    RGB10A2_UNorm,
+    BGRA8_sRGB,
+    Depth16_UNorm,
+    Depth32_Float_Stencil8,
+    /// BC1 (DXT1): RGB + 1-bit alpha, 8 bytes per 4x4 block.
+    BC1_UNorm,
+    BC1_sRGB,
+    /// BC3 (DXT5): RGBA, 16 bytes per 4x4 block.
+    BC3_UNorm,
+    BC3_sRGB,
+    /// BC4: one channel (roughness, height), 8 bytes per 4x4 block.
+    BC4_UNorm,
+    /// BC5: two channels (normal maps), 16 bytes per 4x4 block.
+    BC5_UNorm,
+    /// BC6H: unsigned HDR RGB, 16 bytes per 4x4 block.
+    BC6H_UFloat,
+    /// BC7: high-quality RGBA, 16 bytes per 4x4 block.
+    BC7_UNorm,
+    BC7_sRGB,
+    /// ASTC 4x4 LDR, 16 bytes per 4x4 block (Apple silicon, mobile).
+    ASTC4x4_UNorm,
+    ASTC4x4_sRGB
+}
+
+/// Stable numeric code of a `TextureFormat`, shared by every backend's C layer.
+pub u32 format_code(TextureFormat fmt) {
+    match (fmt) {
+        TextureFormat.RGBA8_UNorm => return 0,
+        TextureFormat.RGBA8_sRGB => return 1,
+        TextureFormat.BGRA8_UNorm => return 2,
+        TextureFormat.RGBA16_Float => return 3,
+        TextureFormat.RGBA32_Float => return 4,
+        TextureFormat.R32_Float => return 5,
+        TextureFormat.RG16_Float => return 6,
+        TextureFormat.Depth32_Float => return 7,
+        TextureFormat.Depth24_Stencil8 => return 8,
+        TextureFormat.R8_UNorm => return 9,
+        TextureFormat.RG8_UNorm => return 10,
+        TextureFormat.R16_Float => return 11,
+        TextureFormat.R32_Uint => return 12,
+        TextureFormat.RG32_Float => return 13,
+        TextureFormat.R11G11B10_Float => return 14,
+        TextureFormat.RGB10A2_UNorm => return 15,
+        TextureFormat.BGRA8_sRGB => return 16,
+        TextureFormat.Depth16_UNorm => return 17,
+        TextureFormat.Depth32_Float_Stencil8 => return 18,
+        TextureFormat.BC1_UNorm => return 19,
+        TextureFormat.BC1_sRGB => return 20,
+        TextureFormat.BC3_UNorm => return 21,
+        TextureFormat.BC3_sRGB => return 22,
+        TextureFormat.BC4_UNorm => return 23,
+        TextureFormat.BC5_UNorm => return 24,
+        TextureFormat.BC6H_UFloat => return 25,
+        TextureFormat.BC7_UNorm => return 26,
+        TextureFormat.BC7_sRGB => return 27,
+        TextureFormat.ASTC4x4_UNorm => return 28,
+        TextureFormat.ASTC4x4_sRGB => return 29,
+    }
+}
+
+/// Size and kind of one texel block of a `TextureFormat` (1x1 for uncompressed formats).
+pub struct FormatInfo {
+    /// Bytes per block (bytes per pixel for uncompressed formats).
+    pub u32 block_bytes;
+    pub u32 block_width;
+    pub u32 block_height;
+    pub bool depth;
+    pub bool stencil;
+    pub bool compressed;
+    pub bool srgb;
+}
+
+FormatInfo plain(u32 bytes) {
+    return FormatInfo { block_bytes: bytes, block_width: 1, block_height: 1 };
+}
+
+FormatInfo block(u32 bytes, bool srgb) {
+    return FormatInfo { block_bytes: bytes, block_width: 4, block_height: 4, compressed: true, srgb: srgb };
+}
+
+/// Block size, depth/stencil aspects and compression of a `TextureFormat`.
+pub FormatInfo format_info(TextureFormat fmt) {
+    match (fmt) {
+        TextureFormat.RGBA8_UNorm => return plain(4),
+        TextureFormat.RGBA8_sRGB => return FormatInfo { block_bytes: 4, block_width: 1, block_height: 1, srgb: true },
+        TextureFormat.BGRA8_UNorm => return plain(4),
+        TextureFormat.RGBA16_Float => return plain(8),
+        TextureFormat.RGBA32_Float => return plain(16),
+        TextureFormat.R32_Float => return plain(4),
+        TextureFormat.RG16_Float => return plain(4),
+        TextureFormat.Depth32_Float => return FormatInfo { block_bytes: 4, block_width: 1, block_height: 1, depth: true },
+        TextureFormat.Depth24_Stencil8 => return FormatInfo { block_bytes: 4, block_width: 1, block_height: 1, depth: true, stencil: true },
+        TextureFormat.R8_UNorm => return plain(1),
+        TextureFormat.RG8_UNorm => return plain(2),
+        TextureFormat.R16_Float => return plain(2),
+        TextureFormat.R32_Uint => return plain(4),
+        TextureFormat.RG32_Float => return plain(8),
+        TextureFormat.R11G11B10_Float => return plain(4),
+        TextureFormat.RGB10A2_UNorm => return plain(4),
+        TextureFormat.BGRA8_sRGB => return FormatInfo { block_bytes: 4, block_width: 1, block_height: 1, srgb: true },
+        TextureFormat.Depth16_UNorm => return FormatInfo { block_bytes: 2, block_width: 1, block_height: 1, depth: true },
+        TextureFormat.Depth32_Float_Stencil8 => return FormatInfo { block_bytes: 8, block_width: 1, block_height: 1, depth: true, stencil: true },
+        TextureFormat.BC1_UNorm => return block(8, false),
+        TextureFormat.BC1_sRGB => return block(8, true),
+        TextureFormat.BC3_UNorm => return block(16, false),
+        TextureFormat.BC3_sRGB => return block(16, true),
+        TextureFormat.BC4_UNorm => return block(8, false),
+        TextureFormat.BC5_UNorm => return block(16, false),
+        TextureFormat.BC6H_UFloat => return block(16, false),
+        TextureFormat.BC7_UNorm => return block(16, false),
+        TextureFormat.BC7_sRGB => return block(16, true),
+        TextureFormat.ASTC4x4_UNorm => return block(16, false),
+        TextureFormat.ASTC4x4_sRGB => return block(16, true),
+    }
+}
+
+/// Bytes per pixel for uncompressed formats; bytes per 4x4 block for compressed ones
+/// (see `format_info`).
+pub u32 format_bytes_per_pixel(TextureFormat fmt) {
+    return format_info(fmt).block_bytes;
+}
+
+/// Width, height or depth of mip level `mip` of a texture whose level 0 is `base` (at least 1).
+pub u32 mip_extent(u32 base, u32 mip) {
+    if (mip >= 32) return 1;
+    u32 e = base >> mip;
+    if (e == 0) return 1;
+    return e;
+}
+
+/// Number of mip levels of a full chain down to 1x1 for a `width` x `height` texture.
+pub u32 full_mip_count(u32 width, u32 height) {
+    mut u32 m = width;
+    if (height > m) m = height;
+    mut u32 n = 1;
+    while (m > 1) {
+        m = m >> 1;
+        n += 1;
+    }
+    return n;
+}
+
+/// Bytes of tightly packed texel data for a `width` x `height` x `depth` region of `fmt`
+/// (compressed formats round up to whole 4x4 blocks).
+pub usize texture_data_size(TextureFormat fmt, u32 width, u32 height, u32 depth) {
+    FormatInfo fi = format_info(fmt);
+    usize bw = ((width + fi.block_width - 1) / fi.block_width) as usize;
+    usize bh = ((height + fi.block_height - 1) / fi.block_height) as usize;
+    mut usize d = depth as usize;
+    if (d == 0) d = 1;
+    return bw * bh * d * (fi.block_bytes as usize);
+}
+
+/// Texture dimensionality (default `D2`).
+pub enum TextureDimension {
+    D2,
+    D3,
+    Cube,
+    D2Array
+}
+
+/// Texture usage bitflags (combine with `|`).
+pub u32 TEX_SAMPLED          = 1 << 0;
+pub u32 TEX_STORAGE          = 1 << 1;
+pub u32 TEX_COLOR_ATTACHMENT = 1 << 2;
+pub u32 TEX_DEPTH_ATTACHMENT = 1 << 3;
+pub u32 TEX_TRANSFER_SRC     = 1 << 4;
+pub u32 TEX_TRANSFER_DST     = 1 << 5;
+
+/// Descriptor for creating a GPU texture.
+pub struct TextureDesc {
+    pub u32 width;
+    pub u32 height;
+    /// Depth or array layer count (0 is treated as 1).
+    pub u32 depth_or_layers;
+    /// Mipmap level count (0 is treated as 1).
+    pub u32 mip_levels;
+    pub TextureDimension dimension;
+    pub TextureFormat format;
+    /// Bitmask of `TEX_*` flags (0 defaults to `TEX_SAMPLED | TEX_TRANSFER_DST`).
+    pub u32 usage;
+    /// MSAA samples per pixel: 1, 2, 4 or 8 (0 is treated as 1). Multisampled textures are render
+    /// targets only: resolve them with `ColorAttachment.resolve_target` before sampling.
+    pub u32 sample_count;
+}
+
+/// Texture filtering mode (default `Linear`).
+pub enum Filter {
+    Linear,
+    Nearest
+}
+
+/// Texture coordinate wrap mode (default `Repeat`).
+pub enum AddressMode {
+    Repeat,
+    ClampToEdge,
+    MirroredRepeat
+}
+
+/// Descriptor for creating a texture sampler (`SamplerDesc {}` = linear, repeat).
+pub struct SamplerDesc {
+    pub Filter mag_filter;
+    pub Filter min_filter;
+    pub Filter mip_filter;
+    pub AddressMode address_u;
+    pub AddressMode address_v;
+    pub AddressMode address_w;
+    pub f32 max_anisotropy;
+}
+
+// ----- Shaders & Reflection -----
+
+/// Shader stage corresponding to `@gpu.*` entry attributes.
+pub enum ShaderStage {
+    Vertex,
+    Fragment,
+    Compute,
+    RayGen,
+    Miss,
+    ClosestHit,
+    AnyHit
+}
+
+/// Resource handle kind inside a `@gpu.push` struct (used by OpenGL bindless emulation).
+pub enum BindingKind {
+    Buffer,
+    Texture,
+    Sampler,
+    Tlas
+}
+
+/// Reflection record for one resource handle field inside a `@gpu.push` struct.
+pub struct HandleBinding {
+    pub u32 offset;
+    pub BindingKind kind;
+    pub u32 slot;
+}
+
+/// Reflection record for one vertex input attribute.
+pub struct VertexAttr {
+    pub u32 location;
+    pub u32 offset;
+    pub u32 components;
+    /// 0 = f32, 1 = i32, 2 = u32
+    pub u32 format;
+}
+
+/// Compiled shader entry point descriptor containing SPIR-V binary, GLSL, HLSL, and MSL source,
+/// plus push-constant handle reflection and vertex input layout.
+pub struct ShaderEntry {
+    pub string module_name;
+    pub string entry_name;
+    pub ShaderStage stage;
+    pub u32 local_x;
+    pub u32 local_y;
+    pub u32 local_z;
+    pub u32 push_size;
+    pub u32[] spirv;
+    pub string glsl;
+    pub string hlsl;
+    pub string msl;
+    pub u32 vertex_stride;
+    /// Raw pointer to registry descriptor (nullable for manually constructed entries).
+    pub reg.vx_gpu_shader_desc? raw_desc;
+}
+
+string cstr_from_ptr(char? p, usize n) {
+    if (char* ptr = p) {
+        return string.from_bytes(@slice(ptr as u8*, n));
+    }
+    return "";
+}
+
+string cstr_nul(char? p) {
+    if (char* ptr = p) {
+        usize n = reg.strlen(ptr);
+        return string.from_bytes(@slice(ptr as u8*, n));
+    }
+    return "";
+}
+
+ShaderStage stage_from_u32(u32 s) {
+    if (s == 0) return ShaderStage.Vertex;
+    if (s == 1) return ShaderStage.Fragment;
+    if (s == 2) return ShaderStage.Compute;
+    if (s == 3) return ShaderStage.RayGen;
+    if (s == 4) return ShaderStage.Miss;
+    if (s == 5) return ShaderStage.ClosestHit;
+    return ShaderStage.AnyHit;
+}
+
+/// Looks up a compiled `gpu module` shader entry registered at startup.
+pub Option<ShaderEntry> lookup_shader(string mod_name, string entry_name) {
+    if (mod_name.len == 0 || entry_name.len == 0) return none();
+    reg.vx_gpu_shader_desc? found = reg.vx_gpu_find_shader(
+        mod_name.ptr as char*, mod_name.len,
+        entry_name.ptr as char*, entry_name.len
+    );
+    if (reg.vx_gpu_shader_desc* d = found) {
+        mut ShaderEntry entry = ShaderEntry {
+            module_name: cstr_nul(d.module_name),
+            entry_name: cstr_nul(d.entry_name),
+            stage: stage_from_u32(d.stage),
+            local_x: d.local_x,
+            local_y: d.local_y,
+            local_z: d.local_z,
+            push_size: d.push_size,
+            glsl: cstr_from_ptr(d.glsl_src, d.glsl_len),
+            hlsl: cstr_from_ptr(d.hlsl_src, d.hlsl_len),
+            msl: cstr_from_ptr(d.msl_src, d.msl_len),
+            vertex_stride: d.vertex_stride,
+            raw_desc: found,
+        };
+        if (u32* wp = d.spirv_words) {
+            if (d.spirv_len > 0) {
+                entry.spirv = @slice(wp, d.spirv_len);
+            }
+        }
+        return some(entry);
+    }
+    return none();
+}
+
+/// Number of `gpu module` shader entries registered in this executable.
+pub usize registered_shader_count() {
+    return reg.vx_gpu_shader_count();
+}
+
+// ----- Pipeline state descriptors -----
+
+/// Color blend preset (`Opaque` = no blending, default).
+pub enum BlendMode {
+    Opaque,
+    AlphaBlend,
+    Additive,
+    PremultipliedAlpha
+}
+
+pub struct BlendState {
+    pub BlendMode mode;
+}
+
+/// Depth/stencil comparison function (`Less` = default).
+pub enum CompareOp {
+    Less,
+    LessOrEqual,
+    Equal,
+    Greater,
+    GreaterOrEqual,
+    NotEqual,
+    Always,
+    Never
+}
+
+/// Depth test configuration (`DepthState {}` disables depth testing by default).
+pub struct DepthState {
+    pub bool test_enabled;
+    pub bool write_enabled;
+    pub CompareOp compare;
+}
+
+/// What a stencil test does to the stored stencil value (`Keep` = default).
+pub enum StencilOp {
+    Keep,
+    Zero,
+    Replace,
+    IncrementClamp,
+    DecrementClamp,
+    Invert,
+    IncrementWrap,
+    DecrementWrap
+}
+
+/// Stencil operations for one triangle facing. Set `compare` explicitly: its zero value is `Less`.
+pub struct StencilFace {
+    /// Applied when the stencil test fails.
+    pub StencilOp fail;
+    /// Applied when the stencil test passes and the depth test fails.
+    pub StencilOp depth_fail;
+    /// Applied when both tests pass.
+    pub StencilOp pass;
+    pub CompareOp compare;
+}
+
+/// Stencil test configuration (`StencilState {}` disables it). The reference value is set while
+/// recording with `CommandList.set_stencil_reference`.
+pub struct StencilState {
+    pub bool enabled;
+    pub StencilFace front;
+    pub StencilFace back;
+    /// Bits compared by the test (0 is treated as 0xFF).
+    pub u8 read_mask;
+    /// Bits the stencil ops may write (0 is treated as 0xFF).
+    pub u8 write_mask;
+}
+
+/// Face culling mode (`None` = default).
+pub enum CullMode {
+    None,
+    Back,
+    Front
+}
+
+/// Triangle winding order (`CounterClockwise` = default).
+pub enum FrontFace {
+    CounterClockwise,
+    Clockwise
+}
+
+/// Primitive assembly topology (`TriangleList` = default).
+pub enum Topology {
+    TriangleList,
+    TriangleStrip,
+    LineList,
+    LineStrip,
+    PointList
+}
+
+pub struct RasterState {
+    pub CullMode cull;
+    pub FrontFace front_face;
+    pub Topology topology;
+    pub bool wireframe;
+}
+
+/// Descriptor for creating a raster graphics pipeline.
+pub struct RasterPipelineDesc {
+    pub ShaderEntry vertex;
+    pub ShaderEntry fragment;
+    pub BlendState blend;
+    pub DepthState depth;
+    pub RasterState raster;
+    pub TextureFormat[] color_formats;
+    pub Option<TextureFormat> depth_format;
+    /// Stencil test (needs a depth format with stencil, e.g. `Depth24_Stencil8`).
+    pub StencilState stencil;
+    /// MSAA samples per pixel; must match the attachments' `TextureDesc.sample_count` (0 = 1).
+    pub u32 sample_count;
+}
+
+/// One hit group in a hardware raytracing pipeline.
+pub struct RtHitGroup {
+    pub Option<ShaderEntry> closest_hit;
+    pub Option<ShaderEntry> any_hit;
+}
+
+/// Descriptor for creating a hardware raytracing pipeline (backend manages SBT automatically).
+pub struct RtPipelineDesc {
+    pub ShaderEntry ray_gen;
+    pub ShaderEntry[] miss;
+    pub RtHitGroup[] hit_groups;
+    pub u32 max_recursion_depth;
+}
+
+/// Handle to a compiled graphics, compute, or raytracing pipeline.
+pub struct PipelineHandle { pub u32 id; }
+pub bool is_valid(PipelineHandle self) { return self.id != 0; }
+
+// ----- Hardware Raytracing Acceleration Structures -----
+
+/// Bottom-Level Acceleration Structure (triangle mesh) descriptor.
+pub struct BlasDesc {
+    pub BufferHandle vertices;
+    pub u32 vertex_stride;
+    pub u32 vertex_count;
+    pub BufferHandle indices;
+    pub u32 index_count;
+    pub bool opaque;
+}
+
+/// Top-Level Acceleration Structure (scene instances) descriptor.
+pub struct TlasDesc {
+    pub u32 max_instances;
+}
+
+/// Row-major 3x4 affine transform matrix for raytracing instances.
+pub struct Mat3x4 {
+    pub f32[12] m;
+}
+
+/// Identity 3x4 affine transform.
+pub Mat3x4 mat3x4_identity() {
+    return Mat3x4 {
+        m: [
+            1.0, 0.0, 0.0, 0.0,
+            0.0, 1.0, 0.0, 0.0,
+            0.0, 0.0, 1.0, 0.0
+        ],
+    };
+}
+
+/// One instance inside a TLAS.
+pub struct RtInstance {
+    pub Mat3x4 transform;
+    pub u32 custom_index;
+    pub u8 mask;
+    pub u32 sbt_offset;
+    pub BlasHandle blas;
+}
+
+// ----- Render Pass, Barriers & Surfaces -----
+
+/// Attachment load operation (`Clear` = default).
+pub enum LoadOp {
+    Clear,
+    Load,
+    DontCare
+}
+
+/// Attachment store operation (`Store` = default).
+pub enum StoreOp {
+    Store,
+    DontCare
+}
+
+/// Color attachment in a dynamic render pass.
+pub struct ColorAttachment {
+    pub TextureHandle texture;
+    pub LoadOp load;
+    pub StoreOp store;
+    pub Vec4 clear_color;
+    /// Single-sample texture that receives the average of a multisampled `texture` when the pass
+    /// ends (MSAA resolve). Leave it zero (`TextureHandle {}`) for no resolve.
+    pub TextureHandle resolve_target;
+}
+
+/// Depth (and stencil) attachment in a dynamic render pass.
+pub struct DepthAttachment {
+    pub TextureHandle texture;
+    pub LoadOp load;
+    pub StoreOp store;
+    pub f32 clear_depth;
+    /// Stencil load/store/clear; used only when the format has a stencil aspect.
+    pub LoadOp stencil_load;
+    pub StoreOp stencil_store;
+    pub u32 clear_stencil;
+}
+
+/// Render pass descriptor (maps to `vkCmdBeginRendering` on Vulkan 1.3 or FBO on OpenGL).
+pub struct RenderPassDesc {
+    pub ColorAttachment[] color_attachments;
+    pub Option<DepthAttachment> depth_attachment;
+}
+
+/// Coarse, global pipeline barrier categories (see `TextureBarrier` / `BufferBarrier` for
+/// per-resource transitions).
+pub enum Barrier {
+    ComputeToCompute,
+    ComputeToRaster,
+    RasterToCompute,
+    TransferToShader,
+    AccelBuildToTrace,
+    Full
+}
+
+/// How a resource is used at a point in a command list. Per-resource barriers move a texture or
+/// buffer from one state to the next (Vulkan image layouts + access masks, D3D12 resource states).
+pub enum ResourceState {
+    /// Contents may be discarded (first use, or the old contents are not needed).
+    Undefined,
+    /// Render-pass color attachment (written by draws).
+    ColorAttachment,
+    /// Depth/stencil attachment with depth writes.
+    DepthWrite,
+    /// Depth/stencil attachment or sampled depth, read-only.
+    DepthRead,
+    /// Read by shaders: sampled texture, uniform or storage buffer reads.
+    ShaderRead,
+    /// Read and written by shaders (storage texture / storage buffer).
+    ShaderWrite,
+    TransferSrc,
+    TransferDst,
+    /// Swapchain image ready for `Surface.present`.
+    Present,
+    /// Argument buffer of `draw_indirect` / `dispatch_indirect` (and their count buffers).
+    IndirectArgument,
+    VertexBuffer,
+    IndexBuffer
+}
+
+/// Transition of a texture (or a mip/layer range of it) between two `ResourceState`s.
+pub struct TextureBarrier {
+    pub TextureHandle texture;
+    pub ResourceState before;
+    pub ResourceState after;
+    pub u32 base_mip;
+    /// Mip levels covered (0 = all from `base_mip` on).
+    pub u32 mip_count;
+    pub u32 base_layer;
+    /// Array layers covered (0 = all from `base_layer` on).
+    pub u32 layer_count;
+}
+
+/// Transition of a buffer (or a byte range of it) between two `ResourceState`s.
+pub struct BufferBarrier {
+    pub BufferHandle buffer;
+    pub ResourceState before;
+    pub ResourceState after;
+    pub usize offset;
+    /// Bytes covered (0 = to the end of the buffer).
+    pub usize size;
+}
+
+// ----- Copies, queries & indirect arguments -----
+
+/// A box inside one mip level of a texture, for copies and blits.
+pub struct TextureRegion {
+    pub u32 mip;
+    pub u32 base_layer;
+    /// Array layers (or cube faces) covered (0 is treated as 1).
+    pub u32 layer_count;
+    pub u32 x;
+    pub u32 y;
+    pub u32 z;
+    /// Size in pixels; 0 means "to the end of the mip level" from `x`/`y`/`z`.
+    pub u32 width;
+    pub u32 height;
+    pub u32 depth;
+}
+
+/// Texel data inside a buffer, for buffer <-> texture copies.
+pub struct BufferTextureLayout {
+    pub BufferHandle buffer;
+    pub usize offset;
+    /// Bytes between rows (rows of 4x4 blocks for compressed formats); 0 = tightly packed.
+    pub u32 bytes_per_row;
+    /// Rows per array layer / depth slice; 0 = tightly packed.
+    pub u32 rows_per_image;
+}
+
+/// GPU query kinds (`Timestamp` = default).
+pub enum QueryKind {
+    /// GPU clock in nanoseconds, written by `CommandList.write_timestamp`.
+    Timestamp
+}
+
+/// Handle to a set of GPU queries.
+pub struct QuerySetHandle { pub u32 id; }
+pub bool is_valid(QuerySetHandle self) { return self.id != 0; }
+
+/// Arguments of one `draw_indirect` draw, as the GPU reads them from a buffer (16 bytes).
+pub struct DrawIndirectArgs {
+    pub u32 vertex_count;
+    pub u32 instance_count;
+    pub u32 first_vertex;
+    pub u32 first_instance;
+}
+
+/// Arguments of one `draw_indexed_indirect` draw, as the GPU reads them from a buffer (20 bytes).
+pub struct DrawIndexedIndirectArgs {
+    pub u32 index_count;
+    pub u32 instance_count;
+    pub u32 first_index;
+    pub i32 vertex_offset;
+    pub u32 first_instance;
+}
+
+/// Workgroup counts of one `dispatch_indirect`, as the GPU reads them from a buffer (12 bytes).
+pub struct DispatchIndirectArgs {
+    pub u32 x;
+    pub u32 y;
+    pub u32 z;
+}
+
+/// Swapchain presentation mode (`Fifo` = VSync, default).
+pub enum PresentMode {
+    Fifo,
+    Mailbox,
+    Immediate
+}
+
+/// OS native window handle used to create a swapchain `Surface`.
+pub struct NativeSurface {
+    /// 0 = None/Headless, 1 = X11, 2 = Wayland, 3 = Win32, 4 = Cocoa/Metal
+    pub u32 kind;
+    /// Display / HINSTANCE / wl_display / NSWindow
+    pub usize display;
+    /// Window / HWND / wl_surface / NSView (the Metal backend attaches a CAMetalLayer to it)
+    pub usize window;
+    pub u32 width;
+    pub u32 height;
+}
+
+/// Swapchain configuration.
+pub struct SurfaceConfig {
+    pub u32 width;
+    pub u32 height;
+    pub TextureFormat format;
+    pub PresentMode present_mode;
+    pub bool transparent;
+}
+
+/// Handle to a swapchain surface.
+pub struct SurfaceHandle { pub u32 id; }
+pub bool is_valid(SurfaceHandle self) { return self.id != 0; }
+
+/// Acquired swapchain frame ready for rendering.
+pub struct Frame {
+    pub SurfaceHandle surface;
+    pub TextureHandle texture;
+    pub u32 image_index;
+    pub u32 width;
+    pub u32 height;
+}
+
+/// Index buffer element type.
+pub enum IndexType {
+    U32,
+    U16
+}
+
+// ----- Pluggable Backend Interface -----
+
+/// Low-level GPU backend contract implemented by DirectX 12, DirectX 11, Metal, Vulkan, OpenGL, and Null backends.
+///
+/// Threading: a backend is externally synchronized. Every method may be called from any thread,
+/// but from one thread at a time, except that `cmd_*` recording calls on different command list
+/// ids may run concurrently when `capabilities().parallel_recording` is true.
+pub interface Backend {
+    Capabilities capabilities(self);
+    void destroy(mut self);
+    void wait_idle(mut self);
+    /// Releases any binding of the backend to the calling thread (the OpenGL context) so another
+    /// thread can use it next. A no-op on backends without thread affinity.
+    void release_thread(mut self);
+
+    // Submission timeline (frames in flight)
+    /// Highest submission value whose GPU work has finished (submission values start at 1).
+    u64 completed_submission(mut self);
+    /// Blocks until the GPU finished submission `value` or `timeout_ns` passed
+    /// (`GpuError.Timeout`); `u64` max waits forever.
+    Status<GpuError> wait_submission(mut self, u64 value, u64 timeout_ns);
+
+    // Buffers
+    Result<BufferHandle, GpuError> create_buffer(mut self, usize size_bytes, u32 usage, MemoryLocation loc);
+    void destroy_buffer(mut self, BufferHandle h);
+    Status<GpuError> write_buffer(mut self, BufferHandle h, usize offset, u8[] data);
+    Status<GpuError> read_buffer(mut self, BufferHandle h, usize offset, mut u8[] dst);
+
+    // Textures & Samplers
+    Result<TextureHandle, GpuError> create_texture(mut self, TextureDesc desc);
+    void destroy_texture(mut self, TextureHandle h);
+    Status<GpuError> write_texture(mut self, TextureHandle h, u32 mip, u32 layer, u8[] data);
+    Status<GpuError> read_texture(mut self, TextureHandle h, u32 mip, u32 layer, mut u8[] dst);
+    Result<SamplerHandle, GpuError> create_sampler(mut self, SamplerDesc desc);
+    void destroy_sampler(mut self, SamplerHandle h);
+
+    // Pipelines
+    Result<PipelineHandle, GpuError> create_raster_pipeline(mut self, RasterPipelineDesc desc);
+    Result<PipelineHandle, GpuError> create_compute_pipeline(mut self, ShaderEntry shader);
+    Result<PipelineHandle, GpuError> create_rt_pipeline(mut self, RtPipelineDesc desc);
+    void destroy_pipeline(mut self, PipelineHandle h);
+
+    // Acceleration structures
+    Result<BlasHandle, GpuError> create_blas(mut self, BlasDesc desc);
+    void destroy_blas(mut self, BlasHandle h);
+    Result<TlasHandle, GpuError> create_tlas(mut self, TlasDesc desc);
+    void destroy_tlas(mut self, TlasHandle h);
+
+    // Queries
+    Result<QuerySetHandle, GpuError> create_query_set(mut self, QueryKind kind, u32 count);
+    void destroy_query_set(mut self, QuerySetHandle h);
+    /// Copies results `first..first + dst.len` into `dst` (timestamps in nanoseconds); waits for
+    /// them when the GPU has not written them yet.
+    Status<GpuError> read_query_results(mut self, QuerySetHandle h, u32 first, mut u64[] dst);
+
+    // Surfaces & Presentation
+    Result<SurfaceHandle, GpuError> create_surface(mut self, NativeSurface native, SurfaceConfig cfg);
+    Status<GpuError> resize_surface(mut self, SurfaceHandle s, u32 width, u32 height);
+    Result<Frame, GpuError> acquire_frame(mut self, SurfaceHandle s);
+    Status<GpuError> present_frame(mut self, Frame frame);
+    void destroy_surface(mut self, SurfaceHandle s);
+    TextureFormat surface_format(mut self, SurfaceHandle s);
+
+    // Command recording & submission
+    /// Starts a new command list and returns its id (0 when no list could be started).
+    u32 cmd_begin(mut self);
+    /// Drops a recorded but unsubmitted command list.
+    void cmd_discard(mut self, u32 cmd);
+    void cmd_begin_render_pass(mut self, u32 cmd, RenderPassDesc desc);
+    void cmd_end_render_pass(mut self, u32 cmd);
+    void cmd_set_viewport(mut self, u32 cmd, f32 x, f32 y, f32 w, f32 h, f32 min_depth, f32 max_depth);
+    void cmd_set_scissor(mut self, u32 cmd, i32 x, i32 y, u32 w, u32 h);
+    void cmd_bind_raster_pipeline(mut self, u32 cmd, PipelineHandle pipe);
+    void cmd_bind_compute_pipeline(mut self, u32 cmd, PipelineHandle pipe);
+    void cmd_bind_rt_pipeline(mut self, u32 cmd, PipelineHandle pipe);
+    void cmd_push_constants(mut self, u32 cmd, u8[] data);
+    void cmd_bind_vertex_buffer(mut self, u32 cmd, u32 slot, BufferHandle buf, usize offset);
+    void cmd_bind_index_buffer(mut self, u32 cmd, BufferHandle buf, usize offset, IndexType idx_type);
+    void cmd_draw(mut self, u32 cmd, u32 vertex_count, u32 instance_count, u32 first_vertex, u32 first_instance);
+    void cmd_draw_indexed(mut self, u32 cmd, u32 index_count, u32 instance_count, u32 first_index, i32 vertex_offset, u32 first_instance);
+    void cmd_dispatch(mut self, u32 cmd, u32 group_x, u32 group_y, u32 group_z);
+    void cmd_build_blas(mut self, u32 cmd, BlasHandle blas);
+    void cmd_build_tlas(mut self, u32 cmd, TlasHandle tlas, RtInstance[] instances);
+    void cmd_trace_rays(mut self, u32 cmd, u32 width, u32 height, u32 depth);
+    void cmd_copy_buffer(mut self, u32 cmd, BufferHandle src, usize src_off, BufferHandle dst, usize dst_off, usize size);
+    void cmd_barrier(mut self, u32 cmd, Barrier barrier);
+    void cmd_resource_barriers(mut self, u32 cmd, TextureBarrier[] textures, BufferBarrier[] buffers);
+    void cmd_set_stencil_reference(mut self, u32 cmd, u32 reference);
+    /// Indirect draws: `draw_count` argument records of `stride` bytes at `args`+`offset`. When
+    /// `count.id != 0`, the GPU reads the actual draw count (a u32, capped at `draw_count`) from
+    /// `count`+`count_offset`.
+    void cmd_draw_indirect(mut self, u32 cmd, bool indexed, BufferHandle args, usize offset, u32 draw_count, u32 stride, BufferHandle count, usize count_offset);
+    void cmd_dispatch_indirect(mut self, u32 cmd, BufferHandle args, usize offset);
+    void cmd_copy_buffer_to_texture(mut self, u32 cmd, BufferTextureLayout src, TextureHandle dst, TextureRegion region);
+    void cmd_copy_texture_to_buffer(mut self, u32 cmd, TextureHandle src, TextureRegion region, BufferTextureLayout dst);
+    void cmd_copy_texture(mut self, u32 cmd, TextureHandle src, TextureRegion src_region, TextureHandle dst, TextureRegion dst_region);
+    void cmd_blit_texture(mut self, u32 cmd, TextureHandle src, TextureRegion src_region, TextureHandle dst, TextureRegion dst_region, Filter filter);
+    void cmd_generate_mipmaps(mut self, u32 cmd, TextureHandle tex);
+    void cmd_reset_queries(mut self, u32 cmd, QuerySetHandle qs, u32 first, u32 count);
+    void cmd_write_timestamp(mut self, u32 cmd, QuerySetHandle qs, u32 index);
+    void cmd_push_debug_group(mut self, u32 cmd, string label);
+    void cmd_pop_debug_group(mut self, u32 cmd);
+    void cmd_insert_debug_marker(mut self, u32 cmd, string label);
+    /// Submits the command lists in order as one batch and returns its submission value; with
+    /// `wait`, returns after the GPU finished it.
+    Result<u64, GpuError> cmd_submit(mut self, u32[] cmds, bool wait);
+}

@@ -1,0 +1,193 @@
+/// A fountain of spinning cubes, built on the `ecs` and `gpu` packages.
+/// Escape quits. `VEX_HEADLESS=1` runs a few hundred frames without a window.
+module main;
+
+import std.core.*;
+import std.collections.list;
+import std.collections.list.List;
+import std.fmt;
+import std.math;
+import std.math.vec.Vec3;
+import std.math.vec.vec3;
+import std.math.vec.vec4;
+import std.math.mat;
+import std.math.mat.Mat4;
+import std.os;
+import std.rand;
+import std.rand.Xoshiro256pp;
+import std.time;
+import ecs;
+import ecs.Entity;
+import gpu;
+import gpu.backend.*;
+import gpu.window;
+import shaders;
+import sim;
+
+usize CUBE_VERTS = 36;
+
+/// Two triangles for each of the six faces of a unit cube.
+shaders.Vertex[36] cube_mesh() {
+    mut shaders.Vertex[36] out;
+    Vec3[6] normals = [
+        vec3(1, 0, 0), vec3(-1, 0, 0), vec3(0, 1, 0), vec3(0, -1, 0), vec3(0, 0, 1), vec3(0, 0, -1),
+    ];
+    f32[6] shades = [0.8, 0.55, 1.0, 0.35, 0.7, 0.45];
+    f32[6] us = [-0.5, 0.5, 0.5, -0.5, 0.5, -0.5];
+    f32[6] vs = [-0.5, -0.5, 0.5, -0.5, 0.5, 0.5];
+    for (face, n in normals) {
+        // Two axes spanning the face, ordered so that the triangles wind counter-clockwise.
+        Vec3 side = vec3(n.y, n.z, n.x);
+        Vec3 up = n.cross(side);
+        for (k in 0..6 as usize) {
+            Vec3 pos = n.scale(0.5).add(side.scale(us[k])).add(up.scale(vs[k]));
+            out[face * 6 + k] = shaders.Vertex { pos: pos, shade: shades[face] };
+        }
+    }
+    return out;
+}
+
+Result<gpu.Texture, GpuError> create_depth(mut gpu.Device* dev, window.Extent2D size) {
+    return dev.create_texture(TextureDesc {
+        width: size.width,
+        height: size.height,
+        format: TextureFormat.Depth32_Float,
+        usage: TEX_DEPTH_ATTACHMENT,
+    });
+}
+
+/// Draws every entity that has both a `Cube` and a `Transform`. Reads the world only.
+void draw_cubes(mut gpu.CommandList* cmd, sim.World* w, Mat4 view_projection) {
+    Entity[] ids = w.cubes.ids();
+    sim.Cube[] cubes = w.cubes.rows();
+    for (i, cube in cubes) {
+        if (sim.Transform* t = w.transforms.get(ids[i])) {
+            Mat4 place = mat.translate(t.pos);
+            Mat4 turn = mat.rotate(vec3(0.4, 1.0, 0.2), t.angle);
+            Mat4 size = mat.scale(vec3(cube.size, cube.size, cube.size));
+            Mat4 placed = place.mul(&turn);
+            Mat4 model = placed.mul(&size);
+            shaders.CubeUniforms u = shaders.CubeUniforms {
+                mvp: view_projection.mul(&model),
+                tint: vec4(cube.color.x, cube.color.y, cube.color.z, 1.0),
+            };
+            cmd.push_constants(&u);
+            cmd.draw(CUBE_VERTS as u32, 1, 0, 0);
+        }
+    }
+}
+
+window.Window open_app_window(bool headless) {
+    if (headless) return window.open_headless(960, 600).expect("headless window");
+    return window.open("Vex ECS", 960, 600).expect("window");
+}
+
+int main() {
+    bool headless = os.env("VEX_HEADLESS").is_some();
+
+    mut window.Window win = open_app_window(headless);
+    defer win.destroy();
+    mut BackendKind kind = BackendKind.Auto;
+    if (headless) kind = BackendKind.Null;
+    mut gpu.Device dev = gpu.open_with(kind).expect("gpu device");
+    defer dev.destroy();
+
+    mut window.Extent2D size = win.size();
+    mut gpu.Surface surface = dev.create_surface(
+        win.native_surface(),
+        SurfaceConfig { width: size.width, height: size.height, present_mode: PresentMode.Fifo }
+    ).expect("surface");
+    defer surface.destroy();
+    mut gpu.Texture depth = create_depth(&mut dev, size).expect("depth buffer");
+    defer depth.destroy();
+
+    shaders.Vertex[36] mesh = cube_mesh();
+    mut gpu.Buffer<shaders.Vertex> vertices = dev.create_buffer_from<shaders.Vertex>(
+        mesh, USAGE_VERTEX, MemoryLocation.CpuToGpu
+    ).expect("vertex buffer");
+    defer vertices.destroy();
+
+    mut gpu.Pipeline pipe = dev.create_raster_pipeline(RasterPipelineDesc {
+        vertex: gpu.shader("shaders", "vs_main"),
+        fragment: gpu.shader("shaders", "fs_main"),
+        color_formats: [surface.format()],
+        // Reversed-Z: nearer fragments have larger depth.
+        depth: DepthState { test_enabled: true, write_enabled: true, compare: CompareOp.Greater },
+        depth_format: some(TextureFormat.Depth32_Float),
+    }).expect("pipeline");
+    defer pipe.destroy();
+    defer dev.wait_idle(); // runs first: nothing may be destroyed while the GPU still uses it
+
+    mut sim.World world = ecs.create_world<sim.World>(ctx.allocator);
+    defer ecs.destroy_world(&mut world);
+    mut List<Entity> dead = list.create<Entity>(ctx.allocator);
+    defer dead.destroy();
+    mut Xoshiro256pp rng = rand.seeded(42);
+
+    mut time.Instant last = time.now();
+    mut u32 frames = 0;
+    mut f32 to_launch = 0;
+    while (win.is_open()) {
+        for (ev in win.poll_events()) {
+            match (ev) {
+                window.Event.Closed => win.close(),
+                window.Event.KeyDown { key } => {
+                    if (key == window.Key.Escape) win.close();
+                },
+                else => {},
+            }
+        }
+
+        window.Extent2D now_size = win.size();
+        if (now_size.width == 0 || now_size.height == 0) continue; // minimized
+        if (now_size.width != size.width || now_size.height != size.height) {
+            size = now_size;
+            dev.wait_idle();
+            surface.resize(size.width, size.height).expect("resize");
+            depth.destroy();
+            depth = create_depth(&mut dev, size).expect("depth buffer");
+        }
+
+        // A fixed step headless, so that those runs are repeatable.
+        mut f32 dt = 1.0 / 60.0;
+        if (!headless) {
+            dt = math.min_f(last.elapsed().as_secs_f64() as f32, 0.05);
+            last = time.now();
+        }
+
+        to_launch += dt * 120.0;
+        while (to_launch >= 1.0) {
+            sim.launch(&mut world, &mut rng);
+            to_launch -= 1.0;
+        }
+        sim.update(&mut world, &mut dead, dt);
+
+        f32 aspect = size.width as f32 / size.height as f32;
+        Mat4 view = mat.look_at(vec3(0.0, 3.0, 10.0), vec3(0.0, 1.5, 0.0), vec3(0.0, 1.0, 0.0));
+        Mat4 projection = mat.perspective_reverse_zo(math.deg_to_rad(55.0), aspect, 0.1, 100.0);
+
+        // Rendering is serial: a gpu device is used from one thread at a time.
+        Frame frame = surface.acquire_frame().expect("acquire frame");
+        mut gpu.CommandList cmd = dev.begin_commands();
+        cmd.begin_render_pass(RenderPassDesc {
+            color_attachments: [ColorAttachment {
+                texture: frame.texture,
+                clear_color: vec4(0.05, 0.06, 0.1, 1.0),
+            }],
+            depth_attachment: some(DepthAttachment { texture: depth.handle(), clear_depth: 0.0 }),
+        });
+        cmd.bind_raster_pipeline(&pipe);
+        cmd.bind_vertex_buffer(vertices.handle());
+        draw_cubes(&mut cmd, &world, projection.mul(&view));
+        cmd.end_render_pass();
+        _ = dev.submit(&mut cmd).expect("submit");
+        surface.present(frame).expect("present");
+
+        frames += 1;
+        if (headless && frames >= 300) {
+            fmt.println("{} frames, {} cubes alive", [fmt.u(frames as u64), fmt.u(world.entities.len() as u64)]);
+            break;
+        }
+    }
+    return 0;
+}

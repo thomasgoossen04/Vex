@@ -1,0 +1,15 @@
+// torture: expect_fail
+// torture: expect_error: E0595
+// A List.items() view (@view) used after push() may have reallocated the buffer.
+
+module memsafety_list_items_realloc;
+import std.collections.list;
+import std.collections.list.List;
+int main() {
+    mut List<int> xs = list.create<int>(ctx.allocator);
+    defer xs.destroy();
+    _ = xs.push(1);
+    int[] view = xs.items();
+    for (i in 0..1000) { _ = xs.push(i); }
+    return view[0];
+}

@@ -1,0 +1,70 @@
+module hash_test;
+
+import std.hash;
+import std.hash.Hasher;
+import std.string;
+
+struct Key {
+    u32 a;
+    u32 b;
+}
+
+test "fnv1a_32 and fnv1a_64 known vectors" {
+    assert_eq(hash.fnv1a_32(string.as_bytes("")), 0x811c9dc5 as u32);
+    assert_eq(hash.fnv1a_32(string.as_bytes("a")), 0xe40c292c as u32);
+    assert_eq(hash.fnv1a_32(string.as_bytes("foobar")), 0xbf9cf968 as u32);
+
+    assert_eq(hash.fnv1a_64(string.as_bytes("")), 0xcbf29ce484222325 as u64);
+    assert_eq(hash.fnv1a_64(string.as_bytes("a")), 0xaf63dc4c8601ec8c as u64);
+    assert_eq(hash.fnv1a_64(string.as_bytes("foobar")), 0x85944171f73967e8 as u64);
+}
+
+test "crc32 known vector" {
+    assert_eq(hash.crc32(string.as_bytes("")), 0 as u32);
+    assert_eq(hash.crc32(string.as_bytes("123456789")), 0xcbf43926 as u32);
+}
+
+test "wyhash, mix64, combine, typed helpers, and Hasher" {
+    u64 h1 = hash.hash_string("vex_standard_library");
+    u64 h2 = hash.hash_string("vex_standard_library");
+    u64 h3 = hash.hash_string("vex_standard_librarz");
+    assert_eq(h1, h2);
+    assert(h1 != h3);
+
+    assert(hash.hash_u64(1) != hash.hash_u64(2));
+    assert(hash.hash_i64(-1) != hash.hash_i64(1));
+
+    Key k1 = Key { a: 1, b: 2 };
+    Key k2 = Key { a: 1, b: 2 };
+    Key k3 = Key { a: 2, b: 1 };
+    assert_eq(hash.bytes_of(&k1), hash.bytes_of(&k2));
+    assert(hash.bytes_of(&k1) != hash.bytes_of(&k3));
+
+    mut Hasher hr1 = hash.create();
+    hr1.update_str("user");
+    hr1.update_u64(42);
+    u64 f1 = hr1.finish();
+
+    mut Hasher hr2 = hash.create();
+    hr2.update_str("user");
+    hr2.update_u64(43);
+    u64 f2 = hr2.finish();
+    assert(f1 != f2);
+}
+
+test "crc32c known vectors, chaining, and table fallback agree" {
+    assert_eq(hash.crc32c(string.as_bytes("")), 0 as u32);
+    assert_eq(hash.crc32c(string.as_bytes("a")), 0xc1d04330 as u32);
+    assert_eq(hash.crc32c(string.as_bytes("123456789")), 0xe3069283 as u32);
+    mut u8[32] zeros = [];
+    assert_eq(hash.crc32c(zeros), 0x8a9136aa as u32);
+    mut u8[1000] data = [];
+    for (i, mut b* in data) { *b = (i * 31 + 7) as u8; }
+    u32 whole = hash.crc32c(data);
+    for (cut in [0 as usize, 1, 7, 8, 9, 500, 999, 1000]) {
+        u32 chained = hash.crc32c_update(hash.crc32c(data[0..cut]), data[cut..data.len]);
+        assert_eq(chained, whole);
+        assert_eq(hash.crc32c_update_table(0, data[0..cut]), hash.crc32c(data[0..cut]));
+    }
+    _ = hash.crc32c_hardware();
+}

@@ -1,0 +1,202 @@
+/// Sparse set (`SparseSet<T>`) mapping `u32` entity/ID keys to contiguous dense `T[]` values.
+///
+/// Provides O(1) lookup, insertion, and removal (`swap_remove`), and cache-friendly dense iteration
+/// over `.items()` and `.keys()`. Complements `std.collections.pool.Pool<T>` (generational handles) for ECS-style component storage.
+///
+/// ```vex
+/// import std.collections.sparse_set;
+/// import std.collections.sparse_set.SparseSet;
+///
+/// mut SparseSet<f32> speeds = sparse_set.create<f32>(ctx.allocator);
+/// defer speeds.destroy();
+/// _ = speeds.put(10, 4.5);
+/// mut f32 total = 0;
+/// for (s in speeds.items()) { total += s; }
+/// assert_eq(total, 4.5);
+/// ```
+module std.collections.sparse_set;
+
+import std.core.*;
+import std.math;
+import std.mem;
+import std.mem.Allocator;
+import std.mem.AllocError;
+
+/// Sentinel value marking an absent key in the sparse array.
+pub u32 SPARSE_EMPTY = 4294967295;
+
+/// Maps `u32` keys to dense `T` values with O(1) operations and contiguous iteration.
+pub struct SparseSet<T> {
+    pub mut Allocator alloc;
+    pub mut u32[] sparse;
+    pub mut u32[] dense_keys;
+    pub mut T[] dense_vals;
+    pub usize len;
+}
+
+/// Creates an empty `SparseSet<T>` backed by `alloc`. Release it with `destroy`.
+pub SparseSet<T> create<T>(mut Allocator alloc) {
+    return SparseSet<T> {
+        alloc: alloc,
+        len: 0,
+    };
+}
+
+/// Releases all memory owned by `self` to its allocator.
+pub void destroy<T>(mut SparseSet<T>* self) {
+    if (self.sparse.len > 0) mem.free_slice<u32>(self.alloc, self.sparse);
+    if (self.dense_keys.len > 0) mem.free_slice<u32>(self.alloc, self.dense_keys);
+    if (self.dense_vals.len > 0) mem.free_slice<T>(self.alloc, self.dense_vals);
+    self.sparse = @slice(self.sparse.ptr, 0);
+    self.dense_keys = @slice(self.dense_keys.ptr, 0);
+    self.dense_vals = @slice(self.dense_vals.ptr, 0);
+    self.len = 0;
+}
+
+/// Returns the number of elements stored in `self`.
+pub usize len<T>(SparseSet<T>* self) {
+    return self.len;
+}
+
+/// Returns `true` if `self` is empty.
+pub bool is_empty<T>(SparseSet<T>* self) {
+    return self.len == 0;
+}
+
+/// Removes all elements from `self` while keeping allocated capacity.
+pub void clear<T>(mut SparseSet<T>* self) {
+    mut usize i = 0;
+    while (i < self.len) {
+        u32 k = self.dense_keys[i];
+        self.sparse[k as usize] = SPARSE_EMPTY;
+        i += 1;
+    }
+    self.len = 0;
+}
+
+/// Returns a read-only slice of the dense values in `self`.
+@view
+pub T[] items<T>(SparseSet<T>* self) {
+    assert(self.len <= self.dense_vals.len, "SparseSet invariant: len <= dense_vals.len");
+    return self.dense_vals[0..self.len];
+}
+
+/// Returns a writable slice of the dense values in `self`.
+@view
+pub mut T[] items_mut<T>(mut SparseSet<T>* self) {
+    assert(self.len <= self.dense_vals.len, "SparseSet invariant: len <= dense_vals.len");
+    if (self.len == 0) return @slice(self.dense_vals.ptr, 0);
+    return @slice(&mut self.dense_vals[0], self.len);
+}
+
+/// Returns a read-only slice of the dense `u32` keys corresponding 1-to-1 with `items()`.
+@view
+pub u32[] keys<T>(SparseSet<T>* self) {
+    assert(self.len <= self.dense_keys.len, "SparseSet invariant: len <= dense_keys.len");
+    return self.dense_keys[0..self.len];
+}
+
+/// Returns `true` if `key` is present in `self`.
+pub bool contains<T>(SparseSet<T>* self, u32 key) {
+    usize k = key as usize;
+    if (k >= self.sparse.len) return false;
+    u32 idx = self.sparse[k];
+    return idx != SPARSE_EMPTY && (idx as usize) < self.len && self.dense_keys[idx as usize] == key;
+}
+
+/// Returns a read-only pointer to the value for `key`, or `null` if absent.
+@borrow
+pub T? get<T>(SparseSet<T>* self, u32 key) {
+    if (!self.contains(key)) return null;
+    usize idx = self.sparse[key as usize] as usize;
+    return &self.dense_vals[idx];
+}
+
+/// Returns a mutable pointer to the value for `key`, or `null` if absent.
+@borrow
+pub mut T? get_mut<T>(mut SparseSet<T>* self, u32 key) {
+    if (!self.contains(key)) return null;
+    usize idx = self.sparse[key as usize] as usize;
+    return &mut self.dense_vals[idx];
+}
+
+Status<AllocError> ensure_sparse<T>(mut SparseSet<T>* self, u32 key) {
+    if (key == SPARSE_EMPTY) return Status.Err { error: AllocError.Overflow };
+    usize needed = (key as usize) + 1;
+    if (needed <= self.sparse.len) return Status.Ok;
+
+    mut usize new_cap = max(self.sparse.len, 16 as usize);
+    while (new_cap < needed) {
+        var doubled = math.checked_mul(new_cap, 2);
+        if (doubled.is_some()) {
+            new_cap = doubled.unwrap();
+        } else {
+            new_cap = needed;
+            break;
+        }
+    }
+    usize old_len = self.sparse.len;
+    self.sparse = try mem.realloc_slice<u32>(self.alloc, self.sparse, new_cap);
+    mut usize i = old_len;
+    while (i < new_cap) {
+        self.sparse[i] = SPARSE_EMPTY;
+        i += 1;
+    }
+    return Status.Ok;
+}
+
+/// Ensures the dense arrays can hold at least `additional` more elements.
+pub Status<AllocError> reserve<T>(mut SparseSet<T>* self, usize additional) {
+    usize needed = math.checked_add(self.len, additional) catch return Status.Err { error: AllocError.Overflow };
+    if (needed >= (SPARSE_EMPTY as usize)) return Status.Err { error: AllocError.Overflow };
+    if (needed <= self.dense_vals.len) return Status.Ok;
+
+    mut usize new_cap = max(self.dense_vals.len, 8 as usize);
+    while (new_cap < needed) {
+        var doubled = math.checked_mul(new_cap, 2);
+        if (doubled.is_some()) {
+            new_cap = doubled.unwrap();
+        } else {
+            new_cap = needed;
+            break;
+        }
+    }
+    self.dense_keys = try mem.realloc_slice<u32>(self.alloc, self.dense_keys, new_cap);
+    self.dense_vals = try mem.realloc_slice<T>(self.alloc, self.dense_vals, new_cap);
+    return Status.Ok;
+}
+
+/// Inserts or updates `key` with `value`, returning the previous value if `key` was already present.
+pub Result<Option<T>, AllocError> put<T>(mut SparseSet<T>* self, u32 key, T value) {
+    if (self.contains(key)) {
+        usize idx = self.sparse[key as usize] as usize;
+        T old = self.dense_vals[idx];
+        self.dense_vals[idx] = value;
+        return ok(some(old));
+    }
+    try self.ensure_sparse(key);
+    try self.reserve(1);
+    usize idx = self.len;
+    self.sparse[key as usize] = idx as u32;
+    self.dense_keys[idx] = key;
+    self.dense_vals[idx] = value;
+    self.len += 1;
+    return ok(none<T>());
+}
+
+/// Removes `key` from `self` in O(1) time and returns its value, or `Option.None` if absent.
+pub Option<T> remove<T>(mut SparseSet<T>* self, u32 key) {
+    if (!self.contains(key)) return none();
+    usize del_idx = self.sparse[key as usize] as usize;
+    T removed = self.dense_vals[del_idx];
+    self.sparse[key as usize] = SPARSE_EMPTY;
+
+    self.len -= 1;
+    if (del_idx < self.len) {
+        u32 moved_key = self.dense_keys[self.len];
+        self.dense_keys[del_idx] = moved_key;
+        self.dense_vals[del_idx] = self.dense_vals[self.len];
+        self.sparse[moved_key as usize] = del_idx as u32;
+    }
+    return some(removed);
+}

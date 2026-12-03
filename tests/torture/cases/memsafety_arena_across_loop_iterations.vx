@@ -1,0 +1,16 @@
+// torture: expect_fail
+// torture: expect_error: E0591
+// Arena memory used at the top of the next iteration, after reset() at the bottom of the previous one.
+
+module memsafety_arena_across_loop_iterations;
+
+int main() {
+    mut Arena arena = Arena.create(1024);
+    defer arena.destroy();
+    mut int* p = arena.alloc<int>();
+    for (i in 0..4) {
+        *p += i;
+        arena.reset();
+    }
+    return 0;
+}

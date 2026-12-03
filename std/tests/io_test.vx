@@ -1,0 +1,105 @@
+module io_test;
+
+import std.core.*;
+import std.io;
+import std.io.IoError;
+import std.io.BufferWriter;
+import std.io.BufferReader;
+import std.io.BufferedWriter;
+import std.io.BufferedReader;
+import std.io.LineReader;
+import std.io.NullWriter;
+import std.io.CountingWriter;
+import std.mem;
+import std.mem.heap_allocator.HeapAllocator;
+import std.string;
+
+test "BufferWriter and BufferReader round-trip" {
+    mut u8[16] storage = [];
+    mut BufferWriter bw = BufferWriter { buf: &mut storage };
+    io.write_str(&mut bw, "hello ").unwrap();
+    io.write_byte(&mut bw, 'v').unwrap();
+    io.write_str(&mut bw, "ex").unwrap();
+    assert_eq(bw.text(), "hello vex");
+    assert(!bw.truncated);
+
+    mut BufferReader br = BufferReader { data: bw.written() };
+    mut u8[5] head = [];
+    io.read_exact(&mut br, &mut head).unwrap();
+    assert_eq(string.from_bytes(head), "hello");
+    assert_eq(string.from_bytes(br.remaining()), " vex");
+}
+
+test "BufferWriter truncation sets flag and returns NoSpace" {
+    mut u8[4] storage = [];
+    mut BufferWriter bw = BufferWriter { buf: &mut storage };
+    var st = io.write_str(&mut bw, "abcdef");
+    match (st) {
+        Status.Ok => panic("expected NoSpace");
+        Status.Err { error } => assert_eq(error, IoError.NoSpace);
+    }
+    assert(bw.truncated);
+    assert_eq(bw.text(), "abcd");
+}
+
+test "read_all and copy" {
+    mut HeapAllocator heap = HeapAllocator {};
+    string msg = "the quick brown fox jumps over the lazy dog";
+    mut BufferReader br = BufferReader { data: string.as_bytes(msg) };
+    mut u8[] all = io.read_all(&mut br, &mut heap).expect("read_all");
+    defer mem.free_slice<u8>(&mut heap, all);
+    assert_eq(string.from_bytes(all), msg);
+
+    mut BufferReader br2 = BufferReader { data: string.as_bytes(msg) };
+    mut u8[64] dst = [];
+    mut BufferWriter bw = BufferWriter { buf: &mut dst };
+    mut u8[7] scratch = [];
+    usize copied = io.copy(&mut br2, &mut bw, &mut scratch).expect("copy");
+    assert_eq(copied, msg.len);
+    assert_eq(bw.text(), msg);
+}
+
+test "BufferedWriter, BufferedReader, and LineReader" {
+    mut u8[32] sink_buf = [];
+    mut BufferWriter sink = BufferWriter { buf: &mut sink_buf };
+    mut u8[8] wbuf = [];
+    mut BufferedWriter bwriter = BufferedWriter { inner: &mut sink, buf: &mut wbuf };
+
+    io.write_str(&mut bwriter, "line1\n").unwrap();
+    assert_eq(sink.len, 0 as usize);
+    io.write_str(&mut bwriter, "line2\r\nline3").unwrap();
+    bwriter.flush().unwrap();
+    assert_eq(sink.text(), "line1\nline2\r\nline3");
+
+    mut BufferReader src = BufferReader { data: sink.written() };
+    mut u8[6] rbuf = [];
+    mut BufferedReader breader = BufferedReader { inner: &mut src, buf: &mut rbuf };
+    mut u8[16] line = [];
+    string bl1 = breader.read_line_buffered(&mut line).unwrap().unwrap();
+    assert_eq(bl1, "line1");
+    string bl2 = breader.read_line_buffered(&mut line).unwrap().unwrap();
+    assert_eq(bl2, "line2");
+    string bl3 = breader.read_line_buffered(&mut line).unwrap().unwrap();
+    assert_eq(bl3, "line3");
+    var eof1 = breader.read_line_buffered(&mut line).unwrap();
+    assert(eof1.is_none());
+
+    mut BufferReader src2 = BufferReader { data: sink.written() };
+    mut LineReader lr = LineReader { inner: &mut src2 };
+    string ll1 = lr.read_line(&mut line).unwrap().unwrap();
+    assert_eq(ll1, "line1");
+    string ll2 = lr.read_line(&mut line).unwrap().unwrap();
+    assert_eq(ll2, "line2");
+    string ll3 = lr.read_line(&mut line).unwrap().unwrap();
+    assert_eq(ll3, "line3");
+    var eof2 = lr.read_line(&mut line).unwrap();
+    assert(eof2.is_none());
+}
+
+test "NullWriter and CountingWriter" {
+    mut NullWriter nw = NullWriter {};
+    mut CountingWriter cw = CountingWriter { inner: &mut nw };
+    io.write_str(&mut cw, "12345").unwrap();
+    io.write_str(&mut cw, "678").unwrap();
+    assert_eq(cw.count, 8 as usize);
+}

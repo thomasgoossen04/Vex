@@ -1,0 +1,551 @@
+module core_test;
+
+import std.core;
+
+struct Point {
+    int x;
+    int y;
+}
+
+int fallback_42() {
+    return 42;
+}
+
+int fallback_panic() {
+    panic("fallback should not be called");
+}
+
+int double_int(int x) {
+    return x * 2;
+}
+
+bool is_positive(int x) {
+    return x > 0;
+}
+
+Point to_point(int x) {
+    return Point { x: x, y: x * 10 };
+}
+
+int map_panic(int x) {
+    _ = x;
+    panic("mapper should not be called on None");
+}
+
+test "Option constructors and predicates" {
+    core.Option<int> a = core.some(10);
+    core.Option<int> b = core.none<int>();
+    core.Option<int> c = core.Option.Some { value: 20 };
+    core.Option<int> d = core.Option.None;
+
+    assert(a.is_some());
+    assert(!a.is_none());
+    assert(!b.is_some());
+    assert(b.is_none());
+    assert(c.is_some());
+    assert(d.is_none());
+}
+
+test "Option works with strings, bools, and structs" {
+    core.Option<string> s = core.some("hello");
+    assert(s.is_some());
+    assert_eq(s.unwrap(), "hello");
+
+    core.Option<bool> flag = core.some(false);
+    assert(flag.is_some());
+    assert_eq(flag.unwrap(), false);
+
+    core.Option<Point> pt = core.some(Point { x: 3, y: 4 });
+    assert(pt.is_some());
+    Point p = pt.unwrap();
+    assert_eq(p.x, 3);
+    assert_eq(p.y, 4);
+
+    core.Option<Point> empty_pt = core.none<Point>();
+    assert(empty_pt.is_none());
+}
+
+test "Option unwrap and expect on Some" {
+    core.Option<int> a = core.some(99);
+    assert_eq(a.unwrap(), 99);
+    assert_eq(a.expect("should have value"), 99);
+}
+
+test "Option unwrap panics on None" should_panic("Option.None") {
+    core.Option<int> n = core.none<int>();
+    _ = n.unwrap();
+}
+
+test "Option expect panics with custom message on None" should_panic("missing config") {
+    core.Option<int> n = core.none<int>();
+    _ = n.expect("missing config");
+}
+
+test "Option unwrap_or" {
+    core.Option<int> a = core.some(5);
+    core.Option<int> b = core.none<int>();
+
+    assert_eq(a.unwrap_or(100), 5);
+    assert_eq(b.unwrap_or(100), 100);
+}
+
+test "Option unwrap_or_else" {
+    core.Option<int> a = core.some(7);
+    core.Option<int> b = core.none<int>();
+
+    // Fallback must not run when Some
+    assert_eq(a.unwrap_or_else(fallback_panic), 7);
+    // Fallback runs when None
+    assert_eq(b.unwrap_or_else(fallback_42), 42);
+}
+
+test "Option as_ptr" {
+    core.Option<int> a = core.some(123);
+    core.Option<int> b = core.none<int>();
+
+    mut bool saw_a = false;
+    if (int* p = a.as_ptr()) {
+        assert_eq(*p, 123);
+        saw_a = true;
+    }
+    assert(saw_a);
+
+    mut bool saw_b = false;
+    if (int* p = b.as_ptr()) {
+        _ = p;
+        saw_b = true;
+    }
+    assert(!saw_b);
+}
+
+test "Option as_mut_ptr mutates in place" {
+    mut core.Option<int> a = core.some(10);
+    if (mut int* p = a.as_mut_ptr()) {
+        *p = 25;
+    }
+    assert_eq(a.unwrap(), 25);
+
+    mut core.Option<Point> pt = core.some(Point { x: 1, y: 2 });
+    if (mut Point* p = pt.as_mut_ptr()) {
+        p.x = 7;
+        p.y = 8;
+    }
+    Point updated = pt.unwrap();
+    assert_eq(updated.x, 7);
+    assert_eq(updated.y, 8);
+
+    mut core.Option<int> empty = core.none<int>();
+    mut bool entered = false;
+    if (mut int* p = empty.as_mut_ptr()) {
+        *p = 1;
+        entered = true;
+    }
+    assert(!entered);
+    assert(empty.is_none());
+}
+
+test "Option take" {
+    mut core.Option<int> a = core.some(55);
+    core.Option<int> taken = a.take();
+    assert(a.is_none());
+    assert(taken.is_some());
+    assert_eq(taken.unwrap(), 55);
+
+    // Taking again from None yields None
+    core.Option<int> taken_again = a.take();
+    assert(a.is_none());
+    assert(taken_again.is_none());
+}
+
+test "Option replace" {
+    mut core.Option<int> a = core.some(1);
+    core.Option<int> prev1 = a.replace(2);
+    assert_eq(prev1.unwrap(), 1);
+    assert_eq(a.unwrap(), 2);
+
+    mut core.Option<int> b = core.none<int>();
+    core.Option<int> prev2 = b.replace(9);
+    assert(prev2.is_none());
+    assert_eq(b.unwrap(), 9);
+}
+
+test "Option map" {
+    core.Option<int> a = core.some(21);
+    core.Option<int> doubled = a.map(double_int);
+    assert_eq(doubled.unwrap(), 42);
+
+    core.Option<bool> pos = a.map(is_positive);
+    assert_eq(pos.unwrap(), true);
+
+    core.Option<Point> pt = core.some(3).map(to_point);
+    Point p = pt.unwrap();
+    assert_eq(p.x, 3);
+    assert_eq(p.y, 30);
+
+    // Mapper must not run on None
+    core.Option<int> empty = core.none<int>();
+    core.Option<int> still_empty = empty.map(map_panic);
+    assert(still_empty.is_none());
+}
+
+test "Option eq with ints and strings" {
+    core.Option<int> a = core.some(10);
+    core.Option<int> b = core.some(10);
+    core.Option<int> c = core.some(20);
+    core.Option<int> n1 = core.none<int>();
+    core.Option<int> n2 = core.none<int>();
+
+    assert(a.eq(&b));
+    assert(!a.eq(&c));
+    assert(!a.eq(&n1));
+    assert(!n1.eq(&a));
+    assert(n1.eq(&n2));
+
+    core.Option<string> s1 = core.some("vex");
+    core.Option<string> s2 = core.some("vex");
+    core.Option<string> s3 = core.some("c23");
+    core.Option<string> sn = core.none<string>();
+
+    assert(s1.eq(&s2));
+    assert(!s1.eq(&s3));
+    assert(!s1.eq(&sn));
+    assert(sn.eq(&sn));
+}
+
+// ---- Result tests ----
+
+enum TestErr {
+    NotFound,
+    Invalid,
+    Overflow
+}
+
+int err_to_default(TestErr e) {
+    match (e) {
+        TestErr.NotFound => return -1;
+        TestErr.Invalid => return -2;
+        TestErr.Overflow => return -3;
+    }
+}
+
+int err_fallback_panic(TestErr e) {
+    _ = e;
+    panic("err fallback should not be called on Ok");
+}
+
+int err_to_code(TestErr e) {
+    match (e) {
+        TestErr.NotFound => return 404;
+        TestErr.Invalid => return 400;
+        TestErr.Overflow => return 500;
+    }
+}
+
+int map_err_panic(TestErr e) {
+    _ = e;
+    panic("map_err should not be called on Ok");
+}
+
+test "Result constructors and predicates" {
+    core.Result<int, TestErr> a = core.ok<int, TestErr>(10);
+    core.Result<int, TestErr> b = core.err<int, TestErr>(TestErr.NotFound);
+    core.Result<int, TestErr> c = core.Result.Ok { value: 20 };
+    core.Result<int, TestErr> d = core.Result.Err { error: TestErr.Invalid };
+
+    assert(a.is_ok());
+    assert(!a.is_err());
+    assert(!b.is_ok());
+    assert(b.is_err());
+    assert(c.is_ok());
+    assert(d.is_err());
+}
+
+test "Result works with strings and structs" {
+    core.Result<string, TestErr> s = core.Result.Ok { value: "vex" };
+    assert_eq(s.unwrap(), "vex");
+
+    core.Result<Point, string> pt = core.Result.Ok { value: Point { x: 5, y: 6 } };
+    Point p = pt.unwrap();
+    assert_eq(p.x, 5);
+    assert_eq(p.y, 6);
+
+    core.Result<Point, string> failed = core.Result.Err { error: "bad point" };
+    assert_eq(failed.unwrap_err(), "bad point");
+}
+
+test "Result unwrap, expect, unwrap_err, expect_err" {
+    core.Result<int, TestErr> ok_val = core.Result.Ok { value: 77 };
+    core.Result<int, TestErr> err_val = core.Result.Err { error: TestErr.Overflow };
+
+    assert_eq(ok_val.unwrap(), 77);
+    assert_eq(ok_val.expect("expected ok"), 77);
+    assert(err_val.unwrap_err() == TestErr.Overflow);
+    assert(err_val.expect_err("expected err") == TestErr.Overflow);
+}
+
+test "Result unwrap panics on Err" should_panic("Result.Err") {
+    core.Result<int, TestErr> r = core.Result.Err { error: TestErr.NotFound };
+    _ = r.unwrap();
+}
+
+test "Result expect panics with custom message on Err" should_panic("failed to load") {
+    core.Result<int, TestErr> r = core.Result.Err { error: TestErr.Invalid };
+    _ = r.expect("failed to load");
+}
+
+test "Result unwrap_err panics on Ok" should_panic("Result.Ok") {
+    core.Result<int, TestErr> r = core.Result.Ok { value: 1 };
+    _ = r.unwrap_err();
+}
+
+test "Result expect_err panics with custom message on Ok" should_panic("should have failed") {
+    core.Result<int, TestErr> r = core.Result.Ok { value: 1 };
+    _ = r.expect_err("should have failed");
+}
+
+test "Result unwrap_or and unwrap_or_else" {
+    core.Result<int, TestErr> a = core.Result.Ok { value: 12 };
+    core.Result<int, TestErr> b = core.Result.Err { error: TestErr.Invalid };
+
+    assert_eq(a.unwrap_or(99), 12);
+    assert_eq(b.unwrap_or(99), 99);
+
+    // Fallback must not run on Ok
+    assert_eq(a.unwrap_or_else(err_fallback_panic), 12);
+    // Fallback receives the error on Err
+    assert_eq(b.unwrap_or_else(err_to_default), -2);
+}
+
+test "Result as_ptr, as_mut_ptr, and err_ptr" {
+    mut core.Result<int, TestErr> a = core.Result.Ok { value: 10 };
+    mut core.Result<int, TestErr> b = core.Result.Err { error: TestErr.NotFound };
+
+    mut bool saw_ok = false;
+    if (int* p = a.as_ptr()) {
+        assert_eq(*p, 10);
+        saw_ok = true;
+    }
+    assert(saw_ok);
+
+    if (mut int* p = a.as_mut_ptr()) {
+        *p = 33;
+    }
+    assert_eq(a.unwrap(), 33);
+
+    mut bool saw_err_on_ok = false;
+    if (TestErr* e = a.err_ptr()) {
+        _ = e;
+        saw_err_on_ok = true;
+    }
+    assert(!saw_err_on_ok);
+
+    mut bool saw_ok_on_err = false;
+    if (int* p = b.as_ptr()) {
+        _ = p;
+        saw_ok_on_err = true;
+    }
+    assert(!saw_ok_on_err);
+
+    mut bool saw_err = false;
+    if (TestErr* e = b.err_ptr()) {
+        assert(*e == TestErr.NotFound);
+        saw_err = true;
+    }
+    assert(saw_err);
+}
+
+test "Result map and map_err" {
+    core.Result<int, TestErr> a = core.Result.Ok { value: 21 };
+    core.Result<int, TestErr> b = core.Result.Err { error: TestErr.NotFound };
+
+    core.Result<int, TestErr> doubled = a.map(double_int);
+    assert_eq(doubled.unwrap(), 42);
+
+    core.Result<bool, TestErr> pos = a.map(is_positive);
+    assert_eq(pos.unwrap(), true);
+
+    // map must not run on Err
+    core.Result<int, TestErr> still_err = b.map(map_panic);
+    assert(still_err.unwrap_err() == TestErr.NotFound);
+
+    // map_err transforms error type on Err, and does not run on Ok
+    core.Result<int, int> mapped_ok = a.map_err(map_err_panic);
+    assert_eq(mapped_ok.unwrap(), 21);
+
+    core.Result<int, int> mapped_err = b.map_err(err_to_code);
+    assert_eq(mapped_err.unwrap_err(), 404);
+}
+
+test "Result and Option conversions" {
+    core.Result<int, TestErr> a = core.Result.Ok { value: 5 };
+    core.Result<int, TestErr> b = core.Result.Err { error: TestErr.Overflow };
+
+    core.Option<int> oa = a.to_option();
+    core.Option<int> ob = b.to_option();
+    assert_eq(oa.unwrap(), 5);
+    assert(ob.is_none());
+
+    core.Option<TestErr> ea = a.err_option();
+    core.Option<TestErr> eb = b.err_option();
+    assert(ea.is_none());
+    assert(eb.unwrap() == TestErr.Overflow);
+
+    core.Result<int, TestErr> from_some = core.some(8).ok_or(TestErr.NotFound);
+    core.Result<int, TestErr> from_none = core.none<int>().ok_or(TestErr.NotFound);
+    assert_eq(from_some.unwrap(), 8);
+    assert(from_none.unwrap_err() == TestErr.NotFound);
+}
+
+test "Result eq" {
+    core.Result<int, TestErr> ok1 = core.Result.Ok { value: 10 };
+    core.Result<int, TestErr> ok2 = core.Result.Ok { value: 10 };
+    core.Result<int, TestErr> ok3 = core.Result.Ok { value: 20 };
+    core.Result<int, TestErr> err1 = core.Result.Err { error: TestErr.NotFound };
+    core.Result<int, TestErr> err2 = core.Result.Err { error: TestErr.NotFound };
+    core.Result<int, TestErr> err3 = core.Result.Err { error: TestErr.Invalid };
+
+    assert(ok1.eq(&ok2));
+    assert(!ok1.eq(&ok3));
+    assert(!ok1.eq(&err1));
+    assert(!err1.eq(&ok1));
+    assert(err1.eq(&err2));
+    assert(!err1.eq(&err3));
+}
+
+// ---- Status tests ----
+
+test "Status Ok and Err matching" {
+    core.Status<TestErr> ok_s = core.Status.Ok;
+    core.Status<TestErr> err_s = core.Status.Err { error: TestErr.Invalid };
+
+    mut bool was_ok = false;
+    match (ok_s) {
+        core.Status.Ok => was_ok = true;
+        core.Status.Err { error } => {
+            _ = error;
+            was_ok = false;
+        };
+    }
+    assert(was_ok);
+
+    mut bool matched_invalid = false;
+    match (err_s) {
+        core.Status.Ok => matched_invalid = false;
+        core.Status.Err { error } => matched_invalid = error == TestErr.Invalid;
+    }
+    assert(matched_invalid);
+}
+
+// ---- Ordering & comparison tests ----
+
+test "Ordering discriminants and cmp" {
+    assert_eq(core.Ordering.Less as i32, -1);
+    assert_eq(core.Ordering.Equal as i32, 0);
+    assert_eq(core.Ordering.Greater as i32, 1);
+
+    assert(core.cmp(1, 2) == core.Ordering.Less);
+    assert(core.cmp(2, 2) == core.Ordering.Equal);
+    assert(core.cmp(3, 2) == core.Ordering.Greater);
+
+    assert(core.cmp(-1.5, 0.5) == core.Ordering.Less);
+    assert(core.cmp(2.5, 2.5) == core.Ordering.Equal);
+    assert(core.cmp(4.0, 3.9) == core.Ordering.Greater);
+}
+
+test "min and max" {
+    assert_eq(core.min(3, 7), 3);
+    assert_eq(core.min(7, 3), 3);
+    assert_eq(core.min(-5, -2), -5);
+    assert_eq(core.min(4, 4), 4);
+
+    assert_eq(core.max(3, 7), 7);
+    assert_eq(core.max(7, 3), 7);
+    assert_eq(core.max(-5, -2), -2);
+    assert_eq(core.max(4, 4), 4);
+
+    assert_eq(core.min(1.5, 2.5), 1.5);
+    assert_eq(core.max(1.5, 2.5), 2.5);
+}
+
+test "clamp normal and boundary cases" {
+    assert_eq(core.clamp(-5, 0, 10), 0);
+    assert_eq(core.clamp(0, 0, 10), 0);
+    assert_eq(core.clamp(5, 0, 10), 5);
+    assert_eq(core.clamp(10, 0, 10), 10);
+    assert_eq(core.clamp(25, 0, 10), 10);
+
+    // Degenerate single-point range [lo, lo]
+    assert_eq(core.clamp(100, 7, 7), 7);
+    assert_eq(core.clamp(-100, 7, 7), 7);
+
+    // Floats
+    assert_eq(core.clamp(-0.5, 0.0, 1.0), 0.0);
+    assert_eq(core.clamp(0.25, 0.0, 1.0), 0.25);
+    assert_eq(core.clamp(2.5, 0.0, 1.0), 1.0);
+}
+
+test "clamp panics when lo > hi" should_panic("clamp requires low <= high") {
+    _ = core.clamp(5, 10, 0);
+}
+
+test "abs" {
+    assert_eq(core.abs(-42), 42);
+    assert_eq(core.abs(0), 0);
+    assert_eq(core.abs(42), 42);
+
+    assert_eq(core.abs(-3.5), 3.5);
+    assert_eq(core.abs(0.0), 0.0);
+    assert_eq(core.abs(3.5), 3.5);
+}
+
+// ---- Value manipulation tests ----
+
+test "swap primitives and structs" {
+    mut int a = 1;
+    mut int b = 2;
+    core.swap(&mut a, &mut b);
+    assert_eq(a, 2);
+    assert_eq(b, 1);
+
+    mut Point p1 = Point { x: 1, y: 2 };
+    mut Point p2 = Point { x: 9, y: 8 };
+    core.swap(&mut p1, &mut p2);
+    assert_eq(p1.x, 9);
+    assert_eq(p1.y, 8);
+    assert_eq(p2.x, 1);
+    assert_eq(p2.y, 2);
+}
+
+test "exchange primitives and structs" {
+    mut int x = 10;
+    int prev = core.exchange(&mut x, 99);
+    assert_eq(prev, 10);
+    assert_eq(x, 99);
+
+    mut Point p = Point { x: 3, y: 4 };
+    Point old_p = core.exchange(&mut p, Point { x: 7, y: 8 });
+    assert_eq(old_p.x, 3);
+    assert_eq(old_p.y, 4);
+    assert_eq(p.x, 7);
+    assert_eq(p.y, 8);
+}
+
+// ---- Integer limit tests ----
+
+test "integer limits" {
+    assert(core.I8_MIN < 0);
+    assert_eq(core.I8_MIN + core.I8_MAX, -1);
+    assert_eq(core.U8_MAX, 255);
+
+    assert(core.I16_MIN < 0);
+    assert_eq(core.I16_MIN + core.I16_MAX, -1);
+    assert_eq(core.U16_MAX, 65535);
+
+    assert(core.I32_MIN < 0);
+    assert_eq(core.I32_MIN + core.I32_MAX, -1);
+    assert_eq(core.U32_MAX, 4294967295);
+
+    assert(core.I64_MIN < 0);
+    assert_eq(core.I64_MIN + core.I64_MAX, -1);
+    assert(core.U64_MAX > 0);
+}

@@ -1,0 +1,146 @@
+module crypto_test;
+
+import std.core.*;
+import std.crypto;
+import std.crypto.hmac;
+import std.crypto.hmac.HmacSha256;
+import std.crypto.sha1;
+import std.crypto.sha1.Sha1;
+import std.crypto.sha256;
+import std.crypto.sha256.Sha256;
+import std.encoding.hex;
+import std.string;
+
+/// Hex of a SHA-256 digest, in `buf`.
+string hex256(sha256.Digest d, mut u8[] buf) {
+    return hex.encode(d.bytes, buf);
+}
+
+/// Hex of a SHA-1 digest, in `buf`.
+string hex1(sha1.Digest d, mut u8[] buf) {
+    return hex.encode(d.bytes, buf);
+}
+
+// ----- SHA-256 (FIPS 180-4 / NIST CAVP vectors) -----
+
+test "sha256 known vectors" {
+    mut u8[64] buf = [];
+    var v1 = hex256(sha256.hash(string.as_bytes("")), &mut buf);
+    assert_eq(v1, "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+    var v2 = hex256(sha256.hash(string.as_bytes("abc")), &mut buf);
+    assert_eq(v2, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+    var v3 = hex256(sha256.hash(string.as_bytes("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq")), &mut buf);
+    assert_eq(v3, "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1");
+}
+
+test "sha256 of one million 'a' streamed in odd chunks" {
+    mut u8[1000] chunk = [];
+    for (mut b* in chunk) { *b = 'a'; }
+    mut Sha256 s = sha256.create();
+    mut usize fed = 0;
+    mut usize step = 1;
+    while (fed < 1000000) {
+        usize n = min(min(step, chunk.len), 1000000 - fed);
+        s.update(chunk[0..n]);
+        fed += n;
+        step = step * 7 % 997 + 1;
+    }
+    mut u8[64] buf = [];
+    var v4 = hex256(s.finish(), &mut buf);
+    assert_eq(v4, "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0");
+}
+
+test "sha256 finish does not consume the state, block boundaries" {
+    mut Sha256 s = sha256.create();
+    s.update_str("ab");
+    sha256.Digest d1 = s.finish();
+    s.update_str("c");
+    var v5 = !d1.eq(s.finish());
+    assert(v5);
+    var v6 = s.finish().eq(sha256.hash(string.as_bytes("abc")));
+    assert(v6);
+    // 55, 56 and 64 byte messages exercise the padding edge cases.
+    mut u8[64] m = [];
+    for (mut b* in m) { *b = 'x'; }
+    for (len in [55 as usize, 56, 63, 64]) {
+        mut Sha256 one = sha256.create();
+        for (i in 0..len) { one.update(m[i..(i + 1)]); }
+        var v7 = one.finish().eq(sha256.hash(m[0..len]));
+        assert(v7);
+    }
+}
+
+// ----- SHA-1 -----
+
+test "sha1 known vectors" {
+    mut u8[40] buf = [];
+    var v8 = hex1(sha1.hash(string.as_bytes("")), &mut buf);
+    assert_eq(v8, "da39a3ee5e6b4b0d3255bfef95601890afd80709");
+    var v9 = hex1(sha1.hash(string.as_bytes("abc")), &mut buf);
+    assert_eq(v9, "a9993e364706816aba3e25717850c26c9cd0d89d");
+    var v10 = hex1(sha1.hash(string.as_bytes("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq")), &mut buf);
+    assert_eq(v10, "84983e441c3bd26ebaae4aa1f95129e5e54670f1");
+    mut Sha1 s = sha1.create();
+    s.update_str("The quick brown fox ");
+    s.update_str("jumps over the lazy dog");
+    var v11 = hex1(s.finish(), &mut buf);
+    assert_eq(v11, "2fd4e1c67a2d28fced849ee1bb76e7391b93eb12");
+}
+
+// ----- HMAC-SHA256 (RFC 4231) -----
+
+test "hmac-sha256 RFC 4231 test cases 1, 2 and 6" {
+    mut u8[64] buf = [];
+    mut u8[20] key1 = [];
+    for (mut b* in key1) { *b = 0x0b; }
+    var v12 = hex256(hmac.sha256(key1, string.as_bytes("Hi There")), &mut buf);
+    assert_eq(v12, "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7");
+
+    var v13 = hex256(hmac.sha256(string.as_bytes("Jefe"), string.as_bytes("what do ya want for nothing?")), &mut buf);
+    assert_eq(v13, "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843");
+
+    mut u8[131] key6 = [];
+    for (mut b* in key6) { *b = 0xaa; }
+    string msg6 = "Test Using Larger Than Block-Size Key - Hash Key First";
+    var v14 = hex256(hmac.sha256(key6, string.as_bytes(msg6)), &mut buf);
+    assert_eq(v14, "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54");
+}
+
+test "hmac streaming equals one-shot, verify accepts truncated tags" {
+    u8[] key = string.as_bytes("k");
+    mut HmacSha256 m = hmac.create_sha256(key);
+    m.update_str("hello ");
+    m.update(string.as_bytes("world"));
+    sha256.Digest tag = m.finish();
+    assert(tag.eq(hmac.sha256(key, string.as_bytes("hello world"))));
+    assert(hmac.verify_sha256(key, string.as_bytes("hello world"), tag.bytes));
+    assert(hmac.verify_sha256(key, string.as_bytes("hello world"), tag.bytes[0..16]));
+    assert(!hmac.verify_sha256(key, string.as_bytes("hello world"), tag.bytes[0..8]));
+    assert(!hmac.verify_sha256(key, string.as_bytes("hello worle"), tag.bytes));
+}
+
+// ----- crypto -----
+
+test "constant_time_eq" {
+    u8[3] a = [1, 2, 3];
+    u8[3] b = [1, 2, 4];
+    assert(crypto.constant_time_eq(a, a));
+    assert(!crypto.constant_time_eq(a, b));
+    assert(!crypto.constant_time_eq(a, a[0..2]));
+    assert(crypto.constant_time_eq(a[0..0], b[0..0]));
+}
+
+test "fill_random produces varying bytes, secure_zero wipes" {
+    mut u8[64] x = [];
+    mut u8[64] y = [];
+    crypto.fill_random(&mut x).unwrap();
+    crypto.fill_random(&mut y).unwrap();
+    assert(!crypto.constant_time_eq(x, y));
+    mut usize zeros = 0;
+    for (b in x) { if (b == 0) zeros += 1; }
+    assert(zeros < 16);
+    assert(crypto.random_u64() != crypto.random_u64());
+    crypto.secure_zero(&mut x);
+    for (b in x) { assert_eq(b, 0 as u8); }
+    crypto.fill_random(@slice(&mut y[0], 0)).unwrap();
+}

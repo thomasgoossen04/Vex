@@ -1,0 +1,2765 @@
+/// An embedded, transactional key-value database stored in a single file: a copy-on-write B+ tree
+/// with named, typed tables, snapshot reads and checksummed pages.
+///
+/// - **Transactions.** Any number of `ReadTxn`s run concurrently, each on a fixed snapshot, alongside
+///   at most one `WriteTxn`. A write transaction is atomic: after `commit` all of its changes are
+///   visible and durable, after `abort` (or a crash) none are.
+/// - **Typed tables.** A `TableDef<K, V>` names a table and gives a `Codec` for its keys and values.
+///   Keys are ordered by their encoded bytes; the provided integer codecs encode big-endian (signed
+///   values with a flipped sign bit) so byte order is numeric order.
+/// - **Integrity.** Every page is checked against a CRC-32C stored in the page that points at it, so
+///   bit rot, misplaced writes and lost writes are reported as `KvError.Corrupted { page }`. A commit
+///   needs one `fsync`; on open the newest commit's pages are verified and a torn commit is rolled
+///   back to the previous one. `open_rollback` can return to an older retained commit.
+/// - **Memory.** Values returned by `get` are views of transaction memory, valid until the transaction
+///   ends (use `get_copy` to keep one longer); a cursor's `key()` / `value()` are zero-copy views of the
+///   page, valid until the cursor moves. Every allocation comes from the `Allocator` given to `open`.
+/// - **Limits.** One process opens a file at a time (`KvError.Locked` otherwise). Keys are at most
+///   `max_key_len(page_size)` bytes (999 for 4 KiB pages); values up to 4 GiB.
+///
+/// ```vex
+/// import std.kv;
+/// import std.kv.Db;
+/// import std.kv.TableDef;
+///
+/// mut Db db = kv.open_memory(ctx.allocator, kv.default_options()).unwrap();
+/// defer db.close();
+/// TableDef<u64, string> scores = kv.define("scores", kv.u64_codec(), kv.string_codec());
+///
+/// mut kv.WriteTxn tx = db.begin_write().unwrap();
+/// defer tx.abort();
+/// var t = tx.open_table(scores).unwrap();
+/// tx.put(t, 7, "ada").unwrap();
+/// tx.put(t, 3, "bob").unwrap();
+/// tx.commit().unwrap();
+///
+/// mut kv.ReadTxn r = db.begin_read().unwrap();
+/// defer r.end();
+/// var rt = r.table(scores).unwrap();
+/// assert_eq(r.get(rt, 7).unwrap().unwrap(), "ada");
+/// mut kv.Cursor<u64, string> c = r.scan(rt);
+/// bool first = c.next();
+/// assert(first);
+/// assert_eq(c.key(), 3 as u64);
+/// ```
+module std.kv;
+
+import std.bytes;
+import std.collections.list;
+import std.collections.list.List;
+import std.collections.map as hmap;
+import std.collections.map.Map;
+import std.core.*;
+import std.io.IoError;
+import std.io;
+import std.kv.page;
+import std.kv.page.Commit;
+import std.kv.page.Meta;
+import std.kv.page.Search;
+import std.kv.store;
+import std.kv.store.Store;
+import std.mem;
+import std.mem.Allocator;
+import std.mem.arena_allocator.ArenaAllocator;
+import std.string;
+import std.sync;
+import std.sync.Lock;
+
+/// Deepest supported tree (fan-out is at least 4, so this is never reached in practice).
+pub usize MAX_DEPTH = 32;
+/// Most commits `Options.keep_commits` may retain (the current one included).
+pub u32 MAX_KEEP_COMMITS = 8;
+
+// ===== Errors and options =====
+
+/// Why a database operation failed.
+pub enum KvError {
+    /// The file system reported an error.
+    Io { IoError error },
+    /// A page failed its checksum or has an impossible layout.
+    Corrupted { u64 page },
+    /// `ReadTxn.table` / `WriteTxn.table` for a table that does not exist.
+    TableNotFound,
+    /// Another process has the file open, or `try_begin_write` found a writer active.
+    Locked,
+    /// An encoded key is longer than `max_key_len(page_size)`.
+    KeyTooLarge,
+    /// A codec could not decode stored bytes.
+    BadValue,
+    /// The allocator failed.
+    OutOfMemory,
+    /// The file has an unsupported format version, or the options are invalid.
+    Incompatible,
+    /// More than `Options.max_readers` read transactions at once.
+    TooManyReaders,
+}
+
+/// Human-readable name for a `KvError`.
+pub string error_name(KvError e) {
+    match (e) {
+        KvError.Io => return "Io";
+        KvError.Corrupted => return "Corrupted";
+        KvError.TableNotFound => return "TableNotFound";
+        KvError.Locked => return "Locked";
+        KvError.KeyTooLarge => return "KeyTooLarge";
+        KvError.BadValue => return "BadValue";
+        KvError.OutOfMemory => return "OutOfMemory";
+        KvError.Incompatible => return "Incompatible";
+        KvError.TooManyReaders => return "TooManyReaders";
+    }
+}
+
+/// The page number of a `Corrupted` error, or `none` for other errors.
+pub Option<u64> corrupted_page(KvError e) {
+    match (e) {
+        KvError.Corrupted { page } => return some(page);
+        else => return none();
+    }
+}
+
+/// Wraps an I/O error.
+KvError io_err(IoError e) {
+    return KvError.Io { error: e };
+}
+
+/// Builds a `Corrupted` error.
+KvError corrupt(u64 page) {
+    return KvError.Corrupted { page: page };
+}
+
+/// When a commit is made durable.
+pub enum Durability {
+    /// `fsync` before `commit` returns: a committed transaction survives power loss.
+    Immediate,
+    /// No `fsync`: faster, and a crash may lose recent commits, but the file is never corrupted.
+    Eventual,
+}
+
+/// Settings for `open` / `open_memory`.
+pub struct Options {
+    /// Page size for a new file: a power of two from 1024 to 65536 (an existing file keeps its own).
+    pub usize page_size;
+    pub Durability durability;
+    /// Most concurrent read transactions.
+    pub u32 max_readers;
+    /// Create the file when it does not exist.
+    pub bool create;
+    /// Commits kept intact, the current one included (2 to 8): the previous one protects against a
+    /// torn commit, older ones can be restored with `open_rollback`.
+    pub u32 keep_commits;
+    /// Pages kept in the page cache (it grows past this while more pages are in use).
+    pub usize cache_pages;
+}
+
+/// The default options: 4 KiB pages, `Durability.Immediate`, 126 readers, create, keep 2 commits, a
+/// 1024-page (4 MiB) cache.
+pub Options default_options() {
+    return Options {
+        page_size: 4096,
+        durability: Durability.Immediate,
+        max_readers: 126,
+        create: true,
+        keep_commits: 2,
+        cache_pages: 1024,
+    };
+}
+
+/// Largest encoded key for `page_size`.
+pub usize max_key_len(usize page_size) {
+    return page.max_key(page_size);
+}
+
+// ===== Codecs and table definitions =====
+
+/// Scratch memory a codec encodes into; it is reset before every database call.
+pub struct Scratch {
+    ArenaAllocator arena;
+}
+
+/// Returns `n` writable bytes, valid until the codec's caller is done with the encoding.
+pub mut u8[] buffer(mut Scratch* self, usize n) {
+    if (n == 0) return @slice(&mut EMPTY_BYTE[0], 0);
+    return mem.alloc_slice<u8>(&mut self.arena, n).expect("kv scratch: out of memory");
+}
+
+/// Backing byte for empty slices (never written through: every empty slice has length 0).
+mut u8[1] EMPTY_BYTE = [0];
+
+/// How a type is stored: `encode` turns a value into bytes (returning a view of the value itself or of
+/// `Scratch` memory), `decode` turns stored bytes back (it may return views of them).
+pub struct Codec<T> {
+    pub fn(T*, mut Scratch*) -> u8[] encode;
+    pub fn(u8[]) -> Result<T, KvError> decode;
+}
+
+/// A table: its name and how its keys and values are encoded.
+pub struct TableDef<K, V> {
+    pub string name;
+    pub Codec<K> key;
+    pub Codec<V> value;
+}
+
+/// Builds a `TableDef`.
+pub TableDef<K, V> define<K, V>(string name, Codec<K> key, Codec<V> value) {
+    return TableDef<K, V> { name: name, key: key, value: value };
+}
+
+/// A table of raw byte keys and values.
+pub TableDef<u8[], u8[]> bytes_table(string name) {
+    return define<u8[], u8[]>(name, bytes_codec(), bytes_codec());
+}
+
+/// Encodes a byte slice as itself.
+pub u8[] encode_bytes(u8[]* v, mut Scratch* s) {
+    return *v;
+}
+
+/// Decodes bytes as a view of themselves.
+pub Result<u8[], KvError> decode_bytes(u8[] b) {
+    return ok(b);
+}
+
+/// Raw bytes (`u8[]`), ordered bytewise.
+pub Codec<u8[]> bytes_codec() {
+    return Codec<u8[]> { encode: encode_bytes, decode: decode_bytes };
+}
+
+/// Encodes a string as its UTF-8 bytes.
+pub u8[] encode_string(string* v, mut Scratch* s) {
+    return string.as_bytes(*v);
+}
+
+/// Decodes bytes as a string view.
+pub Result<string, KvError> decode_string(u8[] b) {
+    return ok(string.from_bytes(b));
+}
+
+/// Strings, ordered bytewise (which for UTF-8 is code point order).
+pub Codec<string> string_codec() {
+    return Codec<string> { encode: encode_string, decode: decode_string };
+}
+
+/// Encodes a `u64` big-endian.
+pub u8[] encode_u64(u64* v, mut Scratch* s) {
+    mut u8[] b = s.buffer(8);
+    bytes.put_u64_be(b, *v);
+    return b;
+}
+
+/// Decodes a big-endian `u64`.
+pub Result<u64, KvError> decode_u64(u8[] b) {
+    if (b.len != 8) return err(KvError.BadValue);
+    return ok(bytes.get_u64_be(b));
+}
+
+/// `u64`, numeric order.
+pub Codec<u64> u64_codec() {
+    return Codec<u64> { encode: encode_u64, decode: decode_u64 };
+}
+
+/// Encodes an `i64` big-endian with the sign bit flipped (numeric order).
+pub u8[] encode_i64(i64* v, mut Scratch* s) {
+    mut u8[] b = s.buffer(8);
+    bytes.put_u64_be(b, (*v as u64) ^ 0x8000000000000000);
+    return b;
+}
+
+/// Decodes an `i64` written by `encode_i64`.
+pub Result<i64, KvError> decode_i64(u8[] b) {
+    if (b.len != 8) return err(KvError.BadValue);
+    return ok((bytes.get_u64_be(b) ^ 0x8000000000000000) as i64);
+}
+
+/// `i64`, numeric order.
+pub Codec<i64> i64_codec() {
+    return Codec<i64> { encode: encode_i64, decode: decode_i64 };
+}
+
+/// Encodes a `u32` big-endian.
+pub u8[] encode_u32(u32* v, mut Scratch* s) {
+    mut u8[] b = s.buffer(4);
+    bytes.put_u32_be(b, *v);
+    return b;
+}
+
+/// Decodes a big-endian `u32`.
+pub Result<u32, KvError> decode_u32(u8[] b) {
+    if (b.len != 4) return err(KvError.BadValue);
+    return ok(bytes.get_u32_be(b));
+}
+
+/// `u32`, numeric order.
+pub Codec<u32> u32_codec() {
+    return Codec<u32> { encode: encode_u32, decode: decode_u32 };
+}
+
+/// Encodes an `i32` big-endian with the sign bit flipped (numeric order).
+pub u8[] encode_i32(int* v, mut Scratch* s) {
+    mut u8[] b = s.buffer(4);
+    bytes.put_u32_be(b, (*v as u32) ^ 0x80000000);
+    return b;
+}
+
+/// Decodes an `i32` written by `encode_i32`.
+pub Result<int, KvError> decode_i32(u8[] b) {
+    if (b.len != 4) return err(KvError.BadValue);
+    return ok((bytes.get_u32_be(b) ^ 0x80000000) as int);
+}
+
+/// `i32` (`int`), numeric order.
+pub Codec<int> i32_codec() {
+    return Codec<int> { encode: encode_i32, decode: decode_i32 };
+}
+
+/// One end of a key range.
+pub enum Bound<K> {
+    /// No limit on this side.
+    Unbounded,
+    /// Up to and including `key`.
+    Included { K key },
+    /// Up to but excluding `key`.
+    Excluded { K key },
+}
+
+/// A bound that includes `key`.
+pub Bound<K> included<K>(K key) {
+    return Bound.Included { key: key };
+}
+
+/// A bound that excludes `key`.
+pub Bound<K> excluded<K>(K key) {
+    return Bound.Excluded { key: key };
+}
+
+/// No bound.
+pub Bound<K> unbounded<K>() {
+    return Bound.Unbounded;
+}
+
+// ===== Internal list access =====
+// The node pools, cache slots and table states are internal structures: callers re-fetch these slices
+// after every operation that can grow the list, so the `@view` discipline of `List.items()` is upheld
+// by construction rather than checked per call site.
+
+/// The elements of `l`.
+T[] all<T>(List<T>* l) {
+    return @slice(l.buf.ptr, l.len);
+}
+
+/// The elements of `l`, writable.
+mut T[] all_mut<T>(mut List<T>* l) {
+    return @slice(l.buf.ptr, l.len);
+}
+
+// ===== Database state =====
+
+/// A reference to a tree node: a committed page with its checksum, or a dirty in-memory node.
+struct Ref {
+    u64 page;
+    u32 crc;
+    int dirty;
+}
+
+/// The empty tree.
+Ref empty_ref() {
+    return Ref { page: 0, crc: 0, dirty: -1 };
+}
+
+/// `true` for the empty tree.
+bool is_empty_ref(Ref r) {
+    return r.page == 0 && r.dirty < 0;
+}
+
+struct FreeEntry {
+    u64 page;
+    /// Transaction that freed the page (0: free since before every retained commit).
+    u64 txn;
+}
+
+struct CacheSlot {
+    u64 page;
+    mut u8[] buf;
+    u32 pins;
+    bool used;
+    bool referenced;
+}
+
+struct ReaderSlot {
+    u64 snap;
+    bool used;
+}
+
+struct DbState {
+    mut Allocator alloc;
+    Options opts;
+    usize page_size;
+    Store store;
+    /// Guards `meta`, `free`, `chain_pages`, the cache and the reader table.
+    Lock lock;
+    /// Held by the active write transaction.
+    Lock writer;
+    Meta meta;
+    List<FreeEntry> free;
+    /// Pages of the committed free-list and dirty-list chains (freed by the next commit).
+    List<u64> chain_pages;
+    List<CacheSlot> slots;
+    Map<u64, u32> index;
+    usize hand;
+    mut ReaderSlot[] readers;
+    u64 next_handle;
+    u64 hits;
+    u64 misses;
+    /// `open_rollback`: the commit restored and how many newer ones were skipped.
+    u64 restored_txn;
+    u32 restored_skipped;
+}
+
+/// An open database. Share it between threads by pointer (`Db*`); close it once with `close()`.
+pub struct Db {
+    mut DbState? st;
+}
+
+/// Returns the state, panicking on a closed database.
+mut DbState* state(Db* self) {
+    if (mut DbState* s = self.st) return s;
+    panic("kv: database used after close");
+}
+
+// ===== Opening =====
+
+/// Opens the database file at `path` (creating it when `opts.create`), recovering from an interrupted
+/// commit if needed. Fails with `KvError.Locked` when another process has it open.
+pub Result<Db, KvError> open(mut Allocator alloc, string path, Options opts) {
+    return open_file_impl(alloc, path, opts, false);
+}
+
+/// Opens the file; `rollback` selects `open_rollback`'s recovery.
+Result<Db, KvError> open_file_impl(mut Allocator alloc, string path, Options opts, bool rollback) {
+    try validate(opts);
+    mut Store s = store.open_file(alloc, path, opts.create) catch (e) return err(io_err(e));
+    bool locked = s.try_lock() catch (e) { s.close(); return err(io_err(e)); }
+    if (!locked) {
+        s.close();
+        return err(KvError.Locked);
+    }
+    return open_store(alloc, s, opts, rollback);
+}
+
+/// Opens a new, empty database that lives in memory only (for tests and caches).
+pub Result<Db, KvError> open_memory(mut Allocator alloc, Options opts) {
+    try validate(opts);
+    return open_store(alloc, store.open_memory(alloc), opts, false);
+}
+
+/// Checks `opts`.
+Status<KvError> validate(Options opts) {
+    bool pow2 = opts.page_size > 0 && (opts.page_size & (opts.page_size - 1)) == 0;
+    if (!pow2 || opts.page_size < page.MIN_PAGE_SIZE || opts.page_size > page.MAX_PAGE_SIZE) {
+        return Status.Err { error: KvError.Incompatible };
+    }
+    if ((opts.keep_commits < 2) || (opts.keep_commits > MAX_KEEP_COMMITS)) return Status.Err { error: KvError.Incompatible };
+    if (opts.max_readers == 0 || opts.cache_pages < 16) return Status.Err { error: KvError.Incompatible };
+    return Status.Ok;
+}
+
+/// Builds the shared state around an opened store and loads (or creates) the newest valid commit.
+Result<Db, KvError> open_store(mut Allocator alloc, Store s, Options opts, bool rollback) {
+    mut DbState* st = mem.create<DbState>(alloc) catch {
+        mut Store tmp = s;
+        tmp.close();
+        return err(KvError.OutOfMemory);
+    }
+    *st = DbState {
+        alloc: alloc,
+        opts: opts,
+        page_size: opts.page_size,
+        store: s,
+        free: list.create<FreeEntry>(alloc),
+        chain_pages: list.create<u64>(alloc),
+        slots: list.create<CacheSlot>(alloc),
+        index: hmap.create<u64, u32>(alloc),
+        next_handle: 1,
+    };
+    errdefer destroy_state(st);
+    try init_state(st, rollback);
+    return ok(Db { st: st });
+}
+
+/// Creates the locks and reader table, then loads or creates the file contents.
+Status<KvError> init_state(mut DbState* st, bool rollback) {
+    st.lock = sync.create_lock(st.alloc) catch return Status.Err { error: KvError.OutOfMemory };
+    st.writer = sync.create_lock(st.alloc) catch return Status.Err { error: KvError.OutOfMemory };
+    st.readers = mem.alloc_slice<ReaderSlot>(st.alloc, st.opts.max_readers as usize) catch return Status.Err { error: KvError.OutOfMemory };
+    for (mut r* in st.readers) { *r = ReaderSlot {}; }
+    u64 size = st.store.size() catch (e) return Status.Err { error: io_err(e) };
+    if (size == 0) {
+        if (!st.opts.create) return Status.Err { error: io_err(IoError.NotFound) };
+        return create_file(st);
+    }
+    if (rollback) return rollback_recover(st);
+    return recover(st);
+}
+
+/// Releases everything owned by `st` (the store included).
+void destroy_state(mut DbState* st) {
+    for (sl in all(&st.slots)) { mem.free_slice<u8>(st.alloc, sl.buf); }
+    st.slots.destroy();
+    st.index.destroy();
+    st.free.destroy();
+    st.chain_pages.destroy();
+    if (st.readers.len > 0) mem.free_slice<ReaderSlot>(st.alloc, st.readers);
+    st.lock.destroy();
+    st.writer.destroy();
+    st.store.close();
+    mem.destroy<DbState>(st.alloc, st);
+}
+
+/// Closes the database. No transaction may be active.
+pub void close(mut Db* self) {
+    if (mut DbState* st = self.st) {
+        for (r in st.readers) { assert(!r.used, "kv: close with an active read transaction"); }
+        assert(st.writer.try_lock(), "kv: close with an active write transaction");
+        st.writer.unlock();
+        destroy_state(st);
+    }
+    self.st = null;
+}
+
+/// Allocates a page-sized buffer.
+Result<mut u8[], KvError> page_buf(mut DbState* st) {
+    return ok(mem.alloc_slice<u8>(st.alloc, st.page_size) catch return err(KvError.OutOfMemory));
+}
+
+/// Writes the initial meta pages of a new file (transaction 0, no tables).
+Status<KvError> create_file(mut DbState* st) {
+    mut u8[] buf = try page_buf(st);
+    defer mem.free_slice<u8>(st.alloc, buf);
+    st.meta = Meta { page_size: st.page_size as u32, cur: Commit { page_count: 2 } };
+    page.encode_meta(&st.meta, buf);
+    st.store.write_at(0, buf) catch (e) return Status.Err { error: io_err(e) };
+    bytes.fill(buf, 0);
+    st.store.write_at(st.page_size as u64, buf) catch (e) return Status.Err { error: io_err(e) };
+    st.store.sync() catch (e) return Status.Err { error: io_err(e) };
+    return Status.Ok;
+}
+
+/// Reads meta slot `slot` (page size `ps`).
+Result<Meta, page.MetaError> read_meta(mut DbState* st, usize ps, u64 slot, mut u8[] buf) {
+    _ = st.store.read_at(slot * (ps as u64), @slice(&mut buf[0], 512)) catch return err(page.MetaError.Invalid);
+    return page.decode_meta(buf[0..512]);
+}
+
+/// Picks the newest commit whose pages verify and loads its free list.
+Status<KvError> recover(mut DbState* st) {
+    mut u8[512] head = [];
+    var m0 = read_meta(st, st.page_size, 0, &mut head);
+    mut usize ps = st.page_size;
+    if (m0.is_ok()) ps = m0.unwrap().page_size as usize;
+    if ((ps < page.MIN_PAGE_SIZE) || (ps > page.MAX_PAGE_SIZE)) return Status.Err { error: corrupt(0) };
+    st.page_size = ps;
+    var m1 = read_meta(st, ps, 1, &mut head);
+    bool v0 = m0.is_err() && m0.unwrap_err() == page.MetaError.Version;
+    bool v1 = m1.is_err() && m1.unwrap_err() == page.MetaError.Version;
+    if (v0 || v1) return Status.Err { error: KvError.Incompatible };
+    if (m0.is_err() && m1.is_err()) return Status.Err { error: corrupt(0) };
+    mut Meta[2] cands = [];
+    mut usize n = 0;
+    if (m0.is_ok()) { cands[n] = m0.unwrap(); n += 1; }
+    if (m1.is_ok()) { cands[n] = m1.unwrap(); n += 1; }
+    if (n == 2 && cands[1].cur.txn > cands[0].cur.txn) {
+        Meta t = cands[0];
+        cands[0] = cands[1];
+        cands[1] = t;
+    }
+    mut KvError last = corrupt(0);
+    for (i in 0..n) {
+        if (cands[i].page_size as usize != ps) continue;
+        var v = verify_commit(st, &cands[i]);
+        if (v.is_ok()) {
+            st.meta = cands[i];
+            return load_free(st);
+        }
+        last = v.unwrap_err();
+    }
+    return Status.Err { error: last };
+}
+
+/// Reads page `id` straight from the store (bypassing the cache) and checks its checksum.
+Status<KvError> read_verified(mut DbState* st, u64 id, u32 crc, mut u8[] buf) {
+    if (id < 2) return Status.Err { error: corrupt(id) };
+    usize got = st.store.read_at(id * (st.page_size as u64), buf) catch (e) return Status.Err { error: io_err(e) };
+    if (got != buf.len || page.checksum(buf) != crc) return Status.Err { error: corrupt(id) };
+    return Status.Ok;
+}
+
+/// Checks every page written by `m`'s commit (its dirty list) and its free-list chain.
+Status<KvError> verify_commit(mut DbState* st, Meta* m) {
+    mut u8[] buf = try page_buf(st);
+    defer mem.free_slice<u8>(st.alloc, buf);
+    mut u8[] probe = try page_buf(st);
+    defer mem.free_slice<u8>(st.alloc, probe);
+    mut u64 id = m.dirty_page;
+    mut u32 crc = m.dirty_crc;
+    mut u64 seen = 0;
+    while (id != 0) {
+        try read_verified(st, id, crc, buf);
+        if (page.kind(buf) != page.KIND_LIST) return Status.Err { error: corrupt(id) };
+        for (i in 0..page.count(buf)) {
+            try read_verified(st, page.list_a(buf, i), page.list_b(buf, i) as u32, probe);
+            seen += 1;
+        }
+        id = page.chain_next(buf);
+        crc = page.chain_next_crc(buf);
+        if (seen > m.dirty_count) return Status.Err { error: corrupt(id) };
+    }
+    if (seen != m.dirty_count) return Status.Err { error: corrupt(m.dirty_page) };
+    return walk_list(st, m.freelist_page, m.freelist_crc, m.freelist_count, buf, false);
+}
+
+/// Walks a list chain, verifying it; with `load`, appends its entries to the free list and its pages
+/// to `chain_pages`.
+Status<KvError> walk_list(mut DbState* st, u64 first, u32 first_crc, u64 expect, mut u8[] buf, bool load) {
+    mut u64 id = first;
+    mut u32 crc = first_crc;
+    mut u64 seen = 0;
+    while (id != 0) {
+        try read_verified(st, id, crc, buf);
+        if (page.kind(buf) != page.KIND_LIST) return Status.Err { error: corrupt(id) };
+        usize n = page.count(buf);
+        if (load) {
+            st.chain_pages.push(id) catch return Status.Err { error: KvError.OutOfMemory };
+            for (i in 0..n) {
+                st.free.push(FreeEntry { page: page.list_a(buf, i), txn: page.list_b(buf, i) }) catch return Status.Err { error: KvError.OutOfMemory };
+            }
+        }
+        seen += n as u64;
+        if (seen > expect) return Status.Err { error: corrupt(id) };
+        id = page.chain_next(buf);
+        crc = page.chain_next_crc(buf);
+    }
+    if (seen != expect) return Status.Err { error: corrupt(first) };
+    return Status.Ok;
+}
+
+/// Loads the committed free list and records the pages of both list chains.
+Status<KvError> load_free(mut DbState* st) {
+    mut u8[] buf = try page_buf(st);
+    defer mem.free_slice<u8>(st.alloc, buf);
+    st.free.clear();
+    st.chain_pages.clear();
+    try walk_list(st, st.meta.freelist_page, st.meta.freelist_crc, st.meta.freelist_count, buf, true);
+    // The dirty-list pages: only their page numbers are needed (they are freed by the next commit).
+    mut u64 id = st.meta.dirty_page;
+    mut u32 crc = st.meta.dirty_crc;
+    while (id != 0) {
+        try read_verified(st, id, crc, buf);
+        st.chain_pages.push(id) catch return Status.Err { error: KvError.OutOfMemory };
+        id = page.chain_next(buf);
+        crc = page.chain_next_crc(buf);
+    }
+    return Status.Ok;
+}
+
+// ===== Page cache =====
+
+/// A pinned cache page.
+struct Pinned {
+    u32 slot;
+    u8[] buf;
+}
+
+/// Returns page `id` from the cache, loading and verifying it against `crc` on a miss, and pins it.
+Result<Pinned, KvError> fetch(mut DbState* st, u64 id, u32 crc) {
+    st.lock.lock();
+    defer st.lock.unlock();
+    if (u32* hit = st.index.get(id)) {
+        u32 s = *hit;
+        mut CacheSlot[] slots = all_mut(&mut st.slots);
+        slots[s].pins += 1;
+        slots[s].referenced = true;
+        st.hits += 1;
+        return ok(Pinned { slot: s, buf: slots[s].buf });
+    }
+    st.misses += 1;
+    if (id < 2) return err(corrupt(id));
+    u32 s = try victim(st);
+    mut CacheSlot[] slots = all_mut(&mut st.slots);
+    mut u8[] buf = slots[s].buf;
+    usize got = st.store.read_at(id * (st.page_size as u64), buf) catch (e) return err(io_err(e));
+    if (got != buf.len || page.checksum(buf) != crc) return err(corrupt(id));
+    _ = st.index.put(id, s) catch return err(KvError.OutOfMemory);
+    slots[s] = CacheSlot { page: id, buf: buf, pins: 1, used: true, referenced: true };
+    return ok(Pinned { slot: s, buf: buf });
+}
+
+/// Picks a free or evictable cache slot (clock), or adds one. Called with the lock held.
+Result<u32, KvError> victim(mut DbState* st) {
+    if (st.slots.len < st.opts.cache_pages) return add_slot(st);
+    usize n = st.slots.len;
+    mut CacheSlot[] slots = all_mut(&mut st.slots);
+    for (_ in 0..(2 * n)) {
+        usize s = st.hand;
+        st.hand = (st.hand + 1) % n;
+        if (!slots[s].used) return ok(s as u32);
+        if (slots[s].pins > 0) continue;
+        if (slots[s].referenced) {
+            slots[s].referenced = false;
+            continue;
+        }
+        _ = st.index.remove(slots[s].page);
+        slots[s].used = false;
+        return ok(s as u32);
+    }
+    return add_slot(st);
+}
+
+/// Appends a cache slot with its own page buffer.
+Result<u32, KvError> add_slot(mut DbState* st) {
+    mut u8[] b = try page_buf(st);
+    errdefer mem.free_slice<u8>(st.alloc, b);
+    st.slots.push(CacheSlot { buf: b }) catch return err(KvError.OutOfMemory);
+    return ok((st.slots.len - 1) as u32);
+}
+
+/// Unpins a cache slot.
+void release(mut DbState* st, u32 slot) {
+    st.lock.lock();
+    mut CacheSlot[] slots = all_mut(&mut st.slots);
+    assert(slots[slot].pins > 0, "kv: cache slot released more often than pinned");
+    slots[slot].pins -= 1;
+    st.lock.unlock();
+}
+
+/// Drops page `id` from the cache (it is about to be overwritten). Called with the lock held.
+void invalidate(mut DbState* st, u64 id) {
+    if (u32* hit = st.index.get(id)) {
+        u32 s = *hit;
+        mut CacheSlot[] slots = all_mut(&mut st.slots);
+        assert(slots[s].pins == 0, "kv: a page in use was reused");
+        slots[s].used = false;
+        _ = st.index.remove(id);
+    }
+}
+
+// ===== Transactions =====
+
+/// A node being changed by a write transaction.
+struct DNode {
+    bool leaf;
+    List<DEntry> entries;
+}
+
+/// One entry of a dirty node. Leaves use `key` / `val` (or an unchanged overflow chain), branches use
+/// `key` / `child`.
+struct DEntry {
+    u8[] key;
+    u8[] val;
+    bool ovf;
+    u64 ovf_page;
+    u32 ovf_crc;
+    usize vlen;
+    Ref child;
+}
+
+/// A table as seen by a write transaction. Slot 0 is the catalog of table names.
+struct TState {
+    u8[] name;
+    Ref root;
+    u64 count;
+    bool in_catalog;
+    bool modified;
+    bool dropped;
+}
+
+struct WState {
+    u64 txn;
+    List<DNode> nodes;
+    List<TState> tables;
+    /// Committed pages this transaction no longer uses.
+    List<u64> freed;
+    /// Bumped by every change, so cursors re-seek.
+    u64 epoch;
+}
+
+/// Shared transaction state (heap-allocated so transaction values can be moved).
+struct Core {
+    mut DbState* db;
+    u64 handle;
+    Commit snap;
+    usize reader;
+    bool writable;
+    /// Pins taken through `pin`, per cache slot (all released when the transaction ends).
+    Map<u32, u32> pins;
+    ArenaAllocator arena;
+    Scratch scratch;
+    mut WState? w;
+}
+
+/// A read-only snapshot. End it with `end()`.
+pub struct ReadTxn {
+    mut Core? c;
+}
+
+/// The single active write transaction. Finish it with `commit()` or `abort()`; a deferred `abort()`
+/// after `commit()` does nothing.
+pub struct WriteTxn {
+    mut Core? c;
+}
+
+/// Allocates a transaction core on the snapshot `snap`.
+Result<mut Core*, KvError> new_core(mut DbState* st, Commit snap, bool writable, usize reader) {
+    mut Core* c = mem.create<Core>(st.alloc) catch return err(KvError.OutOfMemory);
+    *c = Core {
+        db: st,
+        snap: snap,
+        reader: reader,
+        writable: writable,
+        pins: hmap.create<u32, u32>(st.alloc),
+        arena: ArenaAllocator { child: st.alloc },
+        scratch: Scratch { arena: ArenaAllocator { child: st.alloc } },
+    };
+    st.lock.lock();
+    c.handle = st.next_handle;
+    st.next_handle += 1;
+    st.lock.unlock();
+    return ok(c);
+}
+
+/// Releases every pin and all memory of `c`.
+void free_core(mut Core* c) {
+    mut DbState* st = c.db;
+    st.lock.lock();
+    mut CacheSlot[] slots = all_mut(&mut st.slots);
+    for (e in c.pins.entries()) {
+        assert(slots[e.key].pins >= e.value, "kv: transaction pins match the cache");
+        slots[e.key].pins -= e.value;
+    }
+    st.lock.unlock();
+    c.pins.destroy();
+    if (mut WState* w = c.w) {
+        mut DNode[] ns = all_mut(&mut w.nodes);
+        for (mut n* in ns) { n.entries.destroy(); }
+        w.nodes.destroy();
+        w.tables.destroy();
+        w.freed.destroy();
+        mem.destroy<WState>(st.alloc, w);
+    }
+    c.arena.destroy();
+    c.scratch.arena.destroy();
+    mem.destroy<Core>(st.alloc, c);
+}
+
+/// Pins page `id` for the transaction (released by `unpin` or when the transaction ends).
+Result<Pinned, KvError> pin(mut Core* c, u64 id, u32 crc) {
+    Pinned p = try fetch(c.db, id, crc);
+    errdefer release(c.db, p.slot);
+    _ = c.pins.get_or_put(p.slot, 0) catch return err(KvError.OutOfMemory);
+    if (mut u32* n = c.pins.get_mut(p.slot)) *n += 1;
+    return ok(p);
+}
+
+/// Releases one pin taken with `pin`.
+void unpin(mut Core* c, u32 slot) {
+    mut bool had = false;
+    if (mut u32* n = c.pins.get_mut(slot)) {
+        assert(*n > 0, "kv: unpin without pin");
+        *n -= 1;
+        had = true;
+    }
+    assert(had, "kv: unpin of an unknown slot");
+    release(c.db, slot);
+}
+
+/// Starts a read transaction on the latest commit.
+pub Result<ReadTxn, KvError> begin_read(Db* self) {
+    mut DbState* st = self.state();
+    st.lock.lock();
+    mut usize slot = st.readers.len;
+    for (i, r in st.readers) {
+        if (!r.used) {
+            slot = i;
+            break;
+        }
+    }
+    if (slot == st.readers.len) {
+        st.lock.unlock();
+        return err(KvError.TooManyReaders);
+    }
+    Commit snap = st.meta.cur;
+    st.readers[slot] = ReaderSlot { snap: snap.txn, used: true };
+    st.lock.unlock();
+    mut Core* c = new_core(st, snap, false, slot) catch (e) {
+        st.lock.lock();
+        st.readers[slot].used = false;
+        st.lock.unlock();
+        return err(e);
+    }
+    return ok(ReadTxn { c: c });
+}
+
+/// Starts the write transaction, waiting while another one is active.
+pub Result<WriteTxn, KvError> begin_write(Db* self) {
+    mut DbState* st = self.state();
+    st.writer.lock();
+    return start_write(st);
+}
+
+/// Starts the write transaction, or fails with `KvError.Locked` when another one is active.
+pub Result<WriteTxn, KvError> try_begin_write(Db* self) {
+    mut DbState* st = self.state();
+    if (!st.writer.try_lock()) return err(KvError.Locked);
+    return start_write(st);
+}
+
+/// Builds the write transaction state (the writer lock is held).
+Result<WriteTxn, KvError> start_write(mut DbState* st) {
+    errdefer st.writer.unlock();
+    st.lock.lock();
+    Commit snap = st.meta.cur;
+    st.lock.unlock();
+    mut Core* c = try new_core(st, snap, true, 0);
+    errdefer free_core(c);
+    mut WState* w = mem.create<WState>(st.alloc) catch return err(KvError.OutOfMemory);
+    *w = WState {
+        txn: snap.txn + 1,
+        nodes: list.create<DNode>(st.alloc),
+        tables: list.create<TState>(st.alloc),
+        freed: list.create<u64>(st.alloc),
+    };
+    c.w = w;
+    Ref cat = Ref { page: snap.catalog_root, crc: snap.catalog_crc, dirty: -1 };
+    w.tables.push(TState { root: cat, in_catalog: true }) catch return err(KvError.OutOfMemory);
+    return ok(WriteTxn { c: c });
+}
+
+/// Returns the core of a live read transaction.
+mut Core* rcore(ReadTxn* self) {
+    if (mut Core* c = self.c) {
+        c.scratch.arena.reset();
+        return c;
+    }
+    panic("kv: read transaction used after end()");
+}
+
+/// Returns the core of a live write transaction.
+mut Core* wcore(WriteTxn* self) {
+    if (mut Core* c = self.c) {
+        c.scratch.arena.reset();
+        return c;
+    }
+    panic("kv: write transaction used after commit() or abort()");
+}
+
+/// Returns the write state of a write-transaction core.
+mut WState* wstate(Core* c) {
+    if (mut WState* w = c.w) return w;
+    panic("kv: not a write transaction");
+}
+
+/// Ends the read transaction, releasing its snapshot. Views it returned become invalid. Calling it
+/// again does nothing.
+pub void end(mut ReadTxn* self) {
+    if (mut Core* c = self.c) {
+        mut DbState* st = c.db;
+        usize slot = c.reader;
+        free_core(c);
+        st.lock.lock();
+        st.readers[slot].used = false;
+        st.lock.unlock();
+    }
+    self.c = null;
+}
+
+/// Discards every change of the transaction. Does nothing after `commit()` or a previous `abort()`.
+pub void abort(mut WriteTxn* self) {
+    if (mut Core* c = self.c) {
+        mut DbState* st = c.db;
+        free_core(c);
+        st.writer.unlock();
+    }
+    self.c = null;
+}
+
+// ===== Tables =====
+
+/// A table opened in a transaction; valid only in that transaction.
+pub struct Table<K, V> {
+    TableDef<K, V> def;
+    u64 owner;
+    u32 slot;
+    Ref root;
+    u64 count;
+}
+
+/// Size of a catalog record (`u64 root, u32 crc, u32 pad, u64 count`).
+usize RECORD = 24;
+
+/// Opens an existing table.
+pub Result<Table<K, V>, KvError> table<K, V>(ReadTxn* self, TableDef<K, V> def) {
+    mut Core* c = self.rcore();
+    Ref cat = Ref { page: c.snap.catalog_root, crc: c.snap.catalog_crc, dirty: -1 };
+    Option<u8[]> rec = try raw_get(c, cat, string.as_bytes(def.name));
+    u8[] r = rec catch return err(KvError.TableNotFound);
+    if (r.len != RECORD) return err(KvError.BadValue);
+    Ref root = Ref { page: bytes.get_u64_le(r[0..8]), crc: bytes.get_u32_le(r[8..12]), dirty: -1 };
+    return ok(Table<K, V> { def: def, owner: c.handle, root: root, count: bytes.get_u64_le(r[16..24]) });
+}
+
+/// Finds or loads the write-transaction slot of table `name`; with `create`, adds a new empty table.
+/// Returns `none` when it does not exist and `create` is false.
+Result<Option<u32>, KvError> table_slot(mut Core* c, string name, bool create) {
+    if (name.len == 0 || name.len > page.max_key(c.db.page_size)) return err(KvError.KeyTooLarge);
+    mut WState* w = wstate(c);
+    mut bool dropped = false;
+    for (i, t in all(&w.tables)) {
+        if (i == 0 || string.from_bytes(t.name) != name) continue;
+        if (!t.dropped) return ok(some(i as u32));
+        dropped = true;
+    }
+    if (dropped && !create) return ok(none<u32>());
+    TState cat = all(&w.tables)[0];
+    mut Option<u8[]> rec = none();
+    // A table dropped earlier in this transaction is gone even though the catalog still lists it.
+    if (!dropped) rec = try raw_get(c, cat.root, string.as_bytes(name));
+    mut TState ts = TState { root: empty_ref() };
+    if (rec.is_some()) {
+        u8[] r = rec.unwrap();
+        if (r.len != RECORD) return err(KvError.BadValue);
+        ts.root = Ref { page: bytes.get_u64_le(r[0..8]), crc: bytes.get_u32_le(r[8..12]), dirty: -1 };
+        ts.count = bytes.get_u64_le(r[16..24]);
+        ts.in_catalog = true;
+    } else if (!create) {
+        return ok(none<u32>());
+    } else {
+        ts.modified = true;
+    }
+    ts.name = try copy_bytes(c, string.as_bytes(name));
+    w.tables.push(ts) catch return err(KvError.OutOfMemory);
+    return ok(some((w.tables.len - 1) as u32));
+}
+
+/// Opens table `def`, creating it (empty) when it does not exist.
+pub Result<Table<K, V>, KvError> open_table<K, V>(WriteTxn* self, TableDef<K, V> def) {
+    mut Core* c = self.wcore();
+    Option<u32> s = try table_slot(c, def.name, true);
+    return ok(Table<K, V> { def: def, owner: c.handle, slot: s.unwrap(), root: empty_ref() });
+}
+
+/// Opens an existing table.
+pub Result<Table<K, V>, KvError> table<K, V>(WriteTxn* self, TableDef<K, V> def) {
+    mut Core* c = self.wcore();
+    Option<u32> s = try table_slot(c, def.name, false);
+    u32 slot = s catch return err(KvError.TableNotFound);
+    return ok(Table<K, V> { def: def, owner: c.handle, slot: slot, root: empty_ref() });
+}
+
+/// Deletes table `name` and all of its entries. Returns whether it existed. Handles to it become invalid.
+pub Result<bool, KvError> delete_table(WriteTxn* self, string name) {
+    mut Core* c = self.wcore();
+    Option<u32> s = try table_slot(c, name, false);
+    u32 slot = s catch return ok(false);
+    mut WState* w = wstate(c);
+    mut TState[] ts = all_mut(&mut w.tables);
+    mut TState* t = &mut ts[slot];
+    t.dropped = true;
+    t.modified = true;
+    w.epoch += 1;
+    return ok(true);
+}
+
+/// Checks that table `t` belongs to transaction `c` and returns its current root.
+Ref table_root<K, V>(mut Core* c, Table<K, V>* t) {
+    assert(t.owner == c.handle, "kv: table handle used outside the transaction that opened it");
+    if (!c.writable) return t.root;
+    mut WState* w = wstate(c);
+    TState ts = all(&w.tables)[t.slot];
+    assert(!ts.dropped, "kv: table used after delete_table");
+    return ts.root;
+}
+
+/// Copies `b` into transaction memory.
+Result<u8[], KvError> copy_bytes(mut Core* c, u8[] b) {
+    if (b.len == 0) return ok(b);
+    mut u8[] out = mem.alloc_slice<u8>(&mut c.arena, b.len) catch return err(KvError.OutOfMemory);
+    _ = bytes.copy(out, b);
+    u8[] ro = out;
+    return ok(ro);
+}
+
+// ===== Reading =====
+
+/// A node being read: a pinned committed page or a dirty node.
+struct NodeView {
+    int dirty;
+    u32 slot;
+    u8[] buf;
+}
+
+/// Loads the node `r` refers to (pinning committed pages).
+Result<NodeView, KvError> load(mut Core* c, Ref r) {
+    if (r.dirty >= 0) return ok(NodeView { dirty: r.dirty });
+    Pinned p = try pin(c, r.page, r.crc);
+    u8[] buf = p.buf;
+    u8 k = page.kind(buf);
+    bool bad = (k != page.KIND_LEAF && k != page.KIND_BRANCH) || page.count(buf) == 0;
+    if (bad || page.HEADER + 2 * page.count(buf) > buf.len) {
+        unpin(c, p.slot);
+        return err(corrupt(r.page));
+    }
+    return ok(NodeView { dirty: -1, slot: p.slot, buf: buf });
+}
+
+/// Releases a view from `load`.
+void unload(mut Core* c, NodeView v) {
+    if (v.dirty < 0) unpin(c, v.slot);
+}
+
+/// The dirty node `i` (valid until the next node is added).
+mut DNode* dnode(Core* c, int i) {
+    return &mut all_mut(&mut wstate(c).nodes)[i as usize];
+}
+
+/// `true` for leaves.
+bool nv_leaf(Core* c, NodeView v) {
+    if (v.dirty >= 0) return dnode(c, v.dirty).leaf;
+    return page.kind(v.buf) == page.KIND_LEAF;
+}
+
+/// Number of entries.
+usize nv_count(Core* c, NodeView v) {
+    if (v.dirty >= 0) return dnode(c, v.dirty).entries.len;
+    return page.count(v.buf);
+}
+
+/// Key of entry `i` (leaf key or branch separator).
+u8[] nv_key(Core* c, NodeView v, usize i) {
+    if (v.dirty >= 0) return all(&dnode(c, v.dirty).entries)[i].key;
+    if (page.kind(v.buf) == page.KIND_LEAF) return page.leaf_key(v.buf, i);
+    return page.branch_key(v.buf, i);
+}
+
+/// Child `i` of a branch.
+Ref nv_child(Core* c, NodeView v, usize i) {
+    if (v.dirty >= 0) return all(&dnode(c, v.dirty).entries)[i].child;
+    return Ref { page: page.branch_child(v.buf, i), crc: page.branch_crc(v.buf, i), dirty: -1 };
+}
+
+/// The child index of a branch covering `key`.
+usize nv_branch_search(Core* c, NodeView v, u8[] key) {
+    if (v.dirty < 0) return page.branch_search(v.buf, key);
+    DNode* n = dnode(c, v.dirty);
+    return dbranch_search(n, key);
+}
+
+/// Branch search over a dirty node.
+usize dbranch_search(DNode* n, u8[] key) {
+    DEntry[] es = all(&n.entries);
+    mut usize lo = 1;
+    mut usize hi = es.len;
+    while (lo < hi) {
+        usize mid = lo + (hi - lo) / 2;
+        if (bytes.compare(es[mid].key, key) == Ordering.Greater) hi = mid;
+        else lo = mid + 1;
+    }
+    return lo - 1;
+}
+
+/// Leaf search over a node view.
+Search nv_leaf_search(Core* c, NodeView v, u8[] key) {
+    if (v.dirty < 0) return page.leaf_search(v.buf, key);
+    return dleaf_search(dnode(c, v.dirty), key);
+}
+
+/// Leaf search over a dirty node.
+Search dleaf_search(DNode* n, u8[] key) {
+    DEntry[] es = all(&n.entries);
+    mut usize lo = 0;
+    mut usize hi = es.len;
+    while (lo < hi) {
+        usize mid = lo + (hi - lo) / 2;
+        Ordering o = bytes.compare(es[mid].key, key);
+        if (o == Ordering.Equal) return Search { found: true, index: mid };
+        if (o == Ordering.Less) lo = mid + 1;
+        else hi = mid;
+    }
+    return Search { found: false, index: lo };
+}
+
+/// The value of leaf entry `i`: a view of the page / transaction memory, or an overflow chain
+/// reassembled into transaction memory.
+Result<u8[], KvError> nv_value(mut Core* c, NodeView v, usize i) {
+    if (v.dirty >= 0) {
+        DEntry e = all(&dnode(c, v.dirty).entries)[i];
+        if (!e.ovf) return ok(e.val);
+        return read_overflow(c, e.ovf_page, e.ovf_crc, e.vlen);
+    }
+    if (!page.leaf_is_overflow(v.buf, i)) return ok(page.leaf_val(v.buf, i));
+    return read_overflow(c, page.leaf_ovf_page(v.buf, i), page.leaf_ovf_crc(v.buf, i), page.leaf_val_len(v.buf, i));
+}
+
+/// Reassembles an overflow value of `len` bytes into transaction memory, verifying every page.
+Result<u8[], KvError> read_overflow(mut Core* c, u64 first, u32 first_crc, usize len) {
+    if (len == 0) return ok(@slice(&EMPTY_BYTE[0], 0));
+    mut u8[] out = mem.alloc_slice<u8>(&mut c.arena, len) catch return err(KvError.OutOfMemory);
+    mut usize at = 0;
+    mut u64 id = first;
+    mut u32 crc = first_crc;
+    usize max_pages = len / page.overflow_capacity(c.db.page_size) + 2;
+    for (_ in 0..max_pages) {
+        if (id == 0) break;
+        Pinned p = try pin(c, id, crc);
+        u8[] buf = p.buf;
+        bool ok_kind = page.kind(buf) == page.KIND_OVERFLOW;
+        u8[] data = page.overflow_data(buf);
+        if (!ok_kind || at + data.len > len) {
+            unpin(c, p.slot);
+            return err(corrupt(id));
+        }
+        _ = bytes.copy(@slice(&mut out[at], data.len), data);
+        at += data.len;
+        u64 next = page.chain_next(buf);
+        crc = page.chain_next_crc(buf);
+        unpin(c, p.slot);
+        id = next;
+    }
+    if (at != len || id != 0) return err(corrupt(first));
+    u8[] ro = out;
+    return ok(ro);
+}
+
+/// Looks `key` up in the tree at `root`. The value is a view of transaction memory, valid until the
+/// transaction ends.
+Result<Option<u8[]>, KvError> raw_get(mut Core* c, Ref root, u8[] key) {
+    if (is_empty_ref(root)) return ok(none<u8[]>());
+    mut Ref cur = root;
+    for (_ in 0..MAX_DEPTH) {
+        NodeView v = try load(c, cur);
+        defer unload(c, v);
+        if (!nv_leaf(c, v)) {
+            cur = nv_child(c, v, nv_branch_search(c, v, key));
+            continue;
+        }
+        Search s = nv_leaf_search(c, v, key);
+        if (!s.found) return ok(none<u8[]>());
+        // Copy the value into transaction memory and release the leaf right away: pinning every leaf a
+        // long transaction reads would fill the cache with unevictable pages. (Overflow values are
+        // already reassembled into transaction memory; cursors stay zero-copy.)
+        u8[] val = try nv_value(c, v, s.index);
+        if (v.dirty < 0 && !page.leaf_is_overflow(v.buf, s.index)) {
+            return ok(some(try copy_bytes(c, val)));
+        }
+        return ok(some(val));
+    }
+    return err(corrupt(root.page));
+}
+
+/// Encodes a key with the table's codec, checking its length.
+Result<u8[], KvError> encode_key<K, V>(mut Core* c, Table<K, V>* t, K key) {
+    u8[] kb = t.def.key.encode(&key, &mut c.scratch);
+    if (kb.len > page.max_key(c.db.page_size)) return err(KvError.KeyTooLarge);
+    return ok(kb);
+}
+
+/// Looks up `key` and decodes the value (a view valid until the transaction ends).
+Result<Option<V>, KvError> get_in<K, V>(mut Core* c, Table<K, V>* t, K key) {
+    Ref root = table_root(c, t);
+    u8[] kb = try encode_key(c, t, key);
+    Option<u8[]> raw = try raw_get(c, root, kb);
+    u8[] bytes_val = raw catch return ok(none<V>());
+    return ok(some(try t.def.value.decode(bytes_val)));
+}
+
+/// Looks up `key`, copying the stored bytes into `alloc` before decoding, so the value outlives the
+/// transaction (free the copy with `mem.free_slice` on the bytes the codec returned, if they are views).
+Result<Option<V>, KvError> get_copy_in<K, V>(mut Core* c, Table<K, V>* t, K key, mut Allocator alloc) {
+    Ref root = table_root(c, t);
+    u8[] kb = try encode_key(c, t, key);
+    Option<u8[]> raw = try raw_get(c, root, kb);
+    u8[] src = raw catch return ok(none<V>());
+    mut u8[] copy = @slice(&mut EMPTY_BYTE[0], 0);
+    if (src.len > 0) {
+        copy = mem.alloc_slice<u8>(alloc, src.len) catch return err(KvError.OutOfMemory);
+        _ = bytes.copy(copy, src);
+    }
+    return ok(some(try t.def.value.decode(copy)));
+}
+
+/// Returns the value stored under `key`, or `none`. A view in the value stays valid until `end()`.
+pub Result<Option<V>, KvError> get<K, V>(ReadTxn* self, Table<K, V> t, K key) {
+    return get_in(self.rcore(), &t, key);
+}
+
+/// Like `get`, but the stored bytes are first copied into `alloc`, so views in the value stay valid
+/// after the transaction ends.
+pub Result<Option<V>, KvError> get_copy<K, V>(ReadTxn* self, Table<K, V> t, K key, mut Allocator alloc) {
+    return get_copy_in(self.rcore(), &t, key, alloc);
+}
+
+/// Returns `true` if `key` is present.
+pub Result<bool, KvError> contains<K, V>(ReadTxn* self, Table<K, V> t, K key) {
+    mut Core* c = self.rcore();
+    u8[] kb = try encode_key(c, &t, key);
+    Option<u8[]> raw = try raw_get(c, table_root(c, &t), kb);
+    return ok(raw.is_some());
+}
+
+/// Number of entries in the table.
+pub u64 count<K, V>(ReadTxn* self, Table<K, V> t) {
+    mut Core* c = self.rcore();
+    assert(t.owner == c.handle, "kv: table handle used outside the transaction that opened it");
+    return t.count;
+}
+
+/// Returns the value stored under `key` (including this transaction's own changes), or `none`.
+pub Result<Option<V>, KvError> get<K, V>(WriteTxn* self, Table<K, V> t, K key) {
+    return get_in(self.wcore(), &t, key);
+}
+
+/// Like `get`, but the stored bytes are first copied into `alloc`.
+pub Result<Option<V>, KvError> get_copy<K, V>(WriteTxn* self, Table<K, V> t, K key, mut Allocator alloc) {
+    return get_copy_in(self.wcore(), &t, key, alloc);
+}
+
+/// Returns `true` if `key` is present.
+pub Result<bool, KvError> contains<K, V>(WriteTxn* self, Table<K, V> t, K key) {
+    mut Core* c = self.wcore();
+    u8[] kb = try encode_key(c, &t, key);
+    Option<u8[]> raw = try raw_get(c, table_root(c, &t), kb);
+    return ok(raw.is_some());
+}
+
+/// Number of entries in the table (including this transaction's changes).
+pub u64 count<K, V>(WriteTxn* self, Table<K, V> t) {
+    mut Core* c = self.wcore();
+    _ = table_root(c, &t);
+    return all(&wstate(c).tables)[t.slot].count;
+}
+
+// ===== Cursors =====
+
+/// One level of a cursor's path.
+struct Frame {
+    NodeView v;
+    usize pos;
+}
+
+/// Iterates a table in key order (forward with `next`, backward with `prev`) within optional bounds.
+/// `key()` / `value()` decode the current entry; views they return are valid until the cursor moves.
+/// After the loop, `status()` reports an error that stopped it early.
+///
+/// In a write transaction the cursor sees the transaction's own changes, and it may be used across
+/// `put` / `delete` calls: it continues after the last key it returned.
+pub struct Cursor<K, V> {
+    mut Core* c;
+    TableDef<K, V> def;
+    u64 owner;
+    u32 slot;
+    Ref root;
+    /// Bounds: 0 none, 1 included, 2 excluded.
+    u8 lo_kind;
+    u8 hi_kind;
+    u8[] lo;
+    u8[] hi;
+    Frame[32] stack;
+    usize depth;
+    /// 0 fresh, 1 positioned, 2 finished.
+    u8 state;
+    mut u8[] last;
+    usize last_len;
+    u64 epoch;
+    bool failed;
+    KvError error;
+}
+
+/// Encodes a bound into transaction memory: (kind, bytes).
+Result<u8[], KvError> bound_bytes<K, V>(mut Core* c, Table<K, V>* t, Bound<K> b, mut u8* kind) {
+    match (b) {
+        Bound.Unbounded => {
+            *kind = 0;
+            return ok(@slice(&EMPTY_BYTE[0], 0));
+        };
+        Bound.Included { key } => {
+            *kind = 1;
+            u8[] kb = try encode_key(c, t, key);
+            return copy_bytes(c, kb);
+        };
+        Bound.Excluded { key } => {
+            *kind = 2;
+            u8[] kb = try encode_key(c, t, key);
+            return copy_bytes(c, kb);
+        };
+    }
+}
+
+/// Builds a cursor over `t` between `lo` and `hi`.
+Cursor<K, V> make_cursor<K, V>(mut Core* c, Table<K, V> t, Bound<K> lo, Bound<K> hi) {
+    mut Cursor<K, V> cur = Cursor<K, V> { c: c, def: t.def, owner: t.owner, slot: t.slot, root: table_root(c, &t) };
+    cur.lo = bound_bytes(c, &t, lo, &mut cur.lo_kind) catch (e) { cur.failed = true; cur.error = e; return cur; }
+    cur.hi = bound_bytes(c, &t, hi, &mut cur.hi_kind) catch (e) { cur.failed = true; cur.error = e; return cur; }
+    if (c.writable) {
+        cur.last = mem.alloc_slice<u8>(&mut c.arena, page.max_key(c.db.page_size) + 1) catch {
+            cur.failed = true;
+            cur.error = KvError.OutOfMemory;
+            return cur;
+        }
+        cur.epoch = wstate(c).epoch;
+    }
+    return cur;
+}
+
+/// Iterates the entries with `lo <= key <= hi` (as the bounds allow).
+pub Cursor<K, V> range<K, V>(ReadTxn* self, Table<K, V> t, Bound<K> lo, Bound<K> hi) {
+    return make_cursor(self.rcore(), t, lo, hi);
+}
+
+/// Iterates every entry.
+pub Cursor<K, V> scan<K, V>(ReadTxn* self, Table<K, V> t) {
+    return make_cursor(self.rcore(), t, unbounded<K>(), unbounded<K>());
+}
+
+/// Iterates the entries whose encoded key starts with the encoding of `prefix`.
+pub Cursor<K, V> prefix<K, V>(ReadTxn* self, Table<K, V> t, K prefix) {
+    return make_prefix(self.rcore(), t, prefix);
+}
+
+/// Iterates the entries with `lo <= key <= hi` (as the bounds allow), including this transaction's changes.
+pub Cursor<K, V> range<K, V>(WriteTxn* self, Table<K, V> t, Bound<K> lo, Bound<K> hi) {
+    return make_cursor(self.wcore(), t, lo, hi);
+}
+
+/// Iterates every entry, including this transaction's changes.
+pub Cursor<K, V> scan<K, V>(WriteTxn* self, Table<K, V> t) {
+    return make_cursor(self.wcore(), t, unbounded<K>(), unbounded<K>());
+}
+
+/// Iterates the entries whose encoded key starts with the encoding of `prefix`.
+pub Cursor<K, V> prefix<K, V>(WriteTxn* self, Table<K, V> t, K prefix) {
+    return make_prefix(self.wcore(), t, prefix);
+}
+
+/// Builds a prefix cursor: `[prefix, next(prefix))`.
+Cursor<K, V> make_prefix<K, V>(mut Core* c, Table<K, V> t, K prefix) {
+    mut Cursor<K, V> cur = make_cursor(c, t, unbounded<K>(), unbounded<K>());
+    if (cur.failed) return cur;
+    u8[] kb = encode_key(c, &t, prefix) catch (e) { cur.failed = true; cur.error = e; return cur; }
+    cur.lo = copy_bytes(c, kb) catch (e) { cur.failed = true; cur.error = e; return cur; }
+    cur.lo_kind = 1;
+    // Upper bound: the prefix with trailing 0xff bytes dropped and its last byte incremented.
+    mut usize n = cur.lo.len;
+    while (n > 0 && cur.lo[n - 1] == 0xff) { n -= 1; }
+    if (n == 0) return cur;
+    u8[] hi = copy_bytes(c, cur.lo[0..n]) catch (e) { cur.failed = true; cur.error = e; return cur; }
+    mut u8[] h = @slice(hi.ptr as mut u8*, n);
+    h[n - 1] += 1;
+    cur.hi = h;
+    cur.hi_kind = 2;
+    return cur;
+}
+
+/// Records an error and stops the cursor.
+bool fail<K, V>(mut Cursor<K, V>* self, KvError e) {
+    self.clear_stack();
+    self.failed = true;
+    self.error = e;
+    self.state = 2;
+    return false;
+}
+
+/// Releases every node on the path.
+void clear_stack<K, V>(mut Cursor<K, V>* self) {
+    while (self.depth > 0) {
+        self.depth -= 1;
+        unload(self.c, self.stack[self.depth].v);
+    }
+}
+
+/// The current root of the cursor's table (it changes while a write transaction modifies it).
+Ref cur_root<K, V>(Cursor<K, V>* self) {
+    if (!self.c.writable) return self.root;
+    return all(&wstate(self.c).tables)[self.slot].root;
+}
+
+/// Descends from the root to the leaf covering `key` (`key` empty and `leftmost`/`rightmost` flags pick
+/// the extreme leaves). Leaves the path on the stack with the leaf position at the search result.
+Status<KvError> descend<K, V>(mut Cursor<K, V>* self, u8[] key, u8 mode) {
+    // mode: 0 = search `key`, 1 = leftmost, 2 = rightmost
+    self.clear_stack();
+    Ref root = self.cur_root();
+    if (is_empty_ref(root)) return Status.Ok;
+    mut Ref r = root;
+    for (_ in 0..MAX_DEPTH) {
+        NodeView v = try load(self.c, r);
+        usize n = nv_count(self.c, v);
+        mut usize pos = 0;
+        bool leaf = nv_leaf(self.c, v);
+        if (mode == 2) pos = n - 1;
+        else if (mode == 0 && leaf) pos = nv_leaf_search(self.c, v, key).index;
+        else if (mode == 0) pos = nv_branch_search(self.c, v, key);
+        if (mode == 2 && leaf) pos = n;
+        self.stack[self.depth] = Frame { v: v, pos: pos };
+        self.depth += 1;
+        if (leaf) return Status.Ok;
+        r = nv_child(self.c, v, pos);
+    }
+    return Status.Err { error: corrupt(root.page) };
+}
+
+/// Moves to the next leaf entry from the current path (pos may be past the leaf's end). Returns false
+/// at the end of the tree.
+Result<bool, KvError> settle_forward<K, V>(mut Cursor<K, V>* self) {
+    for (_ in 0..(2 * MAX_DEPTH + 2)) {
+        if (self.depth == 0) return ok(false);
+        Frame top = self.stack[self.depth - 1];
+        usize n = nv_count(self.c, top.v);
+        if (top.pos < n && nv_leaf(self.c, top.v)) return ok(true);
+        if (top.pos < n) {
+            NodeView v = try load(self.c, nv_child(self.c, top.v, top.pos));
+            self.stack[self.depth] = Frame { v: v, pos: 0 };
+            self.depth += 1;
+            continue;
+        }
+        // This node is exhausted: pop it and advance the parent.
+        self.depth -= 1;
+        unload(self.c, top.v);
+        if (self.depth > 0) self.stack[self.depth - 1].pos += 1;
+    }
+    return err(corrupt(self.cur_root().page));
+}
+
+/// Moves to the previous leaf entry; `pos` is one past the wanted entry (0 = before this node).
+Result<bool, KvError> settle_backward<K, V>(mut Cursor<K, V>* self) {
+    for (_ in 0..(2 * MAX_DEPTH + 2)) {
+        if (self.depth == 0) return ok(false);
+        Frame top = self.stack[self.depth - 1];
+        bool leaf = nv_leaf(self.c, top.v);
+        if (top.pos > 0 && leaf) return ok(true);
+        if (top.pos > 0) {
+            NodeView v = try load(self.c, nv_child(self.c, top.v, top.pos - 1));
+            self.stack[self.depth - 1].pos -= 1;
+            usize n = nv_count(self.c, v);
+            self.stack[self.depth] = Frame { v: v, pos: n };
+            self.depth += 1;
+            continue;
+        }
+        self.depth -= 1;
+        unload(self.c, top.v);
+    }
+    return err(corrupt(self.cur_root().page));
+}
+
+/// Key under the cursor (backward mode stores one past the entry).
+u8[] raw_key_at<K, V>(Cursor<K, V>* self, bool backward) {
+    Frame top = self.stack[self.depth - 1];
+    if (backward) return nv_key(self.c, top.v, top.pos - 1);
+    return nv_key(self.c, top.v, top.pos);
+}
+
+/// `true` when `k` is past the upper bound.
+bool past_hi<K, V>(Cursor<K, V>* self, u8[] k) {
+    if (self.hi_kind == 0) return false;
+    Ordering o = bytes.compare(k, self.hi);
+    return o == Ordering.Greater || (o == Ordering.Equal && self.hi_kind == 2);
+}
+
+/// `true` when `k` is before the lower bound.
+bool before_lo<K, V>(Cursor<K, V>* self, u8[] k) {
+    if (self.lo_kind == 0) return false;
+    Ordering o = bytes.compare(k, self.lo);
+    return o == Ordering.Less || (o == Ordering.Equal && self.lo_kind == 2);
+}
+
+/// Remembers the current key (write transactions re-seek from it after changes).
+void remember<K, V>(mut Cursor<K, V>* self, u8[] k) {
+    if (!self.c.writable) return;
+    _ = bytes.copy(self.last, k);
+    self.last_len = k.len;
+    self.epoch = wstate(self.c).epoch;
+}
+
+/// `true` when the write transaction changed since the cursor last moved.
+bool stale<K, V>(Cursor<K, V>* self) {
+    return self.c.writable && self.state == 1 && self.epoch != wstate(self.c).epoch;
+}
+
+/// Positions at the first entry `>= key` (`> key` when `exclusive`) and reports whether one exists.
+Result<bool, KvError> seek_forward<K, V>(mut Cursor<K, V>* self, u8[] key, bool exclusive, u8 mode) {
+    try self.descend(key, mode);
+    if (self.depth > 0 && mode == 0 && exclusive) {
+        Frame top = self.stack[self.depth - 1];
+        if (top.pos < nv_count(self.c, top.v) && bytes.equal(nv_key(self.c, top.v, top.pos), key)) {
+            self.stack[self.depth - 1].pos += 1;
+        }
+    }
+    return self.settle_forward();
+}
+
+/// Positions after the last entry `<= key` (`< key` when `exclusive`) and reports whether one exists.
+Result<bool, KvError> seek_backward<K, V>(mut Cursor<K, V>* self, u8[] key, bool exclusive, u8 mode) {
+    try self.descend(key, mode);
+    if (self.depth > 0 && mode == 0) {
+        // `pos` is the insertion point of `key`: entries before it are < key.
+        Frame top = self.stack[self.depth - 1];
+        if (!exclusive && top.pos < nv_count(self.c, top.v) && bytes.equal(nv_key(self.c, top.v, top.pos), key)) {
+            self.stack[self.depth - 1].pos += 1;
+        }
+    }
+    return self.settle_backward();
+}
+
+/// Moves to the next entry in key order; returns `false` at the end of the range (or on error, see
+/// `status()`).
+pub bool next<K, V>(mut Cursor<K, V>* self) {
+    if (self.failed || self.state == 2) return false;
+    mut Result<bool, KvError> moved = ok(false);
+    if (self.state == 0) {
+        moved = self.seek_forward(self.lo, self.lo_kind == 2, if_mode(self.lo_kind == 0, 1, 0));
+    } else if (self.stale()) {
+        moved = self.seek_forward(self.last[0..self.last_len], true, 0);
+    } else {
+        self.stack[self.depth - 1].pos += 1;
+        moved = self.settle_forward();
+    }
+    return self.finish_move(moved, false);
+}
+
+/// Moves to the previous entry in key order; on a fresh cursor, to the last entry of the range.
+pub bool prev<K, V>(mut Cursor<K, V>* self) {
+    if (self.failed || self.state == 2) return false;
+    mut Result<bool, KvError> moved = ok(false);
+    if (self.state == 0) {
+        moved = self.seek_backward(self.hi, self.hi_kind == 2, if_mode(self.hi_kind == 0, 2, 0));
+        if (moved.is_ok() && moved.unwrap()) self.stack[self.depth - 1].pos -= 1;
+    } else if (self.stale()) {
+        moved = self.seek_backward(self.last[0..self.last_len], true, 0);
+        if (moved.is_ok() && moved.unwrap()) self.stack[self.depth - 1].pos -= 1;
+    } else {
+        moved = self.settle_backward();
+        if (moved.is_ok() && moved.unwrap()) self.stack[self.depth - 1].pos -= 1;
+    }
+    return self.finish_move(moved, true);
+}
+
+/// Picks `a` when `c` holds, else `b`.
+u8 if_mode(bool c, u8 a, u8 b) {
+    if (c) return a;
+    return b;
+}
+
+/// Applies the bounds after a move.
+bool finish_move<K, V>(mut Cursor<K, V>* self, Result<bool, KvError> moved, bool backward) {
+    bool ok_moved = moved catch (e) return self.fail(e);
+    if (!ok_moved) {
+        self.clear_stack();
+        self.state = 2;
+        return false;
+    }
+    u8[] k = self.raw_key_at(false);
+    if ((!backward && self.past_hi(k)) || (backward && self.before_lo(k))) {
+        self.clear_stack();
+        self.state = 2;
+        return false;
+    }
+    self.state = 1;
+    self.remember(k);
+    return true;
+}
+
+/// Positions at the first entry `>= key` within the range; returns whether there is one. Continue with
+/// `next()` / `prev()`.
+pub bool seek<K, V>(mut Cursor<K, V>* self, K key) {
+    if (self.failed) return false;
+    Table<K, V> t = Table<K, V> { def: self.def, owner: self.owner, slot: self.slot, root: self.root };
+    u8[] kb = encode_key(self.c, &t, key) catch (e) return self.fail(e);
+    mut u8[] target = @slice(kb.ptr as mut u8*, kb.len);
+    bool use_lo = self.lo_kind != 0 && bytes.compare(target, self.lo) != Ordering.Greater;
+    if (use_lo) {
+        var moved = self.seek_forward(self.lo, self.lo_kind == 2, 0);
+        return self.finish_move(moved, false);
+    }
+    var moved = self.seek_forward(target, false, 0);
+    return self.finish_move(moved, false);
+}
+
+/// The current key (decoded; views are valid until the cursor moves).
+///
+/// # Panics
+///
+/// Panics when the cursor is not on an entry or the key does not decode.
+pub K key<K, V>(Cursor<K, V>* self) {
+    assert(self.state == 1 && self.depth > 0, "kv: Cursor.key() without a current entry");
+    return self.def.key.decode(self.raw_key_at(false)).expect("kv: stored key does not decode");
+}
+
+/// The current value (decoded; views are valid until the cursor moves). Fails with `BadValue` when the
+/// codec rejects it, or `Corrupted` when an overflow page is damaged.
+pub Result<V, KvError> value<K, V>(Cursor<K, V>* self) {
+    assert(self.state == 1 && self.depth > 0, "kv: Cursor.value() without a current entry");
+    Frame top = self.stack[self.depth - 1];
+    u8[] raw = try nv_value(self.c, top.v, top.pos);
+    return self.def.value.decode(raw);
+}
+
+/// The error that stopped iteration, or `Status.Ok`.
+pub Status<KvError> status<K, V>(Cursor<K, V>* self) {
+    if (self.failed) return Status.Err { error: self.error };
+    return Status.Ok;
+}
+
+/// Releases the cursor's pages early (they are released anyway when the transaction ends).
+pub void close<K, V>(mut Cursor<K, V>* self) {
+    self.clear_stack();
+    self.state = 2;
+}
+
+// ===== Writing: dirty nodes =====
+
+/// Size of a leaf entry in a page (cell + slot).
+usize leaf_entry_size(DEntry e, usize ps) {
+    bool big = e.ovf || page.LEAF_CELL + e.key.len + e.val.len > page.max_cell(ps);
+    return page.leaf_cell_size(e.key.len, e.val.len, big) + 2;
+}
+
+/// Size of a branch entry in a page.
+usize branch_entry_size(DEntry e) {
+    return page.branch_cell_size(e.key.len) + 2;
+}
+
+/// Serialized size of dirty node `n`.
+usize node_size(DNode* n, usize ps) {
+    mut usize total = page.HEADER;
+    for (e in all(&n.entries)) {
+        if (n.leaf) total += leaf_entry_size(e, ps);
+        else total += branch_entry_size(e);
+    }
+    return total;
+}
+
+/// Adds a dirty node and returns its index.
+Result<int, KvError> push_node(mut Core* c, bool leaf) {
+    mut WState* w = wstate(c);
+    w.nodes.push(DNode { leaf: leaf, entries: list.create<DEntry>(c.db.alloc) }) catch return err(KvError.OutOfMemory);
+    return ok((w.nodes.len - 1) as int);
+}
+
+/// Appends an entry to dirty node `i`.
+Status<KvError> node_push(mut Core* c, int i, DEntry e) {
+    mut DNode[] ns = all_mut(&mut wstate(c).nodes);
+    ns[i as usize].entries.push(e) catch return Status.Err { error: KvError.OutOfMemory };
+    return Status.Ok;
+}
+
+/// Returns the dirty node for `r`, copying a committed page into memory (its page is freed by this
+/// transaction). An empty tree becomes an empty dirty leaf.
+Result<int, KvError> make_dirty(mut Core* c, Ref r) {
+    if (r.dirty >= 0) return ok(r.dirty);
+    if (is_empty_ref(r)) return push_node(c, true);
+    NodeView v = try load(c, r);
+    defer unload(c, v);
+    bool leaf = nv_leaf(c, v);
+    int ni = try push_node(c, leaf);
+    try copy_page_entries(c, v, ni, leaf);
+    wstate(c).freed.push(r.page) catch return err(KvError.OutOfMemory);
+    return ok(ni);
+}
+
+/// Copies the entries of committed page `v` into dirty node `ni`.
+Status<KvError> copy_page_entries(mut Core* c, NodeView v, int ni, bool leaf) {
+    for (i in 0..page.count(v.buf)) {
+        mut DEntry e = DEntry { child: empty_ref() };
+        u8[] kraw = nv_key(c, v, i);
+        e.key = try copy_bytes(c, kraw);
+        if (!leaf) {
+            e.child = nv_child(c, v, i);
+        } else if (page.leaf_is_overflow(v.buf, i)) {
+            e.ovf = true;
+            e.ovf_page = page.leaf_ovf_page(v.buf, i);
+            e.ovf_crc = page.leaf_ovf_crc(v.buf, i);
+            e.vlen = page.leaf_val_len(v.buf, i);
+        } else {
+            e.val = try copy_bytes(c, page.leaf_val(v.buf, i));
+            e.vlen = e.val.len;
+        }
+        try node_push(c, ni, e);
+    }
+    return Status.Ok;
+}
+
+/// Adds the pages of the overflow chain starting at `first` to the freed list.
+Status<KvError> free_overflow(mut Core* c, u64 first, u32 first_crc, usize len) {
+    mut u64 id = first;
+    mut u32 crc = first_crc;
+    usize max_pages = len / page.overflow_capacity(c.db.page_size) + 2;
+    for (_ in 0..max_pages) {
+        if (id == 0) return Status.Ok;
+        Pinned p = try pin(c, id, crc);
+        u64 next = page.chain_next(p.buf);
+        crc = page.chain_next_crc(p.buf);
+        unpin(c, p.slot);
+        wstate(c).freed.push(id) catch return Status.Err { error: KvError.OutOfMemory };
+        id = next;
+    }
+    return Status.Err { error: corrupt(first) };
+}
+
+/// Path from a root to a leaf: dirty node indices and the child position taken at each branch.
+struct Path {
+    int[32] node;
+    usize[32] pos;
+    usize depth;
+}
+
+/// Makes the path from table `slot`'s root to the leaf covering `key` dirty and returns it.
+Result<Path, KvError> dirty_path(mut Core* c, u32 slot, u8[] key) {
+    mut WState* w = wstate(c);
+    int ri = try make_dirty(c, all(&w.tables)[slot].root);
+    mut TState[] ts = all_mut(&mut w.tables);
+    ts[slot].root = Ref { dirty: ri };
+    mut Path p = Path {};
+    mut int cur = ri;
+    for (_ in 0..MAX_DEPTH) {
+        p.node[p.depth] = cur;
+        DNode* n = dnode(c, cur);
+        if (n.leaf) {
+            p.depth += 1;
+            return ok(p);
+        }
+        usize pos = dbranch_search(n, key);
+        p.pos[p.depth] = pos;
+        p.depth += 1;
+        int ci = try make_dirty(c, all(&n.entries)[pos].child);
+        mut DNode[] ns = all_mut(&mut wstate(c).nodes);
+        mut DEntry[] es = all_mut(&mut ns[cur as usize].entries);
+        es[pos].child = Ref { dirty: ci };
+        cur = ci;
+    }
+    return err(KvError.Corrupted { page: 0 });
+}
+
+/// Splits dirty node `ni` in two by size; returns the new right node.
+Result<int, KvError> split_node(mut Core* c, int ni) {
+    usize ps = c.db.page_size;
+    DNode* n = dnode(c, ni);
+    usize total = node_size(n, ps);
+    DEntry[] es = all(&n.entries);
+    assert(es.len >= 2, "kv: split of a node with fewer than two entries");
+    mut usize acc = page.HEADER;
+    mut usize cut = 1;
+    for (i, e in es) {
+        if (n.leaf) acc += leaf_entry_size(e, ps);
+        else acc += branch_entry_size(e);
+        if (acc * 2 >= total || i + 2 == es.len) {
+            cut = i + 1;
+            break;
+        }
+    }
+    int ri = try push_node(c, n.leaf);
+    for (i in cut..es.len) {
+        try node_push(c, ri, all(&dnode(c, ni).entries)[i]);
+    }
+    mut DNode[] ns = all_mut(&mut wstate(c).nodes);
+    ns[ni as usize].entries.truncate(cut);
+    return ok(ri);
+}
+
+/// Splits overfull nodes from the leaf upward along `p`, growing a new root when the root splits.
+Status<KvError> fix_overflow(mut Core* c, u32 slot, Path* p) {
+    usize ps = c.db.page_size;
+    mut usize level = p.depth;
+    while (level > 0) {
+        level -= 1;
+        int ni = p.node[level];
+        if (node_size(dnode(c, ni), ps) <= ps) return Status.Ok;
+        int ri = try split_node(c, ni);
+        DEntry sep = DEntry { key: all(&dnode(c, ri).entries)[0].key, child: Ref { dirty: ri } };
+        if (level == 0) {
+            int root = try push_node(c, false);
+            try node_push(c, root, DEntry { child: Ref { dirty: ni } });
+            try node_push(c, root, sep);
+            mut TState[] ts = all_mut(&mut wstate(c).tables);
+            ts[slot].root = Ref { dirty: root };
+            return Status.Ok;
+        }
+        mut DNode[] ns = all_mut(&mut wstate(c).nodes);
+        ns[p.node[level - 1] as usize].entries.insert(p.pos[level - 1] + 1, sep) catch return Status.Err { error: KvError.OutOfMemory };
+    }
+    return Status.Ok;
+}
+
+/// Inserts or replaces `key` in table `slot` (key and value already copied into transaction memory).
+Status<KvError> tree_put(mut Core* c, u32 slot, u8[] key, u8[] val) {
+    Path p = try dirty_path(c, slot, key);
+    int leaf = p.node[p.depth - 1];
+    Search s = dleaf_search(dnode(c, leaf), key);
+    DEntry e = DEntry { key: key, val: val, vlen: val.len, child: empty_ref() };
+    mut WState* w = wstate(c);
+    w.epoch += 1;
+    if (s.found) {
+        DEntry old = all(&dnode(c, leaf).entries)[s.index];
+        if (old.ovf) {
+            try free_overflow(c, old.ovf_page, old.ovf_crc, old.vlen);
+        }
+        mut DNode[] ns = all_mut(&mut w.nodes);
+        mut DEntry[] es = all_mut(&mut ns[leaf as usize].entries);
+        es[s.index] = e;
+    } else {
+        mut DNode[] ns = all_mut(&mut w.nodes);
+        ns[leaf as usize].entries.insert(s.index, e) catch return Status.Err { error: KvError.OutOfMemory };
+        mut TState[] ts = all_mut(&mut w.tables);
+        ts[slot].count += 1;
+    }
+    mut TState[] ts = all_mut(&mut w.tables);
+    ts[slot].modified = true;
+    return fix_overflow(c, slot, &p);
+}
+
+/// Merges underfull nodes upward along `p` after a delete and shrinks the root.
+Status<KvError> fix_underflow(mut Core* c, u32 slot, Path* p) {
+    usize ps = c.db.page_size;
+    mut usize level = p.depth - 1;
+    while (level > 0) {
+        int ni = p.node[level];
+        DNode* n = dnode(c, ni);
+        if (n.entries.len > 0 && node_size(n, ps) >= ps / 4) break;
+        int parent = p.node[level - 1];
+        usize pos = p.pos[level - 1];
+        DNode* pn = dnode(c, parent);
+        if (pn.entries.len < 2) break;
+        mut usize left = pos;
+        if (pos == 0) left = 1;
+        left -= 1;
+        if (!(try merge_children(c, parent, left))) break;
+        level -= 1;
+    }
+    return shrink_root(c, slot);
+}
+
+/// Merges child `left + 1` of dirty branch `parent` into child `left` when they fit one page. Returns
+/// whether it merged.
+Result<bool, KvError> merge_children(mut Core* c, int parent, usize left) {
+    usize ps = c.db.page_size;
+    DEntry[] pes = all(&dnode(c, parent).entries);
+    int li = try make_dirty(c, pes[left].child);
+    int ri = try make_dirty(c, all(&dnode(c, parent).entries)[left + 1].child);
+    mut DNode[] ns = all_mut(&mut wstate(c).nodes);
+    mut DEntry[] pe = all_mut(&mut ns[parent as usize].entries);
+    pe[left].child = Ref { dirty: li };
+    pe[left + 1].child = Ref { dirty: ri };
+    DNode* l = dnode(c, li);
+    DNode* r = dnode(c, ri);
+    if (node_size(l, ps) + node_size(r, ps) - page.HEADER > ps) return ok(false);
+    u8[] sep = all(&dnode(c, parent).entries)[left + 1].key;
+    for (i, e in all(&r.entries)) {
+        mut DEntry moved = e;
+        // A branch's first separator is ignored; it becomes meaningful again after the merge.
+        if (i == 0 && !r.leaf) moved.key = sep;
+        try node_push(c, li, moved);
+    }
+    mut DNode[] ns2 = all_mut(&mut wstate(c).nodes);
+    ns2[ri as usize].entries.clear();
+    _ = ns2[parent as usize].entries.remove(left + 1);
+    return ok(true);
+}
+
+/// Replaces a root branch with a single child by that child, and an empty root leaf by the empty tree.
+Status<KvError> shrink_root(mut Core* c, u32 slot) {
+    for (_ in 0..MAX_DEPTH) {
+        Ref root = all(&wstate(c).tables)[slot].root;
+        if (root.dirty < 0) return Status.Ok;
+        DNode* n = dnode(c, root.dirty);
+        mut TState[] ts = all_mut(&mut wstate(c).tables);
+        if (n.leaf && n.entries.len == 0) {
+            ts[slot].root = empty_ref();
+            return Status.Ok;
+        }
+        if (n.leaf || n.entries.len != 1) return Status.Ok;
+        ts[slot].root = all(&n.entries)[0].child;
+    }
+    return Status.Ok;
+}
+
+/// Removes `key` from table `slot`. Returns whether it was present.
+Result<bool, KvError> tree_delete(mut Core* c, u32 slot, u8[] key) {
+    Option<u8[]> present = try raw_get(c, all(&wstate(c).tables)[slot].root, key);
+    if (present.is_none()) return ok(false);
+    Path p = try dirty_path(c, slot, key);
+    int leaf = p.node[p.depth - 1];
+    Search s = dleaf_search(dnode(c, leaf), key);
+    assert(s.found, "kv: key found by lookup is in the dirty path");
+    DEntry old = all(&dnode(c, leaf).entries)[s.index];
+    if (old.ovf) {
+        try free_overflow(c, old.ovf_page, old.ovf_crc, old.vlen);
+    }
+    mut WState* w = wstate(c);
+    mut DNode[] ns = all_mut(&mut w.nodes);
+    _ = ns[leaf as usize].entries.remove(s.index);
+    mut TState[] ts = all_mut(&mut w.tables);
+    ts[slot].count -= 1;
+    ts[slot].modified = true;
+    w.epoch += 1;
+    try fix_underflow(c, slot, &p);
+    return ok(true);
+}
+
+/// Inserts or replaces `key` → `value`.
+pub Status<KvError> put<K, V>(WriteTxn* self, Table<K, V> t, K key, V value) {
+    mut Core* c = self.wcore();
+    _ = table_root(c, &t);
+    u8[] kb = try encode_key(c, &t, key);
+    u8[] k = try copy_bytes(c, kb);
+    u8[] vb = t.def.value.encode(&value, &mut c.scratch);
+    u8[] v = try copy_bytes(c, vb);
+    return tree_put(c, t.slot, k, v);
+}
+
+/// Removes `key`; returns whether it was present.
+pub Result<bool, KvError> delete<K, V>(WriteTxn* self, Table<K, V> t, K key) {
+    mut Core* c = self.wcore();
+    _ = table_root(c, &t);
+    u8[] kb = try encode_key(c, &t, key);
+    u8[] k = try copy_bytes(c, kb);
+    return tree_delete(c, t.slot, k);
+}
+
+/// Removes every entry between `lo` and `hi`; returns how many were removed.
+pub Result<u64, KvError> delete_range<K, V>(WriteTxn* self, Table<K, V> t, Bound<K> lo, Bound<K> hi) {
+    mut Core* c = self.wcore();
+    u64 limit = all(&wstate(c).tables)[t.slot].count;
+    mut u64 removed = 0;
+    mut Cursor<K, V> cur = make_cursor(c, t, lo, hi);
+    defer cur.close();
+    for (_ in 0..limit) {
+        if (!cur.next()) break;
+        Frame top = cur.stack[cur.depth - 1];
+        u8[] k = try copy_bytes(c, nv_key(c, top.v, top.pos));
+        cur.clear_stack();
+        _ = try tree_delete(c, t.slot, k);
+        removed += 1;
+    }
+    try cur.status();
+    return ok(removed);
+}
+
+// ===== Commit =====
+
+/// Page allocation and bookkeeping while a commit writes.
+struct CommitCtx {
+    /// Reusable free pages (taken from the front).
+    List<FreeEntry> reuse;
+    usize reuse_pos;
+    /// Free pages that must not be reused yet.
+    List<FreeEntry> keep;
+    u64 page_count;
+    /// Pages written by this commit with their checksums.
+    List<FreeEntry> written;
+    mut u8[] buf;
+}
+
+/// Allocates a page for this commit.
+u64 alloc_page(mut CommitCtx* cc) {
+    if (cc.reuse_pos < cc.reuse.len) {
+        u64 id = all(&cc.reuse)[cc.reuse_pos].page;
+        cc.reuse_pos += 1;
+        return id;
+    }
+    u64 id = cc.page_count;
+    cc.page_count += 1;
+    return id;
+}
+
+/// Writes `cc.buf` as page `id`.
+Status<KvError> write_page(mut Core* c, u64 id, u8[] buf) {
+    assert(id >= 2, "kv: never overwrite a meta page here");
+    c.db.store.write_at(id * (c.db.page_size as u64), buf) catch (e) return Status.Err { error: io_err(e) };
+    return Status.Ok;
+}
+
+/// Allocates, checksums and writes the page in `cc.buf`, recording it in the dirty list.
+Result<Ref, KvError> emit_page(mut Core* c, mut CommitCtx* cc, bool record) {
+    u64 id = alloc_page(cc);
+    u32 crc = page.checksum(cc.buf);
+    try write_page(c, id, cc.buf);
+    if (record) {
+        cc.written.push(FreeEntry { page: id, txn: crc as u64 }) catch return err(KvError.OutOfMemory);
+    }
+    return ok(Ref { page: id, crc: crc, dirty: -1 });
+}
+
+/// Writes `val` as an overflow chain (last page first, so each page knows its successor's checksum).
+Result<Ref, KvError> write_overflow(mut Core* c, mut CommitCtx* cc, u8[] val) {
+    usize cap = page.overflow_capacity(c.db.page_size);
+    usize pages = (val.len + cap - 1) / cap;
+    mut Ref next = Ref { page: 0, crc: 0, dirty: -1 };
+    mut usize i = pages;
+    while (i > 0) {
+        i -= 1;
+        usize lo = i * cap;
+        usize hi = min(lo + cap, val.len);
+        page.init(cc.buf, page.KIND_OVERFLOW, wstate(c).txn);
+        page.set_overflow_data(cc.buf, val[lo..hi]);
+        page.set_chain_next(cc.buf, next.page, next.crc);
+        next = try emit_page(c, cc, true);
+    }
+    return ok(next);
+}
+
+/// Writes dirty leaf `ni` (and the overflow chains of its large new values).
+Result<Ref, KvError> write_leaf(mut Core* c, mut CommitCtx* cc, int ni) {
+    usize ps = c.db.page_size;
+    DEntry[] es = all(&dnode(c, ni).entries);
+    // Overflow chains first: their first page and checksum go into the cells.
+    for (i, e in es) {
+        if (e.ovf || page.LEAF_CELL + e.key.len + e.val.len <= page.max_cell(ps)) continue;
+        Ref r = try write_overflow(c, cc, e.val);
+        mut DNode[] ns = all_mut(&mut wstate(c).nodes);
+        mut DEntry[] me = all_mut(&mut ns[ni as usize].entries);
+        me[i].ovf = true;
+        me[i].ovf_page = r.page;
+        me[i].ovf_crc = r.crc;
+        me[i].vlen = e.val.len;
+    }
+    DEntry[] fin = all(&dnode(c, ni).entries);
+    assert(node_size(dnode(c, ni), ps) <= ps, "kv: leaf fits its page");
+    page.init(cc.buf, page.KIND_LEAF, wstate(c).txn);
+    page.set_count(cc.buf, fin.len);
+    mut usize off = page.HEADER + 2 * fin.len;
+    for (i, e in fin) {
+        if (e.ovf) off = page.put_leaf_cell(cc.buf, i, off, e.key, e.val[0..0], true, e.ovf_page, e.ovf_crc, e.vlen);
+        else off = page.put_leaf_cell(cc.buf, i, off, e.key, e.val, false, 0, 0, e.val.len);
+    }
+    return emit_page(c, cc, true);
+}
+
+/// Writes dirty branch `ni` (its children are already written).
+Result<Ref, KvError> write_branch(mut Core* c, mut CommitCtx* cc, int ni) {
+    DEntry[] es = all(&dnode(c, ni).entries);
+    assert(node_size(dnode(c, ni), c.db.page_size) <= c.db.page_size, "kv: branch fits its page");
+    page.init(cc.buf, page.KIND_BRANCH, wstate(c).txn);
+    page.set_count(cc.buf, es.len);
+    mut usize off = page.HEADER + 2 * es.len;
+    for (i, e in es) {
+        assert(e.child.dirty < 0, "kv: branch children are written first");
+        u8[] mut key = e.key;
+        if (i == 0) key = e.key[0..0];
+        off = page.put_branch_cell(cc.buf, i, off, key, e.child.page, e.child.crc);
+    }
+    return emit_page(c, cc, true);
+}
+
+/// Writes every dirty node of the tree at `root` bottom-up (explicit stack) and returns the new root.
+Result<Ref, KvError> write_tree(mut Core* c, mut CommitCtx* cc, Ref root) {
+    if (root.dirty < 0) return ok(root);
+    mut int[32] node = [];
+    mut usize[32] next = [];
+    mut usize depth = 1;
+    node[0] = root.dirty;
+    mut Ref result = root;
+    usize max_steps = wstate(c).nodes.len * 2 + 2;
+    for (_ in 0..max_steps) {
+        if (depth == 0) return ok(result);
+        int ni = node[depth - 1];
+        DNode* n = dnode(c, ni);
+        if (!n.leaf) {
+            mut usize j = next[depth - 1];
+            DEntry[] es = all(&n.entries);
+            while (j < es.len && es[j].child.dirty < 0) { j += 1; }
+            if (j < es.len) {
+                next[depth - 1] = j + 1;
+                assert(depth < MAX_DEPTH, "kv: tree deeper than MAX_DEPTH");
+                node[depth] = es[j].child.dirty;
+                next[depth] = 0;
+                depth += 1;
+                continue;
+            }
+        }
+        mut Ref wr = empty_ref();
+        if (n.leaf) wr = try write_leaf(c, cc, ni);
+        else wr = try write_branch(c, cc, ni);
+        depth -= 1;
+        if (depth == 0) {
+            result = wr;
+        } else {
+            mut DNode[] ns = all_mut(&mut wstate(c).nodes);
+            mut DEntry[] pe = all_mut(&mut ns[node[depth - 1] as usize].entries);
+            pe[next[depth - 1] - 1].child = wr;
+        }
+    }
+    return err(KvError.Corrupted { page: 0 });
+}
+
+/// Frees every committed page of the tree at `root` (for `delete_table`). Dirty nodes' own pages were
+/// freed when they became dirty.
+Status<KvError> free_tree(mut Core* c, Ref root) {
+    if (is_empty_ref(root)) return Status.Ok;
+    mut Ref[32] refs = [];
+    mut usize[32] next = [];
+    mut usize depth = 1;
+    refs[0] = root;
+    // Each node is visited once per child plus once more: bounded by twice the pages of the file.
+    u64 max_steps = 2 * c.snap.page_count + 2 * (wstate(c).nodes.len as u64) + 4;
+    for (_ in 0..max_steps) {
+        if (depth == 0) return Status.Ok;
+        Ref r = refs[depth - 1];
+        NodeView v = try load(c, r);
+        usize n = nv_count(c, v);
+        bool leaf = nv_leaf(c, v);
+        usize j = next[depth - 1];
+        if (leaf) {
+            var f = free_leaf_overflows(c, v);
+            unload(c, v);
+            try f;
+        } else if (j < n) {
+            Ref child = nv_child(c, v, j);
+            unload(c, v);
+            next[depth - 1] = j + 1;
+            refs[depth] = child;
+            next[depth] = 0;
+            depth += 1;
+            continue;
+        } else {
+            unload(c, v);
+        }
+        if (r.dirty < 0) {
+            wstate(c).freed.push(r.page) catch return Status.Err { error: KvError.OutOfMemory };
+        }
+        depth -= 1;
+    }
+    return Status.Ok;
+}
+
+/// Frees the overflow chains referenced by leaf `v`.
+Status<KvError> free_leaf_overflows(mut Core* c, NodeView v) {
+    for (i in 0..nv_count(c, v)) {
+        if (v.dirty >= 0) {
+            DEntry e = all(&dnode(c, v.dirty).entries)[i];
+            if (e.ovf) {
+                try free_overflow(c, e.ovf_page, e.ovf_crc, e.vlen);
+            }
+        } else if (page.leaf_is_overflow(v.buf, i)) {
+            try free_overflow(c, page.leaf_ovf_page(v.buf, i), page.leaf_ovf_crc(v.buf, i), page.leaf_val_len(v.buf, i));
+        }
+    }
+    return Status.Ok;
+}
+
+/// Writes the user tables and records them in the catalog.
+Status<KvError> commit_tables(mut Core* c, mut CommitCtx* cc) {
+    mut WState* w = wstate(c);
+    usize n = w.tables.len;
+    for (i in 1..n) {
+        TState t = all(&wstate(c).tables)[i];
+        if (!t.modified) continue;
+        if (t.dropped) {
+            if (!t.in_catalog) continue;
+            try free_tree(c, t.root);
+            _ = try tree_delete(c, 0, t.name);
+            continue;
+        }
+        Ref r = try write_tree(c, cc, t.root);
+        mut u8[24] rec = [];
+        bytes.put_u64_le(@slice(&mut rec[0], 8), r.page);
+        bytes.put_u32_le(@slice(&mut rec[8], 4), r.crc);
+        bytes.put_u64_le(@slice(&mut rec[16], 8), t.count);
+        u8[] rb = try copy_bytes(c, rec);
+        try tree_put(c, 0, t.name, rb);
+    }
+    return Status.Ok;
+}
+
+/// Writes `entries` as a chain of list pages and returns its head.
+Result<Ref, KvError> write_list(mut Core* c, mut CommitCtx* cc, FreeEntry[] entries, u64[] pages) {
+    usize cap = page.list_capacity(c.db.page_size);
+    assert(pages.len * cap >= entries.len, "kv: enough list pages");
+    mut Ref next = Ref { page: 0, crc: 0, dirty: -1 };
+    mut usize i = pages.len;
+    while (i > 0) {
+        i -= 1;
+        usize lo = min(i * cap, entries.len);
+        usize hi = min(lo + cap, entries.len);
+        page.init(cc.buf, page.KIND_LIST, wstate(c).txn);
+        page.set_count(cc.buf, hi - lo);
+        for (k in lo..hi) { page.set_list(cc.buf, k - lo, entries[k].page, entries[k].txn); }
+        page.set_chain_next(cc.buf, next.page, next.crc);
+        u32 crc = page.checksum(cc.buf);
+        try write_page(c, pages[i], cc.buf);
+        next = Ref { page: pages[i], crc: crc, dirty: -1 };
+    }
+    return ok(next);
+}
+
+/// Splits the committed free list into reusable pages and pages still needed by a retained commit or a
+/// reader. Called with the database lock held.
+Status<KvError> partition_free(mut DbState* st, u64 new_txn, mut CommitCtx* cc) {
+    u64 keep = st.opts.keep_commits as u64;
+    mut u64 bound = 0;
+    if (new_txn + 1 > keep) bound = new_txn + 1 - keep;
+    for (r in st.readers) {
+        if (r.used && r.snap < bound) bound = r.snap;
+    }
+    for (e in all(&st.free)) {
+        if (e.txn <= bound) { cc.reuse.push(e) catch return Status.Err { error: KvError.OutOfMemory }; }
+        else { cc.keep.push(e) catch return Status.Err { error: KvError.OutOfMemory }; }
+    }
+    return Status.Ok;
+}
+
+/// Commits: writes all changes and makes them visible and (with `Durability.Immediate`) durable. On an
+/// error nothing is committed. Either way the transaction is finished.
+pub Status<KvError> commit(mut WriteTxn* self) {
+    mut Core* c = self.wcore();
+    mut DbState* st = c.db;
+    var r = do_commit(c);
+    free_core(c);
+    self.c = null;
+    st.writer.unlock();
+    return r;
+}
+
+/// The commit itself (the transaction is torn down by the caller).
+Status<KvError> do_commit(mut Core* c) {
+    mut DbState* st = c.db;
+    mut WState* w = wstate(c);
+    mut u8[] buf = try page_buf(st);
+    mut CommitCtx cc = CommitCtx {
+        reuse: list.create<FreeEntry>(st.alloc),
+        keep: list.create<FreeEntry>(st.alloc),
+        written: list.create<FreeEntry>(st.alloc),
+        buf: buf,
+        page_count: c.snap.page_count,
+    };
+    defer mem.free_slice<u8>(st.alloc, cc.buf);
+    defer cc.reuse.destroy();
+    defer cc.keep.destroy();
+    defer cc.written.destroy();
+    st.lock.lock();
+    var pf = partition_free(st, w.txn, &mut cc);
+    st.lock.unlock();
+    try pf;
+    try commit_tables(c, &mut cc);
+    Ref cat = try write_tree(c, &mut cc, all(&wstate(c).tables)[0].root);
+    return finish_commit(c, &mut cc, cat);
+}
+
+/// Writes the dirty list, the free list and the meta page, syncs, and publishes the commit.
+Status<KvError> finish_commit(mut Core* c, mut CommitCtx* cc, Ref cat) {
+    mut DbState* st = c.db;
+    mut WState* w = wstate(c);
+    usize cap = page.list_capacity(st.page_size);
+    // Dirty-list pages.
+    mut List<u64> dpages = list.create<u64>(st.alloc);
+    defer dpages.destroy();
+    usize nd = (cc.written.len + cap - 1) / cap;
+    for (_ in 0..nd) {
+        dpages.push(alloc_page(cc)) catch return Status.Err { error: KvError.OutOfMemory };
+    }
+    Ref dl = try write_list(c, cc, all(&cc.written), all(&dpages));
+    // Free list: remaining reusable + kept + freed by this transaction (incl. the old list chains).
+    mut List<FreeEntry> fl = list.create<FreeEntry>(st.alloc);
+    defer fl.destroy();
+    mut List<u64> fpages = list.create<u64>(st.alloc);
+    defer fpages.destroy();
+    for (_ in 0..64) {
+        try build_free(c, cc, &mut fl);
+        if (fl.len <= fpages.len * cap) break;
+        fpages.push(alloc_page(cc)) catch return Status.Err { error: KvError.OutOfMemory };
+    }
+    assert(fl.len <= fpages.len * cap, "kv: free list pages allocated");
+    Ref flr = try write_list(c, cc, all(&fl), all(&fpages));
+    Meta m = new_meta(st, w.txn, cat, cc, dl, flr, fl.len);
+    try write_meta(st, &m, cc.buf);
+    return publish(st, m, cc, &fl, &dpages, &fpages);
+}
+
+/// Rebuilds the free list for the current allocation state.
+Status<KvError> build_free(mut Core* c, mut CommitCtx* cc, mut List<FreeEntry>* fl) {
+    mut DbState* st = c.db;
+    mut WState* w = wstate(c);
+    fl.clear();
+    FreeEntry[] reuse = all(&cc.reuse);
+    for (i in cc.reuse_pos..reuse.len) {
+        fl.push(reuse[i]) catch return Status.Err { error: KvError.OutOfMemory };
+    }
+    for (e in all(&cc.keep)) {
+        fl.push(e) catch return Status.Err { error: KvError.OutOfMemory };
+    }
+    for (id in all(&w.freed)) {
+        fl.push(FreeEntry { page: id, txn: w.txn }) catch return Status.Err { error: KvError.OutOfMemory };
+    }
+    for (id in all(&st.chain_pages)) {
+        fl.push(FreeEntry { page: id, txn: w.txn }) catch return Status.Err { error: KvError.OutOfMemory };
+    }
+    return Status.Ok;
+}
+
+/// The meta record of the new commit.
+Meta new_meta(mut DbState* st, u64 txn, Ref cat, CommitCtx* cc, Ref dl, Ref fl, usize fl_count) {
+    mut Meta m = Meta {
+        page_size: st.page_size as u32,
+        cur: Commit { txn: txn, catalog_root: cat.page, catalog_crc: cat.crc, page_count: cc.page_count },
+        freelist_page: fl.page,
+        freelist_crc: fl.crc,
+        freelist_count: fl_count as u64,
+        dirty_page: dl.page,
+        dirty_crc: dl.crc,
+        dirty_count: cc.written.len as u64,
+    };
+    usize keep_hist = min((st.opts.keep_commits - 1) as usize, page.MAX_HISTORY);
+    m.history[0] = st.meta.cur;
+    m.history_len = 1;
+    for (i in 0..st.meta.history_len) {
+        if (m.history_len >= keep_hist) break;
+        m.history[m.history_len] = st.meta.history[i];
+        m.history_len += 1;
+    }
+    if (keep_hist == 0) m.history_len = 0;
+    return m;
+}
+
+/// Writes meta page `m` into its slot and syncs (one `fsync` per commit).
+Status<KvError> write_meta(mut DbState* st, Meta* m, mut u8[] buf) {
+    page.encode_meta(m, buf);
+    u64 slot = m.cur.txn % 2;
+    st.store.write_at(slot * (st.page_size as u64), buf) catch (e) return Status.Err { error: io_err(e) };
+    if (st.opts.durability == Durability.Immediate) {
+        st.store.sync() catch (e) return Status.Err { error: io_err(e) };
+    }
+    return Status.Ok;
+}
+
+/// Makes the commit visible: drops overwritten pages from the cache and installs the new state.
+Status<KvError> publish(mut DbState* st, Meta m, CommitCtx* cc, List<FreeEntry>* fl, List<u64>* dpages, List<u64>* fpages) {
+    st.lock.lock();
+    defer st.lock.unlock();
+    for (e in all(&cc.written)) { invalidate(st, e.page); }
+    for (id in all(dpages)) { invalidate(st, id); }
+    for (id in all(fpages)) { invalidate(st, id); }
+    st.meta = m;
+    st.free.clear();
+    st.free.extend(all(fl)) catch return Status.Err { error: KvError.OutOfMemory };
+    st.chain_pages.clear();
+    st.chain_pages.extend(all(dpages)) catch return Status.Err { error: KvError.OutOfMemory };
+    st.chain_pages.extend(all(fpages)) catch return Status.Err { error: KvError.OutOfMemory };
+    return Status.Ok;
+}
+
+// ===== Inspection and recovery =====
+
+/// Database statistics.
+pub struct Stats {
+    pub usize page_size;
+    /// Id of the last commit.
+    pub u64 txn;
+    /// Pages in the file (its size is `page_count * page_size`).
+    pub u64 page_count;
+    /// Pages on the free list (reusable now or once older commits and readers are gone).
+    pub u64 free_pages;
+    pub u64 cache_hits;
+    pub u64 cache_misses;
+}
+
+/// Returns current statistics.
+pub Stats stats(Db* self) {
+    mut DbState* st = self.state();
+    st.lock.lock();
+    defer st.lock.unlock();
+    return Stats {
+        page_size: st.page_size,
+        txn: st.meta.cur.txn,
+        page_count: st.meta.cur.page_count,
+        free_pages: st.free.len as u64,
+        cache_hits: st.hits,
+        cache_misses: st.misses,
+    };
+}
+
+/// What `check` found.
+pub struct CheckReport {
+    /// Tables in the catalog.
+    pub u64 tables;
+    /// Entries in all tables.
+    pub u64 entries;
+    /// Pages reachable from the last commit (tree and overflow pages).
+    pub u64 pages_used;
+    /// Pages on the free list.
+    pub u64 pages_free;
+}
+
+/// Walks every page of the last commit, verifying checksums, page layout, key order and table
+/// counts, and checks that no free page is also in use. Returns the first problem as `Corrupted`.
+pub Result<CheckReport, KvError> check(Db* self) {
+    mut ReadTxn r = try self.begin_read();
+    defer r.end();
+    mut Core* c = r.rcore();
+    mut CheckReport rep = CheckReport {};
+    mut List<u64> pages = list.create<u64>(c.db.alloc);
+    defer pages.destroy();
+    Ref cat = Ref { page: c.snap.catalog_root, crc: c.snap.catalog_crc, dirty: -1 };
+    try walk_tree(c, cat, &mut pages, &mut rep, true);
+    rep.pages_used = pages.len as u64;
+    mut DbState* st = c.db;
+    st.lock.lock();
+    rep.pages_free = st.free.len as u64;
+    var overlap = check_free_disjoint(st, all(&pages), c.snap.page_count);
+    st.lock.unlock();
+    try overlap;
+    return ok(rep);
+}
+
+/// Fails when a free page is also reachable, repeated, or beyond the high-water mark.
+Status<KvError> check_free_disjoint(mut DbState* st, u64[] used, u64 page_count) {
+    mut bit_set_t seen = bit_new(st.alloc, page_count);
+    defer bit_free(st.alloc, &mut seen);
+    for (id in used) {
+        if (id >= page_count || bit_test(&seen, id)) return Status.Err { error: corrupt(id) };
+        bit_set(&mut seen, id);
+    }
+    for (e in all(&st.free)) {
+        if (e.page >= page_count || e.page < 2 || bit_test(&seen, e.page)) return Status.Err { error: corrupt(e.page) };
+        bit_set(&mut seen, e.page);
+    }
+    return Status.Ok;
+}
+
+/// A plain bit set over page ids (heap-allocated words).
+struct bit_set_t {
+    mut u64[] words;
+}
+
+bit_set_t bit_new(mut Allocator a, u64 n) {
+    usize words = ((n + 63) / 64) as usize + 1;
+    mut u64[] w = mem.alloc_slice<u64>(a, words).expect("kv check: out of memory");
+    for (mut x* in w) { *x = 0; }
+    return bit_set_t { words: w };
+}
+
+void bit_free(mut Allocator a, mut bit_set_t* b) {
+    mem.free_slice<u64>(a, b.words);
+}
+
+bool bit_test(bit_set_t* b, u64 i) {
+    return (b.words[(i / 64) as usize] & ((1 as u64) << (i % 64))) != 0;
+}
+
+void bit_set(mut bit_set_t* b, u64 i) {
+    b.words[(i / 64) as usize] |= (1 as u64) << (i % 64);
+}
+
+/// Walks the tree at `root`: records its pages (and overflow pages) in `pages`, checks layout and key
+/// order. For the catalog (`catalog`), walks each table tree it lists and checks its count.
+Status<KvError> walk_tree(mut Core* c, Ref root, mut List<u64>* pages, mut CheckReport* rep, bool catalog) {
+    if (is_empty_ref(root)) return Status.Ok;
+    mut Ref[32] refs = [];
+    mut usize[32] next = [];
+    mut usize depth = 1;
+    refs[0] = root;
+    mut u64 entries = 0;
+    u64 max_steps = 2 * c.snap.page_count + 4;
+    for (_ in 0..max_steps) {
+        if (depth == 0) break;
+        Ref r = refs[depth - 1];
+        NodeView v = try load(c, r);
+        usize j = next[depth - 1];
+        if (j == 0) {
+            var o = check_order(c, v, r.page);
+            if (o.is_err()) {
+                unload(c, v);
+                return o;
+            }
+        }
+        if (nv_leaf(c, v)) {
+            var l = walk_leaf(c, v, pages, rep, catalog);
+            entries += nv_count(c, v) as u64;
+            unload(c, v);
+            try l;
+        } else if (j < nv_count(c, v)) {
+            Ref child = nv_child(c, v, j);
+            unload(c, v);
+            next[depth - 1] = j + 1;
+            if (depth >= MAX_DEPTH) return Status.Err { error: corrupt(r.page) };
+            refs[depth] = child;
+            next[depth] = 0;
+            depth += 1;
+            continue;
+        } else {
+            unload(c, v);
+        }
+        pages.push(r.page) catch return Status.Err { error: KvError.OutOfMemory };
+        depth -= 1;
+    }
+    if (!catalog) rep.entries += entries;
+    else rep.tables = entries;
+    return Status.Ok;
+}
+
+/// Checks that the keys of `v` are strictly increasing.
+Status<KvError> check_order(mut Core* c, NodeView v, u64 id) {
+    usize n = nv_count(c, v);
+    mut usize start = 1;
+    if (!nv_leaf(c, v)) start = 2;
+    for (i in start..n) {
+        if (bytes.compare(nv_key(c, v, i - 1), nv_key(c, v, i)) != Ordering.Less) return Status.Err { error: corrupt(id) };
+    }
+    return Status.Ok;
+}
+
+/// Records a leaf's overflow pages; for the catalog, walks the tables it lists.
+Status<KvError> walk_leaf(mut Core* c, NodeView v, mut List<u64>* pages, mut CheckReport* rep, bool catalog) {
+    for (i in 0..nv_count(c, v)) {
+        if (page.leaf_is_overflow(v.buf, i)) {
+            try walk_overflow(c, page.leaf_ovf_page(v.buf, i), page.leaf_ovf_crc(v.buf, i), page.leaf_val_len(v.buf, i), pages);
+        }
+        if (!catalog) continue;
+        if (page.leaf_is_overflow(v.buf, i) || page.leaf_val_len(v.buf, i) != RECORD) return Status.Err { error: corrupt(0) };
+        u8[] rec = page.leaf_val(v.buf, i);
+        Ref root = Ref { page: bytes.get_u64_le(rec[0..8]), crc: bytes.get_u32_le(rec[8..12]), dirty: -1 };
+        u64 before = rep.entries;
+        try walk_tree(c, root, pages, rep, false);
+        if (rep.entries - before != bytes.get_u64_le(rec[16..24])) return Status.Err { error: corrupt(root.page) };
+    }
+    return Status.Ok;
+}
+
+/// Records (and verifies) the pages of an overflow chain.
+Status<KvError> walk_overflow(mut Core* c, u64 first, u32 crc0, usize len, mut List<u64>* pages) {
+    _ = try read_overflow(c, first, crc0, len);
+    mut u64 id = first;
+    mut u32 crc = crc0;
+    usize max_pages = len / page.overflow_capacity(c.db.page_size) + 2;
+    for (_ in 0..max_pages) {
+        if (id == 0) return Status.Ok;
+        Pinned p = try pin(c, id, crc);
+        u64 next = page.chain_next(p.buf);
+        crc = page.chain_next_crc(p.buf);
+        unpin(c, p.slot);
+        pages.push(id) catch return Status.Err { error: KvError.OutOfMemory };
+        id = next;
+    }
+    return Status.Err { error: corrupt(first) };
+}
+
+/// Result of `open_rollback`.
+pub struct Rollback {
+    pub Db db;
+    /// The commit that was restored.
+    pub u64 txn;
+    /// How many newer commits were discarded because they failed verification.
+    pub u32 skipped;
+}
+
+/// Opens the file at `path` at the newest retained commit whose every page verifies (the commits
+/// recorded by either meta page: up to `Options.keep_commits` of them), discarding newer ones. Use it
+/// when `open` reports `Corrupted`. The free list is rebuilt from what the restored commit uses and the
+/// result is written as a new commit.
+pub Result<Rollback, KvError> open_rollback(mut Allocator alloc, string path, Options opts) {
+    mut Options o = opts;
+    o.create = false;
+    mut Db db = try open_file_impl(alloc, path, o, true);
+    mut DbState* st = db.state();
+    return ok(Rollback { db: db, txn: st.restored_txn, skipped: st.restored_skipped });
+}
+
+/// Collects the restorable commits recorded by both meta pages (within `keep_commits` of the newest),
+/// newest first, without duplicates.
+usize rollback_candidates(mut DbState* st, mut Commit[] out, mut u64* newest) {
+    mut u8[512] head = [];
+    mut usize n = 0;
+    for (slot in 0..2 as u64) {
+        Meta mm = read_meta(st, st.page_size, slot, &mut head) catch continue;
+        if (mm.page_size as usize != st.page_size) continue;
+        if (mm.cur.txn > *newest) *newest = mm.cur.txn;
+        n = add_candidate(out, n, mm.cur);
+        for (i in 0..mm.history_len) { n = add_candidate(out, n, mm.history[i]); }
+    }
+    // Only commits inside the retention window are restorable: older ones' pages may have been reused
+    // (and the initial empty commit would "verify" and silently drop everything).
+    u64 keep = st.opts.keep_commits as u64;
+    mut usize kept = 0;
+    for (i in 0..n) {
+        if (out[i].txn + keep > *newest) {
+            out[kept] = out[i];
+            kept += 1;
+        }
+    }
+    n = kept;
+    // Insertion sort by transaction id, newest first (at most 16 entries).
+    for (i in 1..n) {
+        mut usize j = i;
+        while (j > 0 && out[j - 1].txn < out[j].txn) {
+            Commit t = out[j - 1];
+            out[j - 1] = out[j];
+            out[j] = t;
+            j -= 1;
+        }
+    }
+    return n;
+}
+
+/// Appends `c` unless a commit with its id is already present.
+usize add_candidate(mut Commit[] out, usize n, Commit c) {
+    for (i in 0..n) {
+        if (out[i].txn == c.txn) return n;
+    }
+    if (n >= out.len) return n;
+    out[n] = c;
+    return n + 1;
+}
+
+/// `open_rollback`'s recovery: restores the newest commit whose whole tree verifies.
+Status<KvError> rollback_recover(mut DbState* st) {
+    mut u8[512] head = [];
+    var m0 = read_meta(st, st.page_size, 0, &mut head);
+    if (m0.is_ok()) st.page_size = m0.unwrap().page_size as usize;
+    if ((st.page_size < page.MIN_PAGE_SIZE) || (st.page_size > page.MAX_PAGE_SIZE)) return Status.Err { error: corrupt(0) };
+    mut Commit[16] cands = [];
+    mut u64 newest = 0;
+    usize n = rollback_candidates(st, &mut cands, &mut newest);
+    for (i in 0..n) {
+        UsedPages used = verify_full(st, cands[i]) catch continue;
+        mut List<u64> pages = used.pages;
+        defer pages.destroy();
+        try restore(st, cands[i], newest, all(&pages));
+        st.restored_txn = cands[i].txn;
+        st.restored_skipped = i as u32;
+        return Status.Ok;
+    }
+    return Status.Err { error: corrupt(0) };
+}
+
+/// The pages a commit uses (an owned list; destroy it).
+struct UsedPages {
+    List<u64> pages;
+}
+
+/// Walks every page of commit `cm`, verifying it; returns the pages it uses.
+Result<UsedPages, KvError> verify_full(mut DbState* st, Commit cm) {
+    mut Core* c = try new_core(st, cm, false, 0);
+    defer free_core(c);
+    mut List<u64> pages = list.create<u64>(st.alloc);
+    errdefer pages.destroy();
+    mut CheckReport rep = CheckReport {};
+    Ref cat = Ref { page: cm.catalog_root, crc: cm.catalog_crc, dirty: -1 };
+    try walk_tree(c, cat, &mut pages, &mut rep, true);
+    return ok(UsedPages { pages: pages });
+}
+
+/// Installs commit `cm` as the state (free list = every unused page below its high-water mark) and
+/// writes it as a new commit.
+Status<KvError> restore(mut DbState* st, Commit cm, u64 newest, u64[] used) {
+    mut bit_set_t seen = bit_new(st.alloc, cm.page_count);
+    defer bit_free(st.alloc, &mut seen);
+    for (id in used) {
+        if (id < cm.page_count) bit_set(&mut seen, id);
+    }
+    st.free.clear();
+    st.chain_pages.clear();
+    for (id in 2..cm.page_count) {
+        if (!bit_test(&seen, id)) {
+            st.free.push(FreeEntry { page: id, txn: 0 }) catch return Status.Err { error: KvError.OutOfMemory };
+        }
+    }
+    st.meta = Meta { page_size: st.page_size as u32, cur: cm };
+    st.meta.cur.txn = newest;
+    // An empty write transaction rewrites the free list and meta page (as commit `newest + 1`).
+    st.writer.lock();
+    mut WriteTxn tx = try start_write(st);
+    return tx.commit();
+}

@@ -1,0 +1,9 @@
+// torture: expect_fail
+// torture: expect_error: E0801
+// Dereferencing a nullable pointer without a check.
+
+module memsafety_nullable_deref;
+int main() {
+    int? p = null;
+    return *p;
+}

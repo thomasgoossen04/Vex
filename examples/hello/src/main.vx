@@ -1,0 +1,8 @@
+module main;
+
+import std.io;
+
+int main() {
+    io.println("Hello from Vex!");
+    return 0;
+}

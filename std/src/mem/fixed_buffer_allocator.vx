@@ -1,0 +1,108 @@
+/// `FixedBufferAllocator`: an `Allocator` that hands out memory from one caller-provided buffer.
+///
+/// It never touches the heap, which makes it a good fit for scratch memory on the stack, in a
+/// global, or carved out of a bigger allocation. Allocation bumps an offset through the buffer:
+///
+/// - `free` only reclaims the most recent allocation (other frees are no-ops);
+/// - `realloc` grows or shrinks the most recent allocation in place when it fits, otherwise it
+///   allocates a new block and copies;
+/// - `reset` reclaims everything at once.
+///
+/// When the buffer is full, requests fail with `AllocError.OutOfMemory`.
+///
+/// ```vex
+/// import std.mem;
+/// import std.mem.fixed_buffer_allocator.FixedBufferAllocator;
+///
+/// mut u8[4096] storage;
+/// mut FixedBufferAllocator fba = FixedBufferAllocator { buffer: &mut storage };
+/// mut int[] xs = mem.alloc_slice<int>(&mut fba, 100).expect("scratch space exhausted");
+/// ```
+///
+/// The allocator does not own the buffer: keep the buffer alive while allocations are in use.
+module std.mem.fixed_buffer_allocator;
+
+import std.core.*;
+import std.math.*;
+import std.mem.*;
+
+@c_import("string.h") as cstring;
+
+/// Bump allocator over `buffer`. Create it with `FixedBufferAllocator { buffer: ... }`.
+pub struct FixedBufferAllocator : Allocator {
+    /// The memory allocations are carved from.
+    pub mut u8[] buffer;
+    /// Bytes of `buffer` in use: everything before `end` is allocated (or alignment padding).
+    usize end;
+}
+
+/// Bytes currently in use, including alignment padding.
+pub usize used(FixedBufferAllocator* self) {
+    return self.end;
+}
+
+/// Reclaims every allocation; earlier results must no longer be used.
+pub void reset(mut FixedBufferAllocator* self) {
+    self.end = 0;
+}
+
+/// Offset of `buf` from the start of `buffer`.
+usize offset_of(FixedBufferAllocator* self, u8[] buf) {
+    return (buf.ptr as usize) - (self.buffer.ptr as usize);
+}
+
+/// Whether `buf` is the most recent allocation (it ends exactly at `end`).
+bool is_last(FixedBufferAllocator* self, u8[] buf) {
+    return self.offset_of(buf) + buf.len == self.end;
+}
+
+/// Allocates `size` bytes aligned to `align` from the buffer. See `Allocator` for the contract.
+pub Result<mut u8[], AllocError> alloc(mut FixedBufferAllocator* self, usize size, usize align) {
+    if (size == 0 || !is_power_of_two(align)) return err(AllocError.InvalidLayout);
+
+    // Align the address, not the offset: the buffer itself may start anywhere.
+    usize base = self.buffer.ptr as usize;
+    Option<usize> aligned = checked_align_up(base + self.end, align);
+    if (aligned.is_none()) return err(AllocError.OutOfMemory);
+    usize start = aligned.unwrap() - base;
+    if (start >= self.buffer.len || size > self.buffer.len - start) return err(AllocError.OutOfMemory);
+
+    self.end = start + size;
+    return ok(@slice(&mut self.buffer[start], size));
+}
+
+/// Resizes `old_buf`: in place when it is the most recent allocation (or when shrinking),
+/// otherwise by allocating and copying. On error `old_buf` is untouched. See `Allocator`.
+pub Result<mut u8[], AllocError> realloc(
+    mut FixedBufferAllocator* self,
+    mut u8[] old_buf,
+    usize new_size,
+    usize align
+) {
+    if (new_size == 0 || !is_power_of_two(align)) return err(AllocError.InvalidLayout);
+    if (old_buf.len == 0) return self.alloc(new_size, align);
+
+    usize start = self.offset_of(old_buf);
+    if (self.is_last(old_buf)) {
+        if (new_size > self.buffer.len - start) return err(AllocError.OutOfMemory);
+        self.end = start + new_size;
+        return ok(@slice(old_buf.ptr, new_size));
+    }
+    if (new_size <= old_buf.len) return ok(@slice(old_buf.ptr, new_size));
+
+    var fresh = self.alloc(new_size, align);
+    match (fresh) {
+        Result.Ok { value } => {
+            _ = cstring.memcpy(value.ptr, old_buf.ptr, old_buf.len);
+            return ok(value);
+        };
+        Result.Err { error } => return err(error);
+    }
+}
+
+/// Reclaims `buf` if it is the most recent allocation; otherwise does nothing (`reset` reclaims all).
+pub void free(mut FixedBufferAllocator* self, mut u8[] buf, usize align) {
+    if (buf.len > 0 && self.is_last(buf)) {
+        self.end = self.offset_of(buf);
+    }
+}

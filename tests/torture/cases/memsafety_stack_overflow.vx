@@ -1,0 +1,11 @@
+// torture: known_unsound
+// Unbounded recursion overflows the stack: a SIGSEGV, not a Vex panic.
+
+module memsafety_stack_overflow;
+int down(int n) {
+    if (n < 0) return 0;
+    mut u8[4096] pad = [];
+    pad[0] = n as u8;
+    return down(n + 1) + (pad[0] as int);
+}
+int main() { return down(0); }

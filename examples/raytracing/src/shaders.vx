@@ -1,0 +1,160 @@
+gpu module shaders;
+
+import std.math;
+import std.math.vec.*;
+import std.math.geom.Ray;
+
+@gpu.push
+pub struct RaytraceParams {
+    pub gpu.TlasHandle tlas;
+    pub f32 time;
+    pub f32 aspect;
+    pub u32 backend_id;
+    pub Vec4 cam_pos;
+    pub Vec4 light_dir;
+}
+
+pub struct FsVertOut {
+    @gpu.builtin("position") pub Vec4 pos;
+    @gpu.location(0) pub Vec2 uv;
+}
+
+@gpu.vertex
+pub FsVertOut vs_fullscreen() {
+    u32 vid = gpu.vertex_index();
+    mut f32 x = -1.0;
+    mut f32 y = -1.0;
+    mut f32 u = 0.0;
+    mut f32 v = 0.0;
+    if (vid == 1) {
+        x = 3.0;
+        y = -1.0;
+        u = 2.0;
+        v = 0.0;
+    } else if (vid == 2) {
+        x = -1.0;
+        y = 3.0;
+        u = 0.0;
+        v = 2.0;
+    }
+    return FsVertOut {
+        pos: vec4(x, y, 0.0, 1.0),
+        uv: vec2(u, v),
+    };
+}
+
+@gpu.fragment
+pub Vec4 fs_raytrace(FsVertOut inp, RaytraceParams* u) {
+    // Camera ray from cam_pos looking at the origin
+    Vec3 cam = vec3(u.cam_pos.x, u.cam_pos.y, u.cam_pos.z);
+    Vec3 target = vec3(0.0, -0.05, 0.0);
+    Vec3 fwd = target.sub(cam).normalize();
+    Vec3 world_up = vec3(0.0, 1.0, 0.0);
+    Vec3 right = fwd.cross(world_up).normalize();
+    Vec3 up = right.cross(fwd).normalize();
+
+    f32 ndc_x = (inp.uv.x * 2.0 - 1.0) * u.aspect;
+    f32 ndc_y = inp.uv.y * 2.0 - 1.0;
+    f32 fov_scale = 0.58;
+    Vec3 ray_dir = fwd.add(right.scale(ndc_x * fov_scale)).add(up.scale(ndc_y * fov_scale)).normalize();
+
+    Ray primary = Ray { origin: cam, dir: ray_dir };
+    gpu.RayHit hit = gpu.trace_ray_closest(u.tlas, primary, 0.001, 100.0);
+
+    Vec3 l_dir = vec3(u.light_dir.x, u.light_dir.y, u.light_dir.z).normalize();
+
+    if (!hit.hit) {
+        // Twilight sky gradient + subtle sun glow
+        f32 sky_t = math.clamp_f(ray_dir.y * 0.5 + 0.5, 0.0, 1.0);
+        Vec3 horizon = vec3(0.16, 0.22, 0.34);
+        Vec3 zenith = vec3(0.03, 0.05, 0.12);
+        mut Vec3 sky = horizon.lerp(zenith, math.pow(sky_t, 0.7));
+        f32 sun_dot = math.max_f(ray_dir.dot(l_dir), 0.0);
+        f32 sun_glow = math.pow(sun_dot, 24.0) * 0.45 + math.pow(sun_dot, 180.0) * 0.9;
+        sky = sky.add(vec3(1.0, 0.85, 0.65).scale(sun_glow));
+        return vec4(sky.x, sky.y, sky.z, 1.0);
+    }
+
+    Vec3 hit_p = cam.add(ray_dir.scale(hit.t));
+    f32 b1 = hit.barycentrics.x;
+    f32 b2 = hit.barycentrics.y;
+    f32 b0 = 1.0 - b1 - b2;
+    f32 edge = math.min_f(b0, math.min_f(b1, b2));
+
+    // Real-time hardware-raytraced shadow ray
+    Vec3 shadow_orig = hit_p.add(l_dir.scale(0.012));
+    Ray shadow_ray = Ray { origin: shadow_orig, dir: l_dir };
+    bool shadowed = gpu.trace_ray_any(u.tlas, shadow_ray, 0.004, 50.0);
+
+    mut f32 light_mul = 1.0;
+    if (shadowed) {
+        light_mul = 0.28;
+    }
+
+    mut Vec3 col = vec3(0.8, 0.8, 0.8);
+    if (hit.custom_index == 1) {
+        // Checkerboard ground floor
+        f32 cx = math.floor(hit_p.x * 1.15);
+        f32 cz = math.floor(hit_p.z * 1.15);
+        f32 half_s = (cx + cz) * 0.5;
+        f32 frac_s = half_s - math.floor(half_s);
+        mut Vec3 tile = vec3(0.16, 0.19, 0.25);
+        if (frac_s > 0.25) {
+            tile = vec3(0.32, 0.36, 0.44);
+        }
+        f32 dist_fade = math.clamp_f(1.0 - hit.t * 0.045, 0.15, 1.0);
+        Vec3 fog = vec3(0.12, 0.16, 0.26);
+        col = fog.lerp(tile.scale(light_mul), dist_fade);
+    } else if (hit.custom_index == 2) {
+        // Main spinning crystal: jewel palette modulated by face id and barycentrics
+        f32 pid = hit.primitive_id as f32;
+        f32 facet = 0.65 + 0.35 * math.sin(pid * 1.7 + 0.6);
+        Vec3 c0 = vec3(0.95, 0.28, 0.32);
+        Vec3 c1 = vec3(0.98, 0.68, 0.20);
+        Vec3 c2 = vec3(0.75, 0.22, 0.68);
+        Vec3 base = c0.scale(b0).add(c1.scale(b1)).add(c2.scale(b2));
+        col = base.scale(facet * (0.35 + 0.65 * light_mul));
+        if (edge < 0.04) {
+            col = col.lerp(vec3(1.0, 0.96, 0.88), 0.75);
+        }
+    } else {
+        // Orbiting satellite crystal: cool emerald/cyan palette
+        f32 pid = hit.primitive_id as f32;
+        f32 facet = 0.65 + 0.35 * math.cos(pid * 1.9 + 0.4);
+        Vec3 c0 = vec3(0.15, 0.90, 0.78);
+        Vec3 c1 = vec3(0.22, 0.55, 0.98);
+        Vec3 c2 = vec3(0.35, 0.95, 0.45);
+        Vec3 base = c0.scale(b0).add(c1.scale(b1)).add(c2.scale(b2));
+        col = base.scale(facet * (0.35 + 0.65 * light_mul));
+        if (edge < 0.05) {
+            col = col.lerp(vec3(0.88, 0.98, 1.0), 0.75);
+        }
+    }
+
+    return vec4(col.x, col.y, col.z, 1.0);
+}
+
+// ----- Simple 2D UI overlay pipeline (backend-switch button) -----
+
+pub struct UiVertex {
+    @gpu.location(0) pub Vec3 pos;
+    @gpu.location(1) pub Vec3 color;
+}
+
+pub struct UiVertOut {
+    @gpu.builtin("position") pub Vec4 pos;
+    @gpu.location(0) pub Vec3 color;
+}
+
+@gpu.vertex
+pub UiVertOut vs_ui(UiVertex v) {
+    return UiVertOut {
+        pos: vec4(v.pos.x, v.pos.y, v.pos.z, 1.0),
+        color: v.color,
+    };
+}
+
+@gpu.fragment
+pub Vec4 fs_ui(UiVertOut inp) {
+    return vec4(inp.color.x, inp.color.y, inp.color.z, 1.0);
+}

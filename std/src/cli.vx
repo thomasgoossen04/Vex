@@ -1,0 +1,497 @@
+/// Command-line argument parser: flags (`-v` / `--verbose`), options (`-o val` / `--out=val`),
+/// positional arguments, subcommands, `--` separator, and auto-generated `--help` text.
+///
+/// ```vex
+/// import std.cli;
+/// import std.cli.Parser;
+/// import std.cli.Matches;
+///
+/// mut Parser p = cli.create(ctx.allocator, "demo", "Demo tool");
+/// defer p.destroy();
+/// p.flag('v', "verbose", "Enable verbose output").unwrap();
+/// p.option('n', "count", "NUM", "1", "Repeat count").unwrap();
+/// p.positional("file", true, "Input file").unwrap();
+///
+/// mut Matches m = p.parse(["-vv", "--count=3", "hello.txt"]).unwrap();
+/// defer m.destroy();
+/// assert(m.has("verbose"));
+/// assert_eq(m.count("verbose"), 2 as usize);
+/// assert_eq(m.get_i64("count").unwrap().unwrap(), 3 as i64);
+/// assert_eq(m.positional(0).unwrap(), "hello.txt");
+/// ```
+module std.cli;
+
+import std.collections.list;
+import std.collections.list.List;
+import std.core.*;
+import std.fmt;
+import std.io;
+import std.io.IoError;
+import std.mem;
+import std.mem.Allocator;
+import std.string;
+import std.string.builder;
+import std.string.builder.StringBuilder;
+
+/// Error returned when parsing command-line arguments or converting option values fails.
+pub enum CliError {
+    /// An unrecognized flag or option was passed.
+    UnknownOption,
+    /// An option that takes a value was given without one.
+    MissingValue,
+    /// A required positional argument was not provided.
+    MissingPositional,
+    /// More positional arguments were passed than declared (when positionals are registered).
+    UnexpectedPositional,
+    /// Option value could not be parsed as the requested numeric type.
+    InvalidNumber,
+    /// Memory allocation failed.
+    OutOfMemory,
+}
+
+/// Definition of a flag or value option.
+pub struct OptionDef {
+    /// Short single-byte name (`0` if none), e.g. `'v'` for `-v`.
+    pub u8 short;
+    /// Long name without leading `--`, e.g. `"verbose"`.
+    pub string long;
+    /// `true` if this option expects a value argument; `false` for boolean flags.
+    pub bool takes_value;
+    /// Placeholder shown in `--help` for value options (e.g. `"FILE"`).
+    pub string value_name;
+    /// Default value returned by `get()` when not passed on the command line (empty = none).
+    pub string default_val;
+    /// Human-readable description for `--help`.
+    pub string help;
+}
+
+/// Definition of a positional argument.
+pub struct PositionalDef {
+    pub string name;
+    pub bool required;
+    pub string help;
+}
+
+/// Definition of a subcommand.
+pub struct SubcommandDef {
+    pub string name;
+    pub string help;
+}
+
+struct ParsedValue {
+    usize opt_idx;
+    string value;
+}
+
+/// Declarative command-line argument parser.
+pub struct Parser {
+    mut Allocator alloc;
+    string app_name;
+    string app_desc;
+    List<OptionDef> opts;
+    List<PositionalDef> pos_defs;
+    List<SubcommandDef> sub_defs;
+}
+
+/// Creates a new `Parser` for a program with `name` and `description`.
+pub Parser create(mut Allocator alloc, string name, string description) {
+    assert(name.len > 0, "cli.create: program name must not be empty");
+    return Parser {
+        alloc: alloc,
+        app_name: name,
+        app_desc: description,
+        opts: list.create<OptionDef>(alloc),
+        pos_defs: list.create<PositionalDef>(alloc),
+        sub_defs: list.create<SubcommandDef>(alloc),
+    };
+}
+
+/// Releases resources held by the parser.
+pub void destroy(mut Parser* self) {
+    self.opts.destroy();
+    self.pos_defs.destroy();
+    self.sub_defs.destroy();
+}
+
+/// Registers a boolean flag (e.g. `short = 'v'`, `long = "verbose"`). Pass `short = 0` for long-only.
+pub Status<mem.AllocError> flag(mut Parser* self, u8 short, string long, string help) {
+    assert(long.len > 0, "cli.Parser.flag: long name must not be empty");
+    return self.opts.push(OptionDef {
+        short: short,
+        long: long,
+        takes_value: false,
+        value_name: "",
+        default_val: "",
+        help: help,
+    });
+}
+
+/// Registers an option taking a value (e.g. `short = 'o'`, `long = "output"`, `value_name = "PATH"`).
+/// Pass `default_val = ""` for no default, and `short = 0` for long-only.
+pub Status<mem.AllocError> option(
+    mut Parser* self,
+    u8 short,
+    string long,
+    string value_name,
+    string default_val,
+    string help
+) {
+    assert(long.len > 0, "cli.Parser.option: long name must not be empty");
+    string vname = if_nonempty(value_name, "VALUE");
+    return self.opts.push(OptionDef {
+        short: short,
+        long: long,
+        takes_value: true,
+        value_name: vname,
+        default_val: default_val,
+        help: help,
+    });
+}
+
+/// Registers a positional argument for `--help` and required-count validation.
+pub Status<mem.AllocError> positional(mut Parser* self, string name, bool required, string help) {
+    assert(name.len > 0, "cli.Parser.positional: name must not be empty");
+    return self.pos_defs.push(PositionalDef { name: name, required: required, help: help });
+}
+
+/// Registers a named subcommand.
+pub Status<mem.AllocError> subcommand(mut Parser* self, string name, string help) {
+    assert(name.len > 0, "cli.Parser.subcommand: name must not be empty");
+    return self.sub_defs.push(SubcommandDef { name: name, help: help });
+}
+
+string if_nonempty(string s, string fallback) {
+    if (s.len > 0) return s;
+    return fallback;
+}
+
+/// Result of parsing an argument slice with `Parser.parse`. Call `destroy()` when done.
+pub struct Matches {
+    mut Allocator alloc;
+    OptionDef[] opt_defs;
+    mut usize[] counts;
+    List<ParsedValue> values;
+    List<string> pos_args;
+    string sub_name;
+    bool wants_help;
+}
+
+/// Releases buffers allocated by `Parser.parse`.
+pub void destroy(mut Matches* self) {
+    if (self.counts.len > 0) mem.free_slice(self.alloc, self.counts);
+    self.values.destroy();
+    self.pos_args.destroy();
+}
+
+/// Returns `true` if `-h` or `--help` was passed.
+pub bool help_requested(Matches* self) {
+    return self.wants_help;
+}
+
+/// Returns the matched subcommand name, or `none` if none was given.
+pub Option<string> subcommand(Matches* self) {
+    if (self.sub_name.len == 0) return none();
+    return some(self.sub_name);
+}
+
+Option<usize> find_opt_idx(OptionDef[] defs, string long_name) {
+    for (i, d in defs) {
+        if (d.long == long_name) return some(i);
+    }
+    return none();
+}
+
+Option<usize> find_short_idx(OptionDef[] defs, u8 ch) {
+    if (ch == 0) return none();
+    for (i, d in defs) {
+        if (d.short == ch) return some(i);
+    }
+    return none();
+}
+
+/// Returns `true` if the flag or option named `long_name` was passed at least once (or has a default).
+pub bool has(Matches* self, string long_name) {
+    usize i = find_opt_idx(self.opt_defs, long_name) catch return false;
+    if (self.counts[i] > 0) return true;
+    return self.opt_defs[i].takes_value && self.opt_defs[i].default_val.len > 0;
+}
+
+/// Returns the number of times flag or option `long_name` appeared on the command line.
+pub usize count(Matches* self, string long_name) {
+    usize i = find_opt_idx(self.opt_defs, long_name) catch return 0;
+    return self.counts[i];
+}
+
+/// Returns the last value given for option `long_name`, or its default value, or `none`.
+pub Option<string> get(Matches* self, string long_name) {
+    usize target = try find_opt_idx(self.opt_defs, long_name);
+    ParsedValue[] vs = self.values.items();
+    mut Option<string> last = none();
+    for (pv in vs) {
+        if (pv.opt_idx == target) last = some(pv.value);
+    }
+    if (last.is_some()) return last;
+    if (self.opt_defs[target].default_val.len > 0) {
+        return some(self.opt_defs[target].default_val);
+    }
+    return none();
+}
+
+/// Collects all values passed for a repeatable option `long_name` into a new `List<string>`.
+pub Result<List<string>, mem.AllocError> get_all(Matches* self, mut Allocator alloc, string long_name) {
+    mut List<string> out = list.create<string>(alloc);
+    errdefer out.destroy();
+    Option<usize> idx = find_opt_idx(self.opt_defs, long_name);
+    if (idx.is_none()) return ok(out);
+    usize target = idx.unwrap();
+    ParsedValue[] vs = self.values.items();
+    for (pv in vs) {
+        if (pv.opt_idx == target) {
+            try out.push(pv.value);
+        }
+    }
+    return ok(out);
+}
+
+/// Parses option `long_name` as a base-10 `i64`. Returns `ok(none())` if absent.
+pub Result<Option<i64>, CliError> get_i64(Matches* self, string long_name) {
+    string raw = self.get(long_name) catch return ok(none<i64>());
+    i64 v = string.parse_i64(raw, 10) catch return err(CliError.InvalidNumber);
+    return ok(some(v));
+}
+
+/// Parses option `long_name` as a base-10 `u64`. Returns `ok(none())` if absent.
+pub Result<Option<u64>, CliError> get_u64(Matches* self, string long_name) {
+    string raw = self.get(long_name) catch return ok(none<u64>());
+    u64 v = string.parse_u64(raw, 10) catch return err(CliError.InvalidNumber);
+    return ok(some(v));
+}
+
+/// Parses option `long_name` as an `f64`. Returns `ok(none())` if absent.
+pub Result<Option<f64>, CliError> get_f64(Matches* self, string long_name) {
+    string raw = self.get(long_name) catch return ok(none<f64>());
+    f64 v = string.parse_f64(raw) catch return err(CliError.InvalidNumber);
+    return ok(some(v));
+}
+
+/// Returns the positional argument at `index`, or `none` if out of range.
+pub Option<string> positional(Matches* self, usize index) {
+    string[] ps = self.pos_args.items();
+    if (index >= ps.len) return none();
+    return some(ps[index]);
+}
+
+/// Returns the number of parsed positional arguments.
+pub usize positional_count(Matches* self) {
+    return self.pos_args.len();
+}
+
+bool is_subcommand(SubcommandDef[] subs, string arg) {
+    for (s in subs) {
+        if (s.name == arg) return true;
+    }
+    return false;
+}
+
+/// Parses `args` (typically `os.args()[1..]` to skip argv[0]). Keep `Parser` alive while using `Matches`.
+pub Result<Matches, CliError> parse(Parser* self, string[] args) {
+    OptionDef[] defs = self.opts.items();
+    mut usize[] counts;
+    errdefer if (counts.len > 0) mem.free_slice(self.alloc, counts);
+    if (defs.len > 0) {
+        counts = mem.alloc_slice<usize>(self.alloc, defs.len) catch return err(CliError.OutOfMemory);
+        for (i in 0..defs.len) { counts[i] = 0; }
+    }
+
+    mut List<ParsedValue> values = list.create<ParsedValue>(self.alloc);
+    errdefer values.destroy();
+    mut List<string> pos_args = list.create<string>(self.alloc);
+    errdefer pos_args.destroy();
+    mut string sub_name = "";
+    mut bool wants_help = false;
+    mut bool after_dd = false;
+
+    SubcommandDef[] subs = self.sub_defs.items();
+    mut usize i = 0;
+    while (i < args.len) {
+        string a = args[i];
+        i += 1;
+
+        if (after_dd) {
+            pos_args.push(a) catch return err(CliError.OutOfMemory);
+            continue;
+        }
+
+        if (a == "--") {
+            after_dd = true;
+            continue;
+        }
+
+        if (a == "-h" || a == "--help") {
+            wants_help = true;
+            continue;
+        }
+
+        if (string.starts_with(a, "--") && a.len > 2) {
+            string rest = string.slice(a, 2, a.len);
+            mut string name = rest;
+            mut bool has_eq = false;
+            mut string eq_val = "";
+            Option<usize> eq_pos = string.find_byte(rest, '=');
+            if (eq_pos.is_some()) {
+                usize ep = eq_pos.unwrap();
+                name = string.slice(rest, 0, ep);
+                eq_val = string.slice(rest, ep + 1, rest.len);
+                has_eq = true;
+            }
+            usize idx = find_opt_idx(defs, name) catch return err(CliError.UnknownOption);
+            counts[idx] += 1;
+            if (defs[idx].takes_value) {
+                mut string val = "";
+                if (has_eq) {
+                    val = eq_val;
+                } else if (i < args.len) {
+                    val = args[i];
+                    i += 1;
+                } else {
+                    return err(CliError.MissingValue);
+                }
+                values.push(ParsedValue { opt_idx: idx, value: val }) catch return err(CliError.OutOfMemory);
+            }
+            continue;
+        }
+
+        if (string.starts_with(a, "-") && a.len > 1) {
+            mut usize j = 1;
+            while (j < a.len) {
+                u8 ch = a[j];
+                if (ch == 'h') {
+                    wants_help = true;
+                    j += 1;
+                    continue;
+                }
+                usize idx = find_short_idx(defs, ch) catch return err(CliError.UnknownOption);
+                counts[idx] += 1;
+                if (defs[idx].takes_value) {
+                    mut string val = "";
+                    if (j + 1 < a.len && a[j + 1] == '=') {
+                        val = string.slice(a, j + 2, a.len);
+                    } else if (j + 1 < a.len) {
+                        val = string.slice(a, j + 1, a.len);
+                    } else if (i < args.len) {
+                        val = args[i];
+                        i += 1;
+                    } else {
+                        return err(CliError.MissingValue);
+                    }
+                    values.push(ParsedValue { opt_idx: idx, value: val }) catch return err(CliError.OutOfMemory);
+                    break;
+                }
+                j += 1;
+            }
+            continue;
+        }
+
+        if (sub_name.len == 0 && pos_args.len() == 0 && is_subcommand(subs, a)) {
+            sub_name = a;
+            continue;
+        }
+
+        pos_args.push(a) catch return err(CliError.OutOfMemory);
+    }
+
+    if (!wants_help) {
+        PositionalDef[] pdefs = self.pos_defs.items();
+        mut usize req_count = 0;
+        for (pd in pdefs) {
+            if (pd.required) req_count += 1;
+        }
+        if (pos_args.len() < req_count) {
+            return err(CliError.MissingPositional);
+        }
+    }
+
+    return ok(Matches {
+        alloc: self.alloc,
+        opt_defs: defs,
+        counts: counts,
+        values: values,
+        pos_args: pos_args,
+        sub_name: sub_name,
+        wants_help: wants_help,
+    });
+}
+
+/// Writes formatted `--help` usage text to `w`.
+pub Status<IoError> write_help(Parser* self, mut io.Writer w) {
+    try fmt.write(w, "Usage: {}", [fmt.s(self.app_name)]);
+    if (self.opts.len() > 0) {
+        try io.write_str(w, " [OPTIONS]");
+    }
+    if (self.sub_defs.len() > 0) {
+        try io.write_str(w, " [COMMAND]");
+    }
+    PositionalDef[] pdefs = self.pos_defs.items();
+    for (pd in pdefs) {
+        try if_write_pos_usage(w, pd);
+    }
+    try io.write_str(w, "\n");
+
+    if (self.app_desc.len > 0) {
+        try fmt.write(w, "\n{}\n", [fmt.s(self.app_desc)]);
+    }
+
+    SubcommandDef[] subs = self.sub_defs.items();
+    if (subs.len > 0) {
+        try io.write_str(w, "\nCommands:\n");
+        for (sc in subs) {
+            try fmt.write(w, "  {:<18} {}\n", [fmt.s(sc.name), fmt.s(sc.help)]);
+        }
+    }
+
+    if (pdefs.len > 0) {
+        try io.write_str(w, "\nArguments:\n");
+        for (pd in pdefs) {
+            try fmt.write(w, "  {:<18} {}\n", [fmt.s(pd.name), fmt.s(pd.help)]);
+        }
+    }
+
+    try io.write_str(w, "\nOptions:\n");
+    OptionDef[] defs = self.opts.items();
+    for (d in defs) {
+        try write_opt_line(w, d);
+    }
+    return io.write_str(w, "  -h, --help         Show this help message\n");
+}
+
+Status<IoError> if_write_pos_usage(mut io.Writer w, PositionalDef pd) {
+    if (pd.required) return fmt.write(w, " <{}>", [fmt.s(pd.name)]);
+    return fmt.write(w, " [{}]", [fmt.s(pd.name)]);
+}
+
+Status<IoError> write_opt_line(mut io.Writer w, OptionDef d) {
+    mut u8[64] col_buf = [];
+    mut io.BufferWriter bw = io.BufferWriter { buf: &mut col_buf };
+    if (d.short != 0) {
+        _ = fmt.write(&mut bw, "-{}, --{}", [fmt.c(d.short as u32), fmt.s(d.long)]);
+    } else {
+        _ = fmt.write(&mut bw, "    --{}", [fmt.s(d.long)]);
+    }
+    if (d.takes_value) {
+        _ = fmt.write(&mut bw, " <{}>", [fmt.s(d.value_name)]);
+    }
+    string left = bw.text();
+    try fmt.write(w, "  {:<18} {}", [fmt.s(left), fmt.s(d.help)]);
+    if (d.default_val.len > 0) {
+        try fmt.write(w, " [default: {}]", [fmt.s(d.default_val)]);
+    }
+    return io.write_str(w, "\n");
+}
+
+/// Formats `--help` text into a newly allocated `string`. Free via `mem.free_slice(alloc, ...)`.
+pub Result<string, mem.AllocError> format_help(Parser* self, mut Allocator alloc) {
+    mut StringBuilder sb = builder.create(alloc);
+    defer sb.destroy();
+    self.write_help(&mut sb) catch return err(mem.AllocError.OutOfMemory);
+    return sb.to_owned();
+}

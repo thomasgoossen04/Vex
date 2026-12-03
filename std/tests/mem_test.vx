@@ -1,0 +1,191 @@
+module mem_test;
+
+import std.core.*;
+import std.mem;
+import std.mem.AllocError;
+import std.mem.Allocator;
+import std.mem.heap_allocator.HeapAllocator;
+
+/// Test allocator: forwards to the heap and records the last request, or fails every request.
+struct Recorder : Allocator {
+    HeapAllocator heap;
+    bool fail;
+    usize allocs;
+    usize frees;
+    usize last_size;
+    usize last_align;
+}
+
+Result<mut u8[], AllocError> alloc(mut Recorder* self, usize size, usize align) {
+    self.last_size = size;
+    self.last_align = align;
+    if (self.fail) return err(AllocError.OutOfMemory);
+    self.allocs += 1;
+    return self.heap.alloc(size, align);
+}
+
+Result<mut u8[], AllocError> realloc(mut Recorder* self, mut u8[] old_buf, usize new_size, usize align) {
+    self.last_size = new_size;
+    self.last_align = align;
+    if (self.fail) return err(AllocError.OutOfMemory);
+    return self.heap.realloc(old_buf, new_size, align);
+}
+
+void free(mut Recorder* self, mut u8[] buf, usize align) {
+    self.frees += 1;
+    self.last_size = buf.len;
+    self.last_align = align;
+    self.heap.free(buf, align);
+}
+
+struct Big {
+    u64 a;
+    u64 b;
+    u64 c;
+}
+
+test "is_aligned" {
+    assert(mem.is_aligned(0, 8));
+    assert(mem.is_aligned(64, 16));
+    assert(!mem.is_aligned(65, 16));
+    assert(mem.is_aligned(7, 1));
+}
+
+test "is_aligned panics on a non-power-of-two alignment" should_panic("power of 2") {
+    _ = mem.is_aligned(8, 3);
+}
+
+test "align_down" {
+    assert_eq(mem.align_down(0, 16), 0 as usize);
+    assert_eq(mem.align_down(15, 16), 0 as usize);
+    assert_eq(mem.align_down(16, 16), 16 as usize);
+    assert_eq(mem.align_down(31, 16), 16 as usize);
+}
+
+test "align_up and checked_align_up" {
+    assert_eq(mem.align_up(0, 16), 0 as usize);
+    assert_eq(mem.align_up(1, 16), 16 as usize);
+    assert_eq(mem.align_up(16, 16), 16 as usize);
+    assert_eq(mem.align_up(17, 8), 24 as usize);
+    var past_max = mem.checked_align_up(USIZE_MAX, 16);
+    assert(past_max.is_none());
+    assert_eq(mem.checked_align_up(USIZE_MAX, 1).unwrap(), USIZE_MAX);
+}
+
+test "align_up panics on overflow" should_panic("align_up overflow") {
+    _ = mem.align_up(USIZE_MAX - 3, 8);
+}
+
+test "ctx.allocator defaults to the heap" {
+    mut Big* b = mem.create<Big>(ctx.allocator).expect("alloc");
+    b.b = 2;
+    assert_eq(b.b, 2 as u64);
+    mem.destroy(ctx.allocator, b);
+
+    mut u8[] buf = mem.alloc_slice<u8>(ctx.allocator, 32).expect("alloc");
+    buf[31] = 9;
+    buf = mem.realloc_slice(ctx.allocator, buf, 64).expect("grow");
+    assert_eq(buf[31], 9 as u8);
+    mem.free_slice(ctx.allocator, buf);
+}
+
+test "ctx.allocator can be swapped for a block and is restored by with" {
+    mut Recorder r = Recorder {};
+    {
+        with ctx.allocator = &mut r;
+        mut u32[] xs = mem.alloc_slice<u32>(ctx.allocator, 2).expect("alloc");
+        mem.free_slice(ctx.allocator, xs);
+    }
+    assert_eq(r.allocs, 1 as usize);
+    assert_eq(r.frees, 1 as usize);
+
+    // Back on the default heap: the recorder sees nothing new.
+    mut u32[] ys = mem.alloc_slice<u32>(ctx.allocator, 2).expect("alloc");
+    mem.free_slice(ctx.allocator, ys);
+    assert_eq(r.allocs, 1 as usize);
+}
+
+test "create and destroy pass the type's size and alignment" {
+    mut Recorder r = Recorder {};
+    with ctx.allocator = &mut r;
+
+    mut Big* b = mem.create<Big>(ctx.allocator).expect("alloc");
+    assert_eq(r.last_size, @sizeof(Big));
+    assert_eq(r.last_align, @alignof(Big));
+    b.a = 1;
+    b.c = 3;
+    assert_eq(b.a + b.c, 4 as u64);
+    mem.destroy(ctx.allocator, b);
+    assert_eq(r.frees, 1 as usize);
+    assert_eq(r.last_size, @sizeof(Big));
+    assert_eq(r.last_align, @alignof(Big));
+}
+
+test "create propagates allocator errors" {
+    mut Recorder r = Recorder { fail: true };
+    with ctx.allocator = &mut r;
+
+    var res = mem.create<Big>(ctx.allocator);
+    assert(res.unwrap_err() == AllocError.OutOfMemory);
+}
+
+test "alloc_slice, realloc_slice and free_slice" {
+    mut Recorder r = Recorder {};
+    with ctx.allocator = &mut r;
+
+    mut u32[] xs = mem.alloc_slice<u32>(ctx.allocator, 4).expect("alloc");
+    assert_eq(xs.len, 4 as usize);
+    assert_eq(r.last_size, 4 * @sizeof(u32));
+    for (i, mut x* in xs) {
+        *x = (i as u32) * 10;
+    }
+
+    xs = mem.realloc_slice(ctx.allocator, xs, 100).expect("grow");
+    assert_eq(xs.len, 100 as usize);
+    assert_eq(r.last_size, 100 * @sizeof(u32));
+    assert_eq(xs[3], 30 as u32);
+
+    xs = mem.realloc_slice(ctx.allocator, xs, 2).expect("shrink");
+    assert_eq(xs.len, 2 as usize);
+    assert_eq(xs[1], 10 as u32);
+
+    mem.free_slice(ctx.allocator, xs);
+    assert_eq(r.frees, 1 as usize);
+    assert_eq(r.last_size, 2 * @sizeof(u32));
+}
+
+test "alloc_slice rejects zero counts and overflowing sizes" {
+    mut Recorder r = Recorder {};
+    with ctx.allocator = &mut r;
+
+    AllocError zero_count = mem.alloc_slice<u64>(ctx.allocator, 0).unwrap_err();
+    assert(zero_count == AllocError.InvalidLayout);
+    AllocError too_big = mem.alloc_slice<u64>(ctx.allocator, USIZE_MAX).unwrap_err();
+    assert(too_big == AllocError.Overflow);
+    assert_eq(r.allocs, 0 as usize);
+}
+
+test "realloc_slice rejects zero counts and leaves the old slice usable" {
+    mut Recorder r = Recorder {};
+    with ctx.allocator = &mut r;
+
+    mut u8[] buf = mem.alloc_slice<u8>(ctx.allocator, 8).expect("alloc");
+    buf[0] = 7;
+    AllocError zero_count = mem.realloc_slice(ctx.allocator, buf, 0).unwrap_err();
+    assert(zero_count == AllocError.InvalidLayout);
+    r.fail = true;
+    AllocError oom = mem.realloc_slice(ctx.allocator, buf, 16).unwrap_err();
+    assert(oom == AllocError.OutOfMemory);
+    assert_eq(buf[0], 7 as u8);
+    mem.free_slice(ctx.allocator, buf);
+}
+
+test "free_slice ignores empty slices" {
+    mut Recorder r = Recorder {};
+    with ctx.allocator = &mut r;
+
+    mut u8[] buf = mem.alloc_slice<u8>(ctx.allocator, 1).expect("alloc");
+    mem.free_slice(ctx.allocator, @slice(buf.ptr, 0));
+    assert_eq(r.frees, 0 as usize);
+    mem.free_slice(ctx.allocator, buf);
+}

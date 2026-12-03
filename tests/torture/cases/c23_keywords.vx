@@ -1,0 +1,97 @@
+// torture: run
+// torture: expect_stdout: c23_keywords ok
+
+module c23_keywords;
+
+import std.io;
+
+// Test Vex identifiers that collide with C23 keywords or reserved identifiers.
+struct Widget {
+    pub int register;
+    pub int restrict;
+    pub int volatile;
+    pub int inline;
+    pub int typedef;
+    pub int auto;
+    pub int constexpr;
+    pub int alignas;
+    pub int alignof;
+    pub int typeof;
+    pub int nullptr;
+    pub int static_assert_val;
+    pub int signed;
+    pub int unsigned;
+    pub int short;
+    pub int long;
+    pub int double_val;
+    pub int goto;
+    pub int switch;
+    pub int case;
+    pub int default;
+    pub int do;
+    pub int union;
+    pub int extern;
+}
+
+enum CKeywordEnum {
+    register,
+    restrict,
+    volatile,
+    nullptr,
+    typeof,
+}
+
+int compute(int register, int restrict, int volatile, int auto, int constexpr) {
+    int inline = register + restrict;
+    int typedef = volatile + auto;
+    int alignas = constexpr * 2;
+    int goto = inline + typedef + alignas;
+    return goto;
+}
+
+int check_enum(CKeywordEnum e) {
+    match (e) {
+        CKeywordEnum.register => return 1,
+        CKeywordEnum.restrict => return 2,
+        CKeywordEnum.volatile => return 3,
+        CKeywordEnum.nullptr => return 4,
+        CKeywordEnum.typeof => return 5,
+    }
+}
+
+int main() {
+    Widget w = Widget {
+        register: 1,
+        restrict: 2,
+        volatile: 3,
+        inline: 4,
+        typedef: 5,
+        auto: 6,
+        constexpr: 7,
+        alignas: 8,
+        alignof: 9,
+        typeof: 10,
+        nullptr: 11,
+        static_assert_val: 12,
+        signed: 13,
+        unsigned: 14,
+        short: 15,
+        long: 16,
+        double_val: 17,
+        goto: 18,
+        switch: 19,
+        case: 20,
+        default: 21,
+        do: 22,
+        union: 23,
+        extern: 24,
+    };
+    int sum = compute(w.register, w.restrict, w.volatile, w.auto, w.constexpr);
+    assert_eq(sum, 1 + 2 + 3 + 6 + 14);
+    assert_eq(check_enum(CKeywordEnum.register), 1);
+    assert_eq(check_enum(CKeywordEnum.nullptr), 4);
+    assert_eq(check_enum(CKeywordEnum.typeof), 5);
+    assert_eq(w.union + w.extern + w.do + w.switch + w.case + w.default, 129);
+    io.println("c23_keywords ok");
+    return 0;
+}

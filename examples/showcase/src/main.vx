@@ -1,0 +1,186 @@
+module showcase;
+
+import std.io;
+import std.fmt;
+import std.mem;
+import std.sort;
+import std.collections.list;
+import std.collections.map;
+import std.collections.pool;
+import std.collections.pool.Pool;
+import std.collections.pool.Handle;
+import std.string;
+import std.string.builder;
+import std.path;
+import std.fs;
+import std.rand;
+import game.math.Vec2;
+import game.combat.*;
+import game.world.Entity;
+import game.world.make_entity;
+
+void apply_damage_wave(mut int[] wave, int bonus) {
+    for (i, mut val* in wave) {
+        *val += bonus + (i as int);
+    }
+}
+
+int sum_ints(int[] items) {
+    mut int acc = 0;
+    for (x in items) {
+        acc += x;
+    }
+    return acc;
+}
+
+int main() {
+    io.println("=== Vex Language Showcase ===");
+    defer io.println("=== Showcase finished cleanly ===");
+
+    // 1. Generational Pool<T> & Handle<T> with directly imported `Entity`
+    mut Pool<Entity> entities = pool.with_capacity<Entity>(ctx.allocator, 8).unwrap();
+    defer entities.destroy();
+
+    Handle<Entity> hero_h = entities.spawn(
+        make_entity("Ayla", Faction.Hero, Vec2 { x: 1.0, y: 2.0 }, 100, 6)
+    ).unwrap();
+    Handle<Entity> boss_h = entities.spawn(
+        make_entity("Gorgon", Faction.Monster, Vec2 { x: 10.0, y: 5.0 }, 45, 3)
+    ).unwrap();
+
+    if (mut Entity* hero = entities.get_mut(hero_h)) {
+        hero.target = boss_h;
+    }
+
+    // 2. Fixed arrays, slices, range slicing, and `for` loops
+    mut int[4] damage_rolls = [8, 12, 15, 20];
+    apply_damage_wave(damage_rolls[1..4], 3);
+    fmt.println("damage rolls total={} (middle slice={})", [
+        fmt.i(sum_ints(damage_rolls) as i64),
+        fmt.i(sum_ints(damage_rolls[1..3]) as i64),
+    ]);
+
+    // 3. Tagged unions (`enum Action`) + `Arena` per-frame allocation
+    Action[3] script = [
+        Action.Move { delta: Vec2 { x: 2.5, y: -0.5 } },
+        Action.Attack { power: damage_rolls[2], critical: false },
+        Action.Attack { power: damage_rolls[3], critical: true },
+    ];
+
+    mut Arena frame_arena = Arena.create(4096);
+    defer frame_arena.destroy();
+
+    for (turn, act in script) {
+        defer frame_arena.reset();
+
+        mut Action current = act;
+        buff_action(&mut current, (turn as int) * 2);
+
+        match (current) {
+            Action.Move { delta } => {
+                if (mut Entity* hero = entities.get_mut(hero_h)) {
+                    _ = hero.apply_action(current);
+                    string msg = hero.format_status(&mut frame_arena);
+                    fmt.println("turn {} (move): {} (delta={:.1},{:.1})", [
+                        fmt.u(turn as u64),
+                        fmt.s(msg),
+                        fmt.f(delta.x as f64),
+                        fmt.f(delta.y as f64),
+                    ]);
+                }
+            }
+            Action.Attack { .. } => {
+                if (mut Entity* boss = entities.get_mut(boss_h)) {
+                    int dealt = boss.apply_action(current);
+                    string msg = boss.format_status(&mut frame_arena);
+                    fmt.println("turn {} (hit for {}): {}", [
+                        fmt.u(turn as u64),
+                        fmt.i(dealt as i64),
+                        fmt.s(msg),
+                    ]);
+                }
+            }
+            else => {}
+        }
+    }
+
+    // 4. Despawn defeated boss and verify generational handle safety
+    mut bool boss_defeated = false;
+    if (Entity* boss = entities.get(boss_h)) {
+        boss_defeated = !boss.is_alive();
+    }
+    if (boss_defeated) {
+        _ = entities.despawn(boss_h);
+        string status = if_null_str(entities.get(boss_h));
+        fmt.println("boss despawned; stale handle lookup is null: {}", [fmt.s(status)]);
+    }
+
+    // Spawn a new entity that reuses the freed pool slot with a new generation
+    Handle<Entity> chest_h = entities.spawn(
+        make_entity("Treasure Chest", Faction.Neutral, Vec2 { x: 10.0, y: 5.0 }, 1, 0)
+    ).unwrap();
+    fmt.println(
+        "slot reused: boss=(idx={},gen={}) chest=(idx={},gen={}) equal={}",
+        [
+            fmt.u(boss_h.index as u64),
+            fmt.u(boss_h.generation as u64),
+            fmt.u(chest_h.index as u64),
+            fmt.u(chest_h.generation as u64),
+            fmt.i((boss_h == chest_h) as i64),
+        ]
+    );
+
+    // 5. Standard library: collections (`List`, `Map`), `sort`, `path`, and `fs`
+    mut var loot = list.create<int>(ctx.allocator);
+    defer loot.destroy();
+    _ = loot.push(45);
+    _ = loot.push(10);
+    _ = loot.push(30);
+    sort.sort(loot.items_mut());
+
+    mut var inventory = map.create_string<int>(ctx.allocator);
+    defer inventory.destroy();
+    _ = inventory.put("gold", loot.items()[2]);
+    _ = inventory.put("potions", 3);
+
+    mut int gold = 0;
+    if (int* g = inventory.get("gold")) { gold = *g; }
+    mut int potions = 0;
+    if (int* p = inventory.get("potions")) { potions = *p; }
+
+    mut var path_sb = builder.create(ctx.allocator);
+    defer path_sb.destroy();
+    string save_name = fmt.format(ctx.allocator, "vex_showcase_loot_{}.txt", [fmt.u(rand.os_seed())]).expect("format");
+    defer mem.free_slice<u8>(ctx.allocator, @slice(save_name.ptr as mut u8*, save_name.len));
+    string save_path = path.join(&mut path_sb, fs.temp_dir(), save_name).expect("join");
+    string save_text = fmt.format(ctx.allocator, "gold={},potions={}", [
+        fmt.i(gold as i64),
+        fmt.i(potions as i64),
+    ]).expect("format");
+    defer mem.free_slice<u8>(ctx.allocator, @slice(save_text.ptr as mut u8*, save_text.len));
+    var write_st = fs.write_file(save_path, string.as_bytes(save_text));
+    if (write_st.is_ok()) {
+        defer _ = fs.remove(save_path);
+        string loaded = fs.read_string(save_path, ctx.allocator).expect("read");
+        defer mem.free_slice<u8>(ctx.allocator, @slice(loaded.ptr as mut u8*, loaded.len));
+        fmt.println("saved loot: {}", [fmt.s(loaded)]);
+    }
+
+    return 0;
+}
+
+string if_null_str(Entity? e) {
+    if (Entity* found = e) {
+        return found.name;
+    }
+    return "yes (null)";
+}
+
+test "showcase helpers and multi-module integration" {
+    mut int[3] vals = [10, 20, 30];
+    apply_damage_wave(vals[0..3], 5);
+    assert_eq(vals[0], 15);
+    assert_eq(vals[1], 26);
+    assert_eq(vals[2], 37);
+    assert_eq(sum_ints(vals), 78);
+}

@@ -1,0 +1,77 @@
+// torture: run
+// torture: expect_stdout: memory_slices_arenas ok
+
+module memory_slices_arenas;
+
+import std.io;
+
+struct Node {
+    pub int value;
+    pub Node? next;
+}
+
+int sum_slice(int[] xs) {
+    mut int acc = 0;
+    for (i, x in xs) {
+        acc += x * ((i as int) + 1);
+    }
+    return acc;
+}
+
+void fill_arena_chain(mut Arena* a, usize count) {
+    mut int[] buf = a.alloc_slice<int>(count);
+    for (i in 0..count) {
+        buf[i] = (i as int) * 3;
+    }
+    int[] sub = buf[1..count - 1];
+    assert_eq(sub.len, count - 2);
+    assert_eq(sub[0], 3);
+}
+
+int main() {
+    // Fixed array, mutable slice, @slice sub-slice
+    mut int[8] arr = [1, 2, 3, 4, 5, 6, 7, 8];
+    mut int[] whole = &mut arr;
+    mut int[] mid = @slice(&mut whole[2], 4);
+    for (mut p* in mid) {
+        *p *= 10;
+    }
+    assert_eq(arr[0], 1);
+    assert_eq(arr[2], 30);
+    assert_eq(arr[5], 60);
+    assert_eq(arr[6], 7);
+    assert_eq(sum_slice(arr[2..6]), 30 * 1 + 40 * 2 + 50 * 3 + 60 * 4);
+
+    // Arena alloc, reset, reuse, linked list of nullable pointers
+    mut Arena a = Arena.create(4096);
+    defer a.destroy();
+
+    fill_arena_chain(&mut a, 16);
+    a.reset();
+
+    Node? mut head = null;
+    for (i in 0..10) {
+        mut Node* n = a.alloc<Node>();
+        n.value = i + 1;
+        n.next = head;
+        head = n;
+    }
+
+    mut int total = 0;
+    Node? mut cur = head;
+    while (cur != null) {
+        if (Node* n = cur) {
+            total += n.value;
+            cur = n.next;
+        }
+    }
+    assert_eq(total, 55);
+
+    Node fallback = Node { value: 777, next: null };
+    Node? empty = null;
+    Node* chosen = empty ?? &fallback;
+    assert_eq(chosen.value, 777);
+
+    io.println("memory_slices_arenas ok");
+    return 0;
+}

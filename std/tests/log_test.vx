@@ -1,0 +1,211 @@
+module log_test;
+
+import std.core;
+import std.log;
+import std.log.BufferSink;
+import std.log.CallbackSink;
+import std.log.ColorMode;
+import std.log.FileSink;
+import std.log.FilterSink;
+import std.log.Level;
+import std.log.Stream;
+import std.log.TeeSink;
+import std.io.IoError;
+import std.string;
+
+@c_import("stdio.h") as stdio;
+
+mut int callback_count = 0;
+mut Level callback_last = Level.Debug;
+
+void count_calls(Level level, string tag, string msg) {
+    callback_count += 1;
+    callback_last = level;
+}
+
+test "level_name covers every level" {
+    assert(log.level_name(Level.Debug) == "DEBUG");
+    assert(log.level_name(Level.Info) == "INFO");
+    assert(log.level_name(Level.Warning) == "WARN");
+    assert(log.level_name(Level.Error) == "ERROR");
+    assert(log.level_name(Level.Off) == "OFF");
+}
+
+test "ctx.level defaults to Info" {
+    assert(ctx.level == Level.Info);
+    assert(!log.level_enabled(Level.Debug));
+    assert(log.level_enabled(Level.Info));
+    assert(log.level_enabled(Level.Error));
+    assert(!log.level_enabled(Level.Off));
+}
+
+test "BufferSink formats lines with and without a tag" {
+    mut u8[256] storage = [];
+    mut BufferSink buf = BufferSink { buf: &mut storage };
+    buf.write(Level.Info, "", "hello");
+    buf.write(Level.Error, "net", "down");
+    assert(buf.text() == "[INFO] hello\n[ERROR] net: down\n");
+    assert(!buf.truncated);
+}
+
+test "BufferSink colours the level and dims the tag" {
+    mut u8[256] storage = [];
+    mut BufferSink buf = BufferSink { buf: &mut storage, color: true };
+    buf.write(Level.Warning, "gfx", "slow frame");
+    assert(buf.text() == "\x1b[33m[WARN]\x1b[0m \x1b[2mgfx:\x1b[0m slow frame\n");
+}
+
+test "BufferSink keeps what fits and reports truncation" {
+    mut u8[10] storage = [];
+    mut BufferSink buf = BufferSink { buf: &mut storage };
+    buf.write(Level.Info, "", "this does not fit");
+    assert_eq(buf.len, 10 as usize);
+    assert(buf.truncated);
+    assert(buf.text() == "[INFO] thi");
+    buf.write(Level.Info, "", "more");
+    assert_eq(buf.len, 10 as usize);
+}
+
+test "BufferSink clear resets contents and truncation" {
+    mut u8[8] storage = [];
+    mut BufferSink buf = BufferSink { buf: &mut storage };
+    buf.write(Level.Info, "", "overflowing");
+    buf.clear();
+    assert_eq(buf.len, 0 as usize);
+    assert(!buf.truncated);
+    assert(buf.text() == "");
+}
+
+test "messages below ctx.level are dropped" {
+    mut u8[256] storage = [];
+    mut BufferSink buf = BufferSink { buf: &mut storage };
+    with ctx.log_sink = &mut buf;
+    with ctx.level = Level.Warning;
+
+    log.debug("dropped");
+    log.info("dropped");
+    log.warn("kept");
+    log.err("kept too");
+    assert(buf.text() == "[WARN] kept\n[ERROR] kept too\n");
+}
+
+test "Level.Off silences everything" {
+    mut u8[64] storage = [];
+    mut BufferSink buf = BufferSink { buf: &mut storage };
+    with ctx.log_sink = &mut buf;
+    with ctx.level = Level.Off;
+
+    log.err("dropped");
+    assert_eq(buf.len, 0 as usize);
+}
+
+test "ctx.tag is forwarded to the sink" {
+    mut u8[64] storage = [];
+    mut BufferSink buf = BufferSink { buf: &mut storage };
+    with ctx.log_sink = &mut buf;
+    with ctx.tag = "net";
+
+    log.info("hello");
+    assert(buf.text() == "[INFO] net: hello\n");
+}
+
+test "TeeSink forwards to both sinks" {
+    mut u8[64] a_storage = [];
+    mut u8[64] b_storage = [];
+    mut BufferSink a = BufferSink { buf: &mut a_storage };
+    mut BufferSink b = BufferSink { buf: &mut b_storage };
+    mut TeeSink tee = TeeSink { first: &mut a, second: &mut b };
+    tee.write(Level.Info, "", "both");
+    assert(a.text() == "[INFO] both\n");
+    assert(b.text() == "[INFO] both\n");
+}
+
+test "FilterSink drops messages below its minimum" {
+    mut u8[64] storage = [];
+    mut BufferSink buf = BufferSink { buf: &mut storage };
+    mut FilterSink filter = FilterSink { min: Level.Error, inner: &mut buf };
+    filter.write(Level.Warning, "", "dropped");
+    filter.write(Level.Error, "", "kept");
+    assert(buf.text() == "[ERROR] kept\n");
+
+    mut FilterSink off = FilterSink { min: Level.Off, inner: &mut buf };
+    off.write(Level.Error, "", "dropped");
+    assert(buf.text() == "[ERROR] kept\n");
+}
+
+test "TeeSink with a FilterSink gives each sink its own level" {
+    mut u8[64] all_storage = [];
+    mut u8[64] errors_storage = [];
+    mut BufferSink all = BufferSink { buf: &mut all_storage };
+    mut BufferSink errors = BufferSink { buf: &mut errors_storage };
+    mut FilterSink only_errors = FilterSink { min: Level.Error, inner: &mut errors };
+    mut TeeSink tee = TeeSink { first: &mut all, second: &mut only_errors };
+    tee.write(Level.Info, "", "a");
+    tee.write(Level.Error, "", "b");
+    assert(all.text() == "[INFO] a\n[ERROR] b\n");
+    assert(errors.text() == "[ERROR] b\n");
+}
+
+test "CallbackSink calls the function for every message" {
+    callback_count = 0;
+    mut CallbackSink cb = CallbackSink { callback: count_calls };
+    cb.write(Level.Info, "", "one");
+    cb.write(Level.Error, "", "two");
+    assert_eq(callback_count, 2);
+    assert(callback_last == Level.Error);
+}
+
+test "use_color honours Always and Never" {
+    assert(log.use_color(ColorMode.Always, Stream.Stdout));
+    assert(log.use_color(ColorMode.Always, Stream.Stderr));
+    assert(!log.use_color(ColorMode.Never, Stream.Stdout));
+    assert(!log.use_color(ColorMode.Never, Stream.Stderr));
+}
+
+test "FileSink writes flushed lines to the file" {
+    string path = "vx_log_test.tmp";
+    mut FileSink file = log.open_file(path, false).expect("open");
+    assert(file.is_open());
+    file.write(Level.Info, "io", "first");
+    file.write(Level.Warning, "", "second");
+    file.close();
+    assert(!file.is_open());
+    file.write(Level.Error, "", "ignored after close");
+    file.close();
+
+    mut stdio.FILE? f = stdio.fopen("vx_log_test.tmp", "r");
+    if (mut stdio.FILE* r = f) {
+        mut u8[128] storage = [];
+        usize n = stdio.fread(&mut storage[0], 1, storage.len, r);
+        _ = stdio.fclose(r);
+        assert(string.from_bytes(storage[0..n]) == "[INFO] io: first\n[WARN] second\n");
+    } else {
+        panic("log file was not created");
+    }
+    _ = stdio.remove("vx_log_test.tmp");
+}
+
+test "open_file appends when asked" {
+    mut FileSink first = log.open_file("vx_log_append.tmp", false).expect("open");
+    first.write(Level.Info, "", "one");
+    first.close();
+    mut FileSink second = log.open_file("vx_log_append.tmp", true).expect("reopen");
+    second.write(Level.Info, "", "two");
+    second.close();
+
+    mut stdio.FILE? f = stdio.fopen("vx_log_append.tmp", "r");
+    if (mut stdio.FILE* r = f) {
+        mut u8[128] storage = [];
+        usize n = stdio.fread(&mut storage[0], 1, storage.len, r);
+        _ = stdio.fclose(r);
+        assert(string.from_bytes(storage[0..n]) == "[INFO] one\n[INFO] two\n");
+    } else {
+        panic("log file was not created");
+    }
+    _ = stdio.remove("vx_log_append.tmp");
+}
+
+test "open_file reports unopenable paths" {
+    IoError missing = log.open_file("no_such_dir_vx/x.log", false).unwrap_err();
+    assert(missing == IoError.NotFound || missing == IoError.Other);
+}

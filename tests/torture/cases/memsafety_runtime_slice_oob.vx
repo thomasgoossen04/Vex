@@ -1,0 +1,10 @@
+// torture: expect_panic: slice range out of bounds
+// Out-of-bounds sub-slice: must panic cleanly, not read past the array.
+
+module memsafety_runtime_slice_oob;
+usize n(usize x) { return x; }
+int main() {
+    int[4] a = [1, 2, 3, 4];
+    int[] s = a[1..n(9)];
+    return s[0];
+}

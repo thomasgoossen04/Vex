@@ -1,0 +1,269 @@
+/// Growable contiguous list (`List<T>`) backed by an `Allocator`.
+///
+/// ```vex
+/// import std.collections.list;
+/// import std.collections.list.List;
+///
+/// mut List<int> xs = list.create<int>(ctx.allocator);
+/// defer xs.destroy();
+/// xs.push(10).unwrap();
+/// xs.push(20).unwrap();
+/// mut int sum = 0;
+/// for (x in xs.items()) { sum += x; }
+/// assert_eq(sum, 30);
+/// ```
+module std.collections.list;
+
+import std.core.*;
+import std.math;
+import std.mem;
+import std.mem.Allocator;
+import std.mem.AllocError;
+
+/// A growable contiguous array of `T` elements.
+///
+/// Element pointers returned by `get`, `get_mut`, `first`, `last`, `items`, or `items_mut` are
+/// valid until the next mutating call that reallocates (`push`, `insert`, `extend`, `reserve`, `destroy`);
+/// the compiler enforces this (`@borrow` / `@view`, E0595). Use `take_items` to keep the elements.
+pub struct List<T> {
+    pub mut Allocator alloc;
+    pub mut T[] buf;
+    pub usize len;
+}
+
+/// Creates an empty `List<T>` backed by `alloc`. Release it with `destroy`.
+pub List<T> create<T>(mut Allocator alloc) {
+    return List<T> {
+        alloc: alloc,
+        len: 0,
+    };
+}
+
+/// Creates an empty `List<T>` with at least `initial_cap` elements of pre-allocated capacity.
+pub Result<List<T>, AllocError> with_capacity<T>(mut Allocator alloc, usize initial_cap) {
+    mut List<T> l = create<T>(alloc);
+    if (initial_cap > 0) {
+        try l.reserve(initial_cap);
+    }
+    return ok(l);
+}
+
+/// Releases the backing memory of `self` to its allocator and resets `self` to empty.
+pub void destroy<T>(mut List<T>* self) {
+    if (self.buf.len > 0) {
+        mem.free_slice<T>(self.alloc, self.buf);
+    }
+    self.buf = @slice(self.buf.ptr, 0);
+    self.len = 0;
+}
+
+/// Moves the elements out of `self` as an owned slice of exactly `len` elements (shrinking the buffer
+/// with `realloc_slice`) and leaves `self` empty. Release the slice with `mem.free_slice(alloc, s)`
+/// using the list's allocator. On error `self` is unchanged.
+pub Result<mut T[], AllocError> take_items<T>(mut List<T>* self) {
+    if (self.len == 0) {
+        self.destroy();
+        return ok(@slice(self.buf.ptr, 0));
+    }
+    mut T[] out = self.buf[0..self.buf.len];
+    if (self.len < self.buf.len) {
+        out = try mem.realloc_slice<T>(self.alloc, self.buf, self.len);
+    }
+    self.buf = @slice(out.ptr, 0);
+    self.len = 0;
+    return ok(out);
+}
+
+/// Returns the number of elements in `self`.
+pub usize len<T>(List<T>* self) {
+    return self.len;
+}
+
+/// Returns `true` if `self` contains no elements.
+pub bool is_empty<T>(List<T>* self) {
+    return self.len == 0;
+}
+
+/// Returns the current allocated capacity in elements.
+pub usize capacity<T>(List<T>* self) {
+    return self.buf.len;
+}
+
+/// Resets `self.len` to 0 without freeing the allocated capacity.
+pub void clear<T>(mut List<T>* self) {
+    self.len = 0;
+}
+
+/// Ensures `self` has capacity for at least `additional` more elements beyond `self.len`.
+pub Status<AllocError> reserve<T>(mut List<T>* self, usize additional) {
+    assert(self.len <= self.buf.len, "List invariant: len <= buf.len");
+    usize needed = math.checked_add(self.len, additional) catch return Status.Err { error: AllocError.Overflow };
+    if (needed <= self.buf.len) return Status.Ok;
+
+    mut usize new_cap = max(self.buf.len, 8 as usize);
+    while (new_cap < needed) {
+        var doubled = math.checked_mul(new_cap, 2);
+        if (doubled.is_some()) {
+            new_cap = doubled.unwrap();
+        } else {
+            new_cap = needed;
+            break;
+        }
+    }
+    self.buf = try mem.realloc_slice<T>(self.alloc, self.buf, new_cap);
+    assert(self.buf.len >= needed, "List.reserve postcondition");
+    return Status.Ok;
+}
+
+/// Appends `value` to the end of `self`.
+pub Status<AllocError> push<T>(mut List<T>* self, T value) {
+    try self.reserve(1);
+    self.buf[self.len] = value;
+    self.len += 1;
+    assert(self.len <= self.buf.len, "List invariant: len <= buf.len");
+    return Status.Ok;
+}
+
+/// Removes and returns the last element, or `Option.None` if `self` is empty.
+pub Option<T> pop<T>(mut List<T>* self) {
+    if (self.len == 0) return none();
+    self.len -= 1;
+    return some(self.buf[self.len]);
+}
+
+/// Returns a read-only pointer to element `index`, or `null` if `index >= self.len`.
+@borrow
+pub T? get<T>(List<T>* self, usize index) {
+    if (index >= self.len) return null;
+    return &self.buf[index];
+}
+
+/// Returns a mutable pointer to element `index`, or `null` if `index >= self.len`.
+@borrow
+pub mut T? get_mut<T>(mut List<T>* self, usize index) {
+    if (index >= self.len) return null;
+    return &mut self.buf[index];
+}
+
+/// Overwrites element `index` with `value`.
+///
+/// # Panics
+///
+/// Panics if `index >= self.len`.
+pub void set<T>(mut List<T>* self, usize index, T value) {
+    assert(index < self.len, "List.set index out of bounds");
+    self.buf[index] = value;
+}
+
+/// Inserts `value` at `index`, shifting elements `index..self.len` right by one.
+///
+/// # Panics
+///
+/// Panics if `index > self.len`.
+pub Status<AllocError> insert<T>(mut List<T>* self, usize index, T value) {
+    assert(index <= self.len, "List.insert index out of bounds");
+    try self.reserve(1);
+    mut usize i = self.len;
+    while (i > index) {
+        self.buf[i] = self.buf[i - 1];
+        i -= 1;
+    }
+    self.buf[index] = value;
+    self.len += 1;
+    return Status.Ok;
+}
+
+/// Removes and returns the element at `index`, shifting elements `(index + 1)..self.len` left by one.
+///
+/// # Panics
+///
+/// Panics if `index >= self.len`.
+pub T remove<T>(mut List<T>* self, usize index) {
+    assert(index < self.len, "List.remove index out of bounds");
+    T removed = self.buf[index];
+    mut usize i = index;
+    while (i + 1 < self.len) {
+        self.buf[i] = self.buf[i + 1];
+        i += 1;
+    }
+    self.len -= 1;
+    return removed;
+}
+
+/// Removes and returns the element at `index` in O(1) time by swapping it with the last element.
+///
+/// # Panics
+///
+/// Panics if `index >= self.len`.
+pub T swap_remove<T>(mut List<T>* self, usize index) {
+    assert(index < self.len, "List.swap_remove index out of bounds");
+    T removed = self.buf[index];
+    self.len -= 1;
+    if (index < self.len) {
+        self.buf[index] = self.buf[self.len];
+    }
+    return removed;
+}
+
+/// Shortens `self` to `new_len` elements (does nothing if `new_len >= self.len`).
+pub void truncate<T>(mut List<T>* self, usize new_len) {
+    if (new_len < self.len) {
+        self.len = new_len;
+    }
+}
+
+/// Appends all elements of `slice` to `self`.
+pub Status<AllocError> extend<T>(mut List<T>* self, T[] slice) {
+    if (slice.len == 0) return Status.Ok;
+    try self.reserve(slice.len);
+    for (x in slice) {
+        self.buf[self.len] = x;
+        self.len += 1;
+    }
+    return Status.Ok;
+}
+
+/// Returns a read-only slice view of the elements in `self` (for `for (x in list.items())`).
+@view
+pub T[] items<T>(List<T>* self) {
+    assert(self.len <= self.buf.len, "List invariant: len <= buf.len");
+    return self.buf[0..self.len];
+}
+
+/// Returns a writable slice view of the elements in `self`.
+@view
+pub mut T[] items_mut<T>(mut List<T>* self) {
+    assert(self.len <= self.buf.len, "List invariant: len <= buf.len");
+    if (self.len == 0) return @slice(self.buf.ptr, 0);
+    return @slice(&mut self.buf[0], self.len);
+}
+
+/// Returns a pointer to the first element, or `null` if empty.
+@borrow
+pub T? first<T>(List<T>* self) {
+    if (self.len == 0) return null;
+    return &self.buf[0];
+}
+
+/// Returns a pointer to the last element, or `null` if empty.
+@borrow
+pub T? last<T>(List<T>* self) {
+    if (self.len == 0) return null;
+    return &self.buf[self.len - 1];
+}
+
+/// Finds the first index of `needle` in `self`, or `Option.None` if absent.
+pub Option<usize> index_of<T: eq>(List<T>* self, T needle) {
+    mut usize i = 0;
+    while (i < self.len) {
+        if (self.buf[i] == needle) return some(i);
+        i += 1;
+    }
+    return none();
+}
+
+/// Returns `true` if `self` contains an element equal to `needle`.
+pub bool contains<T: eq>(List<T>* self, T needle) {
+    var idx = self.index_of(needle);
+    return idx.is_some();
+}

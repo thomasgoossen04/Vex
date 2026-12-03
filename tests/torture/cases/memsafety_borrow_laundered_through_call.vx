@@ -1,0 +1,23 @@
+// torture: known_unsound
+// A @view passed through a function that returns its argument loses its origin: the call result is
+// unrestricted, so the slice escapes past the list's destroy().
+
+module memsafety_borrow_laundered_through_call;
+
+import std.collections.list;
+import std.collections.list.List;
+
+int[] id(int[] s) {
+    return s;
+}
+
+int[] leak() {
+    mut List<int> xs = list.create<int>(ctx.allocator);
+    defer xs.destroy();
+    _ = xs.push(1);
+    return id(xs.items());
+}
+
+int main() {
+    return leak()[0];
+}

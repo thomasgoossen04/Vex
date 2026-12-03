@@ -1,0 +1,139 @@
+/// Standard easing functions mapping `t` in `[0, 1]` to `[0, 1]` (quad, cubic, quart, sine, expo, back, elastic, bounce).
+module std.math.ease;
+
+import std.math;
+
+pub f32 linear(f32 t) { return t; }
+
+// ----- Quad -----
+
+pub f32 in_quad(f32 t) { return t * t; }
+pub f32 out_quad(f32 t) { return 1.0 - (1.0 - t) * (1.0 - t); }
+pub f32 in_out_quad(f32 t) {
+    if (t < 0.5) return 2.0 * t * t;
+    f32 u = -2.0 * t + 2.0;
+    return 1.0 - (u * u) * 0.5;
+}
+
+// ----- Cubic -----
+
+pub f32 in_cubic(f32 t) { return t * t * t; }
+pub f32 out_cubic(f32 t) {
+    f32 u = 1.0 - t;
+    return 1.0 - u * u * u;
+}
+pub f32 in_out_cubic(f32 t) {
+    if (t < 0.5) return 4.0 * t * t * t;
+    f32 u = -2.0 * t + 2.0;
+    return 1.0 - (u * u * u) * 0.5;
+}
+
+// ----- Quart -----
+
+pub f32 in_quart(f32 t) { return t * t * t * t; }
+pub f32 out_quart(f32 t) {
+    f32 u = 1.0 - t;
+    return 1.0 - u * u * u * u;
+}
+pub f32 in_out_quart(f32 t) {
+    if (t < 0.5) return 8.0 * t * t * t * t;
+    f32 u = -2.0 * t + 2.0;
+    return 1.0 - (u * u * u * u) * 0.5;
+}
+
+// ----- Sine -----
+
+pub f32 in_sine(f32 t) { return 1.0 - math.cos((t * math.PI) * 0.5); }
+pub f32 out_sine(f32 t) { return math.sin((t * math.PI) * 0.5); }
+pub f32 in_out_sine(f32 t) { return -(math.cos(math.PI * t) - 1.0) * 0.5; }
+
+// ----- Expo -----
+
+pub f32 in_expo(f32 t) {
+    if (t <= 0.0) return 0.0;
+    return math.pow(2.0, 10.0 * t - 10.0);
+}
+pub f32 out_expo(f32 t) {
+    if (t >= 1.0) return 1.0;
+    return 1.0 - math.pow(2.0, -10.0 * t);
+}
+pub f32 in_out_expo(f32 t) {
+    if (t <= 0.0) return 0.0;
+    if (t >= 1.0) return 1.0;
+    if (t < 0.5) return math.pow(2.0, 20.0 * t - 10.0) * 0.5;
+    return (2.0 - math.pow(2.0, -20.0 * t + 10.0)) * 0.5;
+}
+
+// ----- Back -----
+
+pub f32 in_back(f32 t) {
+    f32 c1 = 1.70158;
+    f32 c3 = c1 + 1.0;
+    return c3 * t * t * t - c1 * t * t;
+}
+pub f32 out_back(f32 t) {
+    f32 c1 = 1.70158;
+    f32 c3 = c1 + 1.0;
+    f32 u = t - 1.0;
+    return 1.0 + c3 * u * u * u + c1 * u * u;
+}
+pub f32 in_out_back(f32 t) {
+    f32 c1 = 1.70158;
+    f32 c2 = c1 * 1.525;
+    if (t < 0.5) {
+        f32 u = 2.0 * t;
+        return (u * u * ((c2 + 1.0) * u - c2)) * 0.5;
+    }
+    f32 u = 2.0 * t - 2.0;
+    return (u * u * ((c2 + 1.0) * u + c2) + 2.0) * 0.5;
+}
+
+// ----- Elastic -----
+
+pub f32 in_elastic(f32 t) {
+    if (t <= 0.0) return 0.0;
+    if (t >= 1.0) return 1.0;
+    f32 c4 = (2.0 * math.PI) / 3.0;
+    return -math.pow(2.0, 10.0 * t - 10.0) * math.sin((t * 10.0 - 10.75) * c4);
+}
+pub f32 out_elastic(f32 t) {
+    if (t <= 0.0) return 0.0;
+    if (t >= 1.0) return 1.0;
+    f32 c4 = (2.0 * math.PI) / 3.0;
+    return math.pow(2.0, -10.0 * t) * math.sin((t * 10.0 - 0.75) * c4) + 1.0;
+}
+pub f32 in_out_elastic(f32 t) {
+    if (t <= 0.0) return 0.0;
+    if (t >= 1.0) return 1.0;
+    f32 c5 = (2.0 * math.PI) / 4.5;
+    if (t < 0.5) {
+        return -(math.pow(2.0, 20.0 * t - 10.0) * math.sin((20.0 * t - 11.125) * c5)) * 0.5;
+    }
+    return (math.pow(2.0, -20.0 * t + 10.0) * math.sin((20.0 * t - 11.125) * c5)) * 0.5 + 1.0;
+}
+
+// ----- Bounce -----
+
+pub f32 out_bounce(f32 t) {
+    f32 n1 = 7.5625;
+    f32 d1 = 2.75;
+    if (t < 1.0 / d1) {
+        return n1 * t * t;
+    } else if (t < 2.0 / d1) {
+        f32 u = t - 1.5 / d1;
+        return n1 * u * u + 0.75;
+    } else if (t < 2.5 / d1) {
+        f32 u = t - 2.25 / d1;
+        return n1 * u * u + 0.9375;
+    } else {
+        f32 u = t - 2.625 / d1;
+        return n1 * u * u + 0.984375;
+    }
+}
+pub f32 in_bounce(f32 t) {
+    return 1.0 - out_bounce(1.0 - t);
+}
+pub f32 in_out_bounce(f32 t) {
+    if (t < 0.5) return (1.0 - out_bounce(1.0 - 2.0 * t)) * 0.5;
+    return (1.0 + out_bounce(2.0 * t - 1.0)) * 0.5;
+}

@@ -1,0 +1,265 @@
+/// Testing helpers: unique temporary directory fixtures (`TempDir`), richer assertions
+/// (`expect_eq`, `expect_approx_f64`, `expect_slice_eq`, `expect_contains`, ...), and
+/// table-driven test runners (`run_cases`).
+///
+/// ```vex
+/// import std.testing;
+/// import std.testing.TempDir;
+/// import std.string;
+///
+/// mut TempDir td = testing.temp_dir(ctx.allocator, "vex_doc").unwrap();
+/// defer td.cleanup();
+/// td.write_file("hello.txt", string.as_bytes("hi")).unwrap();
+/// string got = td.read_string(ctx.allocator, "hello.txt").unwrap();
+/// defer td.free_str(ctx.allocator, got);
+/// testing.expect_eq(got, "hi", "file contents");
+/// ```
+module std.testing;
+
+import std.collections.list;
+import std.collections.list.List;
+import std.core.Option;
+import std.core.Result;
+import std.core.Status;
+import std.core.err;
+import std.core.ok;
+import std.crypto;
+import std.fmt;
+import std.fs;
+import std.io.IoError;
+import std.math;
+import std.mem;
+import std.mem.Allocator;
+import std.path as fspath;
+import std.process;
+import std.string;
+import std.string.builder;
+import std.string.builder.StringBuilder;
+
+/// An isolated temporary directory created under `fs.temp_dir()`.
+/// Pair with `defer td.cleanup();` to remove the directory and all its contents.
+pub struct TempDir {
+    mut Allocator alloc;
+    string dir_path;
+}
+
+/// Creates a uniquely named temporary directory prefixed with `prefix`.
+pub Result<TempDir, IoError> temp_dir(mut Allocator alloc, string prefix) {
+    string root = fs.temp_dir();
+    i64 pid = process.current_pid();
+    string pfx = if_prefix(prefix);
+
+    for (_ in 0..32) {
+        u64 rnd = crypto.random_u64();
+        mut u8[128] name_buf = [];
+        string name = fmt.bufprint(&mut name_buf, "{}_{}_{:x}", [fmt.s(pfx), fmt.i(pid), fmt.u(rnd)]);
+
+        mut StringBuilder sb = builder.create(alloc);
+        _ = fspath.join(&mut sb, root, name) catch {
+            sb.destroy();
+            return err(IoError.NoSpace);
+        };
+        string full = sb.finish();
+        Status<IoError> mk = fs.make_dir(full);
+        if (mk.is_ok()) {
+            return ok(TempDir { alloc: alloc, dir_path: full });
+        }
+        mem.free_slice(alloc, @slice(full.ptr as mut u8*, full.len));
+        if (mk.unwrap_err() != IoError.AlreadyExists) {
+            return err(mk.unwrap_err());
+        }
+    }
+    return err(IoError.AlreadyExists);
+}
+
+string if_prefix(string p) {
+    if (p.len > 0) return p;
+    return "vex_test";
+}
+
+/// Returns the full path of the temporary directory.
+pub string path(TempDir* self) {
+    return self.dir_path;
+}
+
+/// Joins `rel` onto the temporary directory path, allocating the result from `alloc`.
+pub Result<string, mem.AllocError> join(TempDir* self, mut Allocator alloc, string rel) {
+    mut StringBuilder sb = builder.create(alloc);
+    errdefer sb.destroy();
+    _ = try fspath.join(&mut sb, self.dir_path, rel);
+    return ok(sb.finish());
+}
+
+/// Frees a `string` returned by `TempDir.join` or `TempDir.read_string`.
+pub void free_str(TempDir* self, mut Allocator alloc, string s) {
+    _ = self;
+    if (s.len > 0) mem.free_slice(alloc, @slice(s.ptr as mut u8*, s.len));
+}
+
+/// Writes `data` to `rel` inside the temporary directory (creating parent directories if needed).
+pub Status<IoError> write_file(TempDir* self, string rel, u8[] data) {
+    string full = self.join(self.alloc, rel) catch return Status.Err { error: IoError.NoSpace };
+    defer mem.free_slice(self.alloc, @slice(full.ptr as mut u8*, full.len));
+
+    Option<string> par = fspath.parent(full);
+    if (par.is_some() && par.unwrap().len > 0 && !fs.is_dir(par.unwrap())) {
+        try fs.make_dir_all(par.unwrap());
+    }
+    return fs.write_file(full, data);
+}
+
+/// Reads the file `rel` inside the temporary directory into a `string` allocated from `alloc`.
+pub Result<string, IoError> read_string(TempDir* self, mut Allocator alloc, string rel) {
+    string full = self.join(self.alloc, rel) catch return err(IoError.NoSpace);
+    defer mem.free_slice(self.alloc, @slice(full.ptr as mut u8*, full.len));
+    return fs.read_string(full, alloc);
+}
+
+/// Recursively (iteratively, no recursion) deletes the temporary directory and all files inside it,
+/// then releases its path buffer. Safe to call more than once.
+pub void cleanup(mut TempDir* self) {
+    if (self.dir_path.len == 0) return;
+
+    // Post-order iterative directory walk using two explicit stacks.
+    mut List<string> to_visit = list.create<string>(self.alloc);
+    mut List<string> dirs_post = list.create<string>(self.alloc);
+    mut List<mut u8[]> owned = list.create<mut u8[]>(self.alloc);
+    defer {
+        mut u8[][] bs = owned.items();
+        for (b in bs) { mem.free_slice(self.alloc, b); }
+        owned.destroy();
+        dirs_post.destroy();
+        to_visit.destroy();
+    }
+
+    _ = to_visit.push(self.dir_path);
+    for (_ in 0..1_000_000) {
+        string cur = to_visit.pop() catch break;
+        _ = dirs_post.push(cur);
+
+        mut fs.DirIter it = fs.open_dir(cur) catch continue;
+        defer it.close();
+
+        for (_ in 0..1_000_000) {
+            Option<fs.DirEntry> eo = it.next() catch break;
+            fs.DirEntry ent = eo catch break;
+            string name = ent.name;
+            if (name == "." || name == "..") continue;
+
+            mut StringBuilder sb = builder.create(self.alloc);
+            _ = fspath.join(&mut sb, cur, name) catch { sb.destroy(); break; };
+            string child = sb.finish();
+            mut u8[] child_buf = @slice(child.ptr as mut u8*, child.len);
+            if (fs.is_dir(child)) {
+                _ = owned.push(child_buf);
+                _ = to_visit.push(child);
+            } else {
+                _ = fs.remove(child);
+                mem.free_slice(self.alloc, child_buf);
+            }
+        }
+    }
+
+    // Remove directories deepest-first.
+    while (dirs_post.len() > 0) {
+        string d = dirs_post.pop().unwrap();
+        _ = fs.remove_dir(d);
+    }
+
+    mem.free_slice(self.alloc, @slice(self.dir_path.ptr as mut u8*, self.dir_path.len));
+    self.dir_path = "";
+}
+
+// ----- Richer assertions -----
+
+/// Panics with `msg` if `cond` is `false`.
+pub void expect(bool cond, string msg) {
+    if (!cond) panic(msg);
+}
+
+/// Panics with `msg` if `actual != expected`.
+pub void expect_eq<T: eq>(T actual, T expected, string msg) {
+    if (!(actual == expected)) panic(msg);
+}
+
+/// Panics with `msg` if `actual == unexpected`.
+pub void expect_ne<T: eq>(T actual, T unexpected, string msg) {
+    if (actual == unexpected) panic(msg);
+}
+
+/// Panics if `|actual - expected| > eps` or either value is NaN.
+pub void expect_approx_f32(f32 actual, f32 expected, f32 eps) {
+    assert(eps >= 0.0, "testing.expect_approx_f32: eps must be >= 0");
+    if (math.is_nan(actual) || math.is_nan(expected) || math.abs_f(actual - expected) > eps) {
+        panic("testing.expect_approx_f32: values differ by more than epsilon");
+    }
+}
+
+/// Panics if `|actual - expected| > eps` or either value is NaN.
+pub void expect_approx_f64(f64 actual, f64 expected, f64 eps) {
+    assert(eps >= 0.0, "testing.expect_approx_f64: eps must be >= 0");
+    if (math.is_nan_f64(actual) || math.is_nan_f64(expected) || math.abs_f64(actual - expected) > eps) {
+        panic("testing.expect_approx_f64: values differ by more than epsilon");
+    }
+}
+
+/// Panics if `haystack` does not contain `needle`.
+pub void expect_contains(string haystack, string needle) {
+    if (!string.contains(haystack, needle)) {
+        panic("testing.expect_contains: substring not found");
+    }
+}
+
+/// Panics if `s` does not start with `prefix`.
+pub void expect_starts_with(string s, string prefix) {
+    if (!string.starts_with(s, prefix)) {
+        panic("testing.expect_starts_with: prefix mismatch");
+    }
+}
+
+/// Panics if `s` does not end with `suffix`.
+pub void expect_ends_with(string s, string suffix) {
+    if (!string.ends_with(s, suffix)) {
+        panic("testing.expect_ends_with: suffix mismatch");
+    }
+}
+
+/// Panics if `actual` and `expected` differ in length or at any element.
+pub void expect_slice_eq<T: eq>(T[] actual, T[] expected) {
+    if (actual.len != expected.len) {
+        panic("testing.expect_slice_eq: slice lengths differ");
+    }
+    for (i in 0..actual.len) {
+        if (!(actual[i] == expected[i])) {
+            panic("testing.expect_slice_eq: slice elements differ");
+        }
+    }
+}
+
+/// Unwraps `Result.Ok` or panics with `msg`.
+pub T expect_ok<T, E>(Result<T, E> r, string msg) {
+    return r.expect(msg);
+}
+
+/// Unwraps `Result.Err` or panics with `msg`.
+pub E expect_err<T, E>(Result<T, E> r, string msg) {
+    if (r.is_ok()) panic(msg);
+    return r.unwrap_err();
+}
+
+/// Unwraps `Option.Some` or panics with `msg`.
+pub T expect_some<T>(Option<T> o, string msg) {
+    return o.expect(msg);
+}
+
+/// Panics with `msg` if `o` is `Option.Some`.
+pub void expect_none<T>(Option<T> o, string msg) {
+    if (o.is_some()) panic(msg);
+}
+
+/// Runs `check` once for each entry in `cases`, passing `(index, &case)`.
+pub void run_cases<C>(C[] cases, fn(usize, C*) -> void check) {
+    for (i in 0..cases.len) {
+        check(i, &cases[i]);
+    }
+}

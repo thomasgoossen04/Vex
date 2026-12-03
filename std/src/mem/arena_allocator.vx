@@ -1,0 +1,191 @@
+/// `ArenaAllocator`: a growing bump allocator on top of another `Allocator`.
+///
+/// It requests large chunks from its child allocator and carves allocations out of them, so many
+/// small allocations cost one child allocation per chunk. Individual frees are (almost) no-ops;
+/// the memory comes back all at once:
+///
+/// - `free` only reclaims the most recent allocation;
+/// - `realloc` resizes the most recent allocation in place when its chunk has room, otherwise it
+///   allocates a new block and copies;
+/// - `reset` reclaims everything but keeps the newest (largest) chunk for reuse;
+/// - `destroy` returns every chunk to the child allocator.
+///
+/// ```vex
+/// import std.mem;
+/// import std.mem.arena_allocator.ArenaAllocator;
+/// import std.mem.heap_allocator.HeapAllocator;
+///
+/// struct Node { int value; }
+///
+/// mut HeapAllocator heap = HeapAllocator {};
+/// mut ArenaAllocator arena = ArenaAllocator { child: &mut heap };
+/// defer arena.destroy();
+/// mut Node* n = mem.create<Node>(&mut arena).expect("out of memory");
+/// ```
+///
+/// Unlike the built-in `Arena` (a single fixed-capacity block with escape analysis), this arena
+/// grows without limit and works anywhere an `Allocator` is expected.
+module std.mem.arena_allocator;
+
+import std.core.*;
+import std.math.*;
+import std.mem;
+import std.mem.AllocError;
+import std.mem.Allocator;
+
+@c_import("string.h") as cstring;
+
+/// Arena over `child`. Create it with `ArenaAllocator { child: &mut some_allocator }` and release it
+/// with `destroy`; the child must outlive the arena.
+pub struct ArenaAllocator : Allocator {
+    /// Where chunks come from.
+    pub mut Allocator child;
+    /// Newest chunk (empty before the first allocation). Its first bytes hold a `ChunkHeader`.
+    mut u8[] chunk;
+    /// Bytes of `chunk` in use, including its header.
+    usize used;
+}
+
+/// Stored at the start of every chunk: links to the chunk allocated before it.
+struct ChunkHeader {
+    mut u8[] prev;
+}
+
+/// Size of the first chunk; later chunks double (or fit the request, if larger).
+usize first_chunk_size() {
+    return 4096;
+}
+
+/// Alignment chunks are requested with: enough for `ChunkHeader` and for malloc-sized alignments,
+/// so the common case needs no padding.
+usize chunk_align() {
+    return max(@alignof(ChunkHeader), 2 * @sizeof(usize));
+}
+
+/// Reclaims every allocation but keeps the newest chunk (the largest one) for reuse; older chunks go
+/// back to the child allocator. Earlier results must no longer be used.
+pub void reset(mut ArenaAllocator* self) {
+    if (self.chunk.len == 0) return;
+    ChunkHeader* header = self.chunk.ptr as ChunkHeader*;
+    free_chunks(self.child, header.prev);
+    mut ChunkHeader* fresh = self.chunk.ptr as mut ChunkHeader*;
+    fresh.prev = @slice(self.chunk.ptr, 0);
+    self.used = @sizeof(ChunkHeader);
+}
+
+/// Returns every chunk to the child allocator. The arena is empty afterwards and can be reused.
+pub void destroy(mut ArenaAllocator* self) {
+    free_chunks(self.child, self.chunk);
+    self.chunk = @slice(self.chunk.ptr, 0);
+    self.used = 0;
+}
+
+/// Total bytes held in chunks from the child allocator (capacity, not what is in use).
+pub usize capacity(ArenaAllocator* self) {
+    mut usize total = 0;
+    mut u8[] c = self.chunk;
+    while (c.len > 0) {
+        total += c.len;
+        ChunkHeader* header = c.ptr as ChunkHeader*;
+        c = header.prev;
+    }
+    return total;
+}
+
+/// Frees `chunk` and every chunk linked before it.
+void free_chunks(mut Allocator child, mut u8[] chunk) {
+    mut u8[] c = chunk;
+    while (c.len > 0) {
+        ChunkHeader* header = c.ptr as ChunkHeader*;
+        mut u8[] prev = header.prev;
+        child.free(c, chunk_align());
+        c = prev;
+    }
+}
+
+/// Offset in the current chunk where `size` bytes aligned to `align` would start, if they fit.
+Option<usize> fit(ArenaAllocator* self, usize size, usize align) {
+    if (self.chunk.len == 0) return none();
+    usize base = self.chunk.ptr as usize;
+    usize aligned = try mem.checked_align_up(base + self.used, align);
+    usize start = aligned - base;
+    if (start >= self.chunk.len || size > self.chunk.len - start) return none();
+    return some(start);
+}
+
+/// Requests a new chunk big enough for `size` bytes at `align` and makes it current.
+Status<AllocError> grow(mut ArenaAllocator* self, usize size, usize align) {
+    // Worst case: header, then up to `align - 1` bytes of padding, then the allocation.
+    usize padded = checked_add(size, align) catch return Status.Err { error: AllocError.Overflow };
+    usize needed = checked_add(padded, @sizeof(ChunkHeader)) catch return Status.Err { error: AllocError.Overflow };
+
+    mut usize want = first_chunk_size();
+    if (self.chunk.len > 0) {
+        want = checked_mul(self.chunk.len, 2) ?? self.chunk.len;
+    }
+    want = max(want, needed);
+
+    mut u8[] value = try self.child.alloc(want, chunk_align());
+    mut ChunkHeader* header = value.ptr as mut ChunkHeader*;
+    header.prev = self.chunk;
+    self.chunk = value;
+    self.used = @sizeof(ChunkHeader);
+    return Status.Ok;
+}
+
+/// Allocates `size` bytes aligned to `align`, requesting a new chunk from the child when the current
+/// one is full. See `Allocator` for the contract.
+pub Result<mut u8[], AllocError> alloc(mut ArenaAllocator* self, usize size, usize align) {
+    if (size == 0 || !is_power_of_two(align)) return err(AllocError.InvalidLayout);
+
+    mut Option<usize> start = self.fit(size, align);
+    if (start.is_none()) {
+        try self.grow(size, align);
+        start = self.fit(size, align);
+    }
+    usize at = start.expect("new arena chunk must fit the request");
+    self.used = at + size;
+    return ok(@slice(&mut self.chunk[at], size));
+}
+
+/// Offset of `buf` in the current chunk if it is the most recent allocation.
+Option<usize> last_offset(ArenaAllocator* self, u8[] buf) {
+    if (self.chunk.len == 0) return none();
+    usize base = self.chunk.ptr as usize;
+    usize addr = buf.ptr as usize;
+    if (addr < base || addr - base + buf.len != self.used) return none();
+    return some(addr - base);
+}
+
+/// Resizes `old_buf`: in place when it is the most recent allocation and the chunk has room (or
+/// when shrinking), otherwise by allocating and copying. On error `old_buf` is untouched.
+pub Result<mut u8[], AllocError> realloc(
+    mut ArenaAllocator* self,
+    mut u8[] old_buf,
+    usize new_size,
+    usize align
+) {
+    if (new_size == 0 || !is_power_of_two(align)) return err(AllocError.InvalidLayout);
+    if (old_buf.len == 0) return self.alloc(new_size, align);
+
+    Option<usize> last = self.last_offset(old_buf);
+    if (last.is_some() && new_size <= self.chunk.len - last.unwrap()) {
+        self.used = last.unwrap() + new_size;
+        return ok(@slice(old_buf.ptr, new_size));
+    }
+    if (new_size <= old_buf.len) return ok(@slice(old_buf.ptr, new_size));
+
+    mut u8[] value = try self.alloc(new_size, align);
+    _ = cstring.memcpy(value.ptr, old_buf.ptr, old_buf.len);
+    return ok(value);
+}
+
+/// Reclaims `buf` if it is the most recent allocation; otherwise does nothing (memory returns on
+/// `reset` / `destroy`).
+pub void free(mut ArenaAllocator* self, mut u8[] buf, usize align) {
+    if (buf.len == 0) return;
+    Option<usize> last = self.last_offset(buf);
+    if (last.is_some()) {
+        self.used = last.unwrap();
+    }
+}

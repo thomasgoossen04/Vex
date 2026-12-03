@@ -1,0 +1,14 @@
+// torture: expect_fail
+// torture: expect_error: E0597
+// Storing a local's address in a variable of an outer block.
+
+module memsafety_stack_outer_block;
+int main() {
+    int? mut p = null;
+    {
+        int x = 5;
+        p = &x;
+    }
+    if (int* q = p) { return *q; }
+    return 0;
+}

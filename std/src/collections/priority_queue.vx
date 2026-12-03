@@ -1,0 +1,159 @@
+/// Binary heap priority queue (`PriorityQueue<T>`) ordered by a comparator `less(a, b)`.
+///
+/// The top element (`peek` / `pop`) is the minimal element according to `less` (a min-heap when
+/// `less` is `sort.less_i32`). Pass a reversed comparator `(a, b) => *a > *b` for a max-heap.
+///
+/// ```vex
+/// import std.collections.priority_queue;
+/// import std.collections.priority_queue.PriorityQueue;
+/// import std.sort;
+///
+/// mut PriorityQueue<int> pq = priority_queue.create<int>(ctx.allocator, sort.less_i32);
+/// defer pq.destroy();
+/// pq.push(30).unwrap();
+/// pq.push(10).unwrap();
+/// int first = pq.pop().unwrap();
+/// assert_eq(first, 10);
+/// ```
+module std.collections.priority_queue;
+
+import std.core.*;
+import std.math;
+import std.mem;
+import std.mem.Allocator;
+import std.mem.AllocError;
+
+/// A binary heap priority queue ordered by `less`.
+pub struct PriorityQueue<T> {
+    pub mut Allocator alloc;
+    pub mut T[] buf;
+    pub usize len;
+    pub fn(T*, T*) -> bool less;
+}
+
+/// Creates an empty `PriorityQueue<T>` ordered by `less`. Release it with `destroy`.
+pub PriorityQueue<T> create<T>(mut Allocator alloc, fn(T*, T*) -> bool less) {
+    return PriorityQueue<T> {
+        alloc: alloc,
+        len: 0,
+        less: less,
+    };
+}
+
+/// Creates a `PriorityQueue<T>` with pre-allocated capacity for at least `initial_cap` elements.
+pub Result<PriorityQueue<T>, AllocError> with_capacity<T>(
+    mut Allocator alloc,
+    fn(T*, T*) -> bool less,
+    usize initial_cap
+) {
+    mut PriorityQueue<T> pq = create<T>(alloc, less);
+    if (initial_cap > 0) {
+        try pq.reserve(initial_cap);
+    }
+    return ok(pq);
+}
+
+/// Frees the backing buffer of `self` to its allocator.
+pub void destroy<T>(mut PriorityQueue<T>* self) {
+    if (self.buf.len > 0) {
+        mem.free_slice<T>(self.alloc, self.buf);
+    }
+    self.buf = @slice(self.buf.ptr, 0);
+    self.len = 0;
+}
+
+/// Returns the number of elements in `self`.
+pub usize len<T>(PriorityQueue<T>* self) {
+    return self.len;
+}
+
+/// Returns `true` if `self` is empty.
+pub bool is_empty<T>(PriorityQueue<T>* self) {
+    return self.len == 0;
+}
+
+/// Removes all elements from `self` without freeing the buffer.
+pub void clear<T>(mut PriorityQueue<T>* self) {
+    self.len = 0;
+}
+
+/// Returns a read-only slice of all elements in arbitrary heap order.
+@view
+pub T[] items<T>(PriorityQueue<T>* self) {
+    assert(self.len <= self.buf.len, "PriorityQueue invariant: len <= buf.len");
+    return self.buf[0..self.len];
+}
+
+/// Ensures `self` has capacity for at least `additional` more elements.
+pub Status<AllocError> reserve<T>(mut PriorityQueue<T>* self, usize additional) {
+    usize needed = math.checked_add(self.len, additional) catch return Status.Err { error: AllocError.Overflow };
+    if (needed <= self.buf.len) return Status.Ok;
+
+    mut usize new_cap = max(self.buf.len, 8 as usize);
+    while (new_cap < needed) {
+        var doubled = math.checked_mul(new_cap, 2);
+        if (doubled.is_some()) {
+            new_cap = doubled.unwrap();
+        } else {
+            new_cap = needed;
+            break;
+        }
+    }
+    self.buf = try mem.realloc_slice<T>(self.alloc, self.buf, new_cap);
+    return Status.Ok;
+}
+
+void sift_up<T>(mut PriorityQueue<T>* self, usize start_idx) {
+    mut usize idx = start_idx;
+    fn(T*, T*) -> bool less = self.less;
+    while (idx > 0) {
+        usize parent = (idx - 1) / 2;
+        if (!less(&self.buf[idx], &self.buf[parent])) break;
+        swap(&mut self.buf[idx], &mut self.buf[parent]);
+        idx = parent;
+    }
+}
+
+void sift_down<T>(mut PriorityQueue<T>* self, usize start_idx) {
+    mut usize idx = start_idx;
+    fn(T*, T*) -> bool less = self.less;
+    while (idx * 2 + 1 < self.len) {
+        usize left = idx * 2 + 1;
+        usize right = left + 1;
+        mut usize best = idx;
+        if (less(&self.buf[left], &self.buf[best])) best = left;
+        if (right < self.len && less(&self.buf[right], &self.buf[best])) best = right;
+        if (best == idx) break;
+        swap(&mut self.buf[idx], &mut self.buf[best]);
+        idx = best;
+    }
+}
+
+/// Inserts `value` into `self` in O(log n) time.
+pub Status<AllocError> push<T>(mut PriorityQueue<T>* self, T value) {
+    try self.reserve(1);
+    usize idx = self.len;
+    self.buf[idx] = value;
+    self.len += 1;
+    self.sift_up(idx);
+    return Status.Ok;
+}
+
+/// Returns a pointer to the top (highest-priority) element, or `null` if empty.
+@borrow
+pub T? peek<T>(PriorityQueue<T>* self) {
+    if (self.len == 0) return null;
+    return &self.buf[0];
+}
+
+/// Removes and returns the top (highest-priority) element in O(log n) time, or `Option.None` if empty.
+pub Option<T> pop<T>(mut PriorityQueue<T>* self) {
+    if (self.len == 0) return none();
+    T top = self.buf[0];
+    self.len -= 1;
+    if (self.len > 0) {
+        self.buf[0] = self.buf[self.len];
+        self.sift_down(0);
+    }
+    return some(top);
+}

@@ -1,0 +1,94 @@
+gpu module test_shaders;
+
+import std.math;
+import std.math.vec.*;
+import std.math.mat.Mat4;
+import std.math.geom.Ray;
+
+@gpu.push
+pub struct FrameUniforms {
+    pub Mat4 mvp;
+    pub Vec4 tint;
+    pub gpu.TextureHandle albedo;
+    pub gpu.SamplerHandle smp;
+    pub u32 flags;
+    pub f32 time;
+}
+
+pub struct VertexIn {
+    @gpu.location(0) pub Vec3 pos;
+    @gpu.location(1) pub Vec3 color;
+}
+
+pub struct VertexOut {
+    @gpu.builtin("position") pub Vec4 pos;
+    @gpu.location(0) pub Vec3 color;
+}
+
+@gpu.vertex
+pub VertexOut vs_main(VertexIn v, FrameUniforms* u) {
+    Vec4 p = u.mvp.mul_vec4(vec4(v.pos.x, v.pos.y, v.pos.z, 1.0));
+    return VertexOut {
+        pos: p,
+        color: v.color,
+    };
+}
+
+@gpu.fragment
+pub Vec4 fs_main(VertexOut inp, FrameUniforms* u) {
+    f32 pulse = 0.5 + 0.5 * math.sin(u.time);
+    Vec3 c = inp.color.scale(pulse);
+    return vec4(c.x * u.tint.x, c.y * u.tint.y, c.z * u.tint.z, u.tint.w);
+}
+
+@gpu.fragment
+pub Vec4 fs_textured(VertexOut inp, FrameUniforms* u) {
+    _ = inp;
+    return gpu.sample(u.albedo, u.smp, vec2(0.5, 0.5));
+}
+
+@gpu.push
+pub struct ComputeParams {
+    pub gpu.BufferHandle input_buf;
+    pub gpu.BufferHandle output_buf;
+    pub u32 count;
+    pub f32 scale;
+}
+
+@gpu.compute(local_x: 64, local_y: 1, local_z: 1)
+pub void cs_scale(ComputeParams* u) {
+    u32 idx = gpu.global_id(0);
+    if (idx < u.count) {
+        f32 v = gpu.buffer_load<f32>(u.input_buf, idx as usize);
+        gpu.buffer_store<f32>(u.output_buf, idx as usize, v * u.scale);
+    }
+}
+
+@gpu.push
+pub struct RayQueryParams {
+    pub gpu.TlasHandle tlas;
+    pub gpu.BufferHandle out_buf;
+    pub u32 count;
+    pub u32 _pad;
+}
+
+@gpu.compute(local_x: 1, local_y: 1, local_z: 1)
+pub void cs_rayquery(RayQueryParams* u) {
+    u32 idx = gpu.global_id(0);
+    if (idx < u.count) {
+        mut f32 ox = 0.0;
+        mut f32 oy = 0.0;
+        if (idx == 1) {
+            ox = 5.0;
+            oy = 5.0;
+        }
+        Ray r = Ray { origin: vec3(ox, oy, -2.0), dir: vec3(0.0, 0.0, 1.0) };
+        gpu.RayHit hit = gpu.trace_ray_closest(u.tlas, r, 0.001, 100.0);
+        bool any = gpu.trace_ray_any(u.tlas, r, 0.001, 100.0);
+        mut f32 out_val = -1.0;
+        if (hit.hit && any) {
+            out_val = hit.t + (hit.custom_index as f32) * 100.0;
+        }
+        gpu.buffer_store<f32>(u.out_buf, idx as usize, out_val);
+    }
+}

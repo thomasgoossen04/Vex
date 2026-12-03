@@ -1,0 +1,4 @@
+[package]
+name = "triangle"
+version = "0.1.0"
+vex_packages = ["gpu"]

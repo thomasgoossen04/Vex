@@ -1,0 +1,120 @@
+/// Shared open-addressed index table for `Map<K, V>` and `Set<T>`.
+///
+/// Stores `u32` indices into a dense entry array (with `EMPTY_SLOT = U32_MAX`).
+/// Linear probing with power-of-two capacity, load factor ≤ 3/4, and tombstone-free backward-shift deletion.
+module std.collections.raw_index;
+
+import std.core.*;
+import std.math;
+import std.mem;
+import std.mem.Allocator;
+import std.mem.AllocError;
+
+/// Sentinel value marking an unoccupied hash table slot.
+pub u32 EMPTY_SLOT = 4294967295;
+
+/// Open-addressed hash table of `u32` dense-array indices.
+pub struct RawIndex {
+    pub mut u32[] slots;
+}
+
+/// Creates an empty `RawIndex`.
+pub RawIndex create() {
+    return RawIndex {};
+}
+
+/// Frees the slot array back to `alloc`.
+pub void destroy(mut RawIndex* self, mut Allocator alloc) {
+    if (self.slots.len > 0) {
+        mem.free_slice<u32>(alloc, self.slots);
+    }
+    self.slots = @slice(self.slots.ptr, 0);
+}
+
+/// Marks all slots as `EMPTY_SLOT`.
+pub void clear(mut RawIndex* self) {
+    for (mut s* in self.slots) {
+        *s = EMPTY_SLOT;
+    }
+}
+
+/// Returns the power-of-two table capacity required to hold `needed_entries` at ≤ 3/4 load factor.
+pub Option<usize> table_capacity_for(usize needed_entries) {
+    if (needed_entries == 0) return some(0 as usize);
+    // cap * 3 / 4 >= needed_entries  =>  cap >= (needed_entries * 4 + 2) / 3
+    mut usize cap = 16;
+    while (cap - cap / 4 < needed_entries) {
+        cap = try math.checked_mul(cap, 2);
+    }
+    return some(cap);
+}
+
+/// Allocates and initializes a new slot array of `new_cap` (`new_cap` must be a power of two).
+pub Status<AllocError> allocate_slots(mut RawIndex* self, mut Allocator alloc, usize new_cap) {
+    assert(math.is_power_of_two(new_cap), "RawIndex capacity must be a power of 2");
+    mut u32[] value = try mem.alloc_slice<u32>(alloc, new_cap);
+    if (self.slots.len > 0) {
+        mem.free_slice<u32>(alloc, self.slots);
+    }
+    self.slots = value;
+    self.clear();
+    return Status.Ok;
+}
+
+/// Inserts dense index `entry_idx` with `hash` into an empty slot of `self`.
+pub void insert_fresh(mut RawIndex* self, u64 hash, u32 entry_idx) {
+    assert(self.slots.len > 0 && math.is_power_of_two(self.slots.len), "insert_fresh requires power-of-2 slots");
+    usize mask = self.slots.len - 1;
+    mut usize slot = (hash as usize) & mask;
+    mut usize probes = 0;
+    while (probes < self.slots.len) {
+        if (self.slots[slot] == EMPTY_SLOT) {
+            self.slots[slot] = entry_idx;
+            return;
+        }
+        slot = (slot + 1) & mask;
+        probes += 1;
+    }
+    panic("RawIndex.insert_fresh: table is full");
+}
+
+/// Deletes the entry at `del_slot` and backward-shifts subsequent cluster entries so no tombstones are needed.
+/// `hashes_fn` computes the 64-bit hash of the dense entry at index `idx`.
+pub void remove_slot_with_hashes(mut RawIndex* self, usize del_slot, u64[] entry_hashes) {
+    assert(self.slots.len > 0 && math.is_power_of_two(self.slots.len), "remove_slot requires power-of-2 slots");
+    usize mask = self.slots.len - 1;
+    mut usize hole = del_slot;
+    mut usize cur = (hole + 1) & mask;
+    mut usize steps = 0;
+    while (steps < self.slots.len) {
+        u32 idx = self.slots[cur];
+        if (idx == EMPTY_SLOT) break;
+        usize ideal = (entry_hashes[idx as usize] as usize) & mask;
+        // Distance from ideal slot in cyclic order:
+        usize dist_cur = (cur - ideal) & mask;
+        usize dist_hole = (hole - ideal) & mask;
+        if (dist_cur >= dist_hole) {
+            self.slots[hole] = idx;
+            hole = cur;
+        }
+        cur = (cur + 1) & mask;
+        steps += 1;
+    }
+    self.slots[hole] = EMPTY_SLOT;
+}
+
+/// Updates the slot that currently stores `old_entry_idx` (whose hash is `hash`) to store `new_entry_idx`.
+pub void replace_entry_index(mut RawIndex* self, u64 hash, u32 old_entry_idx, u32 new_entry_idx) {
+    usize mask = self.slots.len - 1;
+    mut usize slot = (hash as usize) & mask;
+    mut usize probes = 0;
+    while (probes < self.slots.len) {
+        if (self.slots[slot] == old_entry_idx) {
+            self.slots[slot] = new_entry_idx;
+            return;
+        }
+        slot = (slot + 1) & mask;
+        probes += 1;
+    }
+    panic("RawIndex.replace_entry_index: entry index not found");
+}

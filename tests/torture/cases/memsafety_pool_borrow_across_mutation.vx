@@ -1,0 +1,19 @@
+// torture: expect_fail
+// torture: expect_error: E0595
+// Using a @borrow pointer from Pool.get_mut() after spawn() may have reallocated.
+
+module memsafety_pool_borrow_across_mutation;
+import std.collections.pool;
+import std.collections.pool.Pool;
+import std.collections.pool.Handle;
+struct E { int hp; }
+int main() {
+    mut Pool<E> es = pool.create<E>(ctx.allocator);
+    defer es.destroy();
+    Handle<E> h = es.spawn(E { hp: 1 }).unwrap();
+    if (mut E* e = es.get_mut(h)) {
+        for (i in 0..1000) { _ = es.spawn(E { hp: i }); }
+        e.hp = 2;
+    }
+    return 0;
+}

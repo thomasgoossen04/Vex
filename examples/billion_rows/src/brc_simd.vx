@@ -1,0 +1,248 @@
+// SIMD-accelerated 1BRC processor using Vex's built-in `u8x16` / `i8x16` vector types.
+//
+// Combines three optimizations over the baseline `brc.vx`:
+// 1. 16-byte `u8x16` SIMD scanning for `;` and `\n` (instead of per-line `memchr` calls).
+// 2. 16-byte `u8x16` SIMD station-name comparison in a flat open-addressed hash table.
+// 3. Direct fixed-shape parsing of temperatures (`-99.9`..`99.9`) in integer tenths.
+module brc_simd;
+
+import std.fs;
+import std.io;
+import std.mem;
+import std.core;
+import std.core.Status;
+import std.string;
+import brc;
+
+/// Power-of-two capacity: 1BRC has at most 10,000 distinct stations.
+usize TABLE_CAP = 16384;
+usize TABLE_MASK = 16383;
+
+/// One slot in the flat open-addressed table.
+pub struct Slot {
+    pub u64 hash;
+    pub i64 min;
+    pub i64 max;
+    pub i64 sum;
+    pub i64 count;
+    pub u32 name_len;
+    pub u8[112] name;
+}
+
+/// Per-worker flat hash table (no heap allocations per station).
+pub struct SimdTable {
+    pub mut Slot[] slots;
+    // Indices of occupied slots so merging only visits active stations, not all 32,768 slots.
+    pub mut u32[] used;
+    pub usize used_len;
+}
+
+pub SimdTable create_table() {
+    mut Slot[] slots = mem.alloc_slice<Slot>(ctx.allocator, TABLE_CAP).expect("oom");
+    for (mut s* in slots) {
+        s.count = 0;
+        s.hash = 0;
+        s.name_len = 0;
+    }
+    mut u32[] used = mem.alloc_slice<u32>(ctx.allocator, TABLE_CAP).expect("oom");
+    return SimdTable { slots: slots, used: used, used_len: 0 };
+}
+
+pub void destroy(mut SimdTable* self) {
+    mem.free_slice(ctx.allocator, self.slots);
+    mem.free_slice(ctx.allocator, self.used);
+}
+
+/// Scans `buf[from..to]` 16 bytes at a time using `u8x16` for `needle`.
+/// Returns `to` if not found.
+pub usize find_byte_simd(u8[] buf, usize from, usize to, u8 needle) {
+    u8x16 target = u8x16.splat(needle);
+    mut usize p = from;
+    while (p + 16 <= to) {
+        u8x16 chunk = u8x16.load(&buf[p]);
+        i8x16 eq = chunk == target;
+        // Each matching lane is -1 and non-matching is 0; sum is in [-16, 0] (no i8 overflow).
+        if (eq.sum() != 0) {
+            for (mut usize k = 0; k < 16; k += 1) {
+                if (buf[p + k] == needle) return p + k;
+            }
+        }
+        p += 16;
+    }
+    while (p < to) {
+        if (buf[p] == needle) return p;
+        p += 1;
+    }
+    return to;
+}
+
+/// Compares `buf[off..off+nlen]` against `slot_name[0..nlen]` using `u8x16` chunks.
+bool names_equal_simd(u8[] buf, usize off, u8[] slot_name, usize nlen) {
+    mut usize k = 0;
+    while (k + 16 <= nlen) {
+        u8x16 a = u8x16.load(&buf[off + k]);
+        u8x16 b = u8x16.load(&slot_name[k]);
+        i8x16 neq = a != b;
+        if (neq.sum() != 0) return false;
+        k += 16;
+    }
+    while (k < nlen) {
+        if (buf[off + k] != slot_name[k]) return false;
+        k += 1;
+    }
+    return true;
+}
+
+/// FNV-1a 64-bit hash of `buf[start..end]`.
+u64 hash_bytes(u8[] buf, usize start, usize end) {
+    mut u64 h = 14695981039346656037 as u64;
+    for (mut usize i = start; i < end; i += 1) {
+        h ^= buf[i] as u64;
+        h *= 1099511628211 as u64;
+    }
+    return h;
+}
+
+/// Parses a well-formed 1BRC temperature (`d.d`, `dd.d`, `-d.d`, `-dd.d`) starting at `buf[p]`.
+/// Writes the index of the byte immediately after the temperature into `end_out`.
+i64 parse_temp_fast(u8[] buf, usize p, usize limit, mut usize* end_out) {
+    mut usize i = p;
+    mut bool neg = false;
+    if (i < limit && buf[i] == '-') {
+        neg = true;
+        i += 1;
+    }
+    mut i64 v = 0;
+    if (i + 3 <= limit && buf[i + 1] == '.') {
+        v = ((buf[i] - '0') as i64) * 10 + (buf[i + 2] - '0') as i64;
+        i += 3;
+    } else if (i + 4 <= limit && buf[i + 2] == '.') {
+        v = (((buf[i] - '0') as i64) * 10 + (buf[i + 1] - '0') as i64) * 10 + (buf[i + 3] - '0') as i64;
+        i += 4;
+    } else {
+        while (i < limit && buf[i] != '\n' && buf[i] != '\r') {
+            u8 ch = buf[i];
+            if (ch >= '0' && ch <= '9') v = v * 10 + (ch - '0') as i64;
+            i += 1;
+        }
+    }
+    *end_out = i;
+    if (neg) return -v;
+    return v;
+}
+
+void record(mut SimdTable* table, u8[] buf, usize name_start, usize nlen, i64 temp) {
+    u64 h = hash_bytes(buf, name_start, name_start + nlen);
+    mut usize idx = (h as usize) & TABLE_MASK;
+    while (true) {
+        mut Slot* s = &mut table.slots[idx];
+        if (s.count == 0) {
+            s.hash = h;
+            s.min = temp;
+            s.max = temp;
+            s.sum = temp;
+            s.count = 1;
+            s.name_len = nlen as u32;
+            mut usize copy_len = nlen;
+            if (copy_len > 100) copy_len = 100;
+            for (mut usize k = 0; k < copy_len; k += 1) {
+                s.name[k] = buf[name_start + k];
+            }
+            table.used[table.used_len] = idx as u32;
+            table.used_len += 1;
+            return;
+        }
+        if (s.hash == h && s.name_len as usize == nlen && names_equal_simd(buf, name_start, s.name[0..nlen], nlen)) {
+            if (temp < s.min) s.min = temp;
+            if (temp > s.max) s.max = temp;
+            s.sum += temp;
+            s.count += 1;
+            return;
+        }
+        idx = (idx + 1) & TABLE_MASK;
+    }
+}
+
+/// Merges all active stations from `src` into `dst`.
+pub void merge_into(SimdTable* src, mut brc.Table* dst) {
+    for (mut usize i = 0; i < src.used_len; i += 1) {
+        Slot* s = &src.slots[src.used[i] as usize];
+        string name = string.from_bytes(s.name[0..s.name_len as usize]);
+        dst.add(name, s.min, s.max, s.sum, s.count);
+    }
+}
+
+/// Processes every line starting inside `r` into `table` using `u8x16` SIMD scanning.
+pub Status<io.IoError> process_range(string path, brc.Range r, mut SimdTable* table) {
+    mut fs.File file = try fs.open(path, fs.Mode.Read);
+    defer file.close();
+
+    mut u64 pos = 0;
+    mut bool skip_first = false;
+    if (r.start > 0) {
+        pos = r.start - 1;
+        skip_first = true;
+    }
+    try file.seek(pos as i64, fs.SeekFrom.Start);
+
+    mut u8[] buf = mem.alloc_slice<u8>(ctx.allocator, 1 << 20).expect("oom");
+    defer mem.free_slice(ctx.allocator, buf);
+    mut usize filled = 0;
+
+    while (true) {
+        usize n = try file.read(@slice(&mut buf[filled], buf.len - filled));
+        bool eof = n == 0;
+        filled += n;
+
+        mut usize line_start = 0;
+        if (skip_first && filled > 0) {
+            usize nl = find_byte_simd(buf, 0, filled, '\n');
+            if (nl < filled) {
+                line_start = nl + 1;
+                skip_first = false;
+            } else if (eof) {
+                return Status.Ok;
+            } else {
+                pos += filled as u64;
+                filled = 0;
+                continue;
+            }
+        }
+
+        // Stop before the last newline (unless at EOF) so every parsed line is guaranteed complete.
+        mut usize valid = filled;
+        if (!eof) {
+            mut usize p = filled;
+            while (p > line_start && buf[p - 1] != '\n') p -= 1;
+            valid = p;
+        }
+
+        while (line_start < valid) {
+            if (pos + line_start as u64 >= r.end) return Status.Ok;
+            usize semi = find_byte_simd(buf, line_start, valid, ';');
+            if (semi >= valid) break;
+            mut usize temp_end = semi + 1;
+            i64 temp = parse_temp_fast(buf, semi + 1, valid, &mut temp_end);
+            record(table, buf, line_start, semi - line_start, temp);
+            line_start = temp_end;
+            if (line_start < valid && buf[line_start] == '\r') line_start += 1;
+            if (line_start < valid && buf[line_start] == '\n') line_start += 1;
+        }
+
+        if (eof) return Status.Ok;
+
+        usize rest = filled - valid;
+        for (mut usize i = 0; i < rest; i += 1) buf[i] = buf[valid + i];
+        pos += valid as u64;
+        filled = rest;
+    }
+    return Status.Ok;
+}
+
+test "find_byte_simd locates delimiters across 16-byte boundaries" {
+    u8[] data = string.as_bytes("0123456789abcdef;12.3\nshort;-9.9\n");
+    assert_eq(find_byte_simd(data, 0, data.len, ';'), 16 as usize);
+    assert_eq(find_byte_simd(data, 17, data.len, '\n'), 21 as usize);
+    assert_eq(find_byte_simd(data, 22, data.len, ';'), 27 as usize);
+    assert_eq(find_byte_simd(data, 0, data.len, 'Z'), data.len);
+}

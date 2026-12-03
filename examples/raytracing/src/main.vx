@@ -1,0 +1,424 @@
+/// Real-time hardware raytracing example comparing DirectX 12 (DXR 1.1) and Vulkan (`VK_KHR_ray_query`).
+///
+/// Renders two spinning 3D crystals over a checkerboard floor with real-time raytraced primary rays
+/// and hard shadow rays using inline hardware ray queries (`gpu.trace_ray_closest` & `gpu.trace_ray_any`).
+/// Click the top-left button or press `B` to hot-switch backends live.
+module main;
+
+import std.core.*;
+import std.fmt;
+import std.log;
+import std.math;
+import std.os;
+import std.string;
+import std.time;
+import std.math.vec.Vec3;
+import std.math.vec.vec3;
+import std.math.vec.vec4;
+import gpu;
+import gpu.backend.*;
+import gpu.shader.BlasHandle;
+import gpu.shader.TlasHandle;
+import gpu.window;
+import shaders;
+import ui;
+
+struct RtState {
+    gpu.Device dev;
+    gpu.Surface surface;
+    gpu.Buffer<Vec3> crystal_vbuf;
+    gpu.Buffer<Vec3> floor_vbuf;
+    gpu.Buffer<shaders.UiVertex> ui_vbuf;
+    BlasHandle crystal_blas;
+    BlasHandle floor_blas;
+    TlasHandle tlas;
+    gpu.Pipeline rt_pipe;
+    gpu.Pipeline ui_pipe;
+    BackendKind kind;
+    bool has_rt;
+}
+
+/// Builds a 3x4 row-major transform with Y+X rotation, uniform scale, and translation.
+Mat3x4 make_transform(f32 tx, f32 ty, f32 tz, f32 ry, f32 rx, f32 s) {
+    f32 cy = math.cos(ry);
+    f32 sy = math.sin(ry);
+    f32 cx = math.cos(rx);
+    f32 sx = math.sin(rx);
+    // R = Ry * Rx
+    return Mat3x4 {
+        m: [
+            cy * s,  sy * sx * s,  sy * cx * s, tx,
+            0.0,     cx * s,      -sx * s,      ty,
+           -sy * s,  cy * sx * s,  cy * cx * s, tz
+        ],
+    };
+}
+
+string backend_label(BackendKind k) {
+    match (k) {
+        BackendKind.DirectX12 => return "DirectX 12 (DXR 1.1)",
+        BackendKind.Vulkan => return "Vulkan 1.3 (RayQuery)",
+        BackendKind.Metal => return "Metal (intersector)",
+        BackendKind.Null => return "Null (Headless)",
+        else => return "Other",
+    }
+}
+
+u32 backend_theme_id(BackendKind k) {
+    match (k) {
+        BackendKind.DirectX12 => return 0,
+        BackendKind.Metal => return 2,
+        else => return 1,
+    }
+}
+
+BackendKind next_rt_backend(BackendKind cur) {
+    match (cur) {
+        BackendKind.DirectX12 => return BackendKind.Vulkan,
+        BackendKind.Vulkan => return BackendKind.Metal,
+        BackendKind.Metal => return BackendKind.DirectX12,
+        else => return BackendKind.Null,
+    }
+}
+
+Result<RtState, GpuError> init_rt(BackendKind kind, mut window.Window* win) {
+    mut gpu.Device dev = try gpu.open_with(kind);
+    errdefer dev.destroy();
+
+    Capabilities caps = dev.capabilities();
+    if (kind != BackendKind.Null && !caps.ray_query) {
+        fmt.println("Backend {} on {} does not support inline hardware ray queries", [
+            fmt.s(backend_label(caps.backend)),
+            fmt.s(caps.device_name),
+        ]);
+        return err(GpuError.Unsupported);
+    }
+
+    window.Extent2D sz = win.size();
+    mut gpu.Surface surface = try dev.create_surface(
+        win.native_surface(),
+        SurfaceConfig { width: sz.width, height: sz.height, present_mode: PresentMode.Fifo }
+    );
+
+    // 3D Octahedron crystal mesh (8 triangles = 24 vertices)
+    Vec3 top = vec3( 0.0,  1.15,  0.0);
+    Vec3 bot = vec3( 0.0, -1.15,  0.0);
+    Vec3 px  = vec3( 0.85,  0.0,  0.0);
+    Vec3 nx  = vec3(-0.85,  0.0,  0.0);
+    Vec3 pz  = vec3( 0.0,  0.0,  0.85);
+    Vec3 nz  = vec3( 0.0,  0.0, -0.85);
+
+    Vec3[24] crystal_verts = [
+        // Top 4 faces
+        top, pz, px,
+        top, px, nz,
+        top, nz, nx,
+        top, nx, pz,
+        // Bottom 4 faces
+        bot, px, pz,
+        bot, nz, px,
+        bot, nx, nz,
+        bot, pz, nx,
+    ];
+
+    // Large ground floor quad (2 triangles = 6 vertices at y = -1.25)
+    f32 fy = -1.25;
+    f32 fs = 14.0;
+    Vec3[6] floor_verts = [
+        vec3(-fs, fy, -fs), vec3( fs, fy, -fs), vec3( fs, fy,  fs),
+        vec3(-fs, fy, -fs), vec3( fs, fy,  fs), vec3(-fs, fy,  fs),
+    ];
+
+    mut gpu.Buffer<Vec3> crystal_vbuf = dev.create_buffer_from<Vec3>(
+        crystal_verts, USAGE_VERTEX | USAGE_ACCEL_BUILD_INPUT, MemoryLocation.CpuToGpu
+    ).expect("crystal vertex buffer");
+
+    mut gpu.Buffer<Vec3> floor_vbuf = dev.create_buffer_from<Vec3>(
+        floor_verts, USAGE_VERTEX | USAGE_ACCEL_BUILD_INPUT, MemoryLocation.CpuToGpu
+    ).expect("floor vertex buffer");
+
+    mut gpu.Buffer<shaders.UiVertex> ui_vbuf = dev.create_buffer<shaders.UiVertex>(
+        ui.MAX_UI_VERTS, USAGE_VERTEX, MemoryLocation.CpuToGpu
+    ).expect("ui vertex buffer");
+
+    mut BlasHandle crystal_blas = BlasHandle { id: 0 };
+    mut BlasHandle floor_blas = BlasHandle { id: 0 };
+    mut TlasHandle tlas = TlasHandle { id: 0 };
+
+    if (caps.ray_query) {
+        crystal_blas = dev.create_blas(BlasDesc {
+            vertices: crystal_vbuf.handle(),
+            vertex_stride: @sizeof(Vec3) as u32,
+            vertex_count: 24,
+            opaque: true,
+        }).expect("crystal BLAS");
+
+        floor_blas = dev.create_blas(BlasDesc {
+            vertices: floor_vbuf.handle(),
+            vertex_stride: @sizeof(Vec3) as u32,
+            vertex_count: 6,
+            opaque: true,
+        }).expect("floor BLAS");
+
+        tlas = dev.create_tlas(TlasDesc { max_instances: 3 }).expect("TLAS");
+
+        // Build static BLAS meshes once upfront
+        mut gpu.CommandList bcmd = dev.begin_commands();
+        bcmd.build_blas(crystal_blas);
+        bcmd.build_blas(floor_blas);
+        bcmd.barrier(Barrier.AccelBuildToTrace);
+        _ = dev.submit_and_wait(&mut bcmd).expect("build BLAS");
+    }
+
+    mut gpu.Pipeline rt_pipe = dev.create_raster_pipeline(RasterPipelineDesc {
+        vertex: gpu.shader("shaders", "vs_fullscreen"),
+        fragment: gpu.shader("shaders", "fs_raytrace"),
+        color_formats: [surface.format()],
+    }).expect("raytrace pipeline");
+
+    mut gpu.Pipeline ui_pipe = dev.create_raster_pipeline(RasterPipelineDesc {
+        vertex: gpu.shader("shaders", "vs_ui"),
+        fragment: gpu.shader("shaders", "fs_ui"),
+        color_formats: [surface.format()],
+    }).expect("ui pipeline");
+
+    string bname = backend_label(caps.backend);
+    fmt.println("Active RT backend [{}]: {} (ray_query={})", [
+        fmt.s(bname),
+        fmt.s(caps.device_name),
+        fmt.b(caps.ray_query),
+    ]);
+
+    mut u8[128] title_buf;
+    string title = fmt.bufprint(&mut title_buf, "Vex GPU — Raytracing [{}] (Press B to switch)", [fmt.s(bname)]);
+    win.set_title(title);
+
+    return ok(RtState {
+        dev: dev,
+        surface: surface,
+        crystal_vbuf: crystal_vbuf,
+        floor_vbuf: floor_vbuf,
+        ui_vbuf: ui_vbuf,
+        crystal_blas: crystal_blas,
+        floor_blas: floor_blas,
+        tlas: tlas,
+        rt_pipe: rt_pipe,
+        ui_pipe: ui_pipe,
+        kind: caps.backend,
+        has_rt: caps.ray_query,
+    });
+}
+
+void destroy_rt(mut RtState* s) {
+    s.dev.wait_idle();
+    s.ui_pipe.destroy();
+    s.rt_pipe.destroy();
+    if (s.tlas.is_valid()) s.dev.destroy_tlas(s.tlas);
+    if (s.floor_blas.is_valid()) s.dev.destroy_blas(s.floor_blas);
+    if (s.crystal_blas.is_valid()) s.dev.destroy_blas(s.crystal_blas);
+    s.ui_vbuf.destroy();
+    s.floor_vbuf.destroy();
+    s.crystal_vbuf.destroy();
+    s.surface.destroy();
+    s.dev.destroy();
+}
+
+window.Window open_app_window(bool headless) {
+    if (headless) return window.open_headless(960, 640).expect("headless window");
+    return window.open("Vex GPU — Hardware Raytracing", 960, 640).expect("window");
+}
+
+BackendKind pick_initial_backend(bool headless) {
+    if (headless) return BackendKind.Null;
+    var env_b = os.env("VEX_GPU_BACKEND");
+    if (env_b.is_some()) {
+        string v = env_b.unwrap();
+        if (v == "vulkan" || v == "vk") return BackendKind.Vulkan;
+        if (v == "dx12" || v == "d3d12") return BackendKind.DirectX12;
+        if (v == "metal" || v == "mtl") return BackendKind.Metal;
+    }
+    return BackendKind.DirectX12;
+}
+
+int main() {
+    ctx.level = log.Level.Info;
+    bool headless = os.env("VEX_HEADLESS").is_some();
+
+    mut window.Window win = open_app_window(headless);
+    defer win.destroy();
+
+    BackendKind first = pick_initial_backend(headless);
+    mut Result<RtState, GpuError> init_r = init_rt(first, &mut win);
+    mut BackendKind cand = first;
+    for (_ in 0..2) {
+        if (init_r.is_ok() || headless) break;
+        cand = next_rt_backend(cand);
+        init_r = init_rt(cand, &mut win);
+    }
+    mut RtState state = init_r.expect("No hardware raytracing backend (DX12 DXR 1.1, Vulkan VK_KHR_ray_query, or Metal) available");
+    defer destroy_rt(&mut state);
+
+    mut ui.Button switch_btn = ui.Button { x: 16.0, y: 16.0, w: 152.0, h: 42.0 };
+    mut shaders.UiVertex[2048] ui_verts;
+
+    mut u32 max_frames = 0;
+    if (headless) max_frames = 3;
+    var mf_env = os.env("VEX_MAX_FRAMES");
+    if (mf_env.is_some()) {
+        var parsed = string.parse_u64(mf_env.unwrap(), 10);
+        if (parsed.is_ok()) max_frames = parsed.unwrap() as u32;
+    }
+
+    time.Instant start = time.now();
+    mut u32 frames = 0;
+
+    while (win.is_open()) {
+        mut bool want_switch = false;
+        for (ev in win.poll_events()) {
+            match (ev) {
+                window.Event.Closed => win.close(),
+                window.Event.Resized { width, height } => {
+                    _ = state.surface.resize(width, height);
+                },
+                window.Event.MouseMove { x, y, dx, dy } => {
+                    _ = dx; _ = dy;
+                    switch_btn.update_hover(x, y);
+                },
+                window.Event.MouseDown { button, x, y } => {
+                    if (button == window.MouseButton.Left && switch_btn.contains(x, y)) {
+                        want_switch = true;
+                    }
+                },
+                window.Event.KeyDown { key, mods, repeat } => {
+                    _ = mods; _ = repeat;
+                    if (key == window.Key.Escape) win.close();
+                    if (key == window.Key.B) want_switch = true;
+                },
+                else => {},
+            }
+        }
+
+        if (want_switch && !headless) {
+            BackendKind prev = state.kind;
+            destroy_rt(&mut state);
+            mut BackendKind target = next_rt_backend(prev);
+            mut Result<RtState, GpuError> switched = init_rt(target, &mut win);
+            for (_ in 0..1) {
+                if (switched.is_ok() || next_rt_backend(target) == prev) break;
+                target = next_rt_backend(target);
+                switched = init_rt(target, &mut win);
+            }
+            if (switched.is_ok()) {
+                state = switched.unwrap();
+            } else {
+                log.warn("Alternate RT backend unavailable; restoring previous backend");
+                state = init_rt(prev, &mut win).expect("restore RT backend");
+            }
+        }
+
+        window.Extent2D sz = win.size();
+        mut f32 aspect = 1.5;
+        if (sz.height > 0) aspect = (sz.width as f32) / (sz.height as f32);
+
+        usize ui_count = ui.build_button_mesh(
+            &switch_btn,
+            sz.width as f32,
+            sz.height as f32,
+            backend_theme_id(state.kind),
+            &mut ui_verts
+        );
+        if (ui_count > 0) {
+            _ = state.ui_vbuf.write(ui_verts[0..ui_count]);
+        }
+
+        f32 t = start.elapsed().as_secs_f64() as f32;
+
+        // Animate both 3D crystals via per-frame TLAS instance transforms
+        f32 orb_x = math.cos(t * 1.15) * 1.9;
+        f32 orb_z = math.sin(t * 1.15) * 1.9;
+        f32 orb_y = 0.25 + 0.30 * math.sin(t * 2.3);
+        f32 main_y = 0.05 + 0.14 * math.sin(t * 1.6);
+
+        RtInstance[3] instances = [
+            RtInstance {
+                transform: mat3x4_identity(),
+                custom_index: 1,
+                mask: 0xFF,
+                sbt_offset: 0,
+                blas: state.floor_blas,
+            },
+            RtInstance {
+                transform: make_transform(0.0, main_y, 0.0, t * 0.85, 0.28 * math.sin(t * 0.6), 1.0),
+                custom_index: 2,
+                mask: 0xFF,
+                sbt_offset: 0,
+                blas: state.crystal_blas,
+            },
+            RtInstance {
+                transform: make_transform(orb_x, orb_y, orb_z, -t * 1.6, t * 0.7, 0.45),
+                custom_index: 3,
+                mask: 0xFF,
+                sbt_offset: 0,
+                blas: state.crystal_blas,
+            },
+        ];
+
+        mut u32 bid = 0;
+        if (state.kind == BackendKind.Vulkan) bid = 1;
+        if (state.kind == BackendKind.Metal) bid = 2;
+
+        shaders.RaytraceParams rtp = shaders.RaytraceParams {
+            tlas: state.tlas,
+            time: t,
+            aspect: aspect,
+            backend_id: bid,
+            cam_pos: vec4(0.0, 1.45, -4.3, 1.0),
+            light_dir: vec4(math.cos(t * 0.4) * 0.65, 0.85, -0.45, 0.0),
+        };
+
+        Frame frame = state.surface.acquire_frame().expect("acquire frame");
+        mut gpu.CommandList cmd = state.dev.begin_commands();
+
+        if (state.has_rt) {
+            cmd.build_tlas(state.tlas, instances);
+            cmd.barrier(Barrier.AccelBuildToTrace);
+        }
+
+        cmd.begin_render_pass(RenderPassDesc {
+            color_attachments: [ColorAttachment {
+                texture: frame.texture,
+                clear_color: vec4(0.04, 0.06, 0.11, 1.0),
+            }],
+        });
+
+        // 1. Hardware raytraced scene (fullscreen triangle + inline RayQuery)
+        cmd.bind_raster_pipeline(&state.rt_pipe);
+        cmd.push_constants(&rtp);
+        cmd.draw(3, 1, 0, 0);
+
+        // 2. Backend-switch UI button overlay
+        if (ui_count > 0) {
+            cmd.bind_raster_pipeline(&state.ui_pipe);
+            cmd.bind_vertex_buffer(state.ui_vbuf.handle());
+            cmd.draw(ui_count as u32, 1, 0, 0);
+        }
+
+        cmd.end_render_pass();
+        _ = state.dev.submit(&mut cmd).expect("submit");
+        state.surface.present(frame).expect("present");
+
+        frames += 1;
+        if (max_frames > 0 && frames >= max_frames) break;
+    }
+
+    if (max_frames > 0) {
+        f64 secs = start.elapsed().as_secs_f64();
+        fmt.println("Rendered {} frames on {} in {:.3}s", [
+            fmt.u(frames as u64),
+            fmt.s(backend_label(state.kind)),
+            fmt.f(secs),
+        ]);
+    }
+
+    return 0;
+}

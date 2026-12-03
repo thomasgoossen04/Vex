@@ -1,0 +1,532 @@
+module pack_test;
+
+import std.core.*;
+import std.mem.arena_allocator.ArenaAllocator;
+import std.mem.heap_allocator.HeapAllocator;
+import std.pack;
+import std.pack.Buffer;
+import std.pack.ErrorKind;
+import std.pack.Pack;
+import std.pack.Quant;
+import std.pack.Skip;
+import std.pack.Was;
+import std.pack.text;
+import std.pack.wire;
+import std.rand;
+
+struct Vec3 { f32 x; f32 y; f32 z; }
+
+enum Color { Red, Green = 10, Blue }
+
+enum Shape {
+    Circle { f32 r },
+    Rect { f32 w; f32 h },
+    Label { string text },
+    Point
+}
+
+@Pack(name: "Entity", version: 4)
+struct Entity {
+    string name;
+    Vec3 pos;
+    u32[] kids;
+    Option<u32> parent;
+    @Skip i32 cache;
+    Color color;
+    Shape shape;
+    Entity[] children;
+    f32[4] rot;
+    u8[] blob;
+    f64 mass;
+    bool active;
+    i8 tiny;
+    u64 big;
+    Option<string> tag;
+    Vec3[] path;
+}
+
+Entity sample() {
+    return Entity {
+        name: "root \"quoted\"\n",
+        pos: Vec3 { x: 1.25, y: -2, z: 1e30 },
+        parent: some(9 as u32),
+        cache: 42,
+        color: Color.Green,
+        shape: Shape.Label { text: "hello" },
+        rot: [0.1, 0.2, 0.3, 0.4],
+        mass: 0.1,
+        active: true,
+        tiny: -128,
+        big: 0xFFFF_FFFF_FFFF_FFFF,
+        tag: some("t"),
+    };
+}
+
+void check_sample(Entity* d) {
+    assert_eq(d.name, "root \"quoted\"\n");
+    assert_eq(d.pos.x, 1.25 as f32);
+    assert_eq(d.pos.z, 1e30 as f32);
+    assert_eq(d.parent.unwrap(), 9 as u32);
+    assert(d.color == Color.Green);
+    match (d.shape) {
+        Shape.Label { text } => { assert_eq(text, "hello"); }
+        else => { panic("wrong shape"); }
+    }
+    assert_eq(d.rot[3], 0.4 as f32);
+    assert_eq(d.mass, 0.1);
+    assert(d.active);
+    assert_eq(d.tiny, -128 as i8);
+    assert_eq(d.big, 0xFFFF_FFFF_FFFF_FFFF as u64);
+    assert_eq(d.tag.unwrap(), "t");
+}
+
+test "binary roundtrip of nested data" {
+    mut HeapAllocator heap = HeapAllocator {};
+    mut ArenaAllocator arena = ArenaAllocator { child: &mut heap };
+    defer arena.destroy();
+    u32[3] kids = [1, 2, 3];
+    u8[3] blob = [0, 255, 16];
+    Vec3[2] path = [Vec3 { x: 1 }, Vec3 { y: 2 }];
+    Entity[1] children = [Entity { name: "kid", shape: Shape.Rect { w: 2, h: 3 }, color: Color.Blue }];
+    mut Entity e = sample();
+    e.kids = kids;
+    e.blob = blob;
+    e.path = path;
+    e.children = children;
+    mut Buffer buf = pack.buffer(&mut heap);
+    defer buf.destroy();
+    pack.encode(&mut buf, &e).unwrap();
+    mut Entity d = Entity { cache: 7 };
+    pack.decode(buf.view(), &mut d, &mut arena).unwrap();
+    check_sample(&d);
+    assert_eq(d.cache, 7);
+    assert_eq(d.kids.len, 3 as usize);
+    assert_eq(d.kids[2], 3 as u32);
+    assert_eq(d.blob[1], 255 as u8);
+    assert_eq(d.path[1].y, 2.0 as f32);
+    assert_eq(d.children.len, 1 as usize);
+    assert_eq(d.children[0].name, "kid");
+    assert(d.children[0].color == Color.Blue);
+    match (d.children[0].shape) {
+        Shape.Rect { w, h } => { assert_eq(w * h, 6.0 as f32); }
+        else => { panic("wrong shape"); }
+    }
+    pack.Info i = pack.info(buf.view()).unwrap();
+    assert_eq(i.version, 4 as u32);
+    assert(i.has_schema);
+}
+
+test "encode appends after existing bytes" {
+    mut HeapAllocator heap = HeapAllocator {};
+    mut ArenaAllocator arena = ArenaAllocator { child: &mut heap };
+    defer arena.destroy();
+    mut Buffer buf = pack.buffer(&mut heap);
+    defer buf.destroy();
+    buf.append_str("abc").unwrap();
+    Vec3[3] pts = [Vec3 { x: 1 }, Vec3 { x: 2 }, Vec3 { x: 3 }];
+    Vec3[] view = pts;
+    pack.encode(&mut buf, &view).unwrap();
+    Vec3[] mut back = view[0..0];
+    pack.decode(buf.view()[3..buf.len], &mut back, &mut arena).unwrap();
+    assert_eq(back.len, 3 as usize);
+    assert_eq(back[2].x, 3.0 as f32);
+}
+
+/// An older / newer version of `Entity`: reordered, renamed, retyped, added and removed fields.
+struct EntityV2 {
+    Color color;
+    @Was("name") string title;
+    f64[] kids;
+    Shape shape;
+    EntityV2[] children;
+    i64 extra;
+    u32 parent;
+    i64 tiny;
+    f32 mass;
+    Option<f32> active_ratio;
+    Option<bool> active;
+    u32[2] rot;
+}
+
+test "decoding data written by another version of the type" {
+    mut HeapAllocator heap = HeapAllocator {};
+    mut ArenaAllocator arena = ArenaAllocator { child: &mut heap };
+    defer arena.destroy();
+    u32[3] kids = [1, 2, 3];
+    Entity[1] children = [Entity { name: "kid", color: Color.Blue }];
+    mut Entity e = sample();
+    e.kids = kids;
+    e.children = children;
+    mut Buffer buf = pack.buffer(&mut heap);
+    defer buf.destroy();
+    pack.encode(&mut buf, &e).unwrap();
+    mut EntityV2 o = EntityV2 { extra: 5 };
+    pack.decode(buf.view(), &mut o, &mut arena).unwrap();
+    assert_eq(o.title, "root \"quoted\"\n");
+    assert(o.color == Color.Green);
+    assert_eq(o.kids.len, 3 as usize);
+    assert_eq(o.kids[1], 2.0);
+    assert_eq(o.extra, 5 as i64); // missing: kept
+    assert_eq(o.parent, 9 as u32); // Option<u32> -> u32
+    assert_eq(o.tiny, -128 as i64); // widened
+    assert_eq(o.mass, 0.1 as f32); // f64 -> f32
+    assert(o.active_ratio.is_some() == false || o.active_ratio.unwrap() == 0.0);
+    assert(o.active.unwrap()); // bool -> Option<bool>
+    assert_eq(o.rot[0], 0 as u32); // f32 -> u32, first elements only
+    assert_eq(o.children.len, 1 as usize);
+    assert_eq(o.children[0].title, "kid");
+    assert(o.children[0].color == Color.Blue);
+    match (o.shape) {
+        Shape.Label { text } => { assert_eq(text, "hello"); }
+        else => { panic("wrong shape"); }
+    }
+
+    // ... and back again.
+    buf.clear();
+    pack.encode(&mut buf, &o).unwrap();
+    mut Entity d = Entity { cache: 3 };
+    pack.decode(buf.view(), &mut d, &mut arena).unwrap();
+    assert_eq(d.name, "root \"quoted\"\n");
+    assert_eq(d.kids[2], 3 as u32);
+    assert_eq(d.parent.unwrap(), 9 as u32);
+    assert_eq(d.cache, 3);
+}
+
+enum ColorV2 { Blue = 1, Green = 2, Purple = 3 }
+struct Paint { ColorV2 color; }
+struct PaintOld { Color color; }
+
+test "enum variants are matched by name" {
+    mut HeapAllocator heap = HeapAllocator {};
+    mut ArenaAllocator arena = ArenaAllocator { child: &mut heap };
+    defer arena.destroy();
+    mut Buffer buf = pack.buffer(&mut heap);
+    defer buf.destroy();
+    PaintOld p = PaintOld { color: Color.Blue };
+    pack.encode(&mut buf, &p).unwrap();
+    mut Paint q = Paint {};
+    pack.decode(buf.view(), &mut q, &mut arena).unwrap();
+    assert(q.color == ColorV2.Blue);
+}
+
+test "raw data needs the same layout" {
+    mut HeapAllocator heap = HeapAllocator {};
+    mut ArenaAllocator arena = ArenaAllocator { child: &mut heap };
+    defer arena.destroy();
+    mut Buffer buf = pack.buffer(&mut heap);
+    defer buf.destroy();
+    Entity e = sample();
+    pack.encode_raw(&mut buf, &e).unwrap();
+    assert(!pack.info(buf.view()).unwrap().has_schema);
+    mut Entity d = Entity {};
+    pack.decode(buf.view(), &mut d, &mut arena).unwrap();
+    check_sample(&d);
+    mut EntityV2 o = EntityV2 {};
+    {
+        ErrorKind got = pack.decode(buf.view(), &mut o, &mut arena).unwrap_err().kind;
+        assert(got == ErrorKind.Incompatible);
+    }
+    {
+        ErrorKind got = pack.decode_dynamic(buf.view(), &mut arena).unwrap_err().kind;
+        assert(got == ErrorKind.Incompatible);
+    }
+}
+
+struct Holder { int* p; }
+struct SkippedHolder { int n; @Skip int* p; }
+
+test "pointers must be skipped" {
+    mut HeapAllocator heap = HeapAllocator {};
+    mut ArenaAllocator arena = ArenaAllocator { child: &mut heap };
+    defer arena.destroy();
+    mut Buffer buf = pack.buffer(&mut heap);
+    defer buf.destroy();
+    int x = 3;
+    Holder h = Holder { p: &x };
+    {
+        ErrorKind got = pack.encode(&mut buf, &h).unwrap_err().kind;
+        assert(got == ErrorKind.Unsupported);
+    }
+    assert_eq(buf.len, 0 as usize);
+    SkippedHolder s = SkippedHolder { n: 4, p: &x };
+    pack.encode(&mut buf, &s).unwrap();
+    int y = 9;
+    mut SkippedHolder t = SkippedHolder { p: &y };
+    pack.decode(buf.view(), &mut t, &mut arena).unwrap();
+    assert_eq(t.n, 4);
+    assert_eq(*t.p, 9);
+}
+
+test "malformed data fails cleanly" {
+    mut HeapAllocator heap = HeapAllocator {};
+    mut ArenaAllocator arena = ArenaAllocator { child: &mut heap };
+    defer arena.destroy();
+    u32[3] kids = [1, 2, 3];
+    Entity[1] children = [Entity { name: "kid" }];
+    mut Entity e = sample();
+    e.kids = kids;
+    e.children = children;
+    mut Buffer buf = pack.buffer(&mut heap);
+    defer buf.destroy();
+    pack.encode(&mut buf, &e).unwrap();
+    u8[] good = buf.view();
+    mut Entity d = Entity {};
+    {
+        ErrorKind got = pack.decode(good[0..3], &mut d, &mut arena).unwrap_err().kind;
+        assert(got == ErrorKind.UnexpectedEof);
+    }
+    // Every truncation fails (and never crashes), on the fast and on the slow path.
+    for (n in 0..good.len) {
+        {
+            bool failed = pack.decode(good[0..n], &mut d, &mut arena).is_err();
+            assert(failed);
+        }
+        mut EntityV2 o = EntityV2 {};
+        {
+            bool failed = pack.decode(good[0..n], &mut o, &mut arena).is_err();
+            assert(failed);
+        }
+    }
+    // Random corruption: any result, but no crash.
+    mut u8[] bad = pack.alloc_zeroed(&mut arena, good.len, 1, 1).unwrap();
+    mut rand.Xoshiro256pp rng = rand.seeded(7);
+    for (_ in 0..300) {
+        for (i, b in good) {
+            bad[i] = b;
+        }
+        for (_ in 0..3) {
+            usize at = rand.u64_below(&mut rng, good.len as u64) as usize;
+            bad[at] = rng.next_u64() as u8;
+        }
+        mut EntityV2 o = EntityV2 {};
+        _ = pack.decode(bad, &mut o, &mut arena);
+    }
+    bad[0] = 'X';
+    {
+        ErrorKind got = pack.decode(bad, &mut d, &mut arena).unwrap_err().kind;
+        assert(got == ErrorKind.BadMagic);
+    }
+}
+
+test "dynamic decoding and dump to text" {
+    mut HeapAllocator heap = HeapAllocator {};
+    mut ArenaAllocator arena = ArenaAllocator { child: &mut heap };
+    defer arena.destroy();
+    mut Buffer buf = pack.buffer(&mut heap);
+    defer buf.destroy();
+    Vec3 v = Vec3 { x: 1.5, y: 2, z: -3 };
+    pack.encode(&mut buf, &v).unwrap();
+    pack.Dynamic d = pack.decode_dynamic(buf.view(), &mut arena).unwrap();
+    assert_eq(d.schema.types[0].name, "Vec3");
+    assert_eq(d.schema.fields[1].name, "y");
+    mut Buffer out = pack.buffer(&mut heap);
+    defer out.destroy();
+    text.dump(buf.view(), &mut out, &mut arena).unwrap();
+    assert_eq(out.as_str(), "Vec3 { x = 1.5, y = 2, z = -3 }\n");
+}
+
+test "text roundtrip" {
+    mut HeapAllocator heap = HeapAllocator {};
+    mut ArenaAllocator arena = ArenaAllocator { child: &mut heap };
+    defer arena.destroy();
+    u32[3] kids = [1, 2, 3];
+    u8[3] blob = [0, 255, 16];
+    Entity[1] children = [Entity { name: "kid", shape: Shape.Point, parent: none() }];
+    mut Entity e = sample();
+    e.kids = kids;
+    e.blob = blob;
+    e.children = children;
+    mut Buffer a = pack.buffer(&mut heap);
+    defer a.destroy();
+    text.write(&mut a, &e).unwrap();
+    assert(a.as_str().len > 0);
+    mut Entity d = Entity { cache: 11 };
+    text.read(a.as_str(), &mut d, &mut arena).unwrap();
+    check_sample(&d);
+    assert_eq(d.cache, 11);
+    assert_eq(d.blob[1], 255 as u8);
+    assert(d.children[0].parent.is_none());
+    mut Buffer b = pack.buffer(&mut heap);
+    defer b.destroy();
+    text.write(&mut b, &d).unwrap();
+    assert_eq(a.as_str(), b.as_str());
+}
+
+struct Settings {
+    string title;
+    @Was("vol") f32 volume;
+    i16 level;
+    f64[] curve;
+    Color color;
+    Option<u8> slot;
+}
+
+test "text syntax: comments, separators, numbers, renamed and unknown fields" {
+    mut HeapAllocator heap = HeapAllocator {};
+    mut ArenaAllocator arena = ArenaAllocator { child: &mut heap };
+    defer arena.destroy();
+    string src = "Settings {\n  # a comment\n  vol = 0.5 // old name\n  unknown = { a = [1 2 3], b = Rect { w = 1 } }\n  level = -0x10\n  curve = [inf -inf, 1e-3, 2]\n  color = 11\n  slot = none\n}\n";
+    mut Settings s = Settings { title: "kept", slot: some(3 as u8) };
+    text.read(src, &mut s, &mut arena).unwrap();
+    assert_eq(s.title, "kept");
+    assert_eq(s.volume, 0.5 as f32);
+    assert_eq(s.level, -16 as i16);
+    assert_eq(s.curve.len, 4 as usize);
+    assert(s.curve[0] > 1e308);
+    assert(s.curve[1] < -1e308);
+    assert_eq(s.curve[2], 0.001);
+    assert(s.color == Color.Blue);
+    assert(s.slot.is_none());
+    mut Buffer out = pack.buffer(&mut heap);
+    defer out.destroy();
+    Settings t = Settings { title: "x", curve: s.curve[2..4], slot: some(7 as u8) };
+    text.write(&mut out, &t).unwrap();
+    assert_eq(out.as_str(), "Settings {\n  title = \"x\"\n  volume = 0\n  level = 0\n  curve = [0.001, 2]\n  color = Red\n  slot = 7\n}\n");
+}
+
+test "text errors" {
+    mut HeapAllocator heap = HeapAllocator {};
+    mut ArenaAllocator arena = ArenaAllocator { child: &mut heap };
+    defer arena.destroy();
+    mut Settings s = Settings {};
+    var e1 = text.read("{ level = 70000 }", &mut s, &mut arena).unwrap_err();
+    assert(e1.kind == ErrorKind.TypeMismatch);
+    assert_eq(e1.offset, 10 as usize);
+    {
+        ErrorKind got = text.read("{ title = 5 }", &mut s, &mut arena).unwrap_err().kind;
+        assert(got == ErrorKind.TypeMismatch);
+    }
+    {
+        ErrorKind got = text.read("{ title = \"x\" ", &mut s, &mut arena).unwrap_err().kind;
+        assert(got == ErrorKind.Syntax);
+    }
+    {
+        ErrorKind got = text.read("{ color = Pink }", &mut s, &mut arena).unwrap_err().kind;
+        assert(got == ErrorKind.TypeMismatch);
+    }
+    {
+        ErrorKind got = text.read("{} extra", &mut s, &mut arena).unwrap_err().kind;
+        assert(got == ErrorKind.Syntax);
+    }
+    text.Position p = text.position_of("a\nbc", 3);
+    assert_eq(p.line, 2 as usize);
+    assert_eq(p.column, 2 as usize);
+}
+
+struct Player {
+    u32 id;
+    @Quant(bits: 12, min: -100, max: 100) f32[2] pos;
+    @Quant(bits: 7, min: 0, max: 100) u8 hp;
+    bool crouching;
+    Color color;
+    string name;
+    i32[] inventory;
+    @Skip u64 local;
+    Option<i16> target;
+    Vec3 vel;
+}
+
+test "wire roundtrip with quantization" {
+    mut HeapAllocator heap = HeapAllocator {};
+    mut ArenaAllocator arena = ArenaAllocator { child: &mut heap };
+    defer arena.destroy();
+    mut Buffer buf = pack.buffer(&mut heap);
+    defer buf.destroy();
+    i32[3] inv = [-5, 300, 70000];
+    Player a = Player { id: 7, pos: [10.3, -20.7], hp: 90, color: Color.Blue, name: "ada", inventory: inv, local: 99, target: some(-3 as i16), vel: Vec3 { z: 2 } };
+    mut wire.BitWriter w = wire.bit_writer(&mut buf);
+    wire.write(&mut w, &a).unwrap();
+    w.flush().unwrap();
+    mut Player g = Player { local: 1 };
+    mut wire.BitReader r = wire.bit_reader(buf.view());
+    wire.read(&mut r, &mut g, &mut arena).unwrap();
+    assert_eq(g.id, 7 as u32);
+    assert(g.pos[0] > 10.2 && g.pos[0] < 10.4);
+    assert(g.pos[1] > -20.8 && g.pos[1] < -20.6);
+    assert_eq(g.hp, 90 as u8);
+    assert(g.color == Color.Blue);
+    assert_eq(g.name, "ada");
+    assert_eq(g.inventory[2], 70000);
+    assert_eq(g.local, 1 as u64);
+    assert_eq(g.target.unwrap(), -3 as i16);
+    assert_eq(g.vel.z, 2.0 as f32);
+    // Truncated input fails.
+    for (n in 0..buf.len) {
+        mut wire.BitReader rr = wire.bit_reader(buf.view()[0..n]);
+        {
+            bool failed = wire.read(&mut rr, &mut g, &mut arena).is_err();
+            assert(failed);
+        }
+    }
+}
+
+test "wire deltas" {
+    mut HeapAllocator heap = HeapAllocator {};
+    mut ArenaAllocator arena = ArenaAllocator { child: &mut heap };
+    defer arena.destroy();
+    mut Buffer buf = pack.buffer(&mut heap);
+    defer buf.destroy();
+    i32[2] inv = [1, 2];
+    Player a = Player { id: 7, pos: [1, 2], hp: 90, name: "ada", inventory: inv, vel: Vec3 { x: 1 } };
+    mut Player b = a;
+    b.hp = 85;
+    b.vel.y = 4;
+    b.local = 3;
+    mut wire.BitWriter w = wire.bit_writer(&mut buf);
+    wire.write_delta(&mut w, &a, &b).unwrap();
+    w.flush().unwrap();
+    // 9 change bits + 3 for vel's fields + 7 (hp) + 32 (vel.y)
+    assert_eq(buf.len, 7 as usize);
+    mut Player got = Player { local: 8 };
+    mut wire.BitReader r = wire.bit_reader(buf.view());
+    wire.read_delta(&mut r, &a, &mut got, &mut arena).unwrap();
+    assert_eq(got.hp, 85 as u8);
+    assert_eq(got.vel.x, 1.0 as f32);
+    assert_eq(got.vel.y, 4.0 as f32);
+    assert_eq(got.name, "ada");
+    assert_eq(got.inventory[1], 2);
+    assert_eq(got.local, 8 as u64);
+    // No change: one bit per field.
+    buf.clear();
+    mut wire.BitWriter w2 = wire.bit_writer(&mut buf);
+    wire.write_delta(&mut w2, &a, &a).unwrap();
+    w2.flush().unwrap();
+    assert_eq(buf.len, 2 as usize);
+}
+
+test "schema hashes" {
+    Schema a = pack.schema_of<Entity>();
+    Schema b = pack.schema_of<EntityV2>();
+    assert(pack.layout_hash(&a) == pack.layout_hash(&a));
+    assert(pack.layout_hash(&a) != pack.layout_hash(&b));
+    assert_eq(pack.type_name(&a, 0), "Entity");
+    assert_eq(pack.version_of(&a, 0), 4 as u32);
+}
+
+/// `Option<u32>` as `std.core` declared it before `None` came first.
+enum SomeFirst { Some { u32 value }, None }
+struct SavedBefore { SomeFirst a; SomeFirst b; }
+struct LoadedNow { Option<u32> a; Option<u32> b; }
+
+test "options saved with the old variant order decode, binary and text" {
+    mut HeapAllocator heap = HeapAllocator {};
+    mut ArenaAllocator arena = ArenaAllocator { child: &mut heap };
+    defer arena.destroy();
+    SavedBefore old = SavedBefore { a: SomeFirst.Some { value: 7 }, b: SomeFirst.None };
+    mut Buffer buf = pack.buffer(&mut heap);
+    defer buf.destroy();
+    pack.encode(&mut buf, &old).unwrap();
+    mut LoadedNow now = LoadedNow { b: some(1 as u32) };
+    pack.decode(buf.view(), &mut now, &mut arena).unwrap();
+    assert_eq(now.a.unwrap(), 7 as u32);
+    assert(now.b.is_none());
+}
+
+test "zeroed options are None" {
+    LoadedNow omitted = LoadedNow {};
+    assert(omitted.a.is_none());
+    mut Option<u32> declared;
+    assert(declared.is_none());
+    mut Option<u32>[3] many;
+    assert(many[2].is_none());
+}

@@ -1,0 +1,356 @@
+/// 3x3 and 4x4 column-major matrices (`Mat3`, `Mat4`), right-handed camera and projection matrices,
+/// affine transforms, inversion, and bulk point transformation.
+///
+/// Convention: column-major storage (`m[col * 4 + row]`), right-handed coordinate system (+Y up, -Z forward).
+/// Projections map to clip space with +Y up. The `_zo` variants (`perspective_zo`, `perspective_reverse_zo`,
+/// `perspective_infinite_zo`, `perspective_infinite_reverse_zo`, `orthographic_zo`) produce `[0, 1]` depth
+/// (Vulkan, Direct3D, Metal, and the `gpu` package on every backend); `perspective` and `orthographic`
+/// produce OpenGL-style `[-1, 1]` depth.
+module std.math.mat;
+
+import std.core.*;
+import std.math;
+@if (define("VEX_MATH_BACKEND") == "scalar" || !(target.arch == "x86_64" || target.arch == "aarch64")) {
+    import std.math.backend.scalar as backend;
+} @else {
+    import std.math.backend.simd as backend;
+}
+import std.math.backend.scalar.F4;
+import std.math.backend.scalar.M4;
+import std.math.vec;
+import std.math.vec.Vec2;
+import std.math.vec.Vec3;
+import std.math.vec.Vec4;
+
+@c_import("string.h") as cstring;
+
+// ----- Mat3 -----
+
+/// A 3x3 column-major `f32` matrix (`m[col * 3 + row]`).
+pub struct Mat3 {
+    pub f32[9] m;
+}
+
+/// Returns the 3x3 identity matrix.
+pub Mat3 mat3_identity() {
+    return Mat3 {
+        m: [
+            1.0, 0.0, 0.0,
+            0.0, 1.0, 0.0,
+            0.0, 0.0, 1.0,
+        ],
+    };
+}
+
+/// Multiplies 3x3 matrices `self * other`.
+pub Mat3 mul(Mat3* self, Mat3* other) {
+    mut Mat3 res = Mat3 {};
+    mut usize col = 0;
+    while (col < 3) {
+        f32 bx = other.m[col * 3 + 0];
+        f32 by = other.m[col * 3 + 1];
+        f32 bz = other.m[col * 3 + 2];
+        mut usize row = 0;
+        while (row < 3) {
+            res.m[col * 3 + row] =
+                self.m[0 * 3 + row] * bx +
+                self.m[1 * 3 + row] * by +
+                self.m[2 * 3 + row] * bz;
+            row += 1;
+        }
+        col += 1;
+    }
+    return res;
+}
+
+/// Returns the transpose of `self`.
+pub Mat3 transpose(Mat3* self) {
+    return Mat3 {
+        m: [
+            self.m[0], self.m[3], self.m[6],
+            self.m[1], self.m[4], self.m[7],
+            self.m[2], self.m[5], self.m[8],
+        ],
+    };
+}
+
+/// Transforms a 3D vector `v` by `self`.
+pub Vec3 mul_vec3(Mat3* self, Vec3 v) {
+    return Vec3 {
+        x: self.m[0] * v.x + self.m[3] * v.y + self.m[6] * v.z,
+        y: self.m[1] * v.x + self.m[4] * v.y + self.m[7] * v.z,
+        z: self.m[2] * v.x + self.m[5] * v.y + self.m[8] * v.z,
+    };
+}
+
+/// Transforms a 2D point `(v.x, v.y, 1.0)` by 2D affine matrix `self`.
+pub Vec2 transform_point2(Mat3* self, Vec2 v) {
+    return Vec2 {
+        x: self.m[0] * v.x + self.m[3] * v.y + self.m[6],
+        y: self.m[1] * v.x + self.m[4] * v.y + self.m[7],
+    };
+}
+
+// ----- Mat4 -----
+
+/// A 4x4 column-major `f32` matrix (`m[col * 4 + row]`).
+pub struct Mat4 {
+    pub f32[16] m;
+}
+
+M4 to_m4(Mat4* mat) {
+    mut M4 r = M4 {};
+    _ = cstring.memcpy(&mut r, mat, @sizeof(Mat4));
+    return r;
+}
+
+Mat4 from_m4(M4* mat) {
+    mut Mat4 r = Mat4 {};
+    _ = cstring.memcpy(&mut r, mat, @sizeof(Mat4));
+    return r;
+}
+
+/// Returns the 4x4 identity matrix.
+pub Mat4 identity() {
+    return Mat4 {
+        m: [
+            1.0, 0.0, 0.0, 0.0,
+            0.0, 1.0, 0.0, 0.0,
+            0.0, 0.0, 1.0, 0.0,
+            0.0, 0.0, 0.0, 1.0,
+        ],
+    };
+}
+
+/// Returns a 4x4 translation matrix for offset `t`.
+pub Mat4 translate(Vec3 t) {
+    return Mat4 {
+        m: [
+            1.0, 0.0, 0.0, 0.0,
+            0.0, 1.0, 0.0, 0.0,
+            0.0, 0.0, 1.0, 0.0,
+            t.x, t.y, t.z, 1.0,
+        ],
+    };
+}
+
+/// Returns a 4x4 non-uniform scale matrix for factors `s`.
+pub Mat4 scale(Vec3 s) {
+    return Mat4 {
+        m: [
+            s.x, 0.0, 0.0, 0.0,
+            0.0, s.y, 0.0, 0.0,
+            0.0, 0.0, s.z, 0.0,
+            0.0, 0.0, 0.0, 1.0,
+        ],
+    };
+}
+
+/// Returns a right-handed 4x4 rotation matrix around `axis` by `angle_rad` radians.
+pub Mat4 rotate(Vec3 axis, f32 angle_rad) {
+    Vec3 a = axis.normalize();
+    f32 s = math.sin(angle_rad);
+    f32 c = math.cos(angle_rad);
+    f32 omc = 1.0 - c;
+
+    return Mat4 {
+        m: [
+            c + a.x * a.x * omc,       a.y * a.x * omc + a.z * s, a.z * a.x * omc - a.y * s, 0.0,
+            a.x * a.y * omc - a.z * s, c + a.y * a.y * omc,       a.z * a.y * omc + a.x * s, 0.0,
+            a.x * a.z * omc + a.y * s, a.y * a.z * omc - a.x * s, c + a.z * a.z * omc,       0.0,
+            0.0,                       0.0,                       0.0,                       1.0,
+        ],
+    };
+}
+
+/// Right-handed perspective projection with OpenGL-style `[-1, 1]` clip depth (near -> -1, far -> +1).
+///
+/// Use this only for raw OpenGL clip space. The `gpu` package uses `[0, 1]` depth on every backend:
+/// use `perspective_zo`, `perspective_reverse_zo` or `perspective_infinite_reverse_zo` there.
+pub Mat4 perspective(f32 fov_y_rad, f32 aspect, f32 z_near, f32 z_far) {
+    assert(aspect > 0.0 && z_near > 0.0 && z_far > z_near, "perspective invalid parameters");
+    f32 f = 1.0 / math.tan(fov_y_rad * 0.5);
+    f32 nf = 1.0 / (z_near - z_far);
+    return Mat4 {
+        m: [
+            f / aspect, 0.0, 0.0,                     0.0,
+            0.0,        f,   0.0,                     0.0,
+            0.0,        0.0, (z_far + z_near) * nf,  -1.0,
+            0.0,        0.0, 2.0 * z_far * z_near * nf, 0.0,
+        ],
+    };
+}
+
+/// Builds the shared x/y part of a right-handed perspective projection (clip `w = -z_view`).
+Mat4 perspective_xy(f32 fov_y_rad, f32 aspect, f32 depth_scale, f32 depth_offset) {
+    f32 f = 1.0 / math.tan(fov_y_rad * 0.5);
+    return Mat4 {
+        m: [
+            f / aspect, 0.0, 0.0,          0.0,
+            0.0,        f,   0.0,          0.0,
+            0.0,        0.0, depth_scale,  -1.0,
+            0.0,        0.0, depth_offset, 0.0,
+        ],
+    };
+}
+
+/// Right-handed perspective projection with `[0, 1]` clip depth (near -> 0, far -> 1), the convention
+/// of Vulkan, Direct3D, Metal and the `gpu` package. Pair with `CompareOp.Less` and a depth clear of `1.0`.
+pub Mat4 perspective_zo(f32 fov_y_rad, f32 aspect, f32 z_near, f32 z_far) {
+    assert(aspect > 0.0 && z_near > 0.0 && z_far > z_near, "perspective_zo invalid parameters");
+    f32 nf = 1.0 / (z_near - z_far);
+    return perspective_xy(fov_y_rad, aspect, z_far * nf, z_near * z_far * nf);
+}
+
+/// Right-handed reversed-Z perspective projection with `[0, 1]` clip depth (near -> 1, far -> 0).
+/// Reversed-Z with a float depth buffer spreads precision evenly over distance. Pair with
+/// `CompareOp.Greater` (or `GreaterOrEqual`) and a depth clear of `0.0`.
+pub Mat4 perspective_reverse_zo(f32 fov_y_rad, f32 aspect, f32 z_near, f32 z_far) {
+    assert(aspect > 0.0 && z_near > 0.0 && z_far > z_near, "perspective_reverse_zo invalid parameters");
+    f32 fn_inv = 1.0 / (z_far - z_near);
+    return perspective_xy(fov_y_rad, aspect, z_near * fn_inv, z_near * z_far * fn_inv);
+}
+
+/// Right-handed perspective projection with an infinite far plane and `[0, 1]` clip depth
+/// (near -> 0, infinity -> 1). Pair with `CompareOp.Less` and a depth clear of `1.0`.
+pub Mat4 perspective_infinite_zo(f32 fov_y_rad, f32 aspect, f32 z_near) {
+    assert(aspect > 0.0 && z_near > 0.0, "perspective_infinite_zo invalid parameters");
+    return perspective_xy(fov_y_rad, aspect, -1.0, -z_near);
+}
+
+/// Right-handed reversed-Z perspective projection with an infinite far plane and `[0, 1]` clip depth
+/// (near -> 1, infinity -> 0): the usual choice for 3D renderers with a `Depth32_Float` buffer.
+/// Pair with `CompareOp.Greater` (or `GreaterOrEqual`) and a depth clear of `0.0`.
+pub Mat4 perspective_infinite_reverse_zo(f32 fov_y_rad, f32 aspect, f32 z_near) {
+    assert(aspect > 0.0 && z_near > 0.0, "perspective_infinite_reverse_zo invalid parameters");
+    return perspective_xy(fov_y_rad, aspect, 0.0, z_near);
+}
+
+/// Right-handed orthographic projection with `[0, 1]` clip depth (near -> 0, far -> 1), the convention
+/// of Vulkan, Direct3D, Metal and the `gpu` package.
+pub Mat4 orthographic_zo(f32 left, f32 right, f32 bottom, f32 top, f32 z_near, f32 z_far) {
+    assert(right != left && top != bottom && z_far != z_near, "orthographic_zo degenerate bounds");
+    f32 rl = 1.0 / (right - left);
+    f32 tb = 1.0 / (top - bottom);
+    f32 nf = 1.0 / (z_near - z_far);
+    return Mat4 {
+        m: [
+            2.0 * rl,               0.0,                    0.0,           0.0,
+            0.0,                    2.0 * tb,               0.0,           0.0,
+            0.0,                    0.0,                    nf,            0.0,
+            -(right + left) * rl,   -(top + bottom) * tb,   z_near * nf,   1.0,
+        ],
+    };
+}
+
+/// Right-handed orthographic projection with OpenGL-style `[-1, 1]` clip depth (near -> -1, far -> +1).
+/// For the `gpu` package (`[0, 1]` depth on every backend) use `orthographic_zo`.
+pub Mat4 orthographic(f32 left, f32 right, f32 bottom, f32 top, f32 z_near, f32 z_far) {
+    assert(right != left && top != bottom && z_far != z_near, "orthographic degenerate bounds");
+    f32 rl = 1.0 / (right - left);
+    f32 tb = 1.0 / (top - bottom);
+    f32 fn_inv = -1.0 / (z_far - z_near);
+    return Mat4 {
+        m: [
+            2.0 * rl,               0.0,                    0.0,                     0.0,
+            0.0,                    2.0 * tb,               0.0,                     0.0,
+            0.0,                    0.0,                    2.0 * fn_inv,            0.0,
+            -(right + left) * rl,   -(top + bottom) * tb,   (z_far + z_near) * fn_inv, 1.0,
+        ],
+    };
+}
+
+/// Right-handed view matrix looking from `eye` toward `target` with `up` direction.
+pub Mat4 look_at(Vec3 eye, Vec3 target, Vec3 up) {
+    Vec3 f = target.sub(eye).normalize();
+    Vec3 s = f.cross(up).normalize();
+    Vec3 u = s.cross(f);
+
+    return Mat4 {
+        m: [
+            s.x,            u.x,            -f.x,           0.0,
+            s.y,            u.y,            -f.y,           0.0,
+            s.z,            u.z,            -f.z,           0.0,
+            -s.dot(eye),    -u.dot(eye),    f.dot(eye),     1.0,
+        ],
+    };
+}
+
+/// Multiplies 4x4 matrices `self * other` (dispatched through backend).
+pub Mat4 mul(Mat4* self, Mat4* other) {
+    M4 a = to_m4(self);
+    M4 b = to_m4(other);
+    M4 r = backend.mat4_mul(&a, &b);
+    return from_m4(&r);
+}
+
+/// Returns the transpose of `self`.
+pub Mat4 transpose(Mat4* self) {
+    return Mat4 {
+        m: [
+            self.m[0], self.m[4], self.m[8],  self.m[12],
+            self.m[1], self.m[5], self.m[9],  self.m[13],
+            self.m[2], self.m[6], self.m[10], self.m[14],
+            self.m[3], self.m[7], self.m[11], self.m[15],
+        ],
+    };
+}
+
+/// Computes the inverse of `self`, or `Option.None` if singular (dispatched through backend).
+pub Option<Mat4> inverse(Mat4* self) {
+    M4 a = to_m4(self);
+    var res = backend.mat4_inverse(&a);
+    match (res) {
+        Option.Some { value } => return some(from_m4(&value));
+        Option.None => return none();
+    }
+}
+
+/// Multiplies `self * v` for a 4D vector `v` (dispatched through backend).
+pub Vec4 mul_vec4(Mat4* self, Vec4 v) {
+    M4 a = to_m4(self);
+    F4 r = backend.mat4_mul_vec4(&a, F4 { x: v.x, y: v.y, z: v.z, w: v.w });
+    return Vec4 { x: r.x, y: r.y, z: r.z, w: r.w };
+}
+
+/// Transforms a 3D point `(p.x, p.y, p.z, 1.0)` by `self` (with perspective divide when `w != 1` and `w != 0`).
+pub Vec3 transform_point(Mat4* self, Vec3 p) {
+    Vec4 r = self.mul_vec4(vec.from_vec3(p, 1.0));
+    if (r.w != 1.0 && r.w != 0.0) {
+        f32 inv_w = 1.0 / r.w;
+        return Vec3 { x: r.x * inv_w, y: r.y * inv_w, z: r.z * inv_w };
+    }
+    return Vec3 { x: r.x, y: r.y, z: r.z };
+}
+
+/// Transforms a 3D direction vector `(v.x, v.y, v.z, 0.0)` by `self` (ignoring translation).
+pub Vec3 transform_vector(Mat4* self, Vec3 v) {
+    return Vec3 {
+        x: self.m[0] * v.x + self.m[4] * v.y + self.m[8]  * v.z,
+        y: self.m[1] * v.x + self.m[5] * v.y + self.m[9]  * v.z,
+        z: self.m[2] * v.x + self.m[6] * v.y + self.m[10] * v.z,
+    };
+}
+
+/// Bulk-transforms a slice of 3D points `in_pts` by `self` into `out_pts`.
+pub void transform_points(Mat4* self, Vec3[] in_pts, mut Vec3[] out_pts) {
+    assert(in_pts.len == out_pts.len, "mat.transform_points length mismatch");
+    mut usize i = 0;
+    while (i < in_pts.len) {
+        out_pts[i] = self.transform_point(in_pts[i]);
+        i += 1;
+    }
+}
+
+/// Bulk-transforms a slice of 4D vectors `in_vecs` by `self` into `out_vecs`.
+pub void transform_points4(Mat4* self, Vec4[] in_vecs, mut Vec4[] out_vecs) {
+    assert(in_vecs.len == out_vecs.len, "mat.transform_points4 length mismatch");
+    M4 a = to_m4(self);
+    mut usize i = 0;
+    while (i < in_vecs.len) {
+        Vec4 v = in_vecs[i];
+        F4 r = backend.mat4_mul_vec4(&a, F4 { x: v.x, y: v.y, z: v.z, w: v.w });
+        out_vecs[i] = Vec4 { x: r.x, y: r.y, z: r.z, w: r.w };
+        i += 1;
+    }
+}

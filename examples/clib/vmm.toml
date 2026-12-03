@@ -1,0 +1,6 @@
+[package]
+name = "geom"
+version = "0.1.0"
+entry = "src/lib.vx"
+
+[dependencies]

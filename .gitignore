@@ -1,0 +1,12 @@
+/target
+/pkgs/*/target
+/examples/*/target
+/std/target
+/hello
+/hello.c
+/editors/vscode/node_modules
+/editors/vscode/out
+/editors/vscode/*.vsix
+/dist
+/CLAUDE.local.md
+/.claude/settings.local.json

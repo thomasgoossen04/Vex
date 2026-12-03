@@ -1,0 +1,98 @@
+/// Parallelism and the implicit context: `parallel for` with `reduce`, `atomic<T>`, `Mutex<T>`,
+/// `scope { spawn ... }`, detached jobs and `ctx` fields (copied into every job).
+module parallel;
+
+@c_import("stdio.h") as c;
+
+/// Per-thread context: every job starts with a copy of the context of the code that started it.
+pub context {
+    int frame = 0;
+}
+
+struct Particle {
+    f32 pos;
+    f32 vel;
+}
+
+struct Stats {
+    int updates;
+    int frames;
+}
+
+/// Shared between jobs: both fields are safe to use from many threads at once.
+struct World {
+    Mutex<Stats> stats;
+    atomic<u32> collisions;
+}
+
+mut World world;
+
+void record(World* w) {
+    mut Stats* s = w.stats.lock();
+    s.updates += 1;
+    s.frames = ctx.frame;
+    w.stats.unlock();
+}
+
+u64 sum(u64[] xs) {
+    mut u64 total = 0;
+    for (x in xs) {
+        total += x;
+    }
+    return total;
+}
+
+void fill(mut u64[] out, u64 start) {
+    for (i, mut x* in out) {
+        *x = start + i as u64;
+    }
+}
+
+int main() {
+    mut Particle[64] ps;
+    parallel for (i, mut p* in ps) {
+        p.vel = (i % 8) as f32;
+    }
+
+    ctx.frame = 1;
+    f32 dt = 0.5;
+    parallel for (i, mut p* in ps) {
+        p.pos += p.vel * dt;
+        if (p.pos > 3.0) {
+            world.collisions.add(1);
+        }
+        record(&world);
+    }
+
+    mut f32 total = 0;
+    mut f32 fastest = 0;
+    parallel for (p in ps) reduce(+: total, max: fastest) {
+        total += p.pos;
+        if (p.vel > fastest) {
+            fastest = p.vel;
+        }
+    }
+
+    mut u64[200] numbers;
+    mut u64 grand = 0;
+    scope {
+        spawn fill(numbers[0..100], 1);
+        spawn fill(numbers[100..200], 101);
+    }
+    scope {
+        var low = spawn sum(numbers[0..100]);
+        var high = spawn sum(numbers[100..200]);
+        grand = low.wait() + high.wait();
+    }
+
+    Job<u64> later = spawn sum(BIG[0..4]);
+    u64 small = later.wait();
+
+    mut Stats* s = world.stats.lock();
+    c.printf("total=%g fastest=%g collisions=%u updates=%d frame=%d grand=%d small=%d\n",
+             total as f64, fastest as f64, world.collisions.load(), s.updates, s.frames, grand as int, small as int);
+    world.stats.unlock();
+    return 0;
+}
+
+u64[4] BIG = [10, 20, 30, 40];

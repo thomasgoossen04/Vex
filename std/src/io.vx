@@ -1,0 +1,590 @@
+/// Input/Output: `Reader` and `Writer` interfaces, `IoError`, stream and buffer implementations, and console printing.
+///
+/// ```vex
+/// import std.io;
+///
+/// io.println("Hello from Vex!");
+/// mut u8[64] storage = [];
+/// mut io.BufferWriter bw = io.BufferWriter { buf: &mut storage };
+/// _ = io.write_str(&mut bw, "buffered");
+/// ```
+module std.io;
+
+import std.core.*;
+import std.mem;
+import std.mem.Allocator;
+import std.string;
+
+@c_import("stdio.h") as stdio;
+@c_import("string.h") as cstring;
+@c_import("vx_sys.h") as sys;
+
+/// Why an I/O, filesystem, or OS operation failed.
+pub enum IoError {
+    /// File, directory, or entry does not exist (`ENOENT`).
+    NotFound,
+    /// Insufficient permissions (`EACCES`, `EPERM`).
+    PermissionDenied,
+    /// Target already exists (`EEXIST`).
+    AlreadyExists,
+    /// Expected a file, found a directory (`EISDIR`).
+    IsDirectory,
+    /// Expected a directory, found a non-directory (`ENOTDIR`).
+    NotDirectory,
+    /// Directory is not empty (`ENOTEMPTY`).
+    NotEmpty,
+    /// Invalid argument or malformed input (`EINVAL`).
+    InvalidInput,
+    /// Reached end of input before filling the requested buffer.
+    UnexpectedEof,
+    /// Out of storage space, buffer capacity, or memory (`ENOSPC`).
+    NoSpace,
+    /// Path exceeds the maximum supported byte length (`ENAMETOOLONG` or ≥ 4096 bytes).
+    PathTooLong,
+    /// Operation was interrupted by a signal (`EINTR`).
+    Interrupted,
+    /// Operation is not supported on this platform (`ENOSYS`, `ENOTSUP`).
+    Unsupported,
+    /// The remote host refused the connection (`ECONNREFUSED`).
+    ConnectionRefused,
+    /// The connection was reset by the peer (`ECONNRESET`).
+    ConnectionReset,
+    /// The connection was aborted locally (`ECONNABORTED`).
+    ConnectionAborted,
+    /// The socket is not connected (`ENOTCONN`).
+    NotConnected,
+    /// The local address is already in use (`EADDRINUSE`).
+    AddrInUse,
+    /// The requested address is not available on this machine (`EADDRNOTAVAIL`).
+    AddrNotAvailable,
+    /// Writing to a connection the peer has closed (`EPIPE`).
+    BrokenPipe,
+    /// A non-blocking operation would have to wait (`EAGAIN`, `EWOULDBLOCK`, `EINPROGRESS`).
+    WouldBlock,
+    /// The operation timed out (`ETIMEDOUT`, or a socket read/write timeout).
+    TimedOut,
+    /// No route to the host or network (`EHOSTUNREACH`, `ENETUNREACH`).
+    HostUnreachable,
+    /// Any other I/O failure.
+    Other,
+}
+
+/// Human-readable name for an `IoError`.
+pub string error_name(IoError e) {
+    match (e) {
+        IoError.NotFound => return "NotFound";
+        IoError.PermissionDenied => return "PermissionDenied";
+        IoError.AlreadyExists => return "AlreadyExists";
+        IoError.IsDirectory => return "IsDirectory";
+        IoError.NotDirectory => return "NotDirectory";
+        IoError.NotEmpty => return "NotEmpty";
+        IoError.InvalidInput => return "InvalidInput";
+        IoError.UnexpectedEof => return "UnexpectedEof";
+        IoError.NoSpace => return "NoSpace";
+        IoError.PathTooLong => return "PathTooLong";
+        IoError.Interrupted => return "Interrupted";
+        IoError.Unsupported => return "Unsupported";
+        IoError.ConnectionRefused => return "ConnectionRefused";
+        IoError.ConnectionReset => return "ConnectionReset";
+        IoError.ConnectionAborted => return "ConnectionAborted";
+        IoError.NotConnected => return "NotConnected";
+        IoError.AddrInUse => return "AddrInUse";
+        IoError.AddrNotAvailable => return "AddrNotAvailable";
+        IoError.BrokenPipe => return "BrokenPipe";
+        IoError.WouldBlock => return "WouldBlock";
+        IoError.TimedOut => return "TimedOut";
+        IoError.HostUnreachable => return "HostUnreachable";
+        IoError.Other => return "Other";
+    }
+}
+
+/// Maps a C `errno` value to an `IoError` (`0` maps to `IoError.Other`).
+pub IoError from_errno(int err_no) {
+    if (err_no == sys.vx_err_enoent()) return IoError.NotFound;
+    if (err_no == sys.vx_err_eacces() || err_no == sys.vx_err_eperm()) return IoError.PermissionDenied;
+    if (err_no == sys.vx_err_eexist()) return IoError.AlreadyExists;
+    if (err_no == sys.vx_err_eisdir()) return IoError.IsDirectory;
+    if (err_no == sys.vx_err_enotdir()) return IoError.NotDirectory;
+    if (err_no == sys.vx_err_enotempty()) return IoError.NotEmpty;
+    if (err_no == sys.vx_err_einval()) return IoError.InvalidInput;
+    if (err_no == sys.vx_err_enospc()) return IoError.NoSpace;
+    if (err_no == sys.vx_err_enametoolong()) return IoError.PathTooLong;
+    if (err_no == sys.vx_err_eintr()) return IoError.Interrupted;
+    if (err_no == sys.vx_err_enosys() || err_no == sys.vx_err_enotsup()) return IoError.Unsupported;
+    return from_net_errno(err_no);
+}
+
+/// Maps the socket-related `errno` values (see `from_errno`).
+IoError from_net_errno(int err_no) {
+    if (err_no == sys.vx_err_econnrefused()) return IoError.ConnectionRefused;
+    if (err_no == sys.vx_err_econnreset()) return IoError.ConnectionReset;
+    if (err_no == sys.vx_err_econnaborted()) return IoError.ConnectionAborted;
+    if (err_no == sys.vx_err_enotconn()) return IoError.NotConnected;
+    if (err_no == sys.vx_err_eaddrinuse()) return IoError.AddrInUse;
+    if (err_no == sys.vx_err_eaddrnotavail()) return IoError.AddrNotAvailable;
+    if (err_no == sys.vx_err_epipe()) return IoError.BrokenPipe;
+    if (sys.vx_err_is_wouldblock(err_no)) return IoError.WouldBlock;
+    if (err_no == sys.vx_err_etimedout()) return IoError.TimedOut;
+    if (err_no == sys.vx_err_ehostunreach() || err_no == sys.vx_err_enetunreach()) return IoError.HostUnreachable;
+    return IoError.Other;
+}
+
+/// Maps the current thread's C `errno` to an `IoError`.
+pub IoError last_os_error() {
+    return from_errno(sys.vx_sys_errno());
+}
+
+// ----- Interfaces -----
+
+/// A destination for byte streams.
+pub interface Writer {
+    /// Writes up to `bytes.len` bytes from `bytes`, returning the number of bytes written.
+    Result<usize, IoError> write(mut self, u8[] bytes);
+    /// Flushes any buffered output to the underlying sink.
+    Status<IoError> flush(mut self);
+}
+
+/// A source of byte streams.
+pub interface Reader {
+    /// Reads up to `buf.len` bytes into `buf`, returning the number of bytes read (`0` at EOF).
+    Result<usize, IoError> read(mut self, mut u8[] buf);
+}
+
+// ----- Helpers over Reader & Writer -----
+
+/// Writes all of `bytes` to `w`, looping until every byte is written or an error occurs.
+pub Status<IoError> write_all(mut Writer w, u8[] bytes) {
+    mut usize off = 0;
+    while (off < bytes.len) {
+        usize n = try w.write(bytes[off..bytes.len]);
+        if (n == 0) return Status.Err { error: IoError.NoSpace };
+        off += n;
+    }
+    return Status.Ok;
+}
+
+/// Writes all bytes of `s` to `w`.
+pub Status<IoError> write_str(mut Writer w, string s) {
+    return write_all(w, string.as_bytes(s));
+}
+
+/// Writes a single byte `b` to `w`.
+pub Status<IoError> write_byte(mut Writer w, u8 b) {
+    u8[1] arr = [b];
+    return write_all(w, arr);
+}
+
+/// Reads exactly `buf.len` bytes from `r` into `buf`, returning `IoError.UnexpectedEof` if EOF is
+/// reached before `buf` is full.
+pub Status<IoError> read_exact(mut Reader r, mut u8[] buf) {
+    mut usize off = 0;
+    while (off < buf.len) {
+        mut u8[] tail = @slice(&mut buf[off], buf.len - off);
+        usize n = try r.read(tail);
+        if (n == 0) return Status.Err { error: IoError.UnexpectedEof };
+        off += n;
+    }
+    return Status.Ok;
+}
+
+/// Reads all remaining bytes from `r` into a newly allocated slice from `alloc`.
+/// Free the returned slice with `mem.free_slice(alloc, slice)` when non-empty.
+pub Result<mut u8[], IoError> read_all(mut Reader r, mut Allocator alloc) {
+    mut usize cap = 256;
+    mut u8[] buf = mem.alloc_slice<u8>(alloc, cap) catch return err(IoError.NoSpace);
+    errdefer mem.free_slice<u8>(alloc, buf);
+    mut usize len = 0;
+
+    while (true) {
+        if (len == cap) {
+            usize new_cap = cap * 2;
+            buf = mem.realloc_slice<u8>(alloc, buf, new_cap) catch return err(IoError.NoSpace);
+            cap = new_cap;
+        }
+        mut u8[] tail = @slice(&mut buf[len], cap - len);
+        usize n = try r.read(tail);
+        if (n == 0) break;
+        len += n;
+    }
+
+    if (len == 0) {
+        mem.free_slice<u8>(alloc, buf);
+        return ok(@slice(buf.ptr, 0));
+    }
+    return ok(mem.realloc_slice<u8>(alloc, buf, len) ?? @slice(&mut buf[0], len));
+}
+
+/// Copies all bytes from `r` to `w` using `scratch` as the transfer buffer, returning total bytes copied.
+///
+/// # Panics
+///
+/// Panics if `scratch.len == 0`.
+pub Result<usize, IoError> copy(mut Reader r, mut Writer w, mut u8[] scratch) {
+    assert(scratch.len > 0, "io.copy requires non-empty scratch buffer");
+    mut usize total = 0;
+    while (true) {
+        usize n = try r.read(scratch);
+        if (n == 0) break;
+        try write_all(w, @slice(scratch.ptr, n));
+        total += n;
+    }
+    return ok(total);
+}
+
+// ----- CFile (stdio FILE*) -----
+
+/// Wraps a C `stdio.FILE*` as both a `Reader` and a `Writer`.
+pub struct CFile : Reader, Writer {
+    pub mut stdio.FILE? handle;
+}
+
+/// Returns a `CFile` wrapping standard output (`stdout`).
+pub CFile stdout() {
+    return CFile { handle: sys.vx_stdout() };
+}
+
+/// Returns a `CFile` wrapping standard error (`stderr`).
+pub CFile stderr() {
+    return CFile { handle: sys.vx_stderr() };
+}
+
+/// Returns a `CFile` wrapping standard input (`stdin`).
+pub CFile stdin() {
+    return CFile { handle: sys.vx_stdin() };
+}
+
+/// Writes `bytes` to the underlying `FILE*`.
+pub Result<usize, IoError> write(mut CFile* self, u8[] bytes) {
+    if (bytes.len == 0) return ok(0 as usize);
+    if (mut stdio.FILE* f = self.handle) {
+        sys.vx_sys_set_errno(0);
+        usize n = stdio.fwrite(bytes.ptr, 1, bytes.len, f);
+        if (n < bytes.len) {
+            return err(last_os_error());
+        }
+        return ok(n);
+    }
+    return err(IoError.InvalidInput);
+}
+
+/// Reads up to `buf.len` bytes from the underlying `FILE*`.
+pub Result<usize, IoError> read(mut CFile* self, mut u8[] buf) {
+    if (buf.len == 0) return ok(0 as usize);
+    if (mut stdio.FILE* f = self.handle) {
+        sys.vx_sys_set_errno(0);
+        usize n = stdio.fread(buf.ptr, 1, buf.len, f);
+        if (n == 0 && stdio.ferror(f) != 0) {
+            return err(last_os_error());
+        }
+        return ok(n);
+    }
+    return err(IoError.InvalidInput);
+}
+
+// ----- BufferWriter & BufferReader -----
+
+/// Writes into a fixed caller-provided byte slice. When full, sets `truncated = true` and returns `IoError.NoSpace`.
+pub struct BufferWriter : Writer {
+    pub mut u8[] buf;
+    pub usize len;
+    pub bool truncated;
+}
+
+/// Appends as many bytes of `bytes` as fit into `self.buf`. If `bytes` does not completely fit,
+/// copies the prefix that fits, sets `self.truncated = true`, and returns `IoError.NoSpace`.
+pub Result<usize, IoError> write(mut BufferWriter* self, u8[] bytes) {
+    assert(self.len <= self.buf.len, "BufferWriter invariant: len <= buf.len");
+    usize room = self.buf.len - self.len;
+    usize n = min(room, bytes.len);
+    if (n > 0) {
+        _ = cstring.memcpy(&mut self.buf[self.len], bytes.ptr, n);
+        self.len += n;
+    }
+    if (n < bytes.len) {
+        self.truncated = true;
+        return err(IoError.NoSpace);
+    }
+    return ok(n);
+}
+
+/// No-op flush for `BufferWriter`.
+pub Status<IoError> flush(mut BufferWriter* self) {
+    _ = self;
+    return Status.Ok;
+}
+
+/// Returns the written portion of `self.buf` as a read-only byte slice.
+pub u8[] written(BufferWriter* self) {
+    assert(self.len <= self.buf.len, "BufferWriter invariant: len <= buf.len");
+    return self.buf[0..self.len];
+}
+
+/// Returns the written portion of `self.buf` as a `string` view.
+pub string text(BufferWriter* self) {
+    return string.from_bytes(self.written());
+}
+
+/// Resets `len` to 0 and clears `truncated`.
+pub void clear(mut BufferWriter* self) {
+    self.len = 0;
+    self.truncated = false;
+}
+
+/// Reads sequentially from an in-memory byte slice.
+pub struct BufferReader : Reader {
+    pub u8[] data;
+    pub usize pos;
+}
+
+/// Reads up to `buf.len` bytes from `self.data`, advancing `self.pos`.
+pub Result<usize, IoError> read(mut BufferReader* self, mut u8[] buf) {
+    if (self.pos >= self.data.len || buf.len == 0) return ok(0 as usize);
+    usize avail = self.data.len - self.pos;
+    usize n = min(avail, buf.len);
+    _ = cstring.memcpy(buf.ptr, &self.data[self.pos], n);
+    self.pos += n;
+    return ok(n);
+}
+
+/// Returns the unread portion of `self.data`.
+pub u8[] remaining(BufferReader* self) {
+    if (self.pos >= self.data.len) return self.data[self.data.len..self.data.len];
+    return self.data[self.pos..self.data.len];
+}
+
+// ----- BufferedWriter & BufferedReader -----
+
+/// Buffers writes in a caller-provided slice before flushing to `inner`.
+pub struct BufferedWriter : Writer {
+    pub mut Writer inner;
+    pub mut u8[] buf;
+    pub usize len;
+}
+
+/// Flushes buffered bytes to `self.inner` and then flushes `self.inner`.
+pub Status<IoError> flush(mut BufferedWriter* self) {
+    if (self.len > 0) {
+        usize to_write = self.len;
+        self.len = 0;
+        try write_all(self.inner, self.buf[0..to_write]);
+    }
+    return self.inner.flush();
+}
+
+/// Writes `bytes` through the buffer.
+pub Result<usize, IoError> write(mut BufferedWriter* self, u8[] bytes) {
+    if (self.buf.len == 0) {
+        return self.inner.write(bytes);
+    }
+    if (self.len + bytes.len <= self.buf.len) {
+        if (bytes.len > 0) {
+            _ = cstring.memcpy(&mut self.buf[self.len], bytes.ptr, bytes.len);
+            self.len += bytes.len;
+        }
+        return ok(bytes.len);
+    }
+    try self.flush();
+    if (bytes.len >= self.buf.len) {
+        try write_all(self.inner, bytes);
+        return ok(bytes.len);
+    }
+    _ = cstring.memcpy(&mut self.buf[0], bytes.ptr, bytes.len);
+    self.len = bytes.len;
+    return ok(bytes.len);
+}
+
+/// Buffers reads from `inner` using a caller-provided slice.
+pub struct BufferedReader : Reader {
+    pub mut Reader inner;
+    pub mut u8[] buf;
+    pub usize pos;
+    pub usize filled;
+}
+
+/// Reads up to `out.len` bytes from the internal buffer, refilling from `self.inner` when empty.
+pub Result<usize, IoError> read(mut BufferedReader* self, mut u8[] out) {
+    if (out.len == 0) return ok(0 as usize);
+    if (self.pos < self.filled) {
+        usize avail = self.filled - self.pos;
+        usize n = min(avail, out.len);
+        _ = cstring.memcpy(out.ptr, &self.buf[self.pos], n);
+        self.pos += n;
+        return ok(n);
+    }
+    if (out.len >= self.buf.len) {
+        return self.inner.read(out);
+    }
+    usize value = try self.inner.read(self.buf);
+    self.pos = 0;
+    self.filled = value;
+    if (value == 0) return ok(0 as usize);
+    usize n = min(value, out.len);
+    _ = cstring.memcpy(out.ptr, &self.buf[0], n);
+    self.pos = n;
+    return ok(n);
+}
+
+/// Reads one line (up to `\n`, stripping `\n` and `\r\n`) from `self` into `line_buf`, returning
+/// `Option.Some` with the line view or `Option.None` at EOF. Returns `IoError.NoSpace` if `line_buf`
+/// fills before a newline or EOF is reached.
+pub Result<Option<string>, IoError> read_line_buffered(mut BufferedReader* self, mut u8[] line_buf) {
+    mut usize len = 0;
+    mut bool any_read = false;
+    while (true) {
+        if (self.pos >= self.filled) {
+            usize value = try self.inner.read(self.buf);
+            self.pos = 0;
+            self.filled = value;
+            if (value == 0) {
+                if (!any_read) return ok(none<string>());
+                break;
+            }
+        }
+        any_read = true;
+        u8 b = self.buf[self.pos];
+        self.pos += 1;
+        if (b == '\n') break;
+        if (len >= line_buf.len) return err(IoError.NoSpace);
+        line_buf[len] = b;
+        len += 1;
+    }
+    if (len > 0 && line_buf[len - 1] == '\r') {
+        len -= 1;
+    }
+    return ok(some(string.from_bytes(line_buf[0..len])));
+}
+
+// ----- LineReader -----
+
+/// Reads lines from any `Reader` one byte at a time into a caller buffer.
+pub struct LineReader {
+    pub mut Reader inner;
+}
+
+/// Reads the next line into `line_buf` (stripping `\n` and `\r\n`), or returns `Option.None` at EOF.
+/// Returns `IoError.NoSpace` if the line exceeds `line_buf.len`.
+pub Result<Option<string>, IoError> read_line(mut LineReader* self, mut u8[] line_buf) {
+    mut usize len = 0;
+    mut bool any_read = false;
+    mut u8[1] ch = [];
+    while (true) {
+        usize value = try self.inner.read(&mut ch);
+        if (value == 0) {
+            if (!any_read) return ok(none<string>());
+            break;
+        }
+        any_read = true;
+        u8 b = ch[0];
+        if (b == '\n') break;
+        if (len >= line_buf.len) return err(IoError.NoSpace);
+        line_buf[len] = b;
+        len += 1;
+    }
+    if (len > 0 && line_buf[len - 1] == '\r') {
+        len -= 1;
+    }
+    return ok(some(string.from_bytes(line_buf[0..len])));
+}
+
+/// Reads one line from standard input (`stdin`) into `line_buf`.
+pub Result<Option<string>, IoError> read_stdin_line(mut u8[] line_buf) {
+    mut CFile in_file = stdin();
+    mut LineReader lr = LineReader { inner: &mut in_file };
+    return lr.read_line(line_buf);
+}
+
+// ----- NullWriter & CountingWriter -----
+
+/// A `Writer` that discards all bytes written to it (like `/dev/null`).
+pub struct NullWriter : Writer {}
+
+pub Result<usize, IoError> write(mut NullWriter* self, u8[] bytes) {
+    _ = self;
+    return ok(bytes.len);
+}
+
+pub Status<IoError> flush(mut NullWriter* self) {
+    _ = self;
+    return Status.Ok;
+}
+
+/// A `Writer` that counts the total number of bytes written (optionally forwarding to `inner` if non-null).
+pub struct CountingWriter : Writer {
+    pub mut Writer? inner;
+    pub usize count;
+}
+
+pub Result<usize, IoError> write(mut CountingWriter* self, u8[] bytes) {
+    if (mut Writer w = self.inner) {
+        usize value = try w.write(bytes);
+        self.count += value;
+        return ok(value);
+    }
+    self.count += bytes.len;
+    return ok(bytes.len);
+}
+
+pub Status<IoError> flush(mut CountingWriter* self) {
+    if (mut Writer w = self.inner) {
+        return w.flush();
+    }
+    return Status.Ok;
+}
+
+// ----- Zero-cost console string printing -----
+
+/// Writes `s` to `file` unchanged. Embedded NUL bytes are written too.
+void put(mut stdio.FILE? file, string s) {
+    if (s.len == 0) return;
+    if (mut stdio.FILE* f = file) {
+        _ = stdio.fwrite(s.ptr, 1, s.len, f);
+    }
+}
+
+/// Writes `s` to stdout.
+pub void print(string s) {
+    put(stdio.stdout, s);
+}
+
+/// Writes `s` and a newline to stdout.
+pub void println(string s) {
+    put(stdio.stdout, s);
+    put(stdio.stdout, "\n");
+}
+
+/// Writes `s` to stderr.
+pub void eprint(string s) {
+    put(stdio.stderr, s);
+}
+
+/// Writes `s` and a newline to stderr.
+pub void eprintln(string s) {
+    put(stdio.stderr, s);
+    put(stdio.stderr, "\n");
+}
+
+/// Flushes buffered stdout output, e.g. after `print` without a newline before a long computation.
+pub void flush_stdout() {
+    if (mut stdio.FILE* f = stdio.stdout) {
+        _ = stdio.fflush(f);
+    }
+}
+
+/// Flushes buffered stderr output.
+pub void flush_stderr() {
+    if (mut stdio.FILE* f = stdio.stderr) {
+        _ = stdio.fflush(f);
+    }
+}
+
+/// Flushes buffered output on `self`.
+pub Status<IoError> flush(mut CFile* self) {
+    if (mut stdio.FILE* f = self.handle) {
+        sys.vx_sys_set_errno(0);
+        if (stdio.fflush(f) != 0) {
+            return Status.Err { error: last_os_error() };
+        }
+        return Status.Ok;
+    }
+    return Status.Err { error: IoError.InvalidInput };
+}

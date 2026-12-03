@@ -1,0 +1,28 @@
+/// Text encodings for binary data and URLs: `std.encoding.hex`, `std.encoding.base64` and
+/// `std.encoding.url`, plus the shared `EncodingError`.
+///
+/// Every encoder has three forms: write into a caller buffer (`encode(src, dst)`, no allocation),
+/// append to a `StringBuilder` (`append_*`), or allocate the result (`*_alloc(alloc, ..)`).
+module std.encoding;
+
+/// Why decoding (or encoding into a fixed buffer) failed.
+pub enum EncodingError {
+    /// The input length is impossible for this encoding (e.g. an odd number of hex digits).
+    InvalidLength,
+    /// The input contains a byte outside the encoding's alphabet, or bad padding / escape.
+    InvalidChar,
+    /// The destination buffer is too small for the result.
+    BufferTooSmall,
+    /// The allocator could not provide memory for the result.
+    OutOfMemory,
+}
+
+/// Human-readable name for an `EncodingError`.
+pub string error_name(EncodingError e) {
+    match (e) {
+        EncodingError.InvalidLength => return "InvalidLength";
+        EncodingError.InvalidChar => return "InvalidChar";
+        EncodingError.BufferTooSmall => return "BufferTooSmall";
+        EncodingError.OutOfMemory => return "OutOfMemory";
+    }
+}

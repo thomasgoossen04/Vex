@@ -1,0 +1,232 @@
+/// Pure lexical path manipulation (no filesystem I/O): separators, `file_name`, `stem`, `extension`,
+/// `parent`, `is_absolute`, `components`, `join`, and `normalize`.
+///
+/// ```vex
+/// import std.path;
+///
+/// assert_eq(path.file_name("assets/sprites/hero.png"), "hero.png");
+/// assert_eq(path.stem("assets/sprites/hero.png"), "hero");
+/// assert_eq(path.extension("assets/sprites/hero.png"), "png");
+/// ```
+module std.path;
+
+import std.core.*;
+import std.mem.AllocError;
+import std.string;
+import std.string.builder.StringBuilder;
+
+@if (target.os == "windows") {
+    /// The native path separator character (`'\\'` on Windows, `'/'` everywhere else).
+    pub u8 SEP = '\\';
+    /// The native path separator as a single-character string.
+    pub string SEP_STR = "\\";
+} @else {
+    /// The native path separator character (`'\\'` on Windows, `'/'` everywhere else).
+    pub u8 SEP = '/';
+    /// The native path separator as a single-character string.
+    pub string SEP_STR = "/";
+}
+
+/// Returns `true` if `b` is a path separator (`'/'`, and also `'\\'` on Windows).
+pub bool is_sep(u8 b) {
+    @if (target.os == "windows") {
+        return b == '/' || b == '\\';
+    } @else {
+        return b == '/';
+    }
+}
+
+/// Strips trailing path separators from `p`, except for a root separator.
+string trim_trailing_seps(string p) {
+    mut usize end = p.len;
+    while (end > 1 && is_sep(p[end - 1])) {
+        @if (target.os == "windows") {
+            if (end == 3 && p[1] == ':') break;
+        }
+        end -= 1;
+    }
+    return string.slice(p, 0, end);
+}
+
+/// Returns the final component of `p` (after the last separator), or `""` if `p` is empty or root.
+pub string file_name(string p) {
+    if (p.len == 0) return "";
+    string trimmed = trim_trailing_seps(p);
+    if (trimmed.len == 1 && is_sep(trimmed[0])) return "";
+    mut usize i = trimmed.len;
+    while (i > 0) {
+        i -= 1;
+        if (is_sep(trimmed[i])) {
+            return string.slice(trimmed, i + 1, trimmed.len);
+        }
+    }
+    return trimmed;
+}
+
+/// Returns the file extension of `p` without the leading dot (e.g. `"png"` for `"a/b.png"`), or `""` if none.
+/// Leading dots on dotfiles (e.g. `".gitignore"`) do not count as extensions.
+pub string extension(string p) {
+    string name = file_name(p);
+    if (name.len <= 1) return "";
+    var dot = string.rfind_byte(name, '.');
+    match (dot) {
+        Option.Some { value } => {
+            if (value == 0) return "";
+            return string.slice(name, value + 1, name.len);
+        };
+        Option.None => return "";
+    }
+}
+
+/// Returns the file name without its final `.ext` extension (e.g. `"hero"` for `"a/hero.png"`).
+pub string stem(string p) {
+    string name = file_name(p);
+    if (name.len <= 1) return name;
+    var dot = string.rfind_byte(name, '.');
+    match (dot) {
+        Option.Some { value } => {
+            if (value == 0) return name;
+            return string.slice(name, 0, value);
+        };
+        Option.None => return name;
+    }
+}
+
+/// Returns the parent directory of `p`, or `Option.None` if `p` is empty, a single relative component, or a root.
+pub Option<string> parent(string p) {
+    if (p.len == 0) return none();
+    string trimmed = trim_trailing_seps(p);
+    if (trimmed.len == 1 && is_sep(trimmed[0])) return none();
+    @if (target.os == "windows") {
+        if (trimmed.len == 2 && trimmed[1] == ':') return none();
+        if (trimmed.len == 3 && trimmed[1] == ':' && is_sep(trimmed[2])) return none();
+    }
+    mut usize i = trimmed.len;
+    while (i > 0) {
+        i -= 1;
+        if (is_sep(trimmed[i])) {
+            if (i == 0) return some(string.slice(trimmed, 0, 1));
+            @if (target.os == "windows") {
+                if (i == 2 && trimmed[1] == ':') return some(string.slice(trimmed, 0, 3));
+            }
+            string par = trim_trailing_seps(string.slice(trimmed, 0, i));
+            return some(par);
+        }
+    }
+    return none();
+}
+
+/// Returns `true` if `p` is an absolute path (`/...` on POSIX; drive letter `C:\...` or UNC `\\...` or `/...` on Windows).
+pub bool is_absolute(string p) {
+    if (p.len == 0) return false;
+    if (is_sep(p[0])) return true;
+    @if (target.os == "windows") {
+        if (p.len >= 3 && p[1] == ':' && is_sep(p[2])) {
+            u8 c = p[0];
+            if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')) return true;
+        }
+    }
+    return false;
+}
+
+// ----- Path components iterator -----
+
+/// Iterator over the non-empty components of a path.
+pub struct PathIter {
+    string path;
+    usize pos;
+}
+
+/// Returns an iterator over the components of `p` (skipping redundant separators and empty segments).
+pub PathIter components(string p) {
+    return PathIter { path: p, pos: 0 };
+}
+
+/// Advances the iterator and returns the next path component, or `Option.None` when finished.
+pub Option<string> next(mut PathIter* self) {
+    while (self.pos < self.path.len && is_sep(self.path[self.pos])) {
+        self.pos += 1;
+    }
+    if (self.pos >= self.path.len) return none();
+    usize start = self.pos;
+    while (self.pos < self.path.len && !is_sep(self.path[self.pos])) {
+        self.pos += 1;
+    }
+    return some(string.slice(self.path, start, self.pos));
+}
+
+// ----- Joining & Normalization -----
+
+/// Joins paths `a` and `b` into `out` (clearing `out` first) and returns `out.view()`.
+/// If `b` is absolute, `out` receives `b` alone.
+pub Result<string, AllocError> join(mut StringBuilder* out, string a, string b) {
+    out.clear();
+    if (is_absolute(b) || a.len == 0) {
+        try out.append(b);
+        return ok(out.view());
+    }
+    if (b.len == 0) {
+        try out.append(a);
+        return ok(out.view());
+    }
+    try out.append(a);
+    if (!is_sep(a[a.len - 1])) {
+        try out.append_byte(SEP);
+    }
+    try out.append(b);
+    return ok(out.view());
+}
+
+/// Lexically normalizes `p` into `out` (clearing `out` first), resolving `.`, `..`, and duplicate separators
+/// iteratively without touching the filesystem. Returns `out.view()`.
+pub Result<string, AllocError> normalize(mut StringBuilder* out, string p) {
+    out.clear();
+    if (p.len == 0) {
+        try out.append(".");
+        return ok(out.view());
+    }
+
+    bool abs = is_sep(p[0]);
+    mut string[64] stack = [];
+    mut usize depth = 0;
+
+    mut PathIter it = components(p);
+    while (true) {
+        string comp = it.next() catch break;
+        if (comp == ".") {
+            continue;
+        } else if (comp == "..") {
+            if (depth > 0 && stack[depth - 1] != "..") {
+                depth -= 1;
+            } else if (!abs && depth < stack.len) {
+                stack[depth] = "..";
+                depth += 1;
+            }
+        } else {
+            if (depth < stack.len) {
+                stack[depth] = comp;
+                depth += 1;
+            }
+        }
+    }
+
+    if (abs) {
+        try out.append_byte(SEP);
+    }
+    if (depth == 0) {
+        if (!abs) {
+            try out.append(".");
+        }
+        return ok(out.view());
+    }
+
+    mut usize i = 0;
+    while (i < depth) {
+        if (i > 0) {
+            try out.append_byte(SEP);
+        }
+        try out.append(stack[i]);
+        i += 1;
+    }
+    return ok(out.view());
+}

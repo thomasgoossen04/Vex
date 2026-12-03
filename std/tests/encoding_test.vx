@@ -1,0 +1,241 @@
+module encoding_test;
+
+import std.core.*;
+import std.encoding;
+import std.encoding.EncodingError;
+import std.encoding.base64;
+import std.encoding.base64.Variant;
+import std.encoding.hex;
+import std.encoding.url;
+import std.encoding.url.QueryIter;
+import std.encoding.url.QueryParam;
+import std.encoding.url.Url;
+import std.mem;
+import std.string;
+import std.string.builder;
+import std.string.builder.StringBuilder;
+
+// ----- hex -----
+
+test "hex encode lower / upper and lengths" {
+    u8[4] data = [0x00, 0x7f, 0xab, 0xff];
+    mut u8[8] out = [];
+    var h1 = hex.encode(data, &mut out);
+    assert_eq(h1, "007fabff");
+    var h2 = hex.encode_upper(data, &mut out);
+    assert_eq(h2, "007FABFF");
+    assert_eq(hex.encoded_len(4), 8 as usize);
+    assert_eq(hex.decoded_len(8), 4 as usize);
+    var h3 = hex.encode(data[0..0], &mut out);
+    assert_eq(h3, "");
+}
+
+test "hex decode accepts either case and rejects bad input" {
+    mut u8[4] out = [];
+    usize n = hex.decode("007FabFF", &mut out).unwrap();
+    assert_eq(n, 4 as usize);
+    assert_eq(out[1], 0x7f as u8);
+    assert_eq(out[2], 0xab as u8);
+    var h4 = hex.decode("abc", &mut out).unwrap_err();
+    assert_eq(h4, EncodingError.InvalidLength);
+    var h5 = hex.decode("zz", &mut out).unwrap_err();
+    assert_eq(h5, EncodingError.InvalidChar);
+    var h6 = hex.decode("0011223344", &mut out).unwrap_err();
+    assert_eq(h6, EncodingError.BufferTooSmall);
+    assert_eq(hex.digit_value('g'), 255 as u8);
+}
+
+test "hex alloc and builder forms" {
+    string s = hex.encode_alloc(ctx.allocator, string.as_bytes("Vex!")).unwrap();
+    assert_eq(s, "56657821");
+    mut u8[] back = hex.decode_alloc(ctx.allocator, s).unwrap();
+    assert_eq(string.from_bytes(back), "Vex!");
+    mem.free_slice<u8>(ctx.allocator, back);
+    mem.free_slice<u8>(ctx.allocator, @slice(s.ptr as mut u8*, s.len));
+    assert_eq(hex.decode_alloc(ctx.allocator, "1").unwrap_err(), EncodingError.InvalidLength);
+
+    mut StringBuilder sb = builder.create(ctx.allocator);
+    defer sb.destroy();
+    u8[2] two = [0xde, 0xad];
+    hex.append(&mut sb, two).unwrap();
+    assert_eq(sb.view(), "dead");
+}
+
+test "hex encode into a short buffer panics" should_panic("destination too small") {
+    u8[2] data = [1, 2];
+    mut u8[3] out = [];
+    _ = hex.encode(data, &mut out);
+}
+
+// ----- base64 (RFC 4648 test vectors) -----
+
+string b64(string s, mut u8[] out, Variant v) {
+    return base64.encode(string.as_bytes(s), out, v);
+}
+
+test "base64 RFC 4648 vectors, padded" {
+    mut u8[16] out = [];
+    var h7 = b64("", &mut out, Variant.Standard);
+    assert_eq(h7, "");
+    var h8 = b64("f", &mut out, Variant.Standard);
+    assert_eq(h8, "Zg==");
+    var h9 = b64("fo", &mut out, Variant.Standard);
+    assert_eq(h9, "Zm8=");
+    var h10 = b64("foo", &mut out, Variant.Standard);
+    assert_eq(h10, "Zm9v");
+    var h11 = b64("foob", &mut out, Variant.Standard);
+    assert_eq(h11, "Zm9vYg==");
+    var h12 = b64("fooba", &mut out, Variant.Standard);
+    assert_eq(h12, "Zm9vYmE=");
+    var h13 = b64("foobar", &mut out, Variant.Standard);
+    assert_eq(h13, "Zm9vYmFy");
+}
+
+test "base64 unpadded and URL-safe variants" {
+    mut u8[16] out = [];
+    var h14 = b64("fo", &mut out, Variant.StandardNoPad);
+    assert_eq(h14, "Zm8");
+    var h15 = b64("f", &mut out, Variant.UrlSafeNoPad);
+    assert_eq(h15, "Zg");
+    u8[3] bin = [0xfb, 0xff, 0xbf];
+    var h16 = base64.encode(bin, &mut out, Variant.Standard);
+    assert_eq(h16, "+/+/");
+    var h17 = base64.encode(bin, &mut out, Variant.UrlSafe);
+    assert_eq(h17, "-_-_");
+    assert_eq(base64.encoded_len(5, Variant.Standard), 8 as usize);
+    assert_eq(base64.encoded_len(5, Variant.StandardNoPad), 7 as usize);
+}
+
+test "base64 decode with and without padding" {
+    mut u8[16] out = [];
+    usize n1 = base64.decode("Zm9vYmE=", &mut out, Variant.Standard).unwrap();
+    assert_eq(string.from_bytes(out[0..n1]), "fooba");
+    usize n2 = base64.decode("Zm9vYmE", &mut out, Variant.Standard).unwrap();
+    assert_eq(string.from_bytes(out[0..n2]), "fooba");
+    usize n3 = base64.decode("-_-_", &mut out, Variant.UrlSafeNoPad).unwrap();
+    assert_eq(n3, 3 as usize);
+    assert_eq(out[0], 0xfb as u8);
+    usize n4 = base64.decode("", &mut out, Variant.Standard).unwrap();
+    assert_eq(n4, 0 as usize);
+}
+
+test "base64 decode rejects malformed input" {
+    mut u8[16] out = [];
+    var h18 = base64.decode("Zm9v!A", &mut out, Variant.Standard).unwrap_err();
+    assert_eq(h18, EncodingError.InvalidChar);
+    var h19 = base64.decode("-_-_", &mut out, Variant.Standard).unwrap_err();
+    assert_eq(h19, EncodingError.InvalidChar);
+    var h20 = base64.decode("Z", &mut out, Variant.Standard).unwrap_err();
+    assert_eq(h20, EncodingError.InvalidLength);
+    var h21 = base64.decode("Zm8==", &mut out, Variant.Standard).unwrap_err();
+    assert_eq(h21, EncodingError.InvalidLength);
+    var h22 = base64.decode("Zh==", &mut out, Variant.Standard).unwrap_err();
+    assert_eq(h22, EncodingError.InvalidChar);
+    mut u8[2] small = [];
+    var h23 = base64.decode("Zm9v", &mut small, Variant.Standard).unwrap_err();
+    assert_eq(h23, EncodingError.BufferTooSmall);
+}
+
+test "base64 round-trips every length and byte through alloc and builder" {
+    mut u8[200] data = [];
+    for (i, mut b* in data) { *b = (i * 37 + 11) as u8; }
+    mut StringBuilder sb = builder.create(ctx.allocator);
+    defer sb.destroy();
+    for (len in 0..data.len) {
+        string enc = base64.encode_alloc(ctx.allocator, data[0..len], Variant.UrlSafeNoPad).unwrap();
+        sb.clear();
+        base64.append(&mut sb, data[0..len], Variant.UrlSafeNoPad).unwrap();
+        assert_eq(sb.view(), enc);
+        mut u8[] dec = base64.decode_alloc(ctx.allocator, enc, Variant.UrlSafeNoPad).unwrap();
+        assert_eq(dec.len, len);
+        mut bool same = true;
+        for (i, b in dec) { if (b != data[i]) same = false; }
+        assert(same);
+        mem.free_slice<u8>(ctx.allocator, dec);
+        mem.free_slice<u8>(ctx.allocator, @slice(enc.ptr as mut u8*, enc.len));
+    }
+}
+
+// ----- url -----
+
+test "url percent encoding" {
+    mut StringBuilder sb = builder.create(ctx.allocator);
+    defer sb.destroy();
+    url.append_encoded(&mut sb, "a b/c?d=é~").unwrap();
+    assert_eq(sb.view(), "a%20b%2Fc%3Fd%3D%C3%A9~");
+    sb.clear();
+    url.append_form_encoded(&mut sb, "a b&c").unwrap();
+    assert_eq(sb.view(), "a+b%26c");
+    sb.clear();
+    url.append_query_param(&mut sb, "q", "vex lang").unwrap();
+    url.append_query_param(&mut sb, "page", "2").unwrap();
+    assert_eq(sb.view(), "q=vex+lang&page=2");
+}
+
+test "url percent decoding" {
+    mut u8[32] out = [];
+    usize n = url.decode("a%20b%2fc+d", &mut out).unwrap();
+    assert_eq(string.from_bytes(out[0..n]), "a b/c+d");
+    usize m = url.decode_form("a%20b+c", &mut out).unwrap();
+    assert_eq(string.from_bytes(out[0..m]), "a b c");
+    var h24 = url.decode("bad%2", &mut out).unwrap_err();
+    assert_eq(h24, EncodingError.InvalidLength);
+    var h25 = url.decode("bad%zz", &mut out).unwrap_err();
+    assert_eq(h25, EncodingError.InvalidChar);
+    mut u8[2] small = [];
+    var h26 = url.decode("abc", &mut small).unwrap_err();
+    assert_eq(h26, EncodingError.BufferTooSmall);
+}
+
+test "url query iteration" {
+    mut QueryIter it = url.query_iter("?a=1&&b=&c&d=x=y");
+    QueryParam p1 = it.next().unwrap();
+    assert_eq(p1.key, "a");
+    assert_eq(p1.value, "1");
+    QueryParam p2 = it.next().unwrap();
+    assert_eq(p2.key, "b");
+    assert_eq(p2.value, "");
+    QueryParam p3 = it.next().unwrap();
+    assert_eq(p3.key, "c");
+    QueryParam p4 = it.next().unwrap();
+    assert_eq(p4.value, "x=y");
+    var h27 = it.next().is_none();
+    assert(h27);
+    assert_eq(url.query_get("x=1&y=2", "y").unwrap(), "2");
+    assert(url.query_get("x=1", "z").is_none());
+}
+
+test "url parse full and partial forms" {
+    Url u = url.parse("https://user:pw@example.com:8080/a/b?q=1#frag").unwrap();
+    assert_eq(u.scheme, "https");
+    assert_eq(u.user_info, "user:pw");
+    assert_eq(u.host, "example.com");
+    assert_eq(u.port.unwrap(), 8080 as u16);
+    assert_eq(u.path, "/a/b");
+    assert_eq(u.query, "q=1");
+    assert_eq(u.fragment, "frag");
+
+    Url v6 = url.parse("http://[::1]:9000").unwrap();
+    assert_eq(v6.host, "::1");
+    assert_eq(v6.port.unwrap(), 9000 as u16);
+    assert_eq(v6.path, "");
+
+    Url mail = url.parse("mailto:someone@example.org").unwrap();
+    assert_eq(mail.scheme, "mailto");
+    assert_eq(mail.path, "someone@example.org");
+    assert_eq(mail.host, "");
+
+    Url rel = url.parse("/docs/x:y?z").unwrap();
+    assert_eq(rel.scheme, "");
+    assert_eq(rel.path, "/docs/x:y");
+    assert_eq(rel.query, "z");
+    assert(rel.port.is_none());
+}
+
+test "url parse rejects bad ports, brackets and spaces" {
+    assert_eq(url.parse("http://h:99999/").unwrap_err(), EncodingError.InvalidChar);
+    assert_eq(url.parse("http://h:x/").unwrap_err(), EncodingError.InvalidChar);
+    assert_eq(url.parse("http://[::1/").unwrap_err(), EncodingError.InvalidChar);
+    assert_eq(url.parse("http://a b/").unwrap_err(), EncodingError.InvalidChar);
+    assert_eq(encoding.error_name(EncodingError.BufferTooSmall), "BufferTooSmall");
+}

@@ -1,0 +1,14 @@
+[package]
+name = "gpu"
+version = "0.1.0"
+entry = "src/lib.vx"
+
+[module_kinds]
+gpu = { path = "emitters/gpu" }
+
+# Vulkan on macOS runs on MoltenVK. When it is installed on the build machine, `vmm build` copies it
+# next to the executable so programs run on Macs without it (the Metal backend needs nothing extra).
+[[runtime_libs]]
+name = "libMoltenVK.dylib"
+os = "macos"
+search = ["$VULKAN_SDK/lib", "/opt/homebrew/lib", "/usr/local/lib"]

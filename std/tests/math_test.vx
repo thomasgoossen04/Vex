@@ -1,0 +1,196 @@
+module math_test;
+
+import std.core.*;
+import std.math;
+import std.math.ease;
+import std.math.geom;
+import std.math.geom.AABB;
+import std.math.geom.Circle;
+import std.math.geom.Plane;
+import std.math.geom.Ray;
+import std.math.geom.Rect;
+import std.math.geom.Sphere;
+import std.math.mat;
+import std.math.mat.Mat4;
+import std.math.noise;
+import std.math.noise.NoiseTable;
+import std.math.quat;
+import std.math.quat.Quat;
+import std.math.vec;
+import std.math.vec.Vec2;
+import std.math.vec.Vec3;
+import std.math.vec.Vec4;
+
+test "checked_add" {
+    assert_eq(math.checked_add(10, 20).unwrap(), 30 as usize);
+    assert_eq(math.checked_add(USIZE_MAX, 0).unwrap(), USIZE_MAX);
+    var over = math.checked_add(USIZE_MAX, 1);
+    assert(over.is_none());
+}
+
+test "checked_sub" {
+    assert_eq(math.checked_sub(20, 5).unwrap(), 15 as usize);
+    assert_eq(math.checked_sub(5, 5).unwrap(), 0 as usize);
+    var under = math.checked_sub(5, 6);
+    assert(under.is_none());
+}
+
+test "checked_mul" {
+    assert_eq(math.checked_mul(6, 7).unwrap(), 42 as usize);
+    assert_eq(math.checked_mul(USIZE_MAX, 0).unwrap(), 0 as usize);
+    assert_eq(math.checked_mul(0, USIZE_MAX).unwrap(), 0 as usize);
+    var over = math.checked_mul(USIZE_MAX, 2);
+    assert(over.is_none());
+}
+
+test "is_power_of_two" {
+    assert(!math.is_power_of_two(0));
+    assert(math.is_power_of_two(1));
+    assert(math.is_power_of_two(2));
+    assert(!math.is_power_of_two(3));
+    assert(math.is_power_of_two(4));
+    assert(!math.is_power_of_two(6));
+    assert(math.is_power_of_two(1024));
+}
+
+test "float transcendentals, lerp, remap, smoothstep, and angles" {
+    assert(math.approx_eq(math.sqrt(9.0), 3.0, 1.0e-5));
+    assert(math.approx_eq_f64(math.sqrt_f64(16.0), 4.0, 1.0e-12));
+    assert(math.approx_eq(math.sin(0.0), 0.0, 1.0e-5));
+    assert(math.approx_eq(math.cos(0.0), 1.0, 1.0e-5));
+    assert(math.approx_eq(math.floor(2.7), 2.0, 1.0e-5));
+    assert(math.approx_eq(math.ceil(2.1), 3.0, 1.0e-5));
+    assert(math.is_nan(math.nan()));
+    assert(math.is_inf(math.inf()));
+    assert(math.is_finite(42.0));
+
+    assert(math.approx_eq(math.lerp(10.0, 20.0, 0.25), 12.5, 1.0e-5));
+    assert(math.approx_eq(math.inv_lerp(10.0, 20.0, 15.0), 0.5, 1.0e-5));
+    assert(math.approx_eq(math.remap(0.0, 10.0, 100.0, 200.0, 5.0), 150.0, 1.0e-5));
+    assert(math.approx_eq(math.smoothstep(0.0, 1.0, 0.5), 0.5, 1.0e-5));
+    assert(math.approx_eq(math.rad_to_deg(math.deg_to_rad(180.0)), 180.0, 1.0e-4));
+}
+
+test "Vec2, Vec3, Vec4 operations" {
+    Vec2 v2 = vec.vec2(3.0, 4.0);
+    assert(math.approx_eq(v2.length(), 5.0, 1.0e-5));
+    assert(math.approx_eq(v2.normalize().length(), 1.0, 1.0e-5));
+
+    Vec3 x_axis = vec.vec3(1.0, 0.0, 0.0);
+    Vec3 y_axis = vec.vec3(0.0, 1.0, 0.0);
+    Vec3 z_axis = x_axis.cross(y_axis);
+    assert(z_axis.approx_eq(vec.vec3(0.0, 0.0, 1.0), 1.0e-5));
+
+    Vec4 a = vec.vec4(1.0, 2.0, 3.0, 4.0);
+    Vec4 b = vec.vec4(2.0, 3.0, 4.0, 5.0);
+    assert(math.approx_eq(a.dot(b), 40.0, 1.0e-5));
+    assert(a.add(b).approx_eq(vec.vec4(3.0, 5.0, 7.0, 9.0), 1.0e-5));
+}
+
+test "Mat4 transforms, multiplication, and inverse" {
+    Mat4 t = mat.translate(vec.vec3(10.0, 20.0, 30.0));
+    Mat4 s = mat.scale(vec.vec3(2.0, 3.0, 4.0));
+    Mat4 m = t.mul(&s);
+
+    Vec3 pt = vec.vec3(1.0, 2.0, 3.0);
+    Vec3 moved = m.transform_point(pt);
+    assert(moved.approx_eq(vec.vec3(12.0, 26.0, 42.0), 1.0e-4));
+
+    Mat4 inv = m.inverse().expect("invertible");
+    Vec3 back = inv.transform_point(moved);
+    assert(back.approx_eq(pt, 1.0e-4));
+}
+
+/// Projects view-space point `(0, 0, z)` with `p` and returns NDC depth.
+f32 ndc_depth(Mat4* p, f32 z) {
+    Vec4 c = p.mul_vec4(vec.vec4(0.0, 0.0, z, 1.0));
+    return c.z / c.w;
+}
+
+test "projection depth ranges" {
+    Mat4 gl = mat.perspective(1.0, 1.5, 0.5, 100.0);
+    assert(math.approx_eq(ndc_depth(&gl, -0.5), -1.0, 1.0e-4));
+    assert(math.approx_eq(ndc_depth(&gl, -100.0), 1.0, 1.0e-4));
+
+    Mat4 zo = mat.perspective_zo(1.0, 1.5, 0.5, 100.0);
+    assert(math.approx_eq(ndc_depth(&zo, -0.5), 0.0, 1.0e-5));
+    assert(math.approx_eq(ndc_depth(&zo, -100.0), 1.0, 1.0e-5));
+    assert(math.approx_eq(zo.m[0], gl.m[0], 1.0e-6) && math.approx_eq(zo.m[5], gl.m[5], 1.0e-6));
+
+    Mat4 rz = mat.perspective_reverse_zo(1.0, 1.5, 0.5, 100.0);
+    assert(math.approx_eq(ndc_depth(&rz, -0.5), 1.0, 1.0e-5));
+    assert(math.approx_eq(ndc_depth(&rz, -100.0), 0.0, 1.0e-5));
+
+    Mat4 inf = mat.perspective_infinite_zo(1.0, 1.5, 0.5);
+    assert(math.approx_eq(ndc_depth(&inf, -0.5), 0.0, 1.0e-5));
+    assert(math.approx_eq(ndc_depth(&inf, -1.0e6), 1.0, 1.0e-5));
+
+    Mat4 irz = mat.perspective_infinite_reverse_zo(1.0, 1.5, 0.5);
+    assert(math.approx_eq(ndc_depth(&irz, -0.5), 1.0, 1.0e-5));
+    assert(math.approx_eq(ndc_depth(&irz, -1.0), 0.5, 1.0e-5));
+    assert(math.approx_eq(ndc_depth(&irz, -1.0e6), 0.0, 1.0e-5));
+
+    Mat4 o = mat.orthographic_zo(-2.0, 2.0, -1.0, 1.0, 0.5, 10.0);
+    assert(math.approx_eq(ndc_depth(&o, -0.5), 0.0, 1.0e-5));
+    assert(math.approx_eq(ndc_depth(&o, -10.0), 1.0, 1.0e-5));
+    Vec3 corner = o.transform_point(vec.vec3(2.0, 1.0, -10.0));
+    assert(corner.approx_eq(vec.vec3(1.0, 1.0, 1.0), 1.0e-5));
+}
+
+test "Quat rotation, slerp, and to_mat4" {
+    Quat q = quat.from_axis_angle(vec.vec3(0.0, 0.0, 1.0), math.PI * 0.5);
+    Vec3 rotated = q.rotate_vec3(vec.vec3(1.0, 0.0, 0.0));
+    assert(rotated.approx_eq(vec.vec3(0.0, 1.0, 0.0), 1.0e-5));
+
+    Mat4 qm = q.to_mat4();
+    Vec3 m_rot = qm.transform_point(vec.vec3(1.0, 0.0, 0.0));
+    assert(m_rot.approx_eq(rotated, 1.0e-5));
+
+    Quat id = quat.identity();
+    Quat half = id.slerp(&q, 0.5);
+    Vec3 half_rot = half.rotate_vec3(vec.vec3(1.0, 0.0, 0.0));
+    assert(half_rot.approx_eq(vec.vec3(0.7071067, 0.7071067, 0.0), 1.0e-4));
+}
+
+test "geom intersections and raycasting" {
+    Rect r1 = Rect { x: 0.0, y: 0.0, w: 10.0, h: 10.0 };
+    Rect r2 = Rect { x: 5.0, y: 5.0, w: 10.0, h: 10.0 };
+    assert(r1.contains(vec.vec2(5.0, 5.0)));
+    assert(r1.intersects(&r2));
+    Rect ov = geom.overlap_rect(&r1, &r2).unwrap();
+    assert(math.approx_eq(ov.w, 5.0, 1.0e-5) && math.approx_eq(ov.h, 5.0, 1.0e-5));
+
+    Circle c1 = Circle { center: vec.vec2(0.0, 0.0), radius: 3.0 };
+    Circle c2 = Circle { center: vec.vec2(4.0, 0.0), radius: 2.0 };
+    assert(c1.intersects(&c2));
+
+    AABB box = AABB { min_pt: vec.vec3(-1.0, -1.0, -5.0), max_pt: vec.vec3(1.0, 1.0, -3.0) };
+    Ray ray = Ray { origin: vec.vec3(0.0, 0.0, 0.0), dir: vec.vec3(0.0, 0.0, -1.0) };
+    f32 hit_box = geom.ray_aabb(&ray, &box).unwrap();
+    assert(math.approx_eq(hit_box, 3.0, 1.0e-5));
+
+    Sphere sph = Sphere { center: vec.vec3(0.0, 0.0, -5.0), radius: 1.5 };
+    f32 hit_sph = geom.ray_sphere(&ray, &sph).unwrap();
+    assert(math.approx_eq(hit_sph, 3.5, 1.0e-5));
+
+    Plane pl = Plane { normal: vec.vec3(0.0, 0.0, 1.0), d: -4.0 };
+    f32 hit_pl = geom.ray_plane(&ray, &pl).unwrap();
+    assert(math.approx_eq(hit_pl, 4.0, 1.0e-5));
+}
+
+test "ease boundary conditions and noise determinism" {
+    assert(math.approx_eq(ease.in_quad(0.0), 0.0, 1.0e-5));
+    assert(math.approx_eq(ease.in_quad(1.0), 1.0, 1.0e-5));
+    assert(math.approx_eq(ease.out_bounce(1.0), 1.0, 1.0e-5));
+    assert(math.approx_eq(ease.in_out_elastic(0.0), 0.0, 1.0e-5));
+    assert(math.approx_eq(ease.in_out_elastic(1.0), 1.0, 1.0e-5));
+
+    NoiseTable nt1 = noise.seeded(12345);
+    NoiseTable nt2 = noise.seeded(12345);
+    f32 n1 = nt1.perlin2(1.25, 3.75);
+    f32 n2 = nt2.perlin2(1.25, 3.75);
+    assert(math.approx_eq(n1, n2, 1.0e-6));
+    f32 s = nt1.simplex2(0.5, -1.2);
+    f32 fb = nt1.fbm3(0.3, 0.7, 1.1, 4, 2.0, 0.5);
+    assert(math.is_finite(s) && math.is_finite(fb));
+}

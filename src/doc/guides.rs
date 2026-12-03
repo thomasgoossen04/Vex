@@ -1,0 +1,70 @@
+//! Package guides: guided tutorials for compiler-bundled packages (such as `gpu`), stored under
+//! `guides/<pkg>/` at the repository root and compiled into the binary so `vex docs` includes them.
+//! Links of the form `[text](guide:<pkg>/<lesson>)` or `(guide:<pkg>/<lesson>/<section>)` point into them.
+
+/// One lesson inside a package guide.
+pub struct GuideLesson {
+    /// URL slug (`getting-started`), used in `guide:<pkg>/<slug>` links and page anchors.
+    pub slug: &'static str,
+    /// Source file name under `guides/<pkg>/`.
+    pub file: &'static str,
+    /// The lesson's Markdown; its first line is `# Title`.
+    pub markdown: &'static str,
+}
+
+impl GuideLesson {
+    /// The lesson title (its `# ` heading).
+    pub fn title(&self) -> &'static str {
+        self.markdown.lines().next().and_then(|l| l.strip_prefix("# ")).unwrap_or(self.slug)
+    }
+}
+
+/// A guided tutorial for one package (e.g. `gpu`).
+pub struct Guide {
+    /// Package / URL slug (`gpu`).
+    pub slug: &'static str,
+    /// Human-readable guide title (`GPU & 3D Graphics`).
+    pub title: &'static str,
+    /// Short one-line summary for the home page.
+    pub summary: &'static str,
+    /// Ordered lessons of this guide.
+    pub lessons: &'static [GuideLesson],
+}
+
+macro_rules! guide_lessons {
+    ($pkg:literal, [$(($slug:literal, $file:literal)),* $(,)?]) => {
+        &[$(GuideLesson {
+            slug: $slug,
+            file: $file,
+            markdown: include_str!(concat!("../../guides/", $pkg, "/", $file)),
+        }),*]
+    };
+}
+
+/// Every package guide, in display order (`guide_lessons_are_listed` checks this matches `guides/`).
+pub const GUIDES: &[Guide] = &[
+    Guide {
+        slug: "gpu",
+        title: "GPU & 3D Graphics",
+        summary: "Learn 3D graphics, shaders, compute, and hardware raytracing from scratch with the gpu package.",
+        lessons: guide_lessons!("gpu", [
+            ("getting-started", "01-getting-started.md"),
+            ("windows-and-input", "02-windows-and-input.md"),
+            ("the-graphics-pipeline", "03-the-graphics-pipeline.md"),
+            ("hello-triangle", "04-hello-triangle.md"),
+            ("uniforms-and-push-constants", "05-uniforms-and-push-constants.md"),
+            ("coordinate-spaces-and-3d-cameras", "06-coordinate-spaces-and-3d-cameras.md"),
+            ("textures-and-samplers", "07-textures-and-samplers.md"),
+            ("lighting-and-materials", "08-lighting-and-materials.md"),
+            ("compute-shaders", "09-compute-shaders.md"),
+            ("hardware-raytracing", "10-hardware-raytracing.md"),
+            ("advanced-rendering", "11-advanced-rendering.md"),
+            ("frames-in-flight-and-tooling", "12-frames-in-flight-and-tooling.md"),
+        ]),
+    },
+];
+
+/// Anchor of a package guide lesson page (`guide:<pkg>/<slug>`).
+pub fn guide_anchor(guide_slug: &str, lesson_slug: &str) -> String {
+    format!("guide:{guide_slug}/{lesson_slug}")
+}

@@ -1,0 +1,140 @@
+module fs_test;
+
+import std.collections.list.List;
+import std.fs;
+import std.fs.DirEntry;
+import std.fs.File;
+import std.fs.FileKind;
+import std.fs.Metadata;
+import std.fs.Mode;
+import std.fs.SeekFrom;
+import std.io;
+import std.mem;
+import std.mem.heap_allocator.HeapAllocator;
+import std.string;
+
+test "write_file, append_file, read_string, seek, tell, size, metadata, rename, remove" {
+    mut HeapAllocator heap = HeapAllocator {};
+    string p1 = "vx_fs_test_1.tmp";
+    string p2 = "vx_fs_test_2.tmp";
+    _ = fs.remove(p1);
+    _ = fs.remove(p2);
+
+    fs.write_file(p1, string.as_bytes("hello ")).unwrap();
+    assert(fs.exists(p1));
+    assert(fs.is_file(p1));
+    assert(!fs.is_dir(p1));
+
+    fs.append_file(p1, string.as_bytes("world")).unwrap();
+    string content = fs.read_string(p1, &mut heap).unwrap();
+    defer mem.free_slice<u8>(&mut heap, @slice(content.ptr as mut u8*, content.len));
+    assert_eq(content, "hello world");
+
+    Metadata meta = fs.metadata(p1).unwrap();
+    assert_eq(meta.size, 11 as u64);
+    assert_eq(meta.kind, FileKind.File);
+
+    mut File f = fs.open(p1, Mode.Read).unwrap();
+    u64 fsz = f.size().unwrap();
+    assert_eq(fsz, 11 as u64);
+    f.seek(6, SeekFrom.Start).unwrap();
+    u64 fpos = f.tell().unwrap();
+    assert_eq(fpos, 6 as u64);
+    mut u8[5] tail = [];
+    io.read_exact(&mut f, &mut tail).unwrap();
+    assert_eq(string.from_bytes(tail), "world");
+    f.close();
+
+    fs.rename(p1, p2).unwrap();
+    assert(!fs.exists(p1));
+    assert(fs.exists(p2));
+    fs.remove(p2).unwrap();
+    assert(!fs.exists(p2));
+}
+
+test "make_dir_all, list_dir, remove_dir, cwd, temp_dir" {
+    mut HeapAllocator heap = HeapAllocator {};
+    string base = "vx_fs_test_dir";
+    string nested = "vx_fs_test_dir/sub";
+    string file_in_dir = "vx_fs_test_dir/item.txt";
+    _ = fs.remove(file_in_dir);
+    _ = fs.remove_dir(nested);
+    _ = fs.remove_dir(base);
+
+    fs.make_dir_all(nested).unwrap();
+    assert(fs.is_dir(base));
+    assert(fs.is_dir(nested));
+    fs.write_file(file_in_dir, string.as_bytes("ok")).unwrap();
+
+    mut List<DirEntry> entries = fs.list_dir(base, &mut heap).unwrap();
+    defer {
+        for (e in entries.items()) {
+            mem.free_slice<u8>(&mut heap, @slice(e.name.ptr as mut u8*, e.name.len));
+        }
+        entries.destroy();
+    }
+    assert_eq(entries.len(), 2 as usize);
+
+    fs.remove(file_in_dir).unwrap();
+    fs.remove_dir(nested).unwrap();
+    fs.remove_dir(base).unwrap();
+    assert(!fs.exists(base));
+
+    string cur = fs.cwd(&mut heap).unwrap();
+    defer mem.free_slice<u8>(&mut heap, @slice(cur.ptr as mut u8*, cur.len));
+    assert(cur.len > 0);
+    assert(fs.temp_dir().len > 0);
+}
+
+test "File.sync and truncate" {
+    string p = "vx_fs_test_sync.tmp";
+    _ = fs.remove(p);
+    mut File f = fs.open(p, Mode.CreateReadWrite).unwrap();
+    io.write_str(&mut f, "hello durable world").unwrap();
+    f.sync().unwrap();
+    u64 sz0 = f.size().unwrap();
+    assert_eq(sz0, 19 as u64);
+    f.truncate(5).unwrap();
+    u64 sz1 = f.size().unwrap();
+    assert_eq(sz1, 5 as u64);
+    f.truncate(8).unwrap();
+    u64 sz2 = f.size().unwrap();
+    assert_eq(sz2, 8 as u64);
+    f.seek(0, SeekFrom.Start).unwrap();
+    mut u8[8] back = [];
+    io.read_exact(&mut f, &mut back).unwrap();
+    assert_eq(string.from_bytes(back[0..5]), "hello");
+    assert_eq(back[7], 0 as u8);
+    f.close();
+    var r1 = f.sync();
+    assert(r1.is_err());
+    var r2 = f.truncate(1);
+    assert(r2.is_err());
+    fs.remove(p).unwrap();
+}
+
+test "advisory file locks conflict across handles" {
+    string p = "vx_fs_test_lock.tmp";
+    fs.write_file(p, string.as_bytes("x")).unwrap();
+    mut File a = fs.open(p, Mode.ReadWrite).unwrap();
+    mut File b = fs.open(p, Mode.ReadWrite).unwrap();
+    a.lock_exclusive().unwrap();
+    var r3 = b.try_lock_exclusive();
+    assert(!r3.unwrap());
+    var r4 = b.try_lock_shared();
+    assert(!r4.unwrap());
+    a.unlock().unwrap();
+    var r5 = b.try_lock_shared();
+    assert(r5.unwrap());
+    var r6 = a.try_lock_shared();
+    assert(r6.unwrap());
+    b.unlock().unwrap();
+    a.unlock().unwrap();
+    b.lock_shared().unwrap();
+    b.unlock().unwrap();
+    a.close();
+    b.close();
+    var r7 = a.lock_exclusive();
+    assert(r7.is_err());
+    fs.remove(p).unwrap();
+}

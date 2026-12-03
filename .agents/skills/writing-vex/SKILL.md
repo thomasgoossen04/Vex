@@ -1,0 +1,803 @@
+---
+name: writing-vex
+description: Everything needed to write correct Vex (.vx) code - syntax, semantics, types, built-ins, std API, diagnostics and the vex/vmm CLI. Use whenever writing, editing or reviewing .vx files, spec/tutorial snippets or std code.
+---
+
+# Writing Vex code
+
+Vex compiles `.vx` → C23. It looks like C but has its own rules; do NOT assume C, C++, Rust or Zig
+semantics. This skill is the working summary; the language reference in `spec/` (repo root, one chapter per
+topic; `vex docs` shows it with the std docs) is authoritative: read the relevant chapter when
+something here is not enough.
+
+## Workflow
+
+- Single file: `vex check f.vx` (diagnostics only, fastest), `vex run f.vx`, `vex test f.vx [--filter s]`,
+  `vex emit f.vx` (see the C). In this repo use `cargo run -- <cmd>` or `target/debug/vex`.
+- Package (`vmm.toml` + `src/main.vx` or `src/lib.vx`): `vmm check | run | test [filter] | build`.
+  `vmm build` of a library package (no `src/main.vx`) produces the static library `target/<profile>/lib<name>.a`.
+  `vmm test --no-run [--target t]` builds the test runner without running it (cross targets).
+  `[[runtime_libs]]` entries (`name`, optional `os`, `search` dirs relative to the manifest or `$VAR/...`, `required`) make `vmm build|run|test` copy a dlopen'ed shared library next to the executable; the `gpu` package uses it to ship MoltenVK on macOS when installed.
+- Docs: `vex docs` opens the HTML docs (std + tutorial + language reference, or the current package);
+  `vex doc [dir|file.vx|--std] [--private] [-o f.html]` / `vmm doc [--open]` write them.
+- Doc tests: every ```vex block in a `///` comment is a test: `vmm test --doc`, `vex test --doc [dir|--std]`.
+  The documented module is auto-imported (`import a.b;` + `import a.b.*;` unless the block imports from it);
+  `import` lines stay imports, the rest is a test body; `# ` lines are hidden setup; ```vex no_run /
+  ```vex ignore; a block starting with `module` is only compiled.
+- CLI feedback flags (both `vex` and `vmm`): `-q`/`--quiet` (suppress status/progress), `-v`/`--verbose` (show build steps & underlying commands), `--timings` (per-phase timing breakdown).
+- Always run `check` (or `test`) after writing code and fix every error AND warning.
+- Look at `examples/*.vx`, `std/src/*.vx`, `std/tests/*_test.vx` for idiomatic real code.
+
+## File skeleton
+
+```vex
+module game.player;              // first line of every file; must match path: game/player.vx
+@c_import("stdio.h") as c;       // C header → namespace `c` (alias required)
+@cpp_import("engine.hpp") as cpp;// C++ header → namespace `cpp` (alias required)
+import std.fmt;                  // standard library is always available
+import game.math;                // use as math.Vec2, math.add(..)
+import game.math as m;           // m.Vec2
+import game.math.Vec2;           // Vec2 directly (pub items only)
+import game.combat.*;            // every pub item of game.combat
+
+pub struct Player { pub int hp; int secret; }   // private by default; pub per item AND per field
+int main() { return 0; }                        // entry: `int main()` in the entry module
+```
+
+- Declaration order doesn't matter (no forward declarations, no headers).
+- Under vmm: `import pkg;` → `<pkg>/src/lib.vx`, `import pkg.sub;` → `<pkg>/src/sub.vx`.
+  Standard library (`std` is implicit): prefer `import std.core.*;` by default so `Option<T>`,
+  `Result<T, E>`, `Status<E>`, `some`, `none`, `ok`, `err` need no `core.` prefix.
+  Exception: `import std.core.*;` brings in `core.map` (Option/Result `map`), which clashes with
+  `import std.collections.map;` (E0428) — in files using `std.collections.map`, use `import std.core;`
+  or alias the map module (`import std.collections.map as hmap;`).
+- `///` doc comments go directly before a documentable item (W0003 otherwise). `//` and `/* */` are comments.
+  They are Markdown: `` `Name` `` / `[Name]` link to items, `[text](spec:<chapter>[/<section>])` links into the
+  language reference.
+
+## Types
+
+`void bool int/i32 uint/u32 i8 i16 i64 u8/byte u16 u64 usize isize f32/float f64/double char string`
+- `string` = immutable `{ptr: u8*, len: usize}`, NOT NUL-terminated in general; `==` compares contents.
+- `T*` read-only pointee, `mut T*` writable pointee; both non-null. `T?` nullable pointer.
+- `T[N]` / `[N]T` fixed array (value type, `.len`); `T[]` read-only slice, `mut T[]` writable slice.
+- `Arena` built in. `fn(A, B) -> R` function pointer (no closures). Plain structs whose fields are all `eq` support `==` / `!=` and `assert_eq`.
+- `[pub] distinct Name Base;` declares a zero-cost nominal type over a numeric type or `bool` (E0416 otherwise). Keeps the base operators and `eq`/`ord`/`num` bounds (`Map` key, `sort`), allows methods in its defining module (E0593), accepts untyped literals, and requires `as` to convert to/from `Base` or to index arrays/slices (`xs[id as usize]`).
+- Built-in SIMD vectors: `f32x2/4/8`, `f64x2/4`, `i8x16`, `i16x8`, `i32x2/4/8`, `i64x2/4`, `u8x16`, `u16x8`, `u32x2/4/8`, `u64x2/4` (`f32x4(a,b,c,d)`, `.zero()`, `.splat(x)`, `.load(p)`, `.load_slice(s, off)`, `.store(p)`, `.store_slice(s, off)`, `.min/.max/.abs/.sqrt/.sum`, `mask.select(t, f)`, `.swizzle(...)`, `.shuffle(o, ...)`, `v[i]`, `.len`; comparisons return signed integer mask vectors; `std.math` uses `std.math.backend.simd` on `x86_64`/`aarch64` unless `-D VEX_MATH_BACKEND=scalar`).
+- `var x = e;` infers (locals only). No `auto`, no `const` keyword, no `typedef`, no `unsigned`.
+- An integer literal with no expected type is `int`: `for (_ in 0..(1 << 40))` overflows silently (the loop runs 0 times); write `(1 as u64) << 40` or use a typed bound.
+- Shifts have the left operand's type: `i64 big = 1 << 40;` is a 64-bit shift (the count's type never matters).
+- Implicit conversions only: same-sign widening, unsigned→wider signed, `f32→f64`, `mut T*→T*`,
+  `T*→T?`, `null→T?`, `T[N]→T[]`, `mut T[]→T[]`, `T*→void*`. Literals adapt to the expected type.
+  EVERYTHING else needs `as`: `n as int` (usize→int), `x as f64`, `i as usize`.
+  Pointer casts: `p as mut T*` (pointer→pointer), `p as usize` (address, e.g. for alignment math).
+  There is no integer→pointer cast (E0605).
+
+## Mutability (most common source of errors)
+
+```vex
+int x = 5;                 // immutable; must be initialized
+mut int y;                 // mutable; zero-initialized if no initializer
+mut Player* q = &mut pl;   // reassignable AND writes through (pl must be `mut`)
+Player* p = &pl;           // fixed binding, read-only pointee
+Player* mut cur = &pl;     // reassignable cursor, read-only pointee (mut AFTER the type)
+```
+- `&x` → `T*`; `&mut x` → `mut T*`. Call sites must write `&mut` explicitly for `mut T*` params.
+- Struct fields are never declared `mut`; a field is writable when the containing value is.
+- Globals: `mut int counter = 0;` / `f32 SPEED = 2.5;` (initializers must be constant).
+
+## Functions, methods, structs
+
+```vex
+struct Vec2 { pub f32 x; pub f32 y; }
+Vec2 add(Vec2 self, Vec2 o) { return Vec2 { x: self.x + o.x, y: self.y + o.y }; }
+void scale(mut Vec2* self, f32 k) { self.x *= k; self.y *= k; }   // first param named `self` = method
+
+mut Vec2 v = Vec2 { x: 1 };    // literal: Name { field: value }; omitted fields are zero
+v.scale(2);                    // receiver auto-referenced; v must be mut for a `mut Vec2*` receiver
+v = v.add(Vec2 { y: 1 });
+```
+- Empty structs may end with `;` instead of `{}` (`struct Impl : I;`, still built with `Impl {}`).
+- Methods are free functions; there are no `impl` blocks, classes, constructors or overloading
+  (different types may share a method name, provided both declarations are methods with `self` first).
+  A method must be declared in the SAME MODULE as its type (E0593): to add behaviour to another module's
+  type (incl. std's `List`), write a plain function without `self` and call it `f(&x)` / `mod.f(&x)`.
+  Field access auto-derefs: `p.x` on a pointer.
+- Associated functions (`Ret Type.name(params)`) attach static-style functions to a struct, enum or
+  `distinct` type in the same module (E0593; no `self`, E0424), called as `Type.name(args)` (or
+  `Box<T>.create(x)` / `Box.create<T>(x)` for generics). Importing the type brings its `pub` associated
+  functions with it without importing the module separately.
+- No default arguments, no varargs in Vex functions (C varargs only via `@c_import`).
+- Non-void results must be used or discarded: `_ = f();` (W0002). Every path of a non-void fn must return (E0318).
+
+## Statements and expressions
+
+- `if (c) {..} else if (c) {..} else {..}` — parentheses REQUIRED; braces optional for a single statement.
+- Conditions must be `bool`: write `p != 0`, `n > 0`; no int/pointer truthiness.
+- `while (c) {..}`, `break;`, `continue;`, `return e;`, `defer stmt;` (runs at block exit, reverse order), `errdefer stmt;` (runs only when the enclosing `Option`/`Result`/`Status` function exits with a failure; E0884 otherwise), `with place = expr;` (scoped assignment: saves `place`, assigns — `+=` etc. allowed — and restores on block exit; E0806 on non-place/`atomic<T>`, E0805 inside `defer`).
+- `for (i in 0..n)` (half-open; a literal bound takes the other's type: `0..xs.len` is usize), `for (x in items)`, `for (i, x in items)` (i is usize),
+  `for (mut p* in items)` / `for (i, mut p* in items)` (pointer to element, write `*p = ..`),
+  `for (mut int i = 0; i < n; i += 1)`.
+- `try` and `catch` are keywords (see Error handling below).
+- NO `++`/`--` (use `+= 1`), no ternary `?:`, no `switch`, no `goto`, no `do/while`, no comma operator.
+- Operators: C set plus `as` (cast) and `??` (null fallback). Assignment is a statement.
+- Literals: `42 0xFF 0b1010 1_000 1.5 1e9 'a'`(u8) `"text\n"` `true false null`.
+
+## Enums and match
+
+```vex
+enum Color { Red, Green = 10, Blue }
+enum Shape { Circle { f32 r }, Rect { f32 w, f32 h }, Point }   // tagged union
+
+Shape s = Shape.Circle { r: 1 };   // payload variants need { .. } (E0063)
+match (s) {
+    Shape.Circle { r } => return r * r,      // bind any subset of fields by name (no `field: alias` renaming!)
+    Shape.Rect => return 0,                  // or no bindings
+    else => return 1,                        // required unless exhaustive (E0810)
+}
+```
+- Arms end with `,` or `;`; an arm body is one statement/expression or a `{ block }`.
+- `match (&s)` / `match (&mut s)` (or a pointer value) binds fields as `T*` / `mut T*` (no copy).
+- **Important (`break` inside `match`):** `match` lowers to a C `switch`. A `break;` inside a `match` arm
+  only breaks out of the `switch`, NOT an enclosing `while`/`for` loop! To exit a loop from a `match`,
+  set a `mut bool done = true;` flag or check `if (opt.is_none()) break;` before the `match`.
+- Use `match` for enums; for `bool` and integers use `if`/`else if`.
+
+## C++ interop (`@cpp_import`)
+
+- `@cpp_import("header.hpp") as cpp;` parses a C++ header (default `-std=c++20`, configurable under `[cpp]` in `vmm.toml`: `std`, `include_dirs`, `lib_dirs`, `libs`, `cxxflags`, `pkg_config`) and auto-generates an `extern "C"` shim compiled with `zig c++` / `clang++`.
+- Nested namespaces use dotted paths (`cpp.engine.math.Vec2`, `cpp.engine.Mode.Fast`).
+- POD structs work by value (struct literals + field access). Opaque/non-trivial classes use `T.new(...) -> mut T*` and `obj.delete()` (or factory functions returning `T?` / `mut T?`).
+- Instance methods (including `virtual` and inherited base-class methods), `static` methods, overloads, default arguments, `T&` (`mut T*`), `const T&`, `enum class`, concrete `using`/`typedef` template aliases, and `std::string` / `std::string_view` ↔ Vex `string` are bridged automatically.
+- C++ exceptions are caught at the shim boundary and turned into Vex panics. Forbidden in `gc` modules (E0952).
+
+## Error handling: `try`, `catch`, `??` (spec/25-error-handling.md)
+
+Failures are `Option<T>` / `Result<T, E>` / `Status<E>` values from `std.core` (no exceptions). Prefer these
+over hand-written `if (r.is_err()) return err(r.unwrap_err()); T v = r.unwrap();`:
+
+```vex
+u64 p = try parse_port(text);                          // Ok/Some payload, else RETURN the failure
+try out.append(b);                                     // Status: statement form
+u64 n = string.parse_u64(s, 10) catch return err(MyError.BadNumber);   // handle/convert in place
+int v = load(path) catch (e) { log.err(io.error_name(e)); return 1; }   // block handler, `;` optional
+u64 x = string.parse_u64(s, 10) catch continue;        // skip in a loop (also inside `parallel for`)
+string home = os.env("HOME") ?? "/tmp";                // default value (rhs lazy); `opt ?? other_opt` stays Option
+```
+- `try` on `Option` needs a function returning some `Option<U>`; on `Result<T, E>`/`Status<E>` a function
+  returning `Result<U, E>` or `Status<E>` with the SAME `E` (E0881; no implicit conversion: use
+  `catch (e) return err(convert(e));`). Not in `void` functions or tests (E0881: use `.unwrap()`/`.expect()`).
+- `try` is a prefix operator binding like unary `-` (`try f() + 1` = `(try f()) + 1`); `catch` binds loosest
+  (below `??`), so `x = f() catch return 0;` works.
+- `catch` handler: `{ block }`, `return [v]`, `break`, `continue`, `panic(msg)`; it must never fall through
+  (E0883; a `break` inside a `match` doesn't count). `catch (e)` binds the error; not on `Option` (E0880).
+- Not allowed (E0882): `while` condition, C-style `for` header, right side of `&&`/`||`/`??`, assertions,
+  global initializers. `try` in `defer` is E0805, in a `parallel for` body E0906. Pull it into its own statement.
+- `??` on a `Status` is E0880. `try`/`catch` operands that are not Option/Result/Status are E0880.
+- `errdefer stmt;` cleans up resources only on failure exits (`try` failure or returning `Err`/`None`), interleaved with `defer`/`with` in reverse order; normal block exit, `break`, `continue` discard it. Only valid in functions returning `Option`/`Result`/`Status` (E0884); not inside `defer`/`errdefer` (E0805) or `parallel for` (E0906).
+
+## Null safety
+
+```vex
+Player? t = find();                      // C pointers from @c_import are nullable too
+if (Player* p = t) { use(p); }           // unwrap; `if (var p = t)`, `if (mut Player* p = mt)`
+Player* q = t ?? &fallback;
+```
+`T?` cannot be dereferenced, field-accessed or used as receiver (E0801). Return `null` for "none".
+
+## Strings, arrays, slices
+
+```vex
+int[4] a = [1, 2, 3, 4];     // fixed array; [N]T also works
+int[] s = a[1..3];           // range slice; arrays coerce to slices
+                             // a range slice is always read-only `T[]`, even of a `mut T[]`:
+                             // for a writable sub-slice use `@slice(&mut buf[lo], hi - lo)`
+mut u8[64] raw;
+mut u8[] whole = &mut raw;   // `&mut arr` → `mut T[]` of the whole array (also works for generic `mut T[]` params)
+string name = "vex";         // s[i] is u8, bounds-checked; for (ch in name) {}
+```
+- Note: `s[i]` on a `string` lowers to `vx_string_at(s, i)` (an rvalue `u8`), so you cannot take `&s[i]`;
+  convert via `u8[] b = string.as_bytes(s);` first and take `&b[i]`.
+- No `+` string concatenation operator. Format strings with `std.fmt` (`fmt.format`, `fmt.bufprint`, `fmt.println`),
+  `std.string.builder.StringBuilder`, or `string.format(&mut arena, "fmt %d", x)`.
+- Print with `fmt.println("x = {}", [fmt.i(x as i64)])` or `io.println("plain string")`.
+- When calling C varargs (`printf`): a Vex `string` / struct cannot go through C varargs (E0617);
+  pass `"%.*s", s.len as int, s.ptr`. Only string LITERALS convert to `char*`.
+
+## Memory
+
+- No GC (except in `gc module` files, see below), no `malloc` wrappers, no destructors. Pair every create with `defer`:
+  ```vex
+  mut Arena a = Arena.create(4096);  defer a.destroy();
+  mut Foo* f = a.alloc<Foo>();  mut int[] buf = a.alloc_slice<int>(64);  a.reset();
+  mut Pool<Enemy> enemies = pool.with_capacity<Enemy>(ctx.allocator, 16).unwrap();  defer enemies.destroy();
+  Handle<Enemy> h = enemies.spawn(Enemy { hp: 3 }).unwrap();
+  if (mut Enemy* e = enemies.get_mut(h)) { e.hp -= 1; } // @borrow: T? / mut T?
+  _ = enemies.despawn(h);                               // returns bool
+  ```
+- Escape analysis rejects: returning/storing pointers to locals (E0515/E0597), returning or storing
+  allocations from a LOCAL arena (E0598; take `mut Arena*` as a parameter instead), using arena data
+  after `reset`/`destroy` (E0591), storing/returning `@borrow` pointers or using them after mutating their owner (E0595).
+  Loop bodies count as running twice: a pointer used at the top is stale if the end of the body resets/mutates its owner.
+- Collection views (`list.items()`/`items_mut()`, `map.entries()`, `set.items()`, `sparse_set.keys()`, `sb.view()`) are
+  `@view`: keep them in a LOCAL (`int[] mut v = xs.items();`), never return them or store them in a field/global, and
+  re-fetch after any mutation of the owner (`v = xs.items();`; E0595). Element pointers (`get`, `first`, `pool.get_mut`)
+  are stricter `@borrow`: inline or `if (var p = ...)` only. To return a list's elements, move them out:
+  `return xs.take_items().unwrap();` (owned `mut T[]`, free with `mem.free_slice(alloc, s)`); for a builder, `sb.finish()`.
+- Return structs by value freely; return pointers only to globals, params' data, or caller arenas.
+- Raw memory / generic allocators: `@sizeof(T)` / `@alignof(T)` give `usize` (work on type params in
+  generic bodies; not usable as array lengths or in `static_assert`). `@slice(p, n)` turns `mut T*` →
+  `mut T[]` (`T*` → `T[]`); cast `void*` first (`@slice(m as mut u8*, n)`), unwrap `T?` first. The
+  slice keeps the pointer's arena/stack origin. Functions may return `mut T[]`, `mut T*` or `mut I`.
+
+## Context (`ctx`) and parallelism
+
+- `pub context { int level = 1; Logger? sink = null; }` at module level adds fields to the implicit
+  per-thread context; any function uses `ctx.level` (read/assign, permanent). Qualify `ctx.log.level`
+  when two modules declare the name (E0909). Initializers are constants (`&global` allowed);
+  non-null pointer/interface fields need one (E0900). `temp` is reserved: `ctx.temp` is a built-in
+  per-thread `mut Arena*` scratch arena (`string.format(ctx.temp, ..)`, reset it yourself).
+- Pointing a context field at a local needs a restore in the same block, else E0597/E0598 — use `with`:
+  `with ctx.allocator = &mut arena;` (restores automatically on every block exit).
+- Jobs copy the context of the code that starts them; writes inside a job stay in the job.
+  ```vex
+  parallel for (i, mut p* in ps) { p.pos += p.vel * dt; }    // ranges, arrays, slices, strings
+  parallel for (i, x in xs) { out[i] = f(x); }               // out[i] with the loop index only
+  mut int total = 0;                                         // reduce: + * min max & | ^ && ||
+  parallel for (x in xs) reduce(+: total) { total += x; }
+  scope {                                                    // joins every spawn at `}`
+      spawn update(&mut world.a);
+      var j = spawn sum(data[0..50]);                        // Job<T>; Job (= Job<void>) for void calls
+      u64 r = j.wait() + sum(data[50..100]);
+  }
+  Job<Tex> t = spawn load("x.png");  if (t.done()) { Tex x = t.wait(); }   // detached: wait once
+  mut atomic<u64> hits;  hits.add(1);  u64 n = hits.load(MemoryOrder.acquire);
+  struct Srv { Mutex<Cache> cache; }
+  void h(Srv* s) { mut Cache* c = s.cache.lock(); defer s.cache.unlock(); c.n += 1; }
+  ```
+- Inside a `parallel for` body only write the element binding, `out[i]` (loop index), `reduce`
+  variables, `ctx`, atomics and mutexes; everything else from outside is read-only (E0902). No
+  `break`/`return` (E0906). Pass shared state as a read-only pointer (`&world`): atomic and mutex
+  methods work through read-only pointers (the variable itself must be `mut`).
+- Atomics: integers/`bool`/pointers only; methods only, no operators or plain reads (E0907), never
+  copied, not by-value params (E0908). Initialize with `atomic<int> a = 5;` or zero via `mut`.
+- `scope` spawns may borrow locals; give each a disjoint place (E0903), don't touch a `&mut`-borrowed
+  place until the scope ends or `.wait()` (E0904). Detached spawns (no `scope`) must not borrow locals
+  (E0911); a statement-level detached `spawn f(x);` frees itself.
+- `lock()` pointers live in a local of the locking block, not after `unlock()` (E0912).
+- `VEX_WORKERS=0` runs everything inline (debugging); `Parallel.worker_count()` /
+  `Parallel.set_worker_count(n)`.
+
+## Interfaces, generics, function pointers
+
+```vex
+interface Shape { f32 area(self); void scale(mut self, f32 k); }
+struct Circle : Shape { f32 r; }               // conformance is explicit (generic structs cannot implement interfaces: E0833)
+f32 area(Circle* self) { return 3.14 * self.r * self.r; }
+void scale(mut Circle* self, f32 k) { self.r *= k; }
+Shape sh = &c;  mut Shape ms = &mut c;  Shape? none = null;
+
+T max<T: ord>(T a, T b) { if (a > b) { return a; } return b; }  // bounds: eq | ord | num | interfaces (+)
+struct Stack<T> { T[8] items; usize len; }
+void push<T>(mut Stack<T>* self, T v) { self.items[self.len] = v; self.len += 1; }
+Option<int> x = none();                          // type args inferred from the expected type too (with `import std.core.*;`)
+var y = none<int>();                             // explicit type args only when nothing gives the type (E0282)
+
+fn(int, int) -> int op = add;                    // only named non-generic functions (E0843 on generics); no lambdas
+```
+- Generic bodies are checked once: methods on `T` need an interface bound (E0599), operators need
+  `eq`/`ord`/`num` (E0369); only literals `0`/`1` adapt to `T`; plain structs whose fields are all `eq` satisfy `eq`.
+- Generic call inference order: explicit args, receiver, non-literal arguments, expected type (return
+  type in `return f(..)`, declared variable/parameter type), literal arguments.
+
+## Attributes, reflection, embedding, conditional compilation
+
+- Built-in `@borrow` on a function marks its return value as borrowed from its receiver (E0595 if stored, returned, or used after mutating the receiver).
+  `@view` is the relaxed form for whole-buffer views: the result may also live in a local of the owner's block (owner must be a local/param/field of one).
+- Built-in `@auto_pad` on a `struct` aligns `Vec2` to 8 bytes, `Vec3`/`Vec4`/`Mat3`/`Mat4` and the struct itself to 16 bytes (`alignas`), matching GPU `std140`/`std430` without manual `_pad` fields.
+- `attribute Cmd for fn(int) -> int { string name; }` + `@Cmd("x") int g(int a) {..}` +
+  `for (e in @collect(Cmd)) { e.attr.name; e.func(1); }`; `@fields(S)` lists struct fields. See spec/14-attributes.md.
+- `@schema(T)` / `@schema(T, A, B)` → built-in `Schema { SchemaType[] types; SchemaField[] fields; SchemaVariant[] variants; }`:
+  the whole type tree of `T` (row 0) with C sizes/offsets, `kind` codes (17 struct, 16 slice, 19 tagged union, ...), `pod`,
+  `elem`/`len`, `first`/`count`, and per struct/field `attrs[i]` = pointer to the value of the i-th listed attribute or `null`
+  (`if (void* p = f.attrs[0]) { Skip* s = p as Skip*; }`). Works on type parameters inside generic bodies (`@schema(T)` in
+  `encode<T>`). `for fn` attributes are E0842. Prefer `std.pack` over hand-written walkers. spec/14-attributes.md "Schemas".
+- `string src = @embed("file.txt");` / `u8[] bin = @embed("m.bin", align: 64);` / `@embed_dir("dir")`
+  (paths relative to the .vx file, may not leave the package). spec/18-embedded-files.md.
+- `@if(target.os == "windows") item`, `@if(build.debug) { stmts } @else { .. }` (no new scope),
+  module guard `@if(cond);` right after `module`. Keys: `target.os/arch/abi/pointer_width`,
+  `build.debug/release/test`, `vex.version`, `vex.major/minor/patch`, `feature("x")`, `define("X")`. spec/17-conditional-compilation.md.
+
+## Tests and assertions
+
+```vex
+test "adds" { assert_eq(add(1, 2), 3); assert(x > 0, "msg"); }
+test "crashes" should_panic("div by zero") { _ = div(1, 0); }
+static_assert(SIZE % 16 == 0, "aligned");
+```
+- Tests sit in the same module (can see private items) or under `tests/*.vx`; stripped from normal builds.
+- `assert`/`assert_eq` stay on in release; `debug_assert` is stripped in release; `panic("msg")`
+  aborts and counts as a return. Assertion conditions must be side-effect free (E0870).
+
+## Module kinds: `clib`, `gc` and `compute` modules
+
+A word before `module` picks a module kind (`clib module mylib;`, `gc module app;`, `compute module gpu_k;`);
+unknown kinds are E0950. Kinds restrict what the module may use (E0952) and may emit extra files. spec/20-module-kinds.md.
+
+```vex
+/// Exported to C: `vmm build` of a library package writes lib<name>.a + <c_prefix>.h (vex build: header next to the exe).
+clib module geom;
+
+pub struct Point { pub f64 x; pub f64 y; }           // all fields pub -> full layout in geom.h
+pub struct Polygon { Point[64] points; usize len; }  // private fields -> opaque `geom_Polygon*` in C
+pub enum Metric { Euclidean, Manhattan }             // simple enums only (int32_t + constants)
+pub f64 distance(Point a, Point b, Metric m) { .. }  // C name: geom_distance
+@c_name("geom_area") pub f64 area(Polygon* self) { .. }  // rename (attribute from the implicit std.clib prelude)
+```
+- Exported (`pub`) signatures must be C-compatible (E0953): primitives, `string` (`vx_string`), simple
+  pub enums and all-pub-field structs of the module by value, pointers to those or to any struct. No
+  slices (take `T*` + `usize`), no fixed arrays by value, no tagged unions, interfaces or fn pointers.
+- Release/test builds of a program drop functions unreachable from `main` (tree shaking). A Vex function that
+  C code calls by name (not via a passed fn pointer) must live in a `clib module`, which is always kept.
+
+```vex
+gc module app;                                   // `std.gc` is imported implicitly as `gc`
+
+struct Node { int value; Node? next; }
+Node? push(Node? head, int v) { return gc.new(Node { value: v, next: head }); }   // never freed
+mut u64[] xs = gc.new_slice<u64>(16);            // zeroed
+mut List<Node*> l = list.create<Node*>(ctx.allocator);   // ctx.allocator is GC-backed in gc programs
+```
+- In a program with a `gc module`, every `HeapAllocator` allocation (the default `ctx.allocator`) is
+  garbage collected and `free` is a no-op. `gc.collect()`, `gc.set_enabled(b)`, `gc.stats()`.
+- Forbidden in `gc` modules (E0952): `@c_import`/C calls, pointer casts (`p as usize`, `p as mut T*`),
+  `@slice`, `Arena` and `ctx.temp`, assigning `ctx` fields / `context` blocks,
+  `parallel for`/`scope`/`spawn`/`atomic`/`Mutex`, `ArenaAllocator`, `FixedBufferAllocator`. The program
+  may not use threads anywhere (E0955). Escape analysis still applies (no pointers to locals escaping):
+  allocate with `gc.new` instead. Calling functions of normal modules is allowed.
+- Reassignable nullable pointer locals are written `Node? mut cur = head;` (not `mut Node?`, which is a
+  mutable pointee).
+
+```vex
+compute module vadd;                              // `std.compute` is imported implicitly as `compute`
+
+pub struct Pair { pub i64 a; pub i64 b; }         // shared layout with CPU
+
+@compute.kernel
+pub void sum_pairs(Pair[] pairs, mut i64[] out) {
+    usize i = compute.global_id(0);
+    if (i < pairs.len) out[i] = pairs[i].a + pairs[i].b;
+}
+```
+- `compute` modules compile `@compute.kernel` functions to **OpenCL C** (`.cl`, default) or **CUDA C**
+  (`.cu`, via `[compute] backend = "cuda"` in `vmm.toml` or `-D COMPUTE_BACKEND=cuda`) and embed the
+  source in the binary. Both runtimes load dynamically (`libOpenCL` / `libcuda` + `libnvrtc`).
+- Intrinsics inside `compute` modules: `compute.global_id/global_size/local_id/local_size/group_id/num_groups(dim)`,
+  `compute.barrier()`, `compute.atomic_add_{i32,u32,i64,u64}`, `compute.atomic_min_{i32,i64}`,
+  `compute.atomic_max_{i32,i64}`, `compute.atomic_cas_{i32,u32,i64,u64}`.
+- Forbidden in `compute` modules (E0952): `@c_import`, pointer casts, `@slice`, recursion, `Arena`, `ctx`,
+  CPU threads, tagged unions, interfaces. Kernels must be `pub`, return `void`, and take only slices,
+  primitives, simple enums or module structs (E0953); calling them directly from CPU is E0954.
+- Custom kinds: an emitter program built on `std.emit` (`ModuleEmitter` with `info`, `check`, `emit`;
+  `main` returns `emit.run(&mut k)`), mapped in `vmm.toml` `[module_kinds] name = { path = "../kind" }`.
+
+## Standard library (`std.*`)
+
+`std` is always importable in single files and vmm projects; never add it to `vmm.toml`. Opt out with
+`[package] std = false` or `vex --no-std`. Optional `[package] vex = ">=0.1.38"` enforces a minimum compiler
+version; `[package] toolchain = "0.1.38"` (or `.vex-version`) pins the `vexup` toolchain for a project.
+
+### `std.core`
+Default practice: `import std.core.*;` so `Option`, `Result`, `Status`, `some`, `none`, `ok`, `err` are directly in scope without a `core.` prefix (fall back to `import std.core;` or alias `std.collections.map` if both are imported).
+`Option<T>` (`None`, `Some { T value }`: `None` is declared first, so zeroed memory such as an omitted struct field or `mut Option<T> x;` is `None`; `some(v)`, `none()`, `.is_some() .is_none()
+.unwrap() .expect(msg) .unwrap_or(v) .unwrap_or_else(f) .as_ptr() .as_mut_ptr() .take() .replace(v)
+.map(f) .eq(&o) .ok_or(e)`), `Result<T, E>` (`Ok { T value }`, `Err { E error }`; `ok(v)`,
+`err(e)`, `.is_ok() .is_err() .unwrap() .expect() .unwrap_err() .unwrap_or() .map() .map_err()
+.to_option() .as_ptr() .err_ptr()`), `Status<E>` (`Ok`, `Err { E error }`; no constructor functions:
+write `return Status.Ok;` / `return Status.Err { error: e };`; `.is_ok() .is_err() .unwrap() .expect()
+.unwrap_err()`), `Ordering`, `cmp min max clamp abs swap exchange`, `I8_MIN … U64_MAX`, `USIZE_MAX`.
+- When using `import std.core;` (without `.*`), qualify types and constructors (`core.Status<E>`, `core.Result<T, E>`, `core.Status.Ok`, `core.ok(v)`).
+- Methods taking `self` by read-only pointer work on temporaries: `os.env("HOME").is_some()`,
+  `make().len2()`. Not when the result could point into the temporary (returns a pointer, slice, string
+  or interface, e.g. `builder.create(a).view()`), not in `spawn`, not for `mut self`: E0745, store it first.
+
+### `std.mem` and allocators
+- `ctx.allocator` (`mut Allocator`, default global `HeapAllocator`).
+- `mem.create<T>(alloc)` / `mem.destroy(alloc, ptr)`, `mem.alloc_slice<T>(alloc, n)` /
+  `mem.realloc_slice(alloc, slice, new_n)` / `mem.free_slice(alloc, slice)`. The allocator argument is
+  REQUIRED (pass `ctx.allocator` for the default heap): `mem.alloc_slice<u8>(ctx.allocator, n).expect("oom")`.
+- `std.mem` has NO byte-copy/fill/compare helpers; use `std.bytes` (`bytes.copy`, `bytes.fill`, `bytes.equal`, `bytes.compare`, `bytes.index_of`, `bytes.index_of_slice`) instead. Compare strings with `==`.
+- Alignment: `is_aligned`, `align_down`, `align_up`, `checked_align_up`.
+- Allocator implementations (each in its own submodule):
+  - `std.mem.heap_allocator.HeapAllocator` (`HeapAllocator {}`)
+  - `std.mem.fixed_buffer_allocator.FixedBufferAllocator` (`FixedBufferAllocator { buffer: &mut storage }`)
+  - `std.mem.arena_allocator.ArenaAllocator` (`ArenaAllocator { child: &mut heap }` + `defer a.destroy();`)
+
+### `std.bytes`
+- Byte slice helpers: `copy(mut u8[], u8[]) -> usize` (overlap-safe), `fill(mut u8[], u8)`, `equal(u8[], u8[]) -> bool`, `compare(u8[], u8[]) -> Ordering`, `index_of(u8[], u8) -> Option<usize>`, `index_of_slice(u8[], u8[]) -> Option<usize>`.
+- Stateless endian primitives: `get_{u16,u32,u64,i16,i32,i64,f32,f64}_{le,be}(u8[])` and `put_*_{le,be}(mut u8[], val)`.
+- ZigZag: `zigzag_encode(i64) -> u64`, `zigzag_decode(u64) -> i64`.
+- Binary cursors (`BytesError`: `UnexpectedEof`, `BufferTooSmall`, `VarintOverflow`):
+  - `Reader { data: slice }` (`.remaining() .is_empty() .skip(n) .read_bytes(n) .read_u8() .read_i8() .read_*_{le,be}() .read_varint_u64() .read_varint_i64()`)
+  - `Writer { buf: &mut storage }` (`.remaining() .written() .reset() .write_bytes(src) .write_u8(v) .write_i8(v) .write_*_{le,be}(v) .write_varint_u64(v) .write_varint_i64(v)`).
+
+### `std.string` and `std.string.builder`
+- Views & queries: `from_bytes`, `as_bytes`, `is_empty`, `eq`, `compare`, `eq_ignore_ascii_case`,
+  `slice(s, lo, hi)`, `find_byte`, `rfind_byte`, `find`, `rfind`, `contains`, `starts_with`,
+  `ends_with`, `strip_prefix`, `strip_suffix`, `trim`, `trim_start`, `trim_end`, `count`, `is_ascii`,
+  `to_ascii_lower(s, out)`, `to_ascii_upper(s, out)`.
+- Splitting: `split_once(s, sep) -> Option<Pair>`, `split(s, sep) -> SplitIter` (`it.next()`), `lines(s) -> SplitIter`.
+- Parsing: `parse_u64(s, base)`, `parse_i64(s, base)`, `parse_f64(s)`, `parse_bool(s)` → `Result<T, ParseError>`.
+- UTF-8: `utf8_valid`, `utf8_len`, `utf8_chars(s) -> Utf8Iter` (`it.next() -> Option<u32>`), `encode_utf8(cp, &mut buf)`.
+- `std.string.builder.StringBuilder` (implements `io.Writer`): `builder.create(alloc)`, `with_capacity(alloc, cap)`,
+  `destroy()`, `append(s)`, `append_byte(b)`, `append_bytes(bs)`, `append_codepoint(cp)`, `clear()`,
+  `view() -> string`, `to_owned() -> Result<string, AllocError>`, `finish() -> mut u8[]`.
+
+### `std.io`
+- `IoError` (`NotFound`, `PermissionDenied`, `AlreadyExists`, `IsDirectory`, `NotDirectory`, `NotEmpty`, `InvalidInput`, `UnexpectedEof`, `NoSpace`, `PathTooLong`, `Interrupted`, `Unsupported`, network: `ConnectionRefused`, `ConnectionReset`, `ConnectionAborted`, `NotConnected`, `AddrInUse`, `AddrNotAvailable`, `BrokenPipe`, `WouldBlock`, `TimedOut`, `HostUnreachable`; `Other`), `error_name(e)`, `from_errno(err)`, `last_os_error()`.
+- Interfaces: `Writer` (`write(mut self, u8[]) -> Result<usize, IoError>`, `flush(mut self) -> Status<IoError>`)
+  and `Reader` (`read(mut self, mut u8[]) -> Result<usize, IoError>`).
+- Stream helpers: `write_all`, `write_str`, `write_byte`, `read_exact`, `read_all(reader, alloc) -> Result<mut u8[], IoError>`, `copy(reader, writer, scratch)`.
+- Types: `CFile` (`stdout()`, `stderr()`, `stdin()`), `BufferWriter { buf: &mut storage }` (`.written()`, `.text()`),
+  `BufferReader { data: bytes }`, `BufferedWriter`, `BufferedReader` (`read_line_buffered(line_buf)`),
+  `LineReader` (`read_line(line_buf)`), `NullWriter`, `CountingWriter`.
+- Console: `print(s)`, `println(s)`, `eprint(s)`, `eprintln(s)`, `flush_stdout()`, `flush_stderr()`, `read_stdin_line(line_buf)`.
+
+### `std.fmt`
+```vex
+import std.fmt;
+
+fmt.println("hp {} / {:>5.1} at {:x}", [fmt.i(hp as i64), fmt.f(ratio as f64), fmt.u(addr as u64)]);
+string s = fmt.format(ctx.allocator, "{}: {}", [fmt.s(name), fmt.b(ok)]).expect("oom");
+string t = fmt.bufprint(&mut storage, "{:08}", [fmt.i(n as i64)]);
+```
+- `Arg` constructors: `fmt.i(i64)`, `fmt.u(u64)`, `fmt.f(f64)`, `fmt.s(string)`, `fmt.b(bool)`,
+  `fmt.c(u32)`, `fmt.p(usize)`, `fmt.any(Formattable)`. (Note: an empty array literal `[]` cannot infer its type; for a string with no placeholders use `io.println(s)`).
+- Placeholders: `{}`, `{0}`, or `{:[fill][<|^|>][+][0][width][.prec][type]}` (`type` in `x X b o e f`). Escape braces with `{{` and `}}`.
+- Custom types: implement `interface Formattable { Status<IoError> format(self, mut io.Writer w, Spec spec); }`
+  and pass `fmt.any(&val)`.
+- Functions: `write(mut io.Writer, pattern, Arg[])`, `format(mut Allocator, pattern, Arg[]) -> Result<string, AllocError>`,
+  `bufprint(mut u8[], pattern, Arg[]) -> string`, `print`, `println`, `eprint`, `eprintln`.
+
+### `std.log`
+- Built on `std.io` and `std.fs`. `Level` (`Debug`, `Info`, `Warn`, `Error`, `Off`),
+  `interface Sink { void write(mut self, Level level, string tag, string msg); }`.
+- Context: `ctx.level` (default `Level.Info`), `ctx.log_sink` (`mut Sink`, default stderr `ConsoleSink`), `ctx.tag` (default `""`).
+- Functions: `debug(msg)`, `info(msg)`, `warn(msg)`, `err(msg)` (`err`, not `error`), `write_at(level, msg)`, `level_enabled(l)`, `level_name(l)`.
+- Sinks: `ConsoleSink`, `FileSink` (`log.open_file(path, append) -> Result<FileSink, io.IoError>`, `.close()`), `BufferSink`, `TeeSink`, `FilterSink`, `CallbackSink`.
+
+### `std.hash` and `std.sort`
+- `std.hash`: `fnv1a_32`, `fnv1a_64`, `wyhash(bytes, seed)`, `crc32(bytes)`, `crc32c(bytes)` / `crc32c_update(crc, bytes)` (hardware-accelerated), `mix64(x)`, `combine(h1, h2)`,
+  `hash_string(s)`, `hash_u64(x)`, `hash_i64(x)`, `bytes_of<T>(&val)`, streaming `Hasher` (`Hasher.create(seed)`, `.update(bytes)`, `.update_u64(v)`, `.finish()`).
+- `std.sort`: `sort<T: ord>(mut T[])` (introsort), `sort_by<T>(mut T[], fn(T*, T*) -> bool)`,
+  `sort_by_ctx<T>(mut T[], void* ctx, fn(void*, T*, T*) -> bool)`, `stable_sort_by<T>(mut T[], less, mut Allocator)`,
+  `is_sorted<T: ord>`, `is_sorted_by`, `binary_search<T: ord>`, `lower_bound<T: ord>`, `upper_bound<T: ord>`,
+  `reverse<T>`, `rotate<T>`, plus concrete comparators `less_i8 .. less_u64`, `less_f32`, `less_f64`, `less_string`.
+
+### `std.collections.*`
+- `std.collections.list`: `List<T>` (`list.create<T>(alloc)`, `with_capacity<T>(alloc, cap)`, `destroy`, `push`, `pop`, `get`, `get_mut`, `set`, `items`, `items_mut`, `take_items`, `first`, `last`, `insert`, `remove`, `swap_remove`, `extend`, `clear`, `truncate`, `index_of<T: eq>`, `contains<T: eq>`).
+- `std.collections.fixed_list`: `FixedList<T> { storage: &mut arr }` (no heap allocation, `push` returns `Status<CapacityError>`).
+- `std.collections.map`: `Map<K, V>` (`map.create<K, V>(alloc)` for POD/integer keys, `map.create_string<V>(alloc)` for `string` keys, `map.with_hasher`, `map.with_seed`): `put`, `get`, `get_mut`, `get_or_put`, `contains`, `remove`, `clear`, `destroy`, dense `.entries()` / `.entries_mut()`.
+- `std.collections.set`: `Set<T>` (`set.create<T>(alloc)`, `set.create_string(alloc)`): `put`, `contains`, `remove`, `clear`, `destroy`, dense `.items()`.
+- `std.collections.deque`: `Deque<T>` (`deque.create<T>(alloc)`, `push_front`, `push_back`, `pop_front`, `pop_back`, `front`, `back`, `get`, `get_mut`, `as_slices`).
+- `std.collections.ring`: `RingBuffer<T> { storage: &mut arr }` (`push`, `push_overwrite`, `pop`, `peek`).
+- `std.collections.priority_queue`: `PriorityQueue<T>` binary heap (`priority_queue.create<T>(alloc, less_fn)`, `push`, `pop`, `peek`).
+- `std.collections.bit_set`: `BitSet` (`bit_set.create(alloc)`, `set`, `unset`, `toggle`, `test`, `count`, `clear`, `union_with`, `intersect_with`) and `FixedBitSet { words: &mut arr }`.
+- `std.collections.pool`: `Pool<T>` & `Handle<T>` (`pool.create<T>(alloc)`, `with_capacity<T>(alloc, cap)`, `destroy`, `spawn`, `despawn`, `@borrow get`, `@borrow get_mut`, `is_alive`, `len`, `is_empty`, `capacity`, `clear`).
+- `std.collections.sparse_set`: `SparseSet<T>` (`sparse_set.create<T>(alloc)`, O(1) `put(u32, T)`, `get`, `get_mut`, `contains`, `remove`, dense `.keys()` / `.items()` / `.items_mut()`).
+
+### `std.math` and submodules
+- `std.math`: constants (`PI`, `TAU`, `E`, `INF`, `NAN`, `EPSILON`, plus `*_F64`), bit casts (`f32_to_bits`, `f32_from_bits`, `f64_to_bits`, `f64_from_bits`), `is_nan`, `is_inf`, `is_finite`, checked arithmetic (`checked_add`, `checked_sub`, `checked_mul`), power-of-two (`is_power_of_two`, `next_power_of_two`), `f32` functions (`sqrt`, `sin`, `cos`, `tan`, `asin`, `acos`, `atan`, `atan2`, `exp`, `log`, `log2`, `pow`, `floor`, `ceil`, `round`, `trunc`, `fmod`, `abs_f`, `min_f`, `max_f`, `clamp_f`, `lerp`, `inv_lerp`, `remap`, `smoothstep`, `approx_eq`, `deg_to_rad`, `rad_to_deg`, `wrap_angle`) with `*_f64` twins.
+- `std.math.vec`: `Vec2`, `Vec3`, `Vec4` (`vec2(x, y)`, `vec3(x, y, z)`, `vec4(x, y, z, w)`, `.add .sub .mul .scale .neg .dot .cross .length_sq .length .normalize .distance .lerp .min .max .abs .reflect .project`, plus batch `add_slices`, `scale_slice`).
+- `std.math.mat`: column-major `Mat3`, `Mat4` (`identity`, `translate`, `scale`, `rotate`, `rotate_x/y/z`, `perspective`, `orthographic` (OpenGL `[-1, 1]` depth), `perspective_zo`, `orthographic_zo`, `perspective_infinite_zo`, reversed-Z `perspective_reverse_zo` / `perspective_infinite_reverse_zo` (`[0, 1]` depth, what `gpu` expects), `look_at`, `.mul .mul_vec4 .transform_point .transform_vector .transpose .determinant .inverse`, plus batch `transform_points`, `transform_points4`).
+- `std.math.quat`: `Quat` (`identity`, `from_axis_angle`, `from_euler`, `.mul .normalize .conjugate .inverse .rotate_vec3 .slerp .to_mat4`).
+- `std.math.geom`: `Rect`, `AABB`, `Circle`, `Sphere`, `Plane`, `Ray` (`ray_aabb`, `ray_sphere`, `ray_plane`, `contains`, `intersects`, `overlap`).
+- `std.math.ease`: `linear`, `quad_in/out/in_out`, `cubic_*`, `quart_*`, `sine_*`, `expo_*`, `back_*`, `elastic_*`, `bounce_*`.
+- `std.math.noise`: `PermTable` (`noise.seeded(u64)`), `value2d`, `perlin2d`, `perlin3d`, `simplex2d`, `fbm2d`.
+
+### `std.rand`
+- `interface Rng { u64 next_u64(mut self); }`; generators `SplitMix64`, `Pcg32`, and `Xoshiro256pp` (`rand.seeded(u64)`, `rand.os_seed()`, `.jump()`).
+- Helpers over `mut Rng`: `u32_below(&mut rng, n)`, `range_i64(&mut rng, lo, hi_inclusive)`, `f32_unit(&mut rng)`, `f64_unit(&mut rng)`, `range_f32(&mut rng, lo, hi)`, `chance(&mut rng, p)`, `bool_(&mut rng)`, `normal(&mut rng, mean, sd)`, `unit_vec2`, `unit_vec3`, `in_unit_circle`, `shuffle<T>(&mut rng, mut T[])`, `pick<T>(&mut rng, T[])`, `weighted_index(&mut rng, f32[])`.
+
+### `gpu` opt-in package (`vex_packages = ["gpu"]` / `--pkg gpu`)
+- First-party opt-in package (`pkgs/gpu`) for cross-platform GPU graphics, compute, hardware raytracing, and windowing. Enable in `vmm.toml` with `vex_packages = ["gpu"]` under `[package]`, or pass `--pkg gpu` to `vex check|run|build|test`.
+- **Host API (`import gpu;`, `import gpu.backend.*;`)**: bindless-first + push-constants resource model with sensible zero-initialized defaults (`gpu.open()`, `gpu.open_with(BackendKind.DirectX12|DirectX11|Metal|Vulkan|OpenGL|Null)`; `Auto` tries DirectX 12, Metal, Vulkan, DirectX 11, OpenGL, then Null; on macOS `Vulkan` runs through MoltenVK when installed (no ray queries there), and the triangle / raytracing examples take `VEX_GPU_BACKEND=dx12|dx11|metal|vulkan|gl`, `gpu.create_device(DeviceDesc { power: PowerPreference.LowPower, .. })`).
+  - Buffers: `dev.create_buffer<T>(len, USAGE_VERTEX|USAGE_STORAGE|..., MemoryLocation.CpuToGpu)` / `dev.create_buffer_from<T>(slice, ...)`, `.write(slice)`, `.read_into(&mut dst)`, `.handle() -> BufferHandle`.
+  - Textures & samplers: `dev.create_texture(TextureDesc { ... })`, `dev.create_texture_rgba8(w, h, pixels)`, `dev.create_sampler(SamplerDesc {})`.
+  - Pipelines: `dev.create_raster_pipeline(RasterPipelineDesc { vertex: gpu.shader("mod", "vs"), fragment: gpu.shader("mod", "fs"), color_formats: [...] })`, `dev.create_compute_pipeline(gpu.shader("mod", "cs"))`, `dev.create_rt_pipeline(RtPipelineDesc { ... })`.
+  - Hardware raytracing: `dev.create_blas(BlasDesc { ... })`, `dev.create_tlas(TlasDesc { ... })`, `cmd.build_blas`, `cmd.build_tlas`, `cmd.trace_rays`.
+  - Commands: `mut gpu.CommandList cmd = dev.begin_commands();` -> `begin_render_pass`, `bind_raster_pipeline`/`bind_compute_pipeline`, `push_constants(&uniforms)` / `push_data(uniforms)`, `bind_vertex_buffer`, `bind_index_buffer`, `draw`/`draw_indexed`/`dispatch`, `barrier`, `end_render_pass`; several lists may be open at once, `cmd.discard()` drops one.
+  - Submission returns a `gpu.Fence` (submission timeline value): `gpu.Fence f = try dev.submit(&mut cmd);` / `dev.submit_and_wait(&mut cmd)` / `dev.submit_all(&mut lists)` (one batch); `dev.is_complete(f)` (non-blocking), `dev.wait(f)`, `dev.wait_timeout(f, ns)` (`GpuError.Timeout`), `dev.completed()`. Fire-and-forget needs `_ = dev.submit(&mut cmd).expect("submit");` (W0002). Frames in flight: keep each frame's fence and wait on it before reusing that frame's buffers.
+  - Threading: a Device and everything from it may be used from any ONE thread at a time (create it on the render thread). OpenGL binds the context per thread: call `dev.release_thread()` on the old thread before using the device on another. When `caps.parallel_recording` (Vulkan), lists begun on the device thread may be recorded on workers concurrently (`scope { spawn record(&mut la); spawn record(&mut lb); }`), then `submit_all`.
+  - Per-resource transitions: `cmd.texture_barrier(tex, ResourceState.ColorAttachment, ResourceState.ShaderRead)`, `cmd.buffer_barrier(buf, ResourceState.ShaderWrite, ResourceState.IndirectArgument)`, `cmd.barriers(TextureBarrier[], BufferBarrier[])` (mip/layer and byte ranges); `Barrier` is the coarse global variant.
+  - Indirect: `DrawIndirectArgs` / `DrawIndexedIndirectArgs` / `DispatchIndirectArgs` in a `USAGE_INDIRECT` buffer; `cmd.draw_indirect(args, offset, draw_count, stride)` (stride 0 = packed), `draw_indexed_indirect`, `draw_indirect_count(args, off, count_buf, count_off, max_draws, stride)` (needs `caps.indirect_count`), `dispatch_indirect(args, off)`.
+  - Textures: `TextureDesc { mip_levels, depth_or_layers, dimension: TextureDimension.D2Array|Cube|D3, sample_count }`; `tex.write_mip(mip, layer, data)` / `read_mip`; `cmd.copy_buffer_to_texture(BufferTextureLayout { buffer, offset, bytes_per_row }, tex, TextureRegion { mip, x, y, width, .. })` (0 = rest of the mip), `copy_texture_to_buffer`, `copy_texture`, `blit_texture(.., Filter.Linear)`, `generate_mipmaps(&tex)`. Formats include R8/RG8/R16F/R32_Uint/RG32F/R11G11B10_Float/RGB10A2/BGRA8_sRGB/Depth16/Depth32_Float_Stencil8 and BC1/3/4/5/6H/7 + ASTC4x4 (check `caps.texture_compression_bc`/`_astc`); `format_info(fmt)`, `texture_data_size(fmt, w, h, d)`, `full_mip_count(w, h)`. Unsupported format/usage combos fail with `GpuError.Unsupported` (AMD has no Depth24_Stencil8: fall back to Depth32_Float_Stencil8).
+  - MSAA: `TextureDesc.sample_count` + `RasterPipelineDesc.sample_count` (<= `caps.max_sample_count`), resolve with `ColorAttachment { texture: msaa, resolve_target: single_sample, store: StoreOp.DontCare }`. Stencil: `RasterPipelineDesc.stencil: StencilState { enabled, front: StencilFace { fail, depth_fail, pass, compare }, back, read_mask, write_mask }` (set `compare`: zero is Less), `cmd.set_stencil_reference(r)`, `DepthAttachment { stencil_load, stencil_store, clear_stencil }`.
+  - Profiling: `dev.create_query_set(QueryKind.Timestamp, n)` (`caps.timestamp_queries`), `cmd.reset_queries(&qs, 0, n)`, `cmd.write_timestamp(&qs, i)`, after the fence `qs.read_results(0, &mut u64s)` (ns). Debug labels: `cmd.push_debug_group("pass")` / `pop_debug_group()` / `insert_debug_marker("x")` (RenderDoc/PIX/Xcode).
+  - Backend support: Vulkan, OpenGL, Null, DirectX 12 and DirectX 11 implement the renderer features above; Metal still stubs them (`Unsupported`, caps false, fences wait idle). D3D has no ASTC. DirectX 12 and 11 report `parallel_recording: false`. DirectX 11 executes commands as they are recorded (`discard` does not undo them), has `indirect_count: false`, cannot `write_texture` depth formats, and stalls the CPU in `copy_buffer_to_texture` / `copy_texture_to_buffer` (avoid them per frame).
+  - Adapters: `gpu.enumerate_adapters(&mut arena, BackendKind.Vulkan|OpenGL|Auto|Null) -> Result<mut AdapterInfo[], GpuError>` (`index name kind backend vram_bytes`; D3D/Metal are `Unsupported`); `DeviceDesc.adapter_index: some(i)` picks one (Vulkan; an index past the end is `NoAdapter`).
+  - Swapchain pipelines declare `color_formats: [surface.format()]` (BGRA8 on most Vulkan drivers, RGBA8 on OpenGL/D3D).
+  - Shader hot reload: each `gpu module` build writes `<module>.vxshaders`; `vex artifacts shaders.vx --pkg gpu -o dir` regenerates it without building; `import gpu.bundle;` -> `mut bundle.ShaderBundle b = try bundle.load_shader_bundle_file(path);`, `b.shader("cs_main")` -> `Option<ShaderEntry>` for `create_*_pipeline`; keep `b` alive while its pipelines exist, `b.destroy()`.
+- **Windowing (`import gpu.window;`)**: zero-dep dynamic Wayland / X11 / Win32 / Cocoa (macOS) + headless mode (on macOS `.size()` and mouse coordinates are Retina pixels, `scale_factor()` is 1.0): `window.open("Title", 1280, 720)` / `window.open_headless(w, h)` / `window.create(window.WindowDesc { title, width, height, fixed_size, borderless, fullscreen, high_dpi, transparent, headless })` (all flags default to the usual window; `fixed_size/borderless/high_dpi/transparent` are Linux only; with `high_dpi` size the swapchain with `.framebuffer_size()`; `transparent` also needs `SurfaceConfig.transparent` and premultiplied colors). `.is_open()`, `.poll_events() -> Event[]`, `.wait_events() -> Event[]` / `.wait_events_timeout(time.from_ms(500))` (sleep until input; headless returns at once), `.key_down(Key)`, `.mouse_down(MouseButton)`, `.mouse_pos() -> Vec2`, `.size()`, `.framebuffer_size()`, `.scale_factor()`, `.native_surface()`. `.set_cursor_locked(b)` (mouse look: `MouseMove.dx/dy` are then raw motion; does not hide), `.set_cursor_visible(b)`, `.set_cursor_icon(window.CursorIcon.Crosshair)`, `.set_fullscreen(b)` all return `Status<window.WindowError>` (`Unsupported` on macOS for now, and on Linux when the compositor/XInput2 lacks the feature; headless always succeeds); getters `is_cursor_locked/is_cursor_visible/is_fullscreen`. There is no `vsync` field (use `SurfaceConfig.present_mode`). `KeyDown.repeat` marks auto-repeats (always false on macOS). Typed text arrives as `CharInput { codepoint }` (layout, Shift/AltGr, dead keys, repeat; none for control keys or Ctrl/Super shortcuts; no IME on Linux).
+- **Shaders (`gpu module shaders;`)**: implicitly imports `gpu.shader as gpu`; uses `std.math` (`Vec2/3/4`, `Mat3/4`, `Ray`, scalar math) directly; attributes `@gpu.vertex`, `@gpu.fragment`, `@gpu.compute(local_x: 64, local_y: 1, local_z: 1)`, `@gpu.ray_gen`, `@gpu.miss`, `@gpu.closest_hit`, `@gpu.any_hit`, `@gpu.push` (validates C23 vs std140/std430 alignment; fields are 32-bit scalars, vectors, `Mat4`, handles), `@gpu.payload`, `@gpu.hit_attrib`, `@gpu.location(u32)`, `@gpu.builtin("position")`. Compiles to SPIR-V 1.6 (Vulkan), HLSL (DirectX 12/11), MSL (Metal) and GLSL 450 (OpenGL) with no external tools.
+  - Language subset: `bool i32 u32 usize isize f32`, simple enums, fixed arrays, module structs, `std.math` vectors/matrices/`Ray`; all control flow including `match` on ints/enums; helper functions and methods of the same module (no recursion, no pointer params); constants, also imported ones. No other int widths, `f64`, slices, strings, `defer`. Unsupported code is E0953 (E0952 for recursion).
+  - Intrinsics: `sample`, `sample_lod`, `sample_cube`, `texel_fetch`, `image_load`/`image_store` (texture with `TEX_STORAGE`), `buffer_load<T>`/`buffer_store<T>`/`buffer_len<T>` (`T` of 32-bit fields, CPU layout: `Vec3` is 12 bytes), `atomic_{add_u32,add_i32,min_u32,max_u32,exch_u32,cas_u32}(buf, index, ..)` (return the old value), `ddx*`/`ddy*`/`discard` (fragment), `global_id`/`local_id`/`group_id`/`num_groups`/`barrier` (compute), `vertex_index`/`instance_index` (vertex), ray queries `trace_ray_closest`/`trace_ray_any`.
+  - Raytracing pipelines (Vulkan only, check `caps.raytracing_pipeline`): ray_gen calls `gpu.trace_ray<Payload>(tlas, flags, mask, sbt_offset, sbt_stride, miss_index, ray, t_min, t_max, &mut payload)`; miss/hit entries take `mut Payload* p` (`@gpu.payload` struct) and hit entries optionally a `@gpu.hit_attrib` struct; `launch_id`/`launch_size`, `world_ray_origin/direction`, `ray_t_min/max`, `instance_id`, `instance_custom_index`, `primitive_id`, `hit_kind`, `ignore_intersection`/`terminate_ray` (any_hit, non-opaque geometry), `RAY_*` flags. CPU: `RtPipelineDesc { ray_gen, miss: [..], hit_groups: [RtHitGroup { closest_hit: some(..), any_hit: some(..) }], max_recursion_depth }` (up to 16 of each), `cmd.bind_rt_pipeline`, `cmd.trace_rays(w, h, 1)`.
+  - Target limits (build warning W0004, pipeline creation fails on that backend): OpenGL needs handles written as push fields (`u.tex`) where used; HLSL/MSL do not yet support `match`, array literals, three-clause `for`, `buffer_len`, `sample_cube` and several other intrinsics.
+  - Clip space is identical on every backend: depth `[0, 1]` and +Y up in NDC, so use the `mat.*_zo` projections (reversed-Z: `CompareOp.Greater`, `clear_depth: 0.0`), not `mat.perspective`. Render targets are top row first on every backend.
+
+### `ecs` opt-in package (`vex_packages = ["ecs"]` / `--pkg ecs`)
+```vex
+module game.main;
+import ecs;
+import ecs.Entity;
+import ecs.Table;
+
+struct Position { f32 x; }
+struct Velocity { f32 x; }
+struct World { ecs.Entities entities; Table<Position> positions; Table<Velocity> velocities; }
+
+void movement(mut Table<Position>* positions, Table<Velocity>* velocities, f32 dt) {
+    Entity[] ids = positions.ids();
+    mut Position[] mut rows = positions.rows_mut();
+    parallel for (i, mut p* in rows) {
+        if (Velocity* v = velocities.get(ids[i])) { p.x += v.x * dt; }
+    }
+}
+
+int main() {
+    mut World world = ecs.create_world<World>(ctx.allocator);   // never build a World with a literal
+    defer ecs.destroy_world(&mut world);
+    Entity e = world.entities.create();
+    world.positions.add(e, Position {});
+    world.velocities.add(e, Velocity { x: 1 });
+    scope {                                                    // a phase: its systems run in parallel
+        spawn movement(&mut world.positions, &world.velocities, 0.1);
+    }
+    _ = ecs.despawn(&mut world, e);                            // removes all components
+    return 0;
+}
+```
+- A component is any struct (empty = tag). The world is your struct with exactly one `ecs.Entities` plus `Table<T>` fields
+  (also found in nested structs / fixed arrays, not behind pointers, slices or enums). No registration.
+- `Entities`: `create() -> Entity`, `is_alive(e)`, `len()`. `Entity { index, generation }`; `Entity {}` is never alive.
+- `Table<T>`: `add(e, v)` (replaces; panics if `e` is dead), `remove(e) -> bool`, `has(e)`, `@borrow get/get_mut(e) -> T?`,
+  `len()`, `@view ids()/rows()/rows_mut()` (`ids()[i]` owns `rows()[i]`; order changes on removal). Keep views in locals.
+- `ecs.create_world<W>(alloc) -> W`, `ecs.destroy_world(&mut w)`, `ecs.despawn(&mut w, e) -> bool`.
+- Systems are plain functions taking only the tables they use (`Table<T>*` read, `mut Table<T>*` write); a phase is a
+  `scope` of `spawn`s, and conflicting systems in one phase are E0903. Join by looping over one table and `get`ting from
+  others. Create/despawn/add/remove serially between phases; from a system, push requests onto a `mut List<..>*`
+  parameter. Example: `examples/ecs` (with `gpu`).
+
+### `std.gc`, `std.compute`, `std.emit`, `std.clib`
+- `std.gc`: `new<T>(T value) -> mut T*`, `new_slice<T>(usize n) -> mut T[]`, `alloc_bytes(size, align) -> mut u8?`,
+  `collect()`, `set_enabled(bool)`, `stats() -> Stats { live_bytes, heap_bytes, blocks, collections, total_allocated }`.
+- `std.compute`: `attribute kernel;`, GPU intrinsics (`global_id`, `barrier`, `atomic_*`), and host runtime
+  `open()` / `create_device(Backend.Auto|OpenCL|Cuda)`, `dev.load("mod")`, `dev.alloc<T>(n)`, `dev.alloc_from<T>(slice)`,
+  `buf.write(slice)`, `buf.read_into(mut slice)`, `prog.get_kernel("name")`, `k.reset_args()`, `k.push_buf(&buf)`,
+  `k.push_{i32,u32,i64,u64,usize,f32,f64}(v)`, `k.dispatch(global_x, local_x)`, `dev.name()`, `dev.backend_name()`,
+  `dev.supports_f64()`.
+- `std.emit` (writing module kinds, protocol v4): `EmitMode`, `SubsetPolicy` + `permissive()`, `Define`, `KindInfo`,
+  `ModuleIR` (`defines`, `types`, `exprs`, `stmts`, `structs`, `enums`, `funcs` with `body`, `globals` with `init`;
+  `m.type_at(i)`, `m.expr_at(i)`, `m.stmt_at(i)`, `m.define_value(k)`), `TypeKind`, `ExprKindIR`, `StmtKindIR`,
+  `attr_value(attrs, attr, field)`, `EmitCtx` (`error`, `warn`, `add_file`, `add_c`, `link_name`, `has_errors`),
+  `interface ModuleEmitter`, `run(mut ModuleEmitter) -> int`.
+- `std.clib`: `attribute c_name { string name; }` (prelude of `clib` modules).
+
+### `std.time`, `std.path`, `std.fs`, `std.os`
+- `std.time`: `Duration` (`from_ns/us/ms/secs/secs_f64`, `.as_ns() .as_us() .as_ms() .as_secs() .as_secs_f64() .add() .sub()`), monotonic `Instant` (`time.now()`, `.elapsed() .since(earlier)`; e.g. `time.Instant t0 = time.now(); ... fmt.eprintln("{:.3} s", [fmt.f(t0.elapsed().as_secs_f64())]);`), `Stopwatch` (`time.start_new()` starts it; `.elapsed() .start() .stop() .reset() .lap()`, `lap` restarts the timer), `sleep(dur)`, wall-clock `unix_time()`, `DateTime` (`time.utc_now()`, `time.utc_from_unix(dur) -> Option<DateTime>`, implements `fmt.Formattable` for ISO 8601).
+- `std.path`: `SEP`, `SEP_STR`, `is_sep`, `file_name`, `stem`, `extension`, `parent`, `is_absolute`, `components(p) -> PathIter`, `join(mut StringBuilder*, a, b) -> Result<string, AllocError>`, `normalize(mut StringBuilder*, p) -> Result<string, AllocError>`.
+- `std.fs`: `File` (`fs.open(path, Mode.Read|Write|Append|ReadWrite|CreateReadWrite)`, `.close() .read() .write() .flush() .seek() .tell() .size()`, durable `.sync()` (fsync), `.truncate(len)`, advisory whole-file locks `.lock_exclusive() .lock_shared() .try_lock_exclusive() .try_lock_shared()` (→ `Result<bool, IoError>`, `false` = held elsewhere) `.unlock()`, implements `io.Reader` & `io.Writer`), `read_all(path, alloc)`, `read_string(path, alloc)`, `write_file(path, bytes)`, `append_file(path, bytes)`, `metadata(path) -> Result<Metadata, IoError>`, `exists`, `is_file`, `is_dir`, `make_dir`, `make_dir_all`, `remove_dir`, `remove`, `rename`, `open_dir(path) -> Result<DirIter, IoError>`, `list_dir(path, alloc)`, `cwd(alloc)`, `set_cwd`, `temp_dir()`.
+- `std.os`: `args() -> string[]`, `env(key) -> Option<string>`, `set_env(k, v)`, `unset_env(k)`, `exit(code)`, `OS`, `ARCH`, `cpu_count()`, `home_dir()`.
+
+### `std.thread` and `std.sync` (OS threads, blocking primitives)
+- Prefer `parallel for` / `scope`+`spawn` for data-parallel work; use these for long-lived threads and waiting.
+- `std.thread`: `thread.spawn(alloc, entry, arg) -> Result<Thread, ThreadError>` where `entry` is
+  `void f(mut void* arg)` (`mut` so it can write through the state); pass `&mut state`
+  and cast back inside (`mut S* s = arg as mut S*;`). Every `Thread` is finished once: `t.join()` or
+  `t.detach()` (panics on a second call). `thread.yield_now()`, `thread.current_id()`, `thread.sleep(d)`.
+  A new thread starts with the DEFAULT context (not the spawner's).
+- `std.sync` (each `create_*(alloc)` → `Result<_, SyncError>`, release with `.destroy()`; methods take
+  read-only `self`, so share them via `S*` / fields of a shared struct):
+  `Lock` (`create_lock`; `lock try_lock unlock`), `CondVar` (`create_cond_var`; `wait(&lock)`,
+  `wait_timeout(&lock, dur) -> bool`, `notify_one`, `notify_all`; always wait in a `while` loop),
+  `RwLock<T>` (`create_rw_lock<T>(alloc, init)`; `@view` `read() -> T*` + `read_unlock()`, `write() -> mut T*`
+  + `write_unlock()`, `try_read`/`try_write` → `T?`/`mut T?`), `WaitGroup` (`create_wait_group`; `add(n) done() wait() count()`),
+  bounded MPMC `Channel<T>` (`create_channel<T>(alloc, cap)`; `send(v) -> Status<ChannelError>`, `recv() -> Option<T>`
+  (`none` once closed and drained), `try_send`, `try_recv -> Result<T, ChannelError>`, `send_timeout`, `recv_timeout`,
+  `close() is_closed() len() capacity()`; `ChannelError` = `Closed Full Empty Timeout`).
+
+### `std.encoding` (`hex`, `base64`, `url`) and `std.crypto`
+- Shared `encoding.EncodingError` (`InvalidLength InvalidChar BufferTooSmall OutOfMemory`). Encoders come in three
+  forms: into a buffer (`encode(src, &mut out) -> string` view, panics if too small), `append(&mut sb, ..)` to a
+  `StringBuilder`, `encode_alloc(alloc, ..)`; decoders: `decode(text, &mut out) -> Result<usize, EncodingError>`, `decode_alloc`.
+- `hex`: `encode`, `encode_upper`, `encoded_len`, `decoded_len`, `digit_value(c)` (255 = not hex).
+- `base64`: `Variant.Standard | StandardNoPad | UrlSafe | UrlSafeNoPad` passed to every call; `encoded_len(n, v)`,
+  `decoded_len_max(n)`; decode accepts optional padding, rejects non-canonical bits.
+- `url`: `parse(text) -> Result<Url, EncodingError>` (`scheme user_info host port: Option<u16> path query fragment`,
+  all undecoded views; IPv6 hosts without brackets), `append_encoded` / `append_form_encoded(&mut sb, s)`,
+  `decode` / `decode_form(s, &mut out)` (`+` → space), `query_iter(q)` (`it.next() -> Option<QueryParam{key, value}>`),
+  `query_get(q, key) -> Option<string>` (raw), `append_query_param(&mut sb, k, v)`.
+- `std.crypto`: `fill_random(&mut buf) -> Status<IoError>` (OS CSPRNG), `random_u64()`, `constant_time_eq(a, b)`,
+  `secure_zero(&mut buf)`. `std.crypto.sha256` / `sha1`: `hash(bytes) -> Digest { u8[32|20] bytes }`, streaming
+  `create()` + `.update(bytes)` / `.update_str(s)` + `.finish()` (non-consuming); compare digests with `d.eq(other)`
+  (arrays have no `==`). `std.crypto.hmac`: `hmac.sha256(key, msg) -> sha256.Digest`, `verify_sha256(key, msg, tag)`
+  (constant time, tag ≥ 16 bytes), streaming `create_sha256(key)`. Inside a module that has a function named like an
+  imported module (`sha256`), alias the import (`import std.crypto.sha256 as sha;`).
+
+### `std.json`
+- `json.parse(alloc, text) -> Result<Value, json.Error { kind: ErrorKind, offset }>`; pass an arena
+  (`ArenaAllocator`) and free it all at once; unescaped strings are views of `text` (keep it alive).
+  Iterative parser, depth ≤ `json.MAX_DEPTH` (256), input must be UTF-8. `json.position_of(text, offset)` → line/column.
+- `Value` = `Null | Bool{value} | Int{i64 value} | Float{f64 value} | String{value} | Array{Value[] items} | Object{Member[] members}`.
+  Accessors: `is_null as_bool as_i64 as_f64 as_str` (→ `Option`), `len items members`, chaining
+  `v.get("k").at(0).get("x")` (missing → a shared JSON null, so test with `.is_null()`), `find(key) -> Value?`
+  when presence matters.
+- Writing: `mut json.Writer w = json.writer(&mut sink, indent);` (`indent` 0 = compact) then `begin_object/end_object`,
+  `begin_array/end_array`, `key(name)`, `write_string write_int write_uint write_float write_bool write_null
+  write_value(&v)`; I/O errors are sticky → check `w.status()` at the end; misuse (value without key, unbalanced
+  end, NaN) panics.
+- Structs: `w.write_struct(&val, @fields(T))`, `json.decode_struct(&value, &mut val, @fields(T)) -> Status<json.Error>`
+  (fields: bool, integers, f32/f64, string; missing members keep the field; range/type → `TypeMismatch`).
+- Nested/typed (any data type via `@schema`): `w.encode(&val)` and `json.decode(&value, &mut val, alloc)` (see `std.pack`).
+
+### `std.pack` (fast serialization: binary, text, wire)
+```vex
+import std.pack;
+import std.pack.Skip;                 // or `import std.pack.*;` (Pack, Skip, Was, Quant, ...)
+import std.pack.Was;
+import std.pack.text;
+import std.pack.wire;
+
+@pack.Pack(version: 2) struct Save { @Was("hp") int health; Vec3 pos; Item[] items; @Skip u64 gpu; }
+mut pack.Buffer buf = pack.buffer(ctx.allocator);  defer buf.destroy();   // growable bytes, `.view()`, `.as_str()`, `.clear()`
+pack.encode(&mut buf, &save).unwrap();                // binary + embedded schema (`encode_raw`: no schema, exact layout only)
+mut Save s = Save {};  pack.decode(buf.view(), &mut s, &mut arena).unwrap();   // strings/aligned ro slices VIEW the input
+text.write(&mut buf, &save).unwrap();  text.read(src, &mut s, &mut arena).unwrap();   // `Save { health = 3 ... }`
+text.dump(bytes, &mut buf, &mut arena).unwrap();      // binary -> text without knowing the type
+mut wire.BitWriter w = wire.bit_writer(&mut buf);  wire.write_delta(&mut w, &prev, &now).unwrap();  w.flush().unwrap();
+mut wire.BitReader r = wire.bit_reader(bytes);  wire.read_delta(&mut r, &prev, &mut out, &mut arena).unwrap();
+```
+- Binary values are memory images: plain-data structs/arrays/slices are one `memcpy`; data from another version of the type
+  still decodes (fields matched by name or `@Was`, added/removed/reordered fields, numeric type changes, `T` <-> `Option<T>`,
+  enum/union variants by name). Missing fields and `@Skip` fields KEEP their value on decode. Pointers/interfaces must be `@Skip`.
+- `@pack.Pack(name, version)` (optional, on structs): display name + `pack.info(bytes).version`. `@Quant(bits, min, max)`: wire only.
+- `pack.Error { ErrorKind kind; usize offset; }` (`UnexpectedEof BadMagic BadVersion Incompatible BadSchema BadData Unsupported
+  Syntax TypeMismatch TooDeep OutOfMemory`), `pack.error_name(k)`. `pack.decode_dynamic(bytes, alloc)` -> `Dynamic { schema, value }`.
+  `pack.schema_of<T>()` + `encode_value`/`decode_value`/`text.write_value`/`wire.write_value` for run-time typed values.
+- Typed JSON/TOML via the same schemas (nested structs, slices, enums, `Option`, `@pack.Skip`/`@pack.Was`):
+  `w.encode(&v)` (json.Writer), `json.decode(&value, &mut out, alloc)`, `toml.decode(&value, &mut out, alloc)`.
+
+### `std.net`
+- Addresses: `IpAddr { family: Family.V4|V6, bytes: u8[16], scope_id }`, `SocketAddr { ip, port }` (both `fmt.Formattable`);
+  `net.ipv4(a, b, c, d)`, `net.ipv6([u16; 8])`, `localhost_v4/_v6()`, `any_v4/_v6()`, `socket_addr(ip, port)`,
+  `parse_ip(s)`, `parse_socket_addr("1.2.3.4:80" | "[::1]:80")` (→ `AddrParseError`), `ip.eq(o)`, `sa.same(o)`,
+  `is_loopback`, `is_unspecified`, `ip.to_text(&mut buf64)`. DNS: `net.resolve(host, port, &mut out[]) -> Result<usize, IoError>`.
+- TCP: `net.connect(addr)`, `connect_timeout(addr, dur)`, `connect_host(host, port)` → `TcpStream : io.Reader, io.Writer`
+  (`read write flush close shutdown(Shutdown.Read|Write|Both) set_read_timeout(some(d)|none()) set_write_timeout
+  set_nonblocking set_nodelay local_addr peer_addr`); `net.listen(addr)` (port 0 = any; check `.local_addr()`) →
+  `TcpListener` (`accept() -> Result<TcpStream, IoError>`, `set_nonblocking`, `close`).
+- UDP: `net.bind_udp(addr)` → `UdpSocket` (`send_to(bytes, addr)`, `recv_from(&mut buf) -> Result<Datagram{len, from}, IoError>`,
+  `connect_peer(addr)` + `send`/`recv`, `set_read_timeout`, `set_broadcast`, `set_nonblocking`, `local_addr`, `close`).
+- Errors are `IoError`: expired socket timeouts → `TimedOut`, non-blocking would-wait → `WouldBlock`.
+
+### `std.kv` (embedded transactional database)
+```vex ignore
+import std.kv;
+import std.kv.Db;
+import std.kv.TableDef;
+
+mut Db db = kv.open(ctx.allocator, "save.db", kv.default_options()).unwrap();   // kv.open_memory(alloc, opts) for tests
+defer db.close();
+TableDef<u64, string> names = kv.define("names", kv.u64_codec(), kv.string_codec());
+
+mut kv.WriteTxn tx = db.begin_write().unwrap();     // one writer at a time (try_begin_write -> KvError.Locked)
+defer tx.abort();                                   // no-op after commit
+var t = tx.open_table(names).unwrap();              // creates it; tx.table(def) requires it to exist
+tx.put(t, 7, "ada").unwrap();
+bool gone = tx.delete(t, 3).unwrap();
+tx.commit().unwrap();                               // one fsync (Durability.Immediate)
+
+mut kv.ReadTxn r = db.begin_read().unwrap();        // snapshot; many readers, any thread (share `Db*`)
+defer r.end();
+var rt = r.table(names).unwrap();                   // KvError.TableNotFound
+Option<string> v = r.get(rt, 7).unwrap();           // view valid until r.end(); r.get_copy(rt, k, alloc) to keep it
+mut kv.Cursor<u64, string> c = r.range(rt, kv.included<u64>(1), kv.excluded<u64>(10));  // scan(t), prefix(t, p)
+while (c.next()) { u64 k = c.key(); string s = c.value().unwrap(); }   // prev(), seek(k); views valid until next move
+c.status().unwrap();
+```
+- Transaction-centric calls: `tx.put(table, k, v)`, never `table.put`. `Table<K, V>` belongs to the transaction that
+  opened it. Codecs: `bytes_codec string_codec u64_codec i64_codec u32_codec i32_codec` (integers big-endian, signed with
+  flipped sign bit, so byte order == numeric order); custom: `kv.Codec<T> { encode: fn(T*, mut kv.Scratch*) -> u8[],
+  decode: fn(u8[]) -> Result<T, KvError> }` (allocate encode output with `scratch.buffer(n)`). `kv.bytes_table(name)`.
+- Write txn extras: `delete_range(t, lo, hi) -> Result<u64>`, `delete_table(name) -> Result<bool>`, `count(t)`; its cursors
+  see its own changes and survive put/delete (they re-seek after the last key).
+- Errors: `KvError` (`Io { error }`, `Corrupted { page }`, `TableNotFound`, `Locked`, `KeyTooLarge`, `BadValue`,
+  `OutOfMemory`, `Incompatible`, `TooManyReaders`) has payloads, so compare with `kv.error_name(e) == "Locked"` or
+  `kv.corrupted_page(e)`. Keys ≤ `kv.max_key_len(page_size)` (999 for 4 KiB pages).
+- Options (`kv.default_options()`): `page_size`, `durability` (`Immediate` | `Eventual`), `max_readers`, `create`,
+  `keep_commits` (2-8), `cache_pages`. Integrity: every page is CRC-32C checked against its parent; a torn last commit
+  is rolled back on `open`; `db.check()` scrubs the file; `kv.open_rollback(alloc, path, opts)` restores the newest
+  intact retained commit. `db.stats()`. One process per file (`KvError.Locked`).
+
+### `std.uuid`, `std.signal`, `std.process`, `std.cli`, `std.http`
+- `std.uuid`: `Uuid : fmt.Formattable` (`{:X}` uppercase), `uuid.nil()`, `max()`, `from_bytes`, `from_slice`, `v4()`,
+  `v4_with_rng`, `v7()`, `v7_at(unix_ms, rng)`, `parse(s)` (canonical 36, compact 32, `{...}`, `urn:uuid:...`),
+  `.to_string(&mut buf36)`, `.to_string_upper`, `.version()`, `.variant()`, `.is_nil()`, `.timestamp_ms()`, `.eq()`, `.cmp()`.
+- `std.signal`: `Signal` (`Interrupt Terminate Hangup User1 User2`), `install`, `install_shutdown`, `restore`, `ignore`,
+  `is_set`, `take` (atomic check & clear), `clear`, `any_shutdown`, `raise`, `wait_timeout(sig, dur)`.
+- `std.process`: `Command` (`process.command(alloc, prog)`, `.arg`, `.args`, `.env`, `.clear_env`, `.cwd`,
+  `.stdin_mode/.stdout_mode/.stderr_mode(Stdio.Inherit|Pipe|Null)`, `.spawn()`, `.status()`, `.output(alloc)`, `.destroy()`),
+  `Child` (`.pid()`, `.take_stdin() -> Option<PipeWriter>`, `.take_stdout()/take_stderr() -> Option<PipeReader>`,
+  `.wait()`, `.try_wait()`, `.kill()`, `.destroy()`), `ExitStatus` (`.code`, `.signal`, `.exited`, `.success()`),
+  `Output` (`.status`, `.out`, `.err`, `.stdout_str()`, `.stderr_str()`, `.destroy(alloc)`), `current_pid()`.
+- `std.cli`: `Parser` (`cli.create(alloc, name, desc)`, `.flag(short, long, help)`, `.option(short, long, vname, def, help)`,
+  `.positional(name, req, help)`, `.subcommand(name, help)`, `.parse(args) -> Result<Matches, CliError>`,
+  `.write_help(w)`, `.format_help(alloc)`, `.destroy()`); `Matches` (`.has`, `.count`, `.get`, `.get_all`,
+  `.get_i64/u64/f64`, `.positional`, `.positional_count`, `.subcommand`, `.help_requested`, `.destroy()`).
+- `std.http`: `Method` (`Get Head Post Put Delete Connect Options Trace Patch`, `.as_str()`, `parse_method`),
+  `StatusCode` (`STATUS_OK`, `STATUS_NOT_FOUND`, ..., `.reason()`, `.is_success/redirect/client_error/server_error`),
+  `Version` (`HTTP_1_0`, `HTTP_1_1`), `Headers` (`headers_create`, `.append`, `.set`, `.remove`, `.get`, `.contains`,
+  `.len`, `.at`, `.destroy`), `Request` / `Response` (`.destroy(alloc)`), `read_request`, `read_response`,
+  `write_request`, `write_response`, `ChunkedReader : io.Reader`, `ChunkedWriter : io.Writer` (`.finish()`), `default_limits()`.
+
+### `std.csv`, `std.toml`, `std.glob`, `std.regex`, `std.compress`, `std.testing`, `std.bench`
+- `std.csv`: `Reader` (`csv.reader(s)` / `reader_with(s, opts)`, `.next_record(alloc) -> Result<Option<Record>, CsvError>`,
+  `Record.fields`, `.destroy(alloc)`), `Writer` (`csv.writer(w)` / `writer_with`, `.write_field`, `.end_record`, `.write_record`, `.set_crlf`).
+- `std.toml`: arena-friendly TOML v1.0 `toml.parse(alloc, text) -> Result<Value, Error>`, `position_of(text, offset)`;
+  `Value` (`Null Bool Int Float String DateTime Array Table`) with chaining `.get(k)`, `.at(i)`, `.find(k)`, `.as_bool/i64/f64/str/datetime`, `.len`, `.items`, `.entries`.
+  Typed: `toml.decode(&value, &mut config, alloc)` fills structs/arrays/enums/`Option` (keys by field or `@pack.Was` name).
+- `std.glob`: `match_pattern(pat, path)` (path-aware `*`, `**`, `?`, `[a-z]`, `[!a-z]`), `match_str(pat, s)`, `validate`,
+  `expand(alloc, pat) -> Result<List<string>, GlobError>` + `free_matches(alloc, &mut list)`.
+- `std.regex`: linear-time Pike VM `regex.compile(alloc, pat) -> Result<Regex, RegexError>`, `.destroy()`, `.is_match`,
+  `.find`, `.find_at`, `.captures`, `.captures_at` (`Captures.group(i) -> Option<Match>`), `.find_all`, `.replace`, `.replace_all`.
+- `std.compress`: pure-Vex RFC 1951/1950/1952 `adler32`/`adler32_update`, `deflate_{compress,decompress}`,
+  `zlib_{compress,decompress}`, `gzip_{compress,decompress}` (plus `*_with_level`, `*_limited`, and `*_stream` over `io.Reader`/`io.Writer`).
+- `std.testing`: `TempDir` (`testing.temp_dir(alloc, prefix)`, `.path()`, `.join`, `.write_file`, `.read_string`, `.free_str`, `.cleanup()`),
+  assertions `expect`, `expect_eq`, `expect_ne`, `expect_approx_f32/f64`, `expect_contains/starts_with/ends_with`,
+  `expect_slice_eq`, `expect_ok/err/some/none`, `run_cases(cases, fn)`.
+- `std.bench`: `Bench` (`.iter()`, `.pause_timer()`, `.resume_timer()`, `.set_bytes(n)`), `BenchResult : fmt.Formattable`,
+  `bench.run(name, f)`, `bench.run_with(name, opts, f)`, `bench.black_box(v)`, `bench.report(w, results)`, `bench.print_report(results)`.
+
+## Error quick-reference
+
+| Code | Usual fix |
+|------|-----------|
+| E0201 | syntax: `++`, missing parens around `if`/`while` condition, C-only construct, or `<`/`>` before `\|\|` (parenthesize `(a < b) \|\| (c > d)`); `x as u64 * 2` reads `u64*` as a type (write `(x as u64) * 2`); `if (a.b * c >= d)` parses as a declaration (write `if (d <= a.b * c)`) |
+| E0308 | add `as T`; or `string` passed where `char*` expected (use a literal or `s.ptr`) |
+| E0384 / E0594 / E0596 | add `mut` to the binding / pointer type, or pass `&mut` |
+| E0381 | immutable local without initializer: initialize or make it `mut` |
+| E0801 | unwrap `T?` with `if (T* x = maybe)` or `??` |
+| E0810 | add missing arms or `else =>` |
+| E0515 / E0597 / E0598 | don't let stack/arena pointers escape; return by value or take `mut Arena*` |
+| E0593 | method on a type from another module: drop `self` (plain function, call `f(&x)`) or move it into the type's module |
+| E0616 / E0603 | add `pub` to the field / item |
+| E0617 | printf a string with `"%.*s", s.len as int, s.ptr` |
+| E0282 | give explicit type args `f<int>(..)` or a typed declaration instead of `var` |
+| E0605 | invalid cast: no integer→pointer, no pointer→non-`usize`/`isize` integer |
+| E0833 | generic struct cannot declare `: Interface`; use a non-generic wrapper or concrete functions |
+| E0843 | generic function cannot be used as a function pointer value; write a concrete wrapper (`sort.less_i32`) |
+| E0844 / E0845 | `@sizeof(void)` / `@slice` of a `void*` or non-pointer: cast to a typed pointer first |
+| E0745 | `&` of a temporary (or `&s[i]` on a `string`), or a method on a temporary whose result could point into it: store in a local first |
+| E0870 | side effect (`&mut`, mutating call) inside `assert`: compute into a local first |
+| E0880 | `try`/`catch`/`??` operand is not `Option`/`Result`/`Status` (or `catch (e)` on an `Option`, `??` on a `Status`) |
+| E0881 | `try`'s failure doesn't fit the return type: same `E` needed, `Option` only into `Option`; convert with `catch (e) return err(..)` |
+| E0882 | `try`/`catch` in a `while` condition, `for(;;)` header, `&&`/`\|\|`/`??` right side or assertion: move into its own statement |
+| E0883 | `catch` handler falls through: end it with `return`/`break`/`continue`/`panic` (use `??` for a default) |
+| E0902 | parallel body writes shared state: use the element binding, `out[i]`, `reduce`, an atomic or `Mutex` |
+| E0903 / E0904 | spawns in a `scope` borrow overlapping places / place used while borrowed: split the data, `.wait()` first |
+| E0906 | `break`/`return` in `parallel for`: use `continue`, compute results per element |
+| E0907 / E0908 | atomic used with operators or copied: use `.load()` / `.store()` / `.add()`, pass by pointer |
+| E0909 / E0901 | ambiguous / unknown `ctx.name`: write `ctx.module.name`, or declare it in `pub context { }` |
+| E0911 | detached spawn borrows a local: wrap it in `scope { }` |
+| E0912 | lock pointer stored or used after `unlock()`: keep it local, `defer m.unlock()` |
+| E0950 | unknown module kind: use `clib`/`gc`/`compute` or map it under `[module_kinds]` |
+| E0952 | feature not allowed in this module kind (e.g. pointer cast in a `gc` module): restructure, or move that code to a normal module |
+| E0953 | `clib` export not C-compatible: pass slices as `T*` + `usize`, make structs/enums `pub` (all fields `pub` for by-value use) |
+| E0461 | C++ header import failed: check header path, `-I` / `[cpp] include_dirs`, and `[cpp] std` |
+| E0955 | `gc` program uses threads: remove `parallel for`/`spawn`/`Mutex` |
+| W0002 | `_ = call();` |
+| W0003 | stray `///`: use `//` |
+| W0005 | `break` inside `match` exits the `match`, not the loop: use a `mut bool` flag or `return` |
+
+Full table: spec/23-diagnostics.md.

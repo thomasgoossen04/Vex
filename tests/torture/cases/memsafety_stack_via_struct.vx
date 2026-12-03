@@ -1,0 +1,11 @@
+// torture: expect_fail
+// torture: expect_error: E0515
+// Returning a local's address inside a struct field.
+
+module memsafety_stack_via_struct;
+struct Wrap { int* p; }
+Wrap leak() {
+    int x = 5;
+    return Wrap { p: &x };
+}
+int main() { return *leak().p; }

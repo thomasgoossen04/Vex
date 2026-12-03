@@ -1,0 +1,86 @@
+module rand_test;
+
+import std.math;
+import std.math.vec.Vec2;
+import std.math.vec.Vec3;
+import std.rand;
+import std.rand.Pcg32;
+import std.rand.Xoshiro256pp;
+
+test "seeded Xoshiro256pp and Pcg32 determinism and jump" {
+    mut Xoshiro256pp r1 = rand.seeded(12345);
+    mut Xoshiro256pp r2 = rand.seeded(12345);
+    u64 a1 = r1.next_u64();
+    u64 b1 = r2.next_u64();
+    assert_eq(a1, b1);
+    u64 a2 = r1.next_u64();
+    u64 b2 = r2.next_u64();
+    assert_eq(a2, b2);
+
+    r2.jump();
+    u64 a3 = r1.next_u64();
+    u64 b3 = r2.next_u64();
+    assert(a3 != b3);
+
+    mut Pcg32 p1 = rand.pcg32_seeded(42, 1);
+    mut Pcg32 p2 = rand.pcg32_seeded(42, 1);
+    u32 pu1 = p1.next_u32();
+    u32 pu2 = p2.next_u32();
+    assert_eq(pu1, pu2);
+    u64 pq1 = p1.next_u64();
+    u64 pq2 = p2.next_u64();
+    assert_eq(pq1, pq2);
+
+    u64 s = rand.os_seed();
+    assert(s != 0);
+}
+
+test "u32_below, range_i64, floats, shuffle, pick, weighted_index, vectors" {
+    mut Xoshiro256pp rng = rand.seeded(999);
+    mut usize i = 0;
+    while (i < 100) {
+        u32 u = rand.u32_below(&mut rng, 10);
+        assert(u < 10);
+        i64 r = rand.range_i64(&mut rng, -5, 5);
+        assert(r >= -5 && r <= 5);
+        f32 fu = rand.f32_unit(&mut rng);
+        assert(fu >= 0.0 && fu < 1.0);
+        f64 du = rand.f64_unit(&mut rng);
+        assert(du >= 0.0 && du < 1.0);
+        i += 1;
+    }
+
+    bool ch0 = rand.chance(&mut rng, 0.0);
+    bool ch1 = rand.chance(&mut rng, 1.0);
+    assert(!ch0);
+    assert(ch1);
+    _ = rand.bool_(&mut rng);
+
+    mut int[8] arr = [0, 1, 2, 3, 4, 5, 6, 7];
+    rand.shuffle(&mut rng, &mut arr);
+    mut int sum = 0;
+    for (v in arr) sum += v;
+    assert_eq(sum, 28);
+
+    int picked = rand.pick(&mut rng, arr).unwrap();
+    assert(picked >= 0 && picked <= 7);
+
+    f32[3] weights = [0.0, 10.0, 0.0];
+    usize widx = rand.weighted_index(&mut rng, weights).unwrap();
+    assert_eq(widx, 1 as usize);
+
+    f32 g = rand.normal(&mut rng, 0.0, 1.0);
+    assert(math.is_finite(g));
+
+    Vec2 v2 = rand.unit_vec2(&mut rng);
+    assert(math.approx_eq(v2.length(), 1.0, 1.0e-4));
+    Vec2 disk = rand.in_unit_circle(&mut rng);
+    assert(disk.length() <= 1.0001);
+    Vec3 v3 = rand.unit_vec3(&mut rng);
+    assert(math.approx_eq(v3.length(), 1.0, 1.0e-4));
+}
+
+test "u32_below(0) panics" should_panic("u32_below requires n > 0") {
+    mut Xoshiro256pp rng = rand.seeded(1);
+    _ = rand.u32_below(&mut rng, 0);
+}

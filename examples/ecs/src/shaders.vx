@@ -1,0 +1,35 @@
+gpu module shaders;
+
+import std.math.vec.*;
+import std.math.mat.Mat4;
+
+@gpu.push
+@auto_pad
+pub struct CubeUniforms {
+    pub Mat4 mvp;
+    pub Vec4 tint;
+}
+
+pub struct Vertex {
+    @gpu.location(0) pub Vec3 pos;
+    /// Per-face brightness, a stand-in for lighting.
+    @gpu.location(1) pub f32 shade;
+}
+
+pub struct Varyings {
+    @gpu.builtin("position") pub Vec4 pos;
+    @gpu.location(0) pub f32 shade;
+}
+
+@gpu.vertex
+pub Varyings vs_main(Vertex v, CubeUniforms* u) {
+    return Varyings {
+        pos: u.mvp.mul_vec4(vec4(v.pos.x, v.pos.y, v.pos.z, 1.0)),
+        shade: v.shade,
+    };
+}
+
+@gpu.fragment
+pub Vec4 fs_main(Varyings inp, CubeUniforms* u) {
+    return vec4(u.tint.x * inp.shade, u.tint.y * inp.shade, u.tint.z * inp.shade, 1.0);
+}

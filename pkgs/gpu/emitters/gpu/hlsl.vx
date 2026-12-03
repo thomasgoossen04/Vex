@@ -1,0 +1,1181 @@
+/// Direct `ModuleIR` -> HLSL Shader Model 5.0 source emitter for DirectX 11 and DirectX 12.
+///
+/// Lowers Vex `gpu module` functions, `std.math` vectors/matrices, and `@gpu.push` bindless
+/// handles into clean HLSL with explicit `packoffset` constant-buffer layout matching `reflect.vx`,
+/// `Texture2D`/`SamplerState` registers (`tN`/`sM`), and `RWByteAddressBuffer` (`uK`) storage
+/// buffers that work identically across D3D11 and D3D12 via `D3DCompiler_47.dll`.
+module hlsl;
+
+import std.core.*;
+import std.emit.*;
+import std.string;
+import std.string.builder;
+import std.string.builder.StringBuilder;
+import std.collections.list;
+import std.collections.list.List;
+import reflect;
+import reflect.BindingInfo;
+
+pub struct HlslOutput {
+    pub string source;
+    /// Why this entry has no source on this target (empty when it has one).
+    pub string unsupported;
+    pub Span unsupported_span;
+}
+
+struct HlslGen {
+    ModuleIR* m;
+    StringBuilder out;
+    usize indent;
+    u32 stage;
+    string push_param;
+    string vin_param;
+    i64 push_struct_idx;
+    i64 vin_struct_idx;
+    i64 vout_struct_idx;
+    BindingInfo[] bindings;
+    /// The first construct this emitter cannot express.
+    string unsupported;
+    Span unsupported_span;
+}
+
+void unsupported(mut HlslGen* g, Span span, string what) {
+    if (g.unsupported.len == 0) {
+        g.unsupported = what;
+        g.unsupported_span = span;
+    }
+}
+
+void pad(mut HlslGen* g) {
+    for (i in 0 as usize..g.indent) {
+        _ = g.out.append("    ");
+    }
+}
+
+string hlsl_prim(string name) {
+    if (name == "void") return "void";
+    if (name == "bool") return "bool";
+    if (name == "i32" || name == "i16" || name == "i8") return "int";
+    if (name == "u32" || name == "u16" || name == "u8" || name == "usize") return "uint";
+    if (name == "i64" || name == "isize") return "int";
+    if (name == "u64") return "uint";
+    if (name == "f32") return "float";
+    if (name == "f64") return "double";
+    return "float";
+}
+
+void emit_hlsl_type(mut HlslGen* g, u32 tid) {
+    TypeIR* ty = g.m.type_at(tid);
+    if (ty.kind == TypeKind.Prim) {
+        _ = g.out.append(hlsl_prim(ty.name));
+        return;
+    }
+    if (ty.kind == TypeKind.Enum) {
+        _ = g.out.append("int");
+        return;
+    }
+    if (ty.kind == TypeKind.Array) {
+        emit_hlsl_type(g, ty.elem);
+        return;
+    }
+    if (ty.kind == TypeKind.Struct) {
+        u32 vl = reflect.vec_lanes(ty);
+        if (vl == 2) { _ = g.out.append("float2"); return; }
+        if (vl == 3) { _ = g.out.append("float3"); return; }
+        if (vl == 4) { _ = g.out.append("float4"); return; }
+        u32 md = reflect.mat_dim(ty);
+        if (md == 3) { _ = g.out.append("float3x3"); return; }
+        if (md == 4) { _ = g.out.append("float4x4"); return; }
+        mut u32 hk = 0;
+        if (reflect.is_handle_type(ty, &mut hk)) {
+            _ = g.out.append("uint");
+            return;
+        }
+        if (ty.owner == "std.math.geom" && ty.name == "Ray") {
+            _ = g.out.append("_vx_Ray");
+            return;
+        }
+        if (ty.owner == "gpu.shader" && ty.name == "RayHit") {
+            _ = g.out.append("_vx_RayHit");
+            return;
+        }
+        if (ty.local >= 0) {
+            _ = g.out.append(ty.name);
+            return;
+        }
+    }
+    _ = g.out.append("uint");
+}
+
+void emit_array_suffix(mut HlslGen* g, u32 tid) {
+    TypeIR* ty = g.m.type_at(tid);
+    if (ty.kind != TypeKind.Array) return;
+    _ = g.out.append("[");
+    reflect.append_u64(&mut g.out, ty.len);
+    _ = g.out.append("]");
+    emit_array_suffix(g, ty.elem);
+}
+
+void emit_zero_value(mut HlslGen* g, u32 tid) {
+    TypeIR* ty = g.m.type_at(tid);
+    if (ty.kind == TypeKind.Prim) {
+        if (ty.name == "bool") { _ = g.out.append("false"); return; }
+        if (ty.name == "f32" || ty.name == "f64") { _ = g.out.append("0.0"); return; }
+        if (ty.name == "u32" || ty.name == "u16" || ty.name == "u8" || ty.name == "usize" || ty.name == "u64") {
+            _ = g.out.append("0u");
+            return;
+        }
+        _ = g.out.append("0");
+        return;
+    }
+    if (ty.kind == TypeKind.Struct) {
+        u32 vl = reflect.vec_lanes(ty);
+        if (vl == 2) { _ = g.out.append("float2(0.0, 0.0)"); return; }
+        if (vl == 3) { _ = g.out.append("float3(0.0, 0.0, 0.0)"); return; }
+        if (vl == 4) { _ = g.out.append("float4(0.0, 0.0, 0.0, 0.0)"); return; }
+        mut u32 hk = 0;
+        if (reflect.is_handle_type(ty, &mut hk)) { _ = g.out.append("0u"); return; }
+        if (ty.owner == "std.math.geom" && ty.name == "Ray") { _ = g.out.append("(_vx_Ray)0"); return; }
+        if (ty.owner == "gpu.shader" && ty.name == "RayHit") { _ = g.out.append("(_vx_RayHit)0"); return; }
+        if (ty.local >= 0) {
+            _ = g.out.append("(");
+            _ = g.out.append(ty.name);
+            _ = g.out.append(")0");
+            return;
+        }
+    }
+    _ = g.out.append("0");
+}
+
+/// Checks if an expression is `u.field` where `u` is the push param, and returns `field` name.
+Option<string> push_field_name(HlslGen* g, u32 eid) {
+    ExprIR* e = g.m.expr_at(eid);
+    if (e.kind == ExprKindIR.Field) {
+        ExprIR* base = g.m.expr_at(e.lhs);
+        if (base.kind == ExprKindIR.Local && base.text == g.push_param) {
+            return some(e.text);
+        }
+    }
+    return none();
+}
+
+void emit_expr(mut HlslGen* g, u32 eid) {
+    ExprIR* e = g.m.expr_at(eid);
+    match (e.kind) {
+        ExprKindIR.Int => {
+            TypeIR* ty = g.m.type_at(e.ty);
+            reflect.append_u64(&mut g.out, e.uval);
+            if (ty.kind == TypeKind.Prim && (ty.name == "u32" || ty.name == "u64" || ty.name == "usize")) {
+                _ = g.out.append("u");
+            }
+        },
+        ExprKindIR.Float => {
+            _ = g.out.append(e.text);
+        },
+        ExprKindIR.Bool => {
+            if (e.flag) _ = g.out.append("true");
+            else _ = g.out.append("false");
+        },
+        ExprKindIR.Local => {
+            if (e.text == g.vin_param) {
+                _ = g.out.append("_vx_vin");
+            } else {
+                _ = g.out.append(e.text);
+            }
+        },
+        ExprKindIR.Global => {
+            _ = g.out.append(e.text);
+        },
+        ExprKindIR.EnumVariant => {
+            reflect.append_i64(&mut g.out, e.ival);
+        },
+        ExprKindIR.Unary => {
+            _ = g.out.append("(");
+            _ = g.out.append(e.text);
+            emit_expr(g, e.lhs);
+            _ = g.out.append(")");
+        },
+        ExprKindIR.Binary => {
+            _ = g.out.append("(");
+            emit_expr(g, e.lhs);
+            _ = g.out.append(" ");
+            _ = g.out.append(e.text);
+            _ = g.out.append(" ");
+            emit_expr(g, e.rhs);
+            _ = g.out.append(")");
+        },
+        ExprKindIR.Assign => {
+            emit_expr(g, e.lhs);
+            _ = g.out.append(" ");
+            if (e.text != "=") _ = g.out.append(e.text);
+            _ = g.out.append("= ");
+            emit_expr(g, e.rhs);
+        },
+        ExprKindIR.Cast => {
+            _ = g.out.append("((");
+            emit_hlsl_type(g, e.ty);
+            _ = g.out.append(")(");
+            emit_expr(g, e.lhs);
+            _ = g.out.append("))");
+        },
+        ExprKindIR.Field => {
+            // `u.field` lowers directly to the push cbuffer member `_vx_u_<field>`
+            ExprIR* base = g.m.expr_at(e.lhs);
+            if (base.kind == ExprKindIR.Local && base.text == g.push_param && g.push_param.len > 0) {
+                _ = g.out.append("_vx_u_");
+                _ = g.out.append(e.text);
+            } else {
+                emit_expr(g, e.lhs);
+                _ = g.out.append(".");
+                _ = g.out.append(e.text);
+            }
+        },
+        ExprKindIR.Index => {
+            emit_expr(g, e.lhs);
+            _ = g.out.append("[");
+            emit_expr(g, e.rhs);
+            _ = g.out.append("]");
+        },
+        ExprKindIR.StructLit => {
+            TypeIR* ty = g.m.type_at(e.ty);
+            if (ty.local >= 0) {
+                StructIR* s = &g.m.structs[ty.local as usize];
+                _ = g.out.append("_vx_make_");
+                _ = g.out.append(s.name);
+                _ = g.out.append("(");
+                for (fi, fl in s.fields) {
+                    if (fi > 0) _ = g.out.append(", ");
+                    mut bool found = false;
+                    for (ni, fname in e.field_names) {
+                        if (fname == fl.name) {
+                            emit_expr(g, e.args[ni]);
+                            found = true;
+                            break;
+                        }
+                    }
+                    if (!found) {
+                        emit_zero_value(g, fl.ty);
+                    }
+                }
+                _ = g.out.append(")");
+            } else {
+                u32 vl = reflect.vec_lanes(ty);
+                if (vl > 0) {
+                    emit_hlsl_type(g, e.ty);
+                    _ = g.out.append("(");
+                    string[4] comps = ["x", "y", "z", "w"];
+                    for (ci in 0 as usize..vl as usize) {
+                        if (ci > 0) _ = g.out.append(", ");
+                        mut bool found = false;
+                        for (ni, fname in e.field_names) {
+                            if (fname == comps[ci]) {
+                                emit_expr(g, e.args[ni]);
+                                found = true;
+                                break;
+                            }
+                        }
+                        if (!found) _ = g.out.append("0.0");
+                    }
+                    _ = g.out.append(")");
+                } else if (ty.owner == "std.math.geom" && ty.name == "Ray") {
+                    _ = g.out.append("_vx_make_Ray(");
+                    mut bool found_o = false;
+                    for (ni, fname in e.field_names) {
+                        if (fname == "origin") { emit_expr(g, e.args[ni]); found_o = true; break; }
+                    }
+                    if (!found_o) _ = g.out.append("float3(0.0, 0.0, 0.0)");
+                    _ = g.out.append(", ");
+                    mut bool found_d = false;
+                    for (ni, fname in e.field_names) {
+                        if (fname == "dir") { emit_expr(g, e.args[ni]); found_d = true; break; }
+                    }
+                    if (!found_d) _ = g.out.append("float3(0.0, 0.0, 1.0)");
+                    _ = g.out.append(")");
+                } else if (ty.owner == "gpu.shader" && ty.name == "RayHit") {
+                    _ = g.out.append("(_vx_RayHit)0");
+                } else {
+                    _ = g.out.append("0");
+                }
+            }
+        },
+        ExprKindIR.Call => {
+            emit_call(g, e);
+        },
+        else => {
+            unsupported(g, e.span, "this expression is not supported yet");
+            _ = g.out.append("0");
+        },
+    }
+}
+
+void emit_call(mut HlslGen* g, ExprIR* e) {
+    if (e.text.len > 0) {
+        if (e.owner == "std.math.vec") {
+            if (e.text == "add") { _ = g.out.append("("); emit_expr(g, e.lhs); _ = g.out.append(" + "); emit_expr(g, e.args[0]); _ = g.out.append(")"); return; }
+            if (e.text == "sub") { _ = g.out.append("("); emit_expr(g, e.lhs); _ = g.out.append(" - "); emit_expr(g, e.args[0]); _ = g.out.append(")"); return; }
+            if (e.text == "mul") { _ = g.out.append("("); emit_expr(g, e.lhs); _ = g.out.append(" * "); emit_expr(g, e.args[0]); _ = g.out.append(")"); return; }
+            if (e.text == "scale") { _ = g.out.append("("); emit_expr(g, e.lhs); _ = g.out.append(" * "); emit_expr(g, e.args[0]); _ = g.out.append(")"); return; }
+            if (e.text == "neg") { _ = g.out.append("(-"); emit_expr(g, e.lhs); _ = g.out.append(")"); return; }
+            if (e.text == "dot") { _ = g.out.append("dot("); emit_expr(g, e.lhs); _ = g.out.append(", "); emit_expr(g, e.args[0]); _ = g.out.append(")"); return; }
+            if (e.text == "cross") { _ = g.out.append("cross("); emit_expr(g, e.lhs); _ = g.out.append(", "); emit_expr(g, e.args[0]); _ = g.out.append(")"); return; }
+            if (e.text == "length") { _ = g.out.append("length("); emit_expr(g, e.lhs); _ = g.out.append(")"); return; }
+            if (e.text == "length_sq") { _ = g.out.append("dot("); emit_expr(g, e.lhs); _ = g.out.append(", "); emit_expr(g, e.lhs); _ = g.out.append(")"); return; }
+            if (e.text == "normalize") { _ = g.out.append("normalize("); emit_expr(g, e.lhs); _ = g.out.append(")"); return; }
+            if (e.text == "distance") { _ = g.out.append("distance("); emit_expr(g, e.lhs); _ = g.out.append(", "); emit_expr(g, e.args[0]); _ = g.out.append(")"); return; }
+            if (e.text == "lerp") { _ = g.out.append("lerp("); emit_expr(g, e.lhs); _ = g.out.append(", "); emit_expr(g, e.args[0]); _ = g.out.append(", "); emit_expr(g, e.args[1]); _ = g.out.append(")"); return; }
+            if (e.text == "min") { _ = g.out.append("min("); emit_expr(g, e.lhs); _ = g.out.append(", "); emit_expr(g, e.args[0]); _ = g.out.append(")"); return; }
+            if (e.text == "max") { _ = g.out.append("max("); emit_expr(g, e.lhs); _ = g.out.append(", "); emit_expr(g, e.args[0]); _ = g.out.append(")"); return; }
+            if (e.text == "abs") { _ = g.out.append("abs("); emit_expr(g, e.lhs); _ = g.out.append(")"); return; }
+            if (e.text == "reflect") { _ = g.out.append("reflect("); emit_expr(g, e.lhs); _ = g.out.append(", "); emit_expr(g, e.args[0]); _ = g.out.append(")"); return; }
+        }
+        if (e.owner == "std.math.mat") {
+            if (e.text == "mul" || e.text == "mul_vec4") {
+                _ = g.out.append("mul(");
+                emit_expr(g, e.lhs);
+                _ = g.out.append(", ");
+                emit_expr(g, e.args[0]);
+                _ = g.out.append(")");
+                return;
+            }
+            if (e.text == "transform_point") {
+                _ = g.out.append("mul(");
+                emit_expr(g, e.lhs);
+                _ = g.out.append(", float4(");
+                emit_expr(g, e.args[0]);
+                _ = g.out.append(", 1.0)).xyz");
+                return;
+            }
+            if (e.text == "transform_vector") {
+                _ = g.out.append("mul((float3x3)");
+                emit_expr(g, e.lhs);
+                _ = g.out.append(", ");
+                emit_expr(g, e.args[0]);
+                _ = g.out.append(")");
+                return;
+            }
+            if (e.text == "transpose") { _ = g.out.append("transpose("); emit_expr(g, e.lhs); _ = g.out.append(")"); return; }
+            if (e.text == "determinant") { _ = g.out.append("determinant("); emit_expr(g, e.lhs); _ = g.out.append(")"); return; }
+        }
+        _ = g.out.append(e.text);
+        _ = g.out.append("(");
+        emit_expr(g, e.lhs);
+        for (a in e.args) {
+            _ = g.out.append(", ");
+            emit_expr(g, a);
+        }
+        _ = g.out.append(")");
+        return;
+    }
+
+    ExprIR* callee = g.m.expr_at(e.lhs);
+    if (callee.kind == ExprKindIR.Func) {
+        if (callee.owner == "std.math.vec") {
+            if (callee.text == "vec2" || callee.text == "vec3" || callee.text == "vec4") {
+                if (callee.text == "vec2") _ = g.out.append("float2(");
+                else if (callee.text == "vec3") _ = g.out.append("float3(");
+                else _ = g.out.append("float4(");
+                for (i, a in e.args) {
+                    if (i > 0) _ = g.out.append(", ");
+                    emit_expr(g, a);
+                }
+                _ = g.out.append(")");
+                return;
+            }
+        }
+        if (callee.owner == "std.math") {
+            mut string fn_name = callee.text;
+            if (fn_name == "abs_f") fn_name = "abs";
+            else if (fn_name == "min_f") fn_name = "min";
+            else if (fn_name == "max_f") fn_name = "max";
+            else if (fn_name == "clamp_f") fn_name = "clamp";
+            else if (fn_name == "fract") fn_name = "frac";
+            _ = g.out.append(fn_name);
+            _ = g.out.append("(");
+            for (i, a in e.args) {
+                if (i > 0) _ = g.out.append(", ");
+                emit_expr(g, a);
+            }
+            _ = g.out.append(")");
+            return;
+        }
+        if (callee.owner == "gpu.shader") {
+            emit_gpu_intrinsic(g, callee.text, e);
+            return;
+        }
+        _ = g.out.append(callee.text);
+        _ = g.out.append("(");
+        for (i, a in e.args) {
+            if (i > 0) _ = g.out.append(", ");
+            emit_expr(g, a);
+        }
+        _ = g.out.append(")");
+        return;
+    }
+    unsupported(g, e.span, "this call is not supported yet");
+    _ = g.out.append("0");
+}
+
+string find_first_sampler_field(HlslGen* g) {
+    for (b in g.bindings) {
+        if (b.kind == reflect.BIND_SAMPLER) return b.field_name;
+    }
+    return "";
+}
+
+void emit_raw_buf_load(mut HlslGen* g, string field_name, u32 idx_expr, u32 res_tid) {
+    TypeIR* ty = g.m.type_at(res_tid);
+    u32 vl = reflect.vec_lanes(ty);
+    if (vl == 2) {
+        _ = g.out.append("asfloat(_vx_buf_");
+        _ = g.out.append(field_name);
+        _ = g.out.append(".Load2(((uint)(");
+        emit_expr(g, idx_expr);
+        _ = g.out.append(")) * 8u))");
+        return;
+    }
+    if (vl == 3) {
+        _ = g.out.append("asfloat(_vx_buf_");
+        _ = g.out.append(field_name);
+        _ = g.out.append(".Load3(((uint)(");
+        emit_expr(g, idx_expr);
+        _ = g.out.append(")) * 12u))");
+        return;
+    }
+    if (vl == 4) {
+        _ = g.out.append("asfloat(_vx_buf_");
+        _ = g.out.append(field_name);
+        _ = g.out.append(".Load4(((uint)(");
+        emit_expr(g, idx_expr);
+        _ = g.out.append(")) * 16u))");
+        return;
+    }
+    if (ty.kind == TypeKind.Prim && ty.name == "f32") {
+        _ = g.out.append("asfloat(_vx_buf_");
+        _ = g.out.append(field_name);
+        _ = g.out.append(".Load(((uint)(");
+        emit_expr(g, idx_expr);
+        _ = g.out.append(")) * 4u))");
+        return;
+    }
+    if (ty.kind == TypeKind.Prim && (ty.name == "i32" || ty.name == "i16" || ty.name == "i8")) {
+        _ = g.out.append("asint(_vx_buf_");
+        _ = g.out.append(field_name);
+        _ = g.out.append(".Load(((uint)(");
+        emit_expr(g, idx_expr);
+        _ = g.out.append(")) * 4u))");
+        return;
+    }
+    _ = g.out.append("_vx_buf_");
+    _ = g.out.append(field_name);
+    _ = g.out.append(".Load(((uint)(");
+    emit_expr(g, idx_expr);
+    _ = g.out.append(")) * 4u)");
+}
+
+void emit_raw_buf_store(mut HlslGen* g, string field_name, u32 idx_expr, u32 val_expr) {
+    TypeIR* ty = g.m.type_at(g.m.expr_at(val_expr).ty);
+    u32 vl = reflect.vec_lanes(ty);
+    if (vl == 2) {
+        _ = g.out.append("_vx_buf_");
+        _ = g.out.append(field_name);
+        _ = g.out.append(".Store2(((uint)(");
+        emit_expr(g, idx_expr);
+        _ = g.out.append(")) * 8u, asuint(");
+        emit_expr(g, val_expr);
+        _ = g.out.append("))");
+        return;
+    }
+    if (vl == 3) {
+        _ = g.out.append("_vx_buf_");
+        _ = g.out.append(field_name);
+        _ = g.out.append(".Store3(((uint)(");
+        emit_expr(g, idx_expr);
+        _ = g.out.append(")) * 12u, asuint(");
+        emit_expr(g, val_expr);
+        _ = g.out.append("))");
+        return;
+    }
+    if (vl == 4) {
+        _ = g.out.append("_vx_buf_");
+        _ = g.out.append(field_name);
+        _ = g.out.append(".Store4(((uint)(");
+        emit_expr(g, idx_expr);
+        _ = g.out.append(")) * 16u, asuint(");
+        emit_expr(g, val_expr);
+        _ = g.out.append("))");
+        return;
+    }
+    if (ty.kind == TypeKind.Prim && (ty.name == "f32" || ty.name == "i32" || ty.name == "i16" || ty.name == "i8")) {
+        _ = g.out.append("_vx_buf_");
+        _ = g.out.append(field_name);
+        _ = g.out.append(".Store(((uint)(");
+        emit_expr(g, idx_expr);
+        _ = g.out.append(")) * 4u, asuint(");
+        emit_expr(g, val_expr);
+        _ = g.out.append("))");
+        return;
+    }
+    _ = g.out.append("_vx_buf_");
+    _ = g.out.append(field_name);
+    _ = g.out.append(".Store(((uint)(");
+    emit_expr(g, idx_expr);
+    _ = g.out.append(")) * 4u, (uint)(");
+    emit_expr(g, val_expr);
+    _ = g.out.append("))");
+}
+
+void emit_gpu_intrinsic(mut HlslGen* g, string name, ExprIR* e) {
+    if (name == "global_id" || name == "local_id" || name == "group_id") {
+        mut string v = "_vx_gid";
+        if (name == "local_id") v = "_vx_lid";
+        else if (name == "group_id") v = "_vx_wid";
+        _ = g.out.append(v);
+        ExprIR* dim = g.m.expr_at(e.args[0]);
+        if (dim.kind == ExprKindIR.Int) {
+            if (dim.uval == 0) _ = g.out.append(".x");
+            else if (dim.uval == 1) _ = g.out.append(".y");
+            else _ = g.out.append(".z");
+        } else {
+            _ = g.out.append("[");
+            emit_expr(g, e.args[0]);
+            _ = g.out.append("]");
+        }
+        return;
+    }
+    if (name == "vertex_index") { _ = g.out.append("_vx_vid"); return; }
+    if (name == "instance_index") { _ = g.out.append("_vx_iid"); return; }
+    if (name == "barrier") { _ = g.out.append("GroupMemoryBarrierWithGroupSync()"); return; }
+    if (name == "discard") { _ = g.out.append("discard"); return; }
+    if (name == "ddx" || name == "ddx_vec2" || name == "ddx_vec3" || name == "ddx_vec4") {
+        _ = g.out.append("ddx("); emit_expr(g, e.args[0]); _ = g.out.append(")"); return;
+    }
+    if (name == "ddy" || name == "ddy_vec2" || name == "ddy_vec3" || name == "ddy_vec4") {
+        _ = g.out.append("ddy("); emit_expr(g, e.args[0]); _ = g.out.append(")"); return;
+    }
+    if (name == "sample") {
+        var tf = push_field_name(g, e.args[0]);
+        var sf = push_field_name(g, e.args[1]);
+        _ = g.out.append("_vx_tex_");
+        if (tf.is_some()) _ = g.out.append(tf.unwrap());
+        else _ = g.out.append("0");
+        _ = g.out.append(".Sample(_vx_smp_");
+        if (sf.is_some()) {
+            _ = g.out.append(sf.unwrap());
+        } else {
+            string fallback_smp = find_first_sampler_field(g);
+            if (fallback_smp.len > 0) _ = g.out.append(fallback_smp);
+            else _ = g.out.append("0");
+        }
+        _ = g.out.append(", ");
+        emit_expr(g, e.args[2]);
+        _ = g.out.append(")");
+        return;
+    }
+    if (name == "sample_lod") {
+        var tf = push_field_name(g, e.args[0]);
+        var sf = push_field_name(g, e.args[1]);
+        _ = g.out.append("_vx_tex_");
+        if (tf.is_some()) _ = g.out.append(tf.unwrap());
+        else _ = g.out.append("0");
+        _ = g.out.append(".SampleLevel(_vx_smp_");
+        if (sf.is_some()) {
+            _ = g.out.append(sf.unwrap());
+        } else {
+            string fallback_smp = find_first_sampler_field(g);
+            if (fallback_smp.len > 0) _ = g.out.append(fallback_smp);
+            else _ = g.out.append("0");
+        }
+        _ = g.out.append(", ");
+        emit_expr(g, e.args[2]);
+        _ = g.out.append(", ");
+        emit_expr(g, e.args[3]);
+        _ = g.out.append(")");
+        return;
+    }
+    if (name == "texel_fetch") {
+        var tf = push_field_name(g, e.args[0]);
+        _ = g.out.append("_vx_tex_");
+        if (tf.is_some()) _ = g.out.append(tf.unwrap());
+        else _ = g.out.append("0");
+        _ = g.out.append(".Load(int3(");
+        emit_expr(g, e.args[1]);
+        _ = g.out.append(", ");
+        emit_expr(g, e.args[2]);
+        _ = g.out.append(", ");
+        emit_expr(g, e.args[3]);
+        _ = g.out.append("))");
+        return;
+    }
+    if (string.starts_with(name, "buffer_load")) {
+        var f = push_field_name(g, e.args[0]);
+        mut string fname = "0";
+        if (f.is_some()) fname = f.unwrap();
+        emit_raw_buf_load(g, fname, e.args[1], e.ty);
+        return;
+    }
+    if (string.starts_with(name, "buffer_store")) {
+        var f = push_field_name(g, e.args[0]);
+        mut string fname = "0";
+        if (f.is_some()) fname = f.unwrap();
+        emit_raw_buf_store(g, fname, e.args[1], e.args[2]);
+        return;
+    }
+    if (name == "atomic_add_u32" || name == "atomic_add_i32") {
+        var f = push_field_name(g, e.args[0]);
+        mut string fname = "0";
+        if (f.is_some()) fname = f.unwrap();
+        _ = g.out.append("_vx_atomic_add_");
+        _ = g.out.append(fname);
+        _ = g.out.append("(((uint)(");
+        emit_expr(g, e.args[1]);
+        _ = g.out.append(")) * 4u, (uint)(");
+        emit_expr(g, e.args[2]);
+        _ = g.out.append("))");
+        return;
+    }
+    if (name == "trace_ray_any" && e.args.len >= 4) {
+        var f = push_field_name(g, e.args[0]);
+        mut string fname = "0";
+        if (f.is_some()) fname = f.unwrap();
+        _ = g.out.append("_vx_trace_ray_any_");
+        _ = g.out.append(fname);
+        _ = g.out.append("(");
+        emit_expr(g, e.args[1]);
+        _ = g.out.append(", ");
+        emit_expr(g, e.args[2]);
+        _ = g.out.append(", ");
+        emit_expr(g, e.args[3]);
+        _ = g.out.append(")");
+        return;
+    }
+    if (name == "trace_ray_closest" && e.args.len >= 4) {
+        var f = push_field_name(g, e.args[0]);
+        mut string fname = "0";
+        if (f.is_some()) fname = f.unwrap();
+        _ = g.out.append("_vx_trace_ray_closest_");
+        _ = g.out.append(fname);
+        _ = g.out.append("(");
+        emit_expr(g, e.args[1]);
+        _ = g.out.append(", ");
+        emit_expr(g, e.args[2]);
+        _ = g.out.append(", ");
+        emit_expr(g, e.args[3]);
+        _ = g.out.append(")");
+        return;
+    }
+    unsupported(g, e.span, "this `gpu` intrinsic is not supported yet");
+    _ = g.out.append("0");
+}
+
+void emit_stmt(mut HlslGen* g, u32 sid, bool is_entry) {
+    StmtIR* s = g.m.stmt_at(sid);
+    match (s.kind) {
+        StmtKindIR.Block => {
+            pad(g);
+            _ = g.out.append("{\n");
+            g.indent += 1;
+            for (sub in s.stmts) {
+                emit_stmt(g, sub, is_entry);
+            }
+            g.indent -= 1;
+            pad(g);
+            _ = g.out.append("}\n");
+        },
+        StmtKindIR.Var => {
+            pad(g);
+            emit_hlsl_type(g, s.var_ty);
+            _ = g.out.append(" ");
+            _ = g.out.append(s.name);
+            emit_array_suffix(g, s.var_ty);
+            if (s.expr >= 0) {
+                _ = g.out.append(" = ");
+                emit_expr(g, s.expr as u32);
+            }
+            _ = g.out.append(";\n");
+        },
+        StmtKindIR.Expr => {
+            pad(g);
+            emit_expr(g, s.expr as u32);
+            _ = g.out.append(";\n");
+        },
+        StmtKindIR.Return => {
+            if (is_entry) {
+                if (g.stage == reflect.STAGE_VERTEX && s.expr >= 0 && g.vout_struct_idx >= 0) {
+                    StructIR* vout = &g.m.structs[g.vout_struct_idx as usize];
+                    pad(g);
+                    _ = g.out.append(vout.name);
+                    _ = g.out.append(" _vx_ret = ");
+                    emit_expr(g, s.expr as u32);
+                    _ = g.out.append(";\n");
+                    pad(g);
+                    _ = g.out.append("_vx_VSOut _vx_out;\n");
+                    for (fl in vout.fields) {
+                        pad(g);
+                        _ = g.out.append("_vx_out.");
+                        _ = g.out.append(fl.name);
+                        _ = g.out.append(" = _vx_ret.");
+                        _ = g.out.append(fl.name);
+                        _ = g.out.append(";\n");
+                    }
+                    pad(g);
+                    _ = g.out.append("return _vx_out;\n");
+                } else if (g.stage == reflect.STAGE_FRAGMENT && s.expr >= 0) {
+                    pad(g);
+                    _ = g.out.append("return ");
+                    emit_expr(g, s.expr as u32);
+                    _ = g.out.append(";\n");
+                } else {
+                    pad(g);
+                    _ = g.out.append("return;\n");
+                }
+            } else {
+                pad(g);
+                if (s.expr >= 0) {
+                    _ = g.out.append("return ");
+                    emit_expr(g, s.expr as u32);
+                    _ = g.out.append(";\n");
+                } else {
+                    _ = g.out.append("return;\n");
+                }
+            }
+        },
+        StmtKindIR.If => {
+            pad(g);
+            _ = g.out.append("if (");
+            emit_expr(g, s.expr as u32);
+            _ = g.out.append(")\n");
+            emit_stmt(g, s.body as u32, is_entry);
+            if (s.other_stmt >= 0) {
+                pad(g);
+                _ = g.out.append("else\n");
+                emit_stmt(g, s.other_stmt as u32, is_entry);
+            }
+        },
+        StmtKindIR.While => {
+            pad(g);
+            _ = g.out.append("while (");
+            emit_expr(g, s.expr as u32);
+            _ = g.out.append(")\n");
+            emit_stmt(g, s.body as u32, is_entry);
+        },
+        StmtKindIR.ForRange => {
+            pad(g);
+            _ = g.out.append("for (");
+            emit_hlsl_type(g, s.var_ty);
+            _ = g.out.append(" ");
+            _ = g.out.append(s.name);
+            _ = g.out.append(" = ");
+            emit_expr(g, s.expr as u32);
+            _ = g.out.append("; ");
+            _ = g.out.append(s.name);
+            _ = g.out.append(" < ");
+            emit_expr(g, s.expr2 as u32);
+            _ = g.out.append("; ");
+            _ = g.out.append(s.name);
+            _ = g.out.append(" += 1)\n");
+            emit_stmt(g, s.body as u32, is_entry);
+        },
+        StmtKindIR.Discard => {
+            // `_ = call();` still runs the call; `_ = name;` has no effect.
+            if (g.m.expr_at(s.expr as u32).kind != ExprKindIR.Local) {
+                pad(g);
+                emit_expr(g, s.expr as u32);
+                _ = g.out.append(";\n");
+            }
+        },
+        StmtKindIR.Break => { pad(g); _ = g.out.append("break;\n"); },
+        StmtKindIR.Continue => { pad(g); _ = g.out.append("continue;\n"); },
+        else => {
+            unsupported(g, s.span, "this statement is not supported yet");
+        },
+    }
+}
+
+void append_packoffset(mut StringBuilder* out, u32 byte_offset) {
+    u32 reg = byte_offset / 16;
+    u32 comp = (byte_offset % 16) / 4;
+    _ = out.append(" : packoffset(c");
+    reflect.append_u64(out, reg as u64);
+    if (comp == 1) _ = out.append(".y");
+    else if (comp == 2) _ = out.append(".z");
+    else if (comp == 3) _ = out.append(".w");
+    _ = out.append(")");
+}
+
+/// Emits complete HLSL SM 5.0 source for one shader entry point `f`.
+pub HlslOutput emit_entry(
+    ModuleIR* m,
+    FuncIR* f,
+    u32 stage,
+    u32 local_x,
+    u32 local_y,
+    u32 local_z,
+    BindingInfo[] bindings
+) {
+    if (stage != reflect.STAGE_VERTEX && stage != reflect.STAGE_FRAGMENT && stage != reflect.STAGE_COMPUTE) {
+        return HlslOutput {};
+    }
+    // Only Vertex, Fragment, and Compute are lowered to SM 5.0 HLSL
+    if (stage != reflect.STAGE_VERTEX && stage != reflect.STAGE_FRAGMENT && stage != reflect.STAGE_COMPUTE) {
+        return HlslOutput { source: "" };
+    }
+
+    mut string push_param = "";
+    mut i64 push_struct_idx = -1;
+    mut string vin_param = "";
+    mut i64 vin_struct_idx = -1;
+    for (p in f.params) {
+        TypeIR* pt = m.type_at(p.ty);
+        if (pt.kind == TypeKind.Ptr) {
+            TypeIR* elem = m.type_at(pt.elem);
+            if (elem.kind == TypeKind.Struct && elem.local >= 0) {
+                StructIR* ps = &m.structs[elem.local as usize];
+                if (reflect.has_attr(ps.attrs, "push")) {
+                    push_param = p.name;
+                    push_struct_idx = elem.local;
+                }
+            }
+        } else if (pt.kind == TypeKind.Struct && pt.local >= 0) {
+            StructIR* ps = &m.structs[pt.local as usize];
+            if (reflect.has_attr(ps.attrs, "push")) {
+                push_param = p.name;
+                push_struct_idx = pt.local;
+            } else {
+                vin_param = p.name;
+                vin_struct_idx = pt.local;
+            }
+        }
+    }
+
+    mut i64 vout_struct_idx = -1;
+    TypeIR* ret_ty = m.type_at(f.ret);
+    if (ret_ty.kind == TypeKind.Struct && ret_ty.local >= 0) {
+        vout_struct_idx = ret_ty.local;
+    }
+
+    mut HlslGen g = HlslGen {
+        m: m,
+        out: builder.create(ctx.allocator),
+        indent: 0,
+        stage: stage,
+        push_param: push_param,
+        vin_param: vin_param,
+        push_struct_idx: push_struct_idx,
+        vin_struct_idx: vin_struct_idx,
+        vout_struct_idx: vout_struct_idx,
+        bindings: bindings,
+    };
+
+    _ = g.out.append("// Generated by Vex `gpu` module kind (HLSL) from `");
+    _ = g.out.append(m.path);
+    _ = g.out.append(".");
+    _ = g.out.append(f.name);
+    _ = g.out.append("`\n\n");
+
+    // Emit Ray / RayHit structs when the module uses ray queries or Ray/RayHit types
+    mut bool need_ray_types = false;
+    for (b in bindings) {
+        if (b.kind == reflect.BIND_TLAS) { need_ray_types = true; break; }
+    }
+    if (!need_ray_types) {
+        for (ty in m.types) {
+            if ((ty.owner == "std.math.geom" && ty.name == "Ray") || (ty.owner == "gpu.shader" && ty.name == "RayHit")) {
+                need_ray_types = true;
+                break;
+            }
+        }
+    }
+    if (need_ray_types) {
+        _ = g.out.append("struct _vx_Ray {\n    float3 origin;\n    float3 dir;\n};\n");
+        _ = g.out.append("_vx_Ray _vx_make_Ray(float3 _o, float3 _d) { _vx_Ray _r; _r.origin = _o; _r.dir = _d; return _r; }\n");
+        _ = g.out.append("struct _vx_RayHit {\n    bool hit;\n    float t;\n    uint instance_id;\n    uint custom_index;\n    uint primitive_id;\n    float2 barycentrics;\n    bool front_face;\n};\n\n");
+    }
+
+    // Emit local non-push structs + constructor helpers `_vx_make_<Name>`
+    for (si, st in m.structs) {
+        if (si as i64 == push_struct_idx) continue;
+        _ = g.out.append("struct ");
+        _ = g.out.append(st.name);
+        _ = g.out.append(" {\n");
+        for (fl in st.fields) {
+            _ = g.out.append("    ");
+            emit_hlsl_type(&mut g, fl.ty);
+            _ = g.out.append(" ");
+            _ = g.out.append(fl.name);
+            emit_array_suffix(&mut g, fl.ty);
+            _ = g.out.append(";\n");
+        }
+        _ = g.out.append("};\n\n");
+
+        // Helper constructor for struct literal expressions
+        _ = g.out.append(st.name);
+        _ = g.out.append(" _vx_make_");
+        _ = g.out.append(st.name);
+        _ = g.out.append("(");
+        for (fi, fl in st.fields) {
+            if (fi > 0) _ = g.out.append(", ");
+            emit_hlsl_type(&mut g, fl.ty);
+            _ = g.out.append(" _f_");
+            _ = g.out.append(fl.name);
+            emit_array_suffix(&mut g, fl.ty);
+        }
+        _ = g.out.append(") {\n    ");
+        _ = g.out.append(st.name);
+        _ = g.out.append(" _r;\n");
+        for (fl in st.fields) {
+            _ = g.out.append("    _r.");
+            _ = g.out.append(fl.name);
+            _ = g.out.append(" = _f_");
+            _ = g.out.append(fl.name);
+            _ = g.out.append(";\n");
+        }
+        _ = g.out.append("    return _r;\n}\n\n");
+    }
+
+    // Emit push constant buffer `cbuffer _vx_push_block : register(b0)` with explicit packoffset
+    if (push_struct_idx >= 0) {
+        StructIR* ps = &m.structs[push_struct_idx as usize];
+        bool auto_pad = reflect.has_attr(ps.attrs, "auto_pad");
+        mut u32 off = 0;
+        _ = g.out.append("cbuffer _vx_push_block : register(b0) {\n");
+        for (fl in ps.fields) {
+            mut reflect.LayoutInfo l = reflect.c_layout(m, fl.ty);
+            if (auto_pad) l = reflect.gpu_std430_layout(m, fl.ty);
+            off = reflect.align_up(off, l.align);
+            _ = g.out.append("    ");
+            TypeIR* ft = m.type_at(fl.ty);
+            if (reflect.mat_dim(ft) > 0) {
+                _ = g.out.append("column_major ");
+            }
+            emit_hlsl_type(&mut g, fl.ty);
+            _ = g.out.append(" _vx_u_");
+            _ = g.out.append(fl.name);
+            emit_array_suffix(&mut g, fl.ty);
+            append_packoffset(&mut g.out, off);
+            _ = g.out.append(";\n");
+            off += l.size;
+        }
+        _ = g.out.append("};\n\n");
+
+        // Emit bound resources matching `reflect.collect_push_bindings` slot indices
+        for (b in bindings) {
+            if (b.kind == reflect.BIND_TEXTURE) {
+                _ = g.out.append("Texture2D _vx_tex_");
+                _ = g.out.append(b.field_name);
+                _ = g.out.append(" : register(t");
+                reflect.append_u64(&mut g.out, b.slot as u64);
+                _ = g.out.append(");\n");
+            } else if (b.kind == reflect.BIND_SAMPLER) {
+                _ = g.out.append("SamplerState _vx_smp_");
+                _ = g.out.append(b.field_name);
+                _ = g.out.append(" : register(s");
+                reflect.append_u64(&mut g.out, b.slot as u64);
+                _ = g.out.append(");\n");
+            } else if (b.kind == reflect.BIND_BUFFER) {
+                _ = g.out.append("RWByteAddressBuffer _vx_buf_");
+                _ = g.out.append(b.field_name);
+                _ = g.out.append(" : register(u");
+                reflect.append_u64(&mut g.out, b.slot as u64);
+                _ = g.out.append(");\n");
+                _ = g.out.append("uint _vx_atomic_add_");
+                _ = g.out.append(b.field_name);
+                _ = g.out.append("(uint byte_off, uint val) { uint _orig = 0u; _vx_buf_");
+                _ = g.out.append(b.field_name);
+                _ = g.out.append(".InterlockedAdd(byte_off, val, _orig); return _orig; }\n");
+            } else if (b.kind == reflect.BIND_TLAS) {
+                _ = g.out.append("RaytracingAccelerationStructure _vx_tlas_");
+                _ = g.out.append(b.field_name);
+                _ = g.out.append(" : register(t");
+                reflect.append_u64(&mut g.out, b.slot as u64);
+                _ = g.out.append(", space1);\n");
+                _ = g.out.append("bool _vx_trace_ray_any_");
+                _ = g.out.append(b.field_name);
+                _ = g.out.append("(_vx_Ray _ray, float _tmin, float _tmax) {\n");
+                _ = g.out.append("    RayDesc _rd; _rd.Origin = _ray.origin; _rd.Direction = _ray.dir; _rd.TMin = _tmin; _rd.TMax = _tmax;\n");
+                _ = g.out.append("    RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> _q;\n");
+                _ = g.out.append("    _q.TraceRayInline(_vx_tlas_");
+                _ = g.out.append(b.field_name);
+                _ = g.out.append(", RAY_FLAG_NONE, 0xFF, _rd);\n");
+                _ = g.out.append("    while (_q.Proceed()) {}\n");
+                _ = g.out.append("    return _q.CommittedStatus() == COMMITTED_TRIANGLE_HIT;\n}\n");
+                _ = g.out.append("_vx_RayHit _vx_trace_ray_closest_");
+                _ = g.out.append(b.field_name);
+                _ = g.out.append("(_vx_Ray _ray, float _tmin, float _tmax) {\n");
+                _ = g.out.append("    RayDesc _rd; _rd.Origin = _ray.origin; _rd.Direction = _ray.dir; _rd.TMin = _tmin; _rd.TMax = _tmax;\n");
+                _ = g.out.append("    RayQuery<RAY_FLAG_FORCE_OPAQUE> _q;\n");
+                _ = g.out.append("    _q.TraceRayInline(_vx_tlas_");
+                _ = g.out.append(b.field_name);
+                _ = g.out.append(", RAY_FLAG_NONE, 0xFF, _rd);\n");
+                _ = g.out.append("    while (_q.Proceed()) {}\n");
+                _ = g.out.append("    _vx_RayHit _res = (_vx_RayHit)0;\n");
+                _ = g.out.append("    if (_q.CommittedStatus() == COMMITTED_TRIANGLE_HIT) {\n");
+                _ = g.out.append("        _res.hit = true;\n");
+                _ = g.out.append("        _res.t = _q.CommittedRayT();\n");
+                _ = g.out.append("        _res.instance_id = _q.CommittedInstanceIndex();\n");
+                _ = g.out.append("        _res.custom_index = _q.CommittedInstanceID();\n");
+                _ = g.out.append("        _res.primitive_id = _q.CommittedPrimitiveIndex();\n");
+                _ = g.out.append("        _res.barycentrics = _q.CommittedTriangleBarycentrics();\n");
+                _ = g.out.append("        _res.front_face = _q.CommittedTriangleFrontFace();\n");
+                _ = g.out.append("    }\n");
+                _ = g.out.append("    return _res;\n}\n");
+            }
+        }
+        if (bindings.len > 0) _ = g.out.append("\n");
+    }
+
+    // Emit stage I/O structs with HLSL semantics
+    if (stage == reflect.STAGE_VERTEX) {
+        if (vin_struct_idx >= 0) {
+            StructIR* vin = &m.structs[vin_struct_idx as usize];
+            _ = g.out.append("struct _vx_VSIn {\n");
+            mut u32 next_loc = 0;
+            for (fl in vin.fields) {
+                var la = reflect.get_attr_arg(fl.attrs, "location", "slot");
+                mut u32 loc = next_loc;
+                if (la.is_some()) loc = reflect.parse_u32_or(la.unwrap(), next_loc);
+                next_loc = loc + 1;
+                _ = g.out.append("    ");
+                emit_hlsl_type(&mut g, fl.ty);
+                _ = g.out.append(" ");
+                _ = g.out.append(fl.name);
+                _ = g.out.append(" : TEXCOORD");
+                reflect.append_u64(&mut g.out, loc as u64);
+                _ = g.out.append(";\n");
+            }
+            _ = g.out.append("};\n\n");
+        }
+        if (vout_struct_idx >= 0) {
+            StructIR* vout = &m.structs[vout_struct_idx as usize];
+            _ = g.out.append("struct _vx_VSOut {\n");
+            mut u32 next_loc = 0;
+            for (fl in vout.fields) {
+                var bi = reflect.get_attr_arg(fl.attrs, "builtin", "name");
+                _ = g.out.append("    ");
+                emit_hlsl_type(&mut g, fl.ty);
+                _ = g.out.append(" ");
+                _ = g.out.append(fl.name);
+                if (bi.is_some() && bi.unwrap() == "position") {
+                    _ = g.out.append(" : SV_Position;\n");
+                } else {
+                    var la = reflect.get_attr_arg(fl.attrs, "location", "slot");
+                    mut u32 loc = next_loc;
+                    if (la.is_some()) loc = reflect.parse_u32_or(la.unwrap(), next_loc);
+                    next_loc = loc + 1;
+                    _ = g.out.append(" : TEXCOORD");
+                    reflect.append_u64(&mut g.out, loc as u64);
+                    _ = g.out.append(";\n");
+                }
+            }
+            _ = g.out.append("};\n\n");
+        }
+    } else if (stage == reflect.STAGE_FRAGMENT) {
+        if (vin_struct_idx >= 0) {
+            StructIR* vin = &m.structs[vin_struct_idx as usize];
+            _ = g.out.append("struct _vx_PSIn {\n");
+            mut u32 next_loc = 0;
+            for (fl in vin.fields) {
+                var bi = reflect.get_attr_arg(fl.attrs, "builtin", "name");
+                _ = g.out.append("    ");
+                emit_hlsl_type(&mut g, fl.ty);
+                _ = g.out.append(" ");
+                _ = g.out.append(fl.name);
+                if (bi.is_some() && bi.unwrap() == "position") {
+                    _ = g.out.append(" : SV_Position;\n");
+                } else {
+                    var la = reflect.get_attr_arg(fl.attrs, "location", "slot");
+                    mut u32 loc = next_loc;
+                    if (la.is_some()) loc = reflect.parse_u32_or(la.unwrap(), next_loc);
+                    next_loc = loc + 1;
+                    _ = g.out.append(" : TEXCOORD");
+                    reflect.append_u64(&mut g.out, loc as u64);
+                    _ = g.out.append(";\n");
+                }
+            }
+            _ = g.out.append("};\n\n");
+        }
+    }
+
+    // Emit non-entry helper functions
+    mut List<usize> helpers = list.create<usize>(ctx.allocator);
+    reflect.collect_helpers(m, f.body, &mut helpers);
+    for (fi, hf in m.funcs) {
+        mut bool used = false;
+        for (h in helpers.items()) {
+            if (h == fi) used = true;
+        }
+        if (!used) continue;
+        emit_hlsl_type(&mut g, hf.ret);
+        _ = g.out.append(" ");
+        _ = g.out.append(hf.name);
+        _ = g.out.append("(");
+        for (pi, p in hf.params) {
+            if (pi > 0) _ = g.out.append(", ");
+            emit_hlsl_type(&mut g, p.ty);
+            _ = g.out.append(" ");
+            _ = g.out.append(p.name);
+        }
+        _ = g.out.append(")\n");
+        if (hf.body >= 0) {
+            emit_stmt(&mut g, hf.body as u32, false);
+        } else {
+            _ = g.out.append("{}\n");
+        }
+        _ = g.out.append("\n");
+    }
+
+    // Entry point `main`
+    if (stage == reflect.STAGE_VERTEX) {
+        if (vout_struct_idx >= 0) _ = g.out.append("_vx_VSOut main(");
+        else _ = g.out.append("void main(");
+        if (vin_struct_idx >= 0) {
+            _ = g.out.append("_vx_VSIn _vx_in, ");
+        }
+        _ = g.out.append("uint _vx_vid : SV_VertexID, uint _vx_iid : SV_InstanceID) {\n");
+    } else if (stage == reflect.STAGE_FRAGMENT) {
+        _ = g.out.append("float4 main(");
+        if (vin_struct_idx >= 0) {
+            _ = g.out.append("_vx_PSIn _vx_in");
+        }
+        _ = g.out.append(") : SV_Target0 {\n");
+    } else {
+        _ = g.out.append("[numthreads(");
+        reflect.append_u64(&mut g.out, local_x as u64);
+        _ = g.out.append(", ");
+        reflect.append_u64(&mut g.out, local_y as u64);
+        _ = g.out.append(", ");
+        reflect.append_u64(&mut g.out, local_z as u64);
+        _ = g.out.append(")]\n");
+        _ = g.out.append("void main(uint3 _vx_gid : SV_DispatchThreadID, uint3 _vx_lid : SV_GroupThreadID, uint3 _vx_wid : SV_GroupID) {\n");
+    }
+
+    g.indent = 1;
+    if (vin_struct_idx >= 0) {
+        StructIR* vin = &m.structs[vin_struct_idx as usize];
+        pad(&mut g);
+        _ = g.out.append(vin.name);
+        _ = g.out.append(" _vx_vin;\n");
+        for (fl in vin.fields) {
+            pad(&mut g);
+            _ = g.out.append("_vx_vin.");
+            _ = g.out.append(fl.name);
+            _ = g.out.append(" = _vx_in.");
+            _ = g.out.append(fl.name);
+            _ = g.out.append(";\n");
+        }
+    }
+    if (f.body >= 0) {
+        StmtIR* body = m.stmt_at(f.body as u32);
+        if (body.kind == StmtKindIR.Block) {
+            for (sub in body.stmts) {
+                emit_stmt(&mut g, sub, true);
+            }
+        } else {
+            emit_stmt(&mut g, f.body as u32, true);
+        }
+    }
+    _ = g.out.append("}\n");
+
+    mut HlslOutput result = HlslOutput { source: g.out.finish(), unsupported: g.unsupported, unsupported_span: g.unsupported_span };
+    if (result.unsupported.len > 0) result.source = "";
+    return result;
+}

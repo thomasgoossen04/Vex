@@ -1,0 +1,21 @@
+// torture: expect_fail
+// torture: expect_error: E0595
+// A @view may not be stored in a struct field, where mutations of the owner cannot be tracked.
+
+module memsafety_view_stored_in_field;
+
+import std.collections.list;
+import std.collections.list.List;
+
+struct Holder {
+    int[] view;
+}
+
+int main() {
+    mut List<int> xs = list.create<int>(ctx.allocator);
+    defer xs.destroy();
+    _ = xs.push(1);
+    mut Holder h = Holder {};
+    h.view = xs.items();
+    return h.view[0];
+}

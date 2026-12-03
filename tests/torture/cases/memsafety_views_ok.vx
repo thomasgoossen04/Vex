@@ -1,0 +1,60 @@
+// torture: run
+// torture: expect_stdout: memsafety_views_ok 6 hello 3
+// What @view allows: keeping views in locals, re-fetching after a mutation, copying elements out,
+// field-path owners, and taking ownership with List.take_items().
+
+module memsafety_views_ok;
+
+import std.fmt;
+import std.mem;
+import std.collections.list;
+import std.collections.list.List;
+import std.string.builder;
+import std.string.builder.StringBuilder;
+
+struct Table {
+    List<int> rows;
+}
+
+int sum_rows(Table* self) {
+    int[] rows = self.rows.items();
+    mut int total = 0;
+    for (r in rows) total += r;
+    return total;
+}
+
+mut int[] build(usize n) {
+    mut List<int> xs = list.create<int>(ctx.allocator);
+    defer xs.destroy();
+    for (i in 0..n) _ = xs.push(i as int);
+    return xs.take_items().expect("out of memory");
+}
+
+int main() {
+    mut List<int> xs = list.create<int>(ctx.allocator);
+    defer xs.destroy();
+    _ = xs.push(1);
+    int[] mut v = xs.items();
+    mut int[4] copy = [];
+    for (i, x in v) copy[i] = x;
+    _ = xs.push(2);
+    _ = xs.push(3);
+    v = xs.items();
+    assert_eq(v.len, 3 as usize);
+
+    mut Table t = Table { rows: list.create<int>(ctx.allocator) };
+    defer t.rows.destroy();
+    _ = t.rows.extend(v);
+    int total = sum_rows(&t);
+
+    mut StringBuilder sb = builder.create(ctx.allocator);
+    defer sb.destroy();
+    _ = sb.append("hello");
+    string s = sb.view();
+
+    mut int[] owned = build(3);
+    defer mem.free_slice(ctx.allocator, owned);
+
+    fmt.println("memsafety_views_ok {} {} {}", [fmt.i(total), fmt.s(s), fmt.u(owned.len)]);
+    return copy[0] - 1;
+}

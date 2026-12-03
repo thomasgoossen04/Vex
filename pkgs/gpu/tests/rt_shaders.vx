@@ -1,0 +1,72 @@
+/// Raytracing pipeline stages for `shader_exec_test.vx`.
+gpu module rt_shaders;
+
+import std.math.vec.*;
+import std.math.geom.Ray;
+
+@gpu.payload
+pub struct Payload {
+    pub u32 value;
+    pub u32 depth;
+}
+
+@gpu.hit_attrib
+pub struct Hit {
+    pub Vec2 barycentrics;
+}
+
+@gpu.push
+pub struct RtParams {
+    pub gpu.TlasHandle tlas;
+    pub gpu.BufferHandle results;
+}
+
+/// One ray per launch column. The scene has triangles at x = 0, 10 and 20.
+@gpu.ray_gen
+pub void rg_main(RtParams* u) {
+    u32 i = gpu.launch_id(0);
+    Ray ray = Ray { origin: vec3((i as f32) * 10.0, 0.0, -2.0), dir: vec3(0.0, 0.0, 1.0) };
+    mut u32 flags = 0;
+    mut u32 miss_index = 0;
+    mut Ray r = ray;
+    if (i == 3) miss_index = 1;
+    if (i == 4) {
+        flags = gpu.RAY_SKIP_CLOSEST_HIT;
+        r.origin = vec3(0.0, 0.0, -2.0);
+    }
+    mut Payload p = Payload { value: 111, depth: 0 };
+    gpu.trace_ray<Payload>(u.tlas, flags, 0xFF, 0, 0, miss_index, r, 0.001, 100.0, &mut p);
+    gpu.buffer_store<u32>(u.results, i as usize, p.value);
+    gpu.buffer_store<u32>(u.results, 5, gpu.launch_size(0));
+}
+
+@gpu.miss
+pub void miss_main(mut Payload* p) {
+    p.value = 9000 + gpu.launch_id(0);
+}
+
+@gpu.miss
+pub void miss_alternate(mut Payload* p) {
+    p.value = 8000 + (gpu.world_ray_origin().x as u32);
+}
+
+@gpu.closest_hit
+pub void chit_main(mut Payload* p, Hit* hit) {
+    u32 t = (gpu.ray_t_max() + 0.5) as u32;
+    u32 weight = (hit.barycentrics.y * 4.0 + 0.5) as u32;
+    p.value = gpu.instance_custom_index() * 100 + gpu.instance_id() * 10 + t + weight;
+}
+
+/// Traces a second ray at the first triangle and adds what it finds.
+@gpu.closest_hit
+pub void chit_bounce(mut Payload* p, RtParams* u) {
+    mut Payload inner = Payload { value: 0, depth: p.depth + 1 };
+    Ray ray = Ray { origin: vec3(0.0, 0.0, -2.0), dir: gpu.world_ray_direction() };
+    gpu.trace_ray<Payload>(u.tlas, 0, 0xFF, 0, 0, 0, ray, 0.001, 100.0, &mut inner);
+    p.value = 5000 + inner.value;
+}
+
+@gpu.any_hit
+pub void ahit_reject(Hit* hit) {
+    if (hit.barycentrics.x >= 0.0) gpu.ignore_intersection();
+}

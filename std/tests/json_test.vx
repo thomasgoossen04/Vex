@@ -1,0 +1,343 @@
+module json_test;
+
+import std.core.*;
+import std.io;
+import std.json;
+import std.pack;
+import std.json.ErrorKind;
+import std.json.Member;
+import std.json.Value;
+import std.mem.arena_allocator.ArenaAllocator;
+import std.mem.heap_allocator.HeapAllocator;
+import std.string;
+import std.string.builder;
+import std.string.builder.StringBuilder;
+
+/// Parses `text` with `arena` and returns the error kind (fails the test if parsing succeeds).
+ErrorKind parse_err(mut ArenaAllocator* arena, string text) {
+    var r = json.parse(arena, text);
+    assert(r.is_err(), "expected a parse error");
+    return r.unwrap_err().kind;
+}
+
+/// Re-serializes `text` into `sb` and reports whether the result equals `expected`.
+bool roundtrip(mut ArenaAllocator* arena, mut StringBuilder* sb, string text, u32 indent, string expected) {
+    Value v = json.parse(arena, text).unwrap();
+    sb.clear();
+    mut json.Writer w = json.writer(sb, indent);
+    w.write_value(&v);
+    w.status().unwrap();
+    if (sb.view() != expected) io.eprintln(sb.view());
+    return sb.view() == expected;
+}
+
+test "parse scalars" {
+    mut HeapAllocator heap = HeapAllocator {};
+    mut ArenaAllocator arena = ArenaAllocator { child: &mut heap };
+    defer arena.destroy();
+    Value t = json.parse(&mut arena, " true ").unwrap();
+    assert(t.as_bool().unwrap());
+    Value n = json.parse(&mut arena, "null").unwrap();
+    assert(n.is_null());
+    Value i = json.parse(&mut arena, "-9223372036854775808").unwrap();
+    assert_eq(i.as_i64().unwrap(), -9223372036854775807 - 1);
+    Value f = json.parse(&mut arena, "2.5e3").unwrap();
+    assert_eq(f.as_f64().unwrap(), 2500.0);
+    assert_eq(f.as_i64().unwrap(), 2500 as i64);
+    Value big = json.parse(&mut arena, "18446744073709551616").unwrap();
+    assert(big.as_i64().is_none());
+    assert(big.as_f64().unwrap() > 1.8e19);
+    Value s = json.parse(&mut arena, "\"plain\"").unwrap();
+    assert_eq(s.as_str().unwrap(), "plain");
+    assert(s.as_bool().is_none());
+    assert_eq(s.len(), 0 as usize);
+}
+
+test "parse strings with escapes and unicode" {
+    mut HeapAllocator heap = HeapAllocator {};
+    mut ArenaAllocator arena = ArenaAllocator { child: &mut heap };
+    defer arena.destroy();
+    Value s = json.parse(&mut arena, "\"a\\\"b\\\\c\\/d\\n\\t\\u00e9\\ud83d\\ude00\"").unwrap();
+    assert_eq(s.as_str().unwrap(), "a\"b\\c/d\n\té😀");
+    Value raw = json.parse(&mut arena, "\"héllo\"").unwrap();
+    assert_eq(raw.as_str().unwrap(), "héllo");
+}
+
+test "parse nested arrays and objects" {
+    mut HeapAllocator heap = HeapAllocator {};
+    mut ArenaAllocator arena = ArenaAllocator { child: &mut heap };
+    defer arena.destroy();
+    string text = "{\"a\": [1, [2, 3], {}], \"b\": {\"c\": null, \"d\": []}, \"a\": 9}";
+    Value doc = json.parse(&mut arena, text).unwrap();
+    assert_eq(doc.len(), 3 as usize);
+    Member[] ms = doc.members();
+    assert_eq(ms[0].key, "a");
+    assert_eq(ms[2].key, "a");
+    Value* a = doc.get("a");
+    assert_eq(a.len(), 3 as usize);
+    assert_eq(a.at(0).as_i64().unwrap(), 1 as i64);
+    assert_eq(a.at(1).at(1).as_i64().unwrap(), 3 as i64);
+    assert_eq(a.at(2).len(), 0 as usize);
+    assert(a.at(3).is_null());
+    assert(a.find("x") == null);
+    assert(doc.find("b") != null);
+    Value* b = doc.get("b");
+    assert(b.get("c").is_null());
+    assert_eq(b.get("d").items().len, 0 as usize);
+    assert(doc.find("zzz") == null);
+    assert(doc.get("zzz").get("y").at(4).is_null());
+}
+
+test "parse errors report kind and offset" {
+    mut HeapAllocator heap = HeapAllocator {};
+    mut ArenaAllocator arena = ArenaAllocator { child: &mut heap };
+    defer arena.destroy();
+    var h1 = parse_err(&mut arena, "");
+    assert_eq(h1, ErrorKind.UnexpectedEnd);
+    var h2 = parse_err(&mut arena, "[1, 2");
+    assert_eq(h2, ErrorKind.UnexpectedEnd);
+    var h3 = parse_err(&mut arena, "[1 2]");
+    assert_eq(h3, ErrorKind.UnexpectedChar);
+    var h4 = parse_err(&mut arena, "{\"a\" 1}");
+    assert_eq(h4, ErrorKind.UnexpectedChar);
+    var h5 = parse_err(&mut arena, "{1: 2}");
+    assert_eq(h5, ErrorKind.UnexpectedChar);
+    var h6 = parse_err(&mut arena, "[1,]");
+    assert_eq(h6, ErrorKind.UnexpectedChar);
+    var h7 = parse_err(&mut arena, "01");
+    assert_eq(h7, ErrorKind.TrailingData);
+    var h8 = parse_err(&mut arena, "-");
+    assert_eq(h8, ErrorKind.InvalidNumber);
+    var h9 = parse_err(&mut arena, "1.");
+    assert_eq(h9, ErrorKind.InvalidNumber);
+    var h10 = parse_err(&mut arena, "1e");
+    assert_eq(h10, ErrorKind.InvalidNumber);
+    var h11 = parse_err(&mut arena, "\"a\nb\"");
+    assert_eq(h11, ErrorKind.InvalidString);
+    var h12 = parse_err(&mut arena, "\"\\x\"");
+    assert_eq(h12, ErrorKind.InvalidString);
+    var h13 = parse_err(&mut arena, "\"\\ud800\"");
+    assert_eq(h13, ErrorKind.InvalidString);
+    var h14 = parse_err(&mut arena, "\"abc");
+    assert_eq(h14, ErrorKind.UnexpectedEnd);
+    var h15 = parse_err(&mut arena, "tru");
+    assert_eq(h15, ErrorKind.UnexpectedChar);
+    var h16 = parse_err(&mut arena, "[] []");
+    assert_eq(h16, ErrorKind.TrailingData);
+    u8[3] bad_utf8 = ['"', 0xff, '"'];
+    var h17 = parse_err(&mut arena, string.from_bytes(bad_utf8));
+    assert_eq(h17, ErrorKind.InvalidUtf8);
+
+    var r = json.parse(&mut arena, "{\n  \"a\": x\n}");
+    json.Error e = r.unwrap_err();
+    assert_eq(e.offset, 9 as usize);
+    json.Position pos = json.position_of("{\n  \"a\": x\n}", e.offset);
+    assert_eq(pos.line, 2 as usize);
+    assert_eq(pos.column, 8 as usize);
+    assert_eq(json.error_name(ErrorKind.TooDeep), "TooDeep");
+}
+
+test "deep nesting is rejected without recursion" {
+    mut HeapAllocator heap = HeapAllocator {};
+    mut ArenaAllocator arena = ArenaAllocator { child: &mut heap };
+    defer arena.destroy();
+    mut StringBuilder sb = builder.create(&mut heap);
+    defer sb.destroy();
+    for (_ in 0..256) { sb.append("[").unwrap(); }
+    for (_ in 0..256) { sb.append("]").unwrap(); }
+    Value ok_depth = json.parse(&mut arena, sb.view()).unwrap();
+    assert_eq(ok_depth.len(), 1 as usize);
+    sb.clear();
+    for (_ in 0..10000) { sb.append("[").unwrap(); }
+    var h18 = parse_err(&mut arena, sb.view());
+    assert_eq(h18, ErrorKind.TooDeep);
+}
+
+test "writer: compact and indented output, round trip" {
+    mut HeapAllocator heap = HeapAllocator {};
+    mut ArenaAllocator arena = ArenaAllocator { child: &mut heap };
+    defer arena.destroy();
+    mut StringBuilder sb = builder.create(&mut heap);
+    defer sb.destroy();
+    string src = " { \"a\" : [ 1 , -2 , 0.5, 1e100, \"x\\u0001y\" ] , \"b\" : { } , \"c\" : [ ], \"d\": [[true, false, null]] } ";
+    var h19 = roundtrip(&mut arena, &mut sb, src, 0, "{\"a\":[1,-2,0.5,1e+100,\"x\\u0001y\"],\"b\":{},\"c\":[],\"d\":[[true,false,null]]}");
+    assert(h19);
+    var h20 = roundtrip(&mut arena, &mut sb, "{\"k\":[1,{\"z\":2}]}", 2, "{\n  \"k\": [\n    1,\n    {\n      \"z\": 2\n    }\n  ]\n}");
+    assert(h20);
+    var h21 = roundtrip(&mut arena, &mut sb, "0.1", 0, "0.1");
+    assert(h21);
+    var h22 = roundtrip(&mut arena, &mut sb, "\"tab\\tq\\\"\"", 0, "\"tab\\tq\\\"\"");
+    assert(h22);
+}
+
+test "writer: integers and floats" {
+    mut HeapAllocator heap = HeapAllocator {};
+    mut StringBuilder sb = builder.create(&mut heap);
+    defer sb.destroy();
+    mut json.Writer w = json.writer(&mut sb, 0);
+    w.begin_array();
+    w.write_int(-9223372036854775807 - 1);
+    w.write_uint(18446744073709551615);
+    w.write_int(0);
+    w.write_float(1.0 / 3.0);
+    w.write_float(-0.0);
+    w.end_array();
+    w.status().unwrap();
+    assert_eq(sb.view(), "[-9223372036854775808,18446744073709551615,0,0.3333333333333333,-0]");
+}
+
+test "writer: I/O errors are sticky" {
+    mut u8[4] small = [];
+    mut io.BufferWriter out = io.BufferWriter { buf: &mut small };
+    mut json.Writer w = json.writer(&mut out, 0);
+    w.write_string("too long for four bytes");
+    assert(w.status().is_err());
+}
+
+test "writer: value without key in object panics" should_panic("need key()") {
+    mut io.NullWriter sink = io.NullWriter {};
+    mut json.Writer w = json.writer(&mut sink, 0);
+    w.begin_object();
+    w.write_int(1);
+}
+
+test "writer: mismatched end panics" should_panic("mismatched") {
+    mut io.NullWriter sink = io.NullWriter {};
+    mut json.Writer w = json.writer(&mut sink, 0);
+    w.begin_object();
+    w.end_array();
+}
+
+test "writer: NaN panics" should_panic("NaN") {
+    mut io.NullWriter sink = io.NullWriter {};
+    mut json.Writer w = json.writer(&mut sink, 0);
+    f64 zero = 0.0;
+    w.write_float(zero / zero);
+}
+
+struct Stats {
+    string name;
+    bool active;
+    i8 small;
+    int hp;
+    i64 big;
+    u8 level;
+    u16 port;
+    u32 id;
+    u64 xp;
+    usize count;
+    f32 speed;
+    f64 ratio;
+}
+
+struct HasPtr {
+    int a;
+    int* p;
+}
+
+test "write_struct and decode_struct round trip" {
+    mut HeapAllocator heap = HeapAllocator {};
+    mut ArenaAllocator arena = ArenaAllocator { child: &mut heap };
+    defer arena.destroy();
+    mut StringBuilder sb = builder.create(&mut heap);
+    defer sb.destroy();
+    Stats s = Stats {
+        name: "ada \"the\" knight", active: true, small: -5, hp: -30, big: 1 << 40,
+        level: 200, port: 8080, id: 4000000000, xp: 12345678901, count: 3, speed: 1.5, ratio: 0.25,
+    };
+    mut json.Writer w = json.writer(&mut sb, 0);
+    w.write_struct(&s, @fields(Stats));
+    w.status().unwrap();
+    Value v = json.parse(&mut arena, sb.view()).unwrap();
+    mut Stats back = Stats {};
+    json.decode_struct(&v, &mut back, @fields(Stats)).unwrap();
+    assert_eq(back.name, s.name);
+    assert(back.active);
+    assert_eq(back.small, -5 as i8);
+    assert_eq(back.hp, -30);
+    assert_eq(back.big, 1 << 40);
+    assert_eq(back.level, 200 as u8);
+    assert_eq(back.port, 8080 as u16);
+    assert_eq(back.id, 4000000000 as u32);
+    assert_eq(back.xp, 12345678901 as u64);
+    assert_eq(back.count, 3 as usize);
+    assert_eq(back.speed, 1.5 as f32);
+    assert_eq(back.ratio, 0.25);
+}
+
+test "decode_struct errors" {
+    mut HeapAllocator heap = HeapAllocator {};
+    mut ArenaAllocator arena = ArenaAllocator { child: &mut heap };
+    defer arena.destroy();
+    mut Stats st = Stats { hp: 7 };
+    Value partial = json.parse(&mut arena, "{\"name\": \"x\", \"unknown\": 1}").unwrap();
+    json.decode_struct(&partial, &mut st, @fields(Stats)).unwrap();
+    assert_eq(st.name, "x");
+    assert_eq(st.hp, 7);
+
+    Value wrong = json.parse(&mut arena, "{\"hp\": \"many\"}").unwrap();
+    var e1 = json.decode_struct(&wrong, &mut st, @fields(Stats));
+    assert_eq(e1.unwrap_err().kind, ErrorKind.TypeMismatch);
+    Value range = json.parse(&mut arena, "{\"level\": 256}").unwrap();
+    var e2 = json.decode_struct(&range, &mut st, @fields(Stats));
+    assert_eq(e2.unwrap_err().kind, ErrorKind.TypeMismatch);
+    Value neg = json.parse(&mut arena, "{\"xp\": -1}").unwrap();
+    var e3 = json.decode_struct(&neg, &mut st, @fields(Stats));
+    assert_eq(e3.unwrap_err().kind, ErrorKind.TypeMismatch);
+    Value arr = json.parse(&mut arena, "[1]").unwrap();
+    var e4 = json.decode_struct(&arr, &mut st, @fields(Stats));
+    assert_eq(e4.unwrap_err().kind, ErrorKind.TypeMismatch);
+
+    mut HasPtr hp = HasPtr { p: &st.hp };
+    Value pv = json.parse(&mut arena, "{\"p\": 1}").unwrap();
+    var e5 = json.decode_struct(&pv, &mut hp, @fields(HasPtr));
+    assert_eq(e5.unwrap_err().kind, ErrorKind.UnsupportedField);
+}
+
+enum Kind { Small, Big = 5 }
+enum Shape { Circle { f32 r }, Dot }
+struct Inner { i16 a; Option<string> label; }
+struct Outer {
+    @pack.Was("title") string name;
+    Inner inner;
+    Inner[] list;
+    u8[3] rgb;
+    Kind kind;
+    Shape shape;
+    Shape dot;
+    @pack.Skip int cache;
+    f64 ratio;
+}
+
+test "typed encode and decode via @schema" {
+    mut HeapAllocator heap = HeapAllocator {};
+    mut ArenaAllocator arena = ArenaAllocator { child: &mut heap };
+    defer arena.destroy();
+    Inner[2] list = [Inner { a: -1, label: some("x") }, Inner { a: 2, label: none() }];
+    Outer o = Outer { name: "n", inner: Inner { a: 7, label: none() }, list: list, rgb: [1, 2, 3], kind: Kind.Big, shape: Shape.Circle { r: 0.5 }, dot: Shape.Dot, cache: 9, ratio: 0.25 };
+    mut StringBuilder sb = builder.create(&mut heap);
+    defer sb.destroy();
+    mut json.Writer w = json.writer(&mut sb, 0);
+    w.encode(&o);
+    w.status().unwrap();
+    assert_eq(sb.view(), "{\"name\":\"n\",\"inner\":{\"a\":7,\"label\":null},\"list\":[{\"a\":-1,\"label\":\"x\"},{\"a\":2,\"label\":null}],\"rgb\":[1,2,3],\"kind\":\"Big\",\"shape\":{\"Circle\":{\"r\":0.5}},\"dot\":\"Dot\",\"ratio\":0.25}");
+    Value v = json.parse(&mut arena, sb.view()).unwrap();
+    mut Outer d = Outer { cache: 4 };
+    json.decode(&v, &mut d, &mut arena).unwrap();
+    assert_eq(d.name, "n");
+    assert_eq(d.list.len, 2 as usize);
+    assert_eq(d.list[0].label.unwrap(), "x");
+    assert(d.list[1].label.is_none());
+    assert_eq(d.rgb[2], 3 as u8);
+    assert(d.kind == Kind.Big);
+    match (d.shape) {
+        Shape.Circle { r } => assert_eq(r, 0.5 as f32);
+        else => panic("wrong shape");
+    }
+    assert_eq(d.cache, 4);
+    // Renamed field and range errors.
+    Value old = json.parse(&mut arena, "{\"title\":\"t\",\"inner\":{\"a\":40000}}").unwrap();
+    var r = json.decode(&old, &mut d, &mut arena);
+    assert(r.unwrap_err().kind == ErrorKind.TypeMismatch);
+    assert_eq(d.name, "t");
+}

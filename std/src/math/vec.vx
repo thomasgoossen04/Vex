@@ -1,0 +1,238 @@
+/// 2D, 3D, and 4D single-precision floating-point vectors (`Vec2`, `Vec3`, `Vec4`) with stable layout
+/// and backend-dispatched bulk and 4D operations.
+///
+/// ```vex
+/// import std.math.vec;
+/// import std.math.vec.Vec3;
+///
+/// Vec3 a = vec.vec3(1.0, 2.0, 3.0);
+/// Vec3 b = vec.vec3(4.0, 5.0, 6.0);
+/// f32 d = a.dot(b);
+/// ```
+module std.math.vec;
+
+import std.math;
+@if (define("VEX_MATH_BACKEND") == "scalar" || !(target.arch == "x86_64" || target.arch == "aarch64")) {
+    import std.math.backend.scalar as backend;
+} @else {
+    import std.math.backend.simd as backend;
+}
+import std.math.backend.scalar.F4;
+
+// ----- Vec2 -----
+
+/// A 2-component `f32` vector with plain `{ x, y }` layout.
+pub struct Vec2 {
+    pub f32 x;
+    pub f32 y;
+}
+
+pub Vec2 vec2(f32 x, f32 y) { return Vec2 { x: x, y: y }; }
+pub Vec2 vec2_zero() { return Vec2 { x: 0.0, y: 0.0 }; }
+pub Vec2 vec2_one() { return Vec2 { x: 1.0, y: 1.0 }; }
+pub Vec2 vec2_splat(f32 v) { return Vec2 { x: v, y: v }; }
+
+pub Vec2 add(Vec2 self, Vec2 o) { return Vec2 { x: self.x + o.x, y: self.y + o.y }; }
+pub Vec2 sub(Vec2 self, Vec2 o) { return Vec2 { x: self.x - o.x, y: self.y - o.y }; }
+pub Vec2 mul(Vec2 self, Vec2 o) { return Vec2 { x: self.x * o.x, y: self.y * o.y }; }
+pub Vec2 scale(Vec2 self, f32 k) { return Vec2 { x: self.x * k, y: self.y * k }; }
+pub Vec2 neg(Vec2 self) { return Vec2 { x: -self.x, y: -self.y }; }
+pub Vec2 abs(Vec2 self) { return Vec2 { x: math.abs_f(self.x), y: math.abs_f(self.y) }; }
+pub Vec2 min(Vec2 self, Vec2 o) { return Vec2 { x: math.min_f(self.x, o.x), y: math.min_f(self.y, o.y) }; }
+pub Vec2 max(Vec2 self, Vec2 o) { return Vec2 { x: math.max_f(self.x, o.x), y: math.max_f(self.y, o.y) }; }
+pub f32 dot(Vec2 self, Vec2 o) { return self.x * o.x + self.y * o.y; }
+pub f32 cross(Vec2 self, Vec2 o) { return self.x * o.y - self.y * o.x; }
+pub f32 length_sq(Vec2 self) { return self.dot(self); }
+pub f32 length(Vec2 self) { return math.sqrt(self.length_sq()); }
+pub f32 distance_sq(Vec2 self, Vec2 o) { return self.sub(o).length_sq(); }
+pub f32 distance(Vec2 self, Vec2 o) { return self.sub(o).length(); }
+
+pub Vec2 normalize(Vec2 self) {
+    f32 len = self.length();
+    if (len <= 0.0) return vec2_zero();
+    return self.scale(1.0 / len);
+}
+
+pub Vec2 lerp(Vec2 self, Vec2 o, f32 t) {
+    return Vec2 {
+        x: math.lerp(self.x, o.x, t),
+        y: math.lerp(self.y, o.y, t),
+    };
+}
+
+pub Vec2 reflect(Vec2 self, Vec2 normal) {
+    return self.sub(normal.scale(2.0 * self.dot(normal)));
+}
+
+pub Vec2 project(Vec2 self, Vec2 onto) {
+    f32 d = onto.length_sq();
+    if (d <= 0.0) return vec2_zero();
+    return onto.scale(self.dot(onto) / d);
+}
+
+pub bool approx_eq(Vec2 self, Vec2 o, f32 eps) {
+    return math.approx_eq(self.x, o.x, eps) && math.approx_eq(self.y, o.y, eps);
+}
+
+// ----- Vec3 -----
+
+/// A 3-component `f32` vector with plain `{ x, y, z }` layout.
+pub struct Vec3 {
+    pub f32 x;
+    pub f32 y;
+    pub f32 z;
+}
+
+pub Vec3 vec3(f32 x, f32 y, f32 z) { return Vec3 { x: x, y: y, z: z }; }
+pub Vec3 vec3_zero() { return Vec3 { x: 0.0, y: 0.0, z: 0.0 }; }
+pub Vec3 vec3_one() { return Vec3 { x: 1.0, y: 1.0, z: 1.0 }; }
+pub Vec3 vec3_splat(f32 v) { return Vec3 { x: v, y: v, z: v }; }
+
+pub Vec3 add(Vec3 self, Vec3 o) { return Vec3 { x: self.x + o.x, y: self.y + o.y, z: self.z + o.z }; }
+pub Vec3 sub(Vec3 self, Vec3 o) { return Vec3 { x: self.x - o.x, y: self.y - o.y, z: self.z - o.z }; }
+pub Vec3 mul(Vec3 self, Vec3 o) { return Vec3 { x: self.x * o.x, y: self.y * o.y, z: self.z * o.z }; }
+pub Vec3 scale(Vec3 self, f32 k) { return Vec3 { x: self.x * k, y: self.y * k, z: self.z * k }; }
+pub Vec3 neg(Vec3 self) { return Vec3 { x: -self.x, y: -self.y, z: -self.z }; }
+pub Vec3 abs(Vec3 self) { return Vec3 { x: math.abs_f(self.x), y: math.abs_f(self.y), z: math.abs_f(self.z) }; }
+pub Vec3 min(Vec3 self, Vec3 o) {
+    return Vec3 { x: math.min_f(self.x, o.x), y: math.min_f(self.y, o.y), z: math.min_f(self.z, o.z) };
+}
+pub Vec3 max(Vec3 self, Vec3 o) {
+    return Vec3 { x: math.max_f(self.x, o.x), y: math.max_f(self.y, o.y), z: math.max_f(self.z, o.z) };
+}
+pub f32 dot(Vec3 self, Vec3 o) { return self.x * o.x + self.y * o.y + self.z * o.z; }
+
+pub Vec3 cross(Vec3 self, Vec3 o) {
+    return Vec3 {
+        x: self.y * o.z - self.z * o.y,
+        y: self.z * o.x - self.x * o.z,
+        z: self.x * o.y - self.y * o.x,
+    };
+}
+
+pub f32 length_sq(Vec3 self) { return self.dot(self); }
+pub f32 length(Vec3 self) { return math.sqrt(self.length_sq()); }
+pub f32 distance_sq(Vec3 self, Vec3 o) { return self.sub(o).length_sq(); }
+pub f32 distance(Vec3 self, Vec3 o) { return self.sub(o).length(); }
+
+pub Vec3 normalize(Vec3 self) {
+    f32 len = self.length();
+    if (len <= 0.0) return vec3_zero();
+    return self.scale(1.0 / len);
+}
+
+pub Vec3 lerp(Vec3 self, Vec3 o, f32 t) {
+    return Vec3 {
+        x: math.lerp(self.x, o.x, t),
+        y: math.lerp(self.y, o.y, t),
+        z: math.lerp(self.z, o.z, t),
+    };
+}
+
+pub Vec3 reflect(Vec3 self, Vec3 normal) {
+    return self.sub(normal.scale(2.0 * self.dot(normal)));
+}
+
+pub Vec3 project(Vec3 self, Vec3 onto) {
+    f32 d = onto.length_sq();
+    if (d <= 0.0) return vec3_zero();
+    return onto.scale(self.dot(onto) / d);
+}
+
+pub bool approx_eq(Vec3 self, Vec3 o, f32 eps) {
+    return math.approx_eq(self.x, o.x, eps) && math.approx_eq(self.y, o.y, eps) && math.approx_eq(self.z, o.z, eps);
+}
+
+// ----- Vec4 (dispatched through backend) -----
+
+/// A 4-component `f32` vector with plain `{ x, y, z, w }` layout.
+pub struct Vec4 {
+    pub f32 x;
+    pub f32 y;
+    pub f32 z;
+    pub f32 w;
+}
+
+F4 to_f4(Vec4 v) { return F4 { x: v.x, y: v.y, z: v.z, w: v.w }; }
+Vec4 from_f4(F4 v) { return Vec4 { x: v.x, y: v.y, z: v.z, w: v.w }; }
+
+pub Vec4 vec4(f32 x, f32 y, f32 z, f32 w) { return Vec4 { x: x, y: y, z: z, w: w }; }
+pub Vec4 vec4_zero() { return Vec4 { x: 0.0, y: 0.0, z: 0.0, w: 0.0 }; }
+pub Vec4 vec4_one() { return Vec4 { x: 1.0, y: 1.0, z: 1.0, w: 1.0 }; }
+pub Vec4 vec4_splat(f32 v) { return Vec4 { x: v, y: v, z: v, w: v }; }
+pub Vec4 from_vec3(Vec3 v, f32 w) { return Vec4 { x: v.x, y: v.y, z: v.z, w: w }; }
+pub Vec3 xyz(Vec4 self) { return Vec3 { x: self.x, y: self.y, z: self.z }; }
+
+pub Vec4 add(Vec4 self, Vec4 o) { return from_f4(backend.vec4_add(to_f4(self), to_f4(o))); }
+pub Vec4 sub(Vec4 self, Vec4 o) { return from_f4(backend.vec4_sub(to_f4(self), to_f4(o))); }
+pub Vec4 mul(Vec4 self, Vec4 o) { return from_f4(backend.vec4_mul(to_f4(self), to_f4(o))); }
+pub Vec4 scale(Vec4 self, f32 k) { return from_f4(backend.vec4_scale(to_f4(self), k)); }
+pub Vec4 neg(Vec4 self) { return self.scale(-1.0); }
+pub Vec4 abs(Vec4 self) {
+    return Vec4 {
+        x: math.abs_f(self.x),
+        y: math.abs_f(self.y),
+        z: math.abs_f(self.z),
+        w: math.abs_f(self.w),
+    };
+}
+pub Vec4 min(Vec4 self, Vec4 o) { return from_f4(backend.vec4_min(to_f4(self), to_f4(o))); }
+pub Vec4 max(Vec4 self, Vec4 o) { return from_f4(backend.vec4_max(to_f4(self), to_f4(o))); }
+pub f32 dot(Vec4 self, Vec4 o) { return backend.vec4_dot(to_f4(self), to_f4(o)); }
+pub f32 length_sq(Vec4 self) { return self.dot(self); }
+pub f32 length(Vec4 self) { return math.sqrt(self.length_sq()); }
+pub f32 distance_sq(Vec4 self, Vec4 o) { return self.sub(o).length_sq(); }
+pub f32 distance(Vec4 self, Vec4 o) { return self.sub(o).length(); }
+
+pub Vec4 normalize(Vec4 self) {
+    f32 len = self.length();
+    if (len <= 0.0) return vec4_zero();
+    return self.scale(1.0 / len);
+}
+
+pub Vec4 lerp(Vec4 self, Vec4 o, f32 t) {
+    return self.add(o.sub(self).scale(t));
+}
+
+pub Vec4 reflect(Vec4 self, Vec4 normal) {
+    return self.sub(normal.scale(2.0 * self.dot(normal)));
+}
+
+pub Vec4 project(Vec4 self, Vec4 onto) {
+    f32 d = onto.length_sq();
+    if (d <= 0.0) return vec4_zero();
+    return onto.scale(self.dot(onto) / d);
+}
+
+pub bool approx_eq(Vec4 self, Vec4 o, f32 eps) {
+    return math.approx_eq(self.x, o.x, eps) &&
+           math.approx_eq(self.y, o.y, eps) &&
+           math.approx_eq(self.z, o.z, eps) &&
+           math.approx_eq(self.w, o.w, eps);
+}
+
+// ----- Bulk slice operations (dispatched through backend) -----
+
+/// Element-wise `out[i] = a[i] + b[i]` over `Vec4` slices.
+pub void add_slices(Vec4[] a, Vec4[] b, mut Vec4[] out) {
+    assert(a.len == b.len && a.len == out.len, "vec.add_slices length mismatch");
+    if (a.len == 0) return;
+    usize n = a.len * 4;
+    backend.add_f32_slices(
+        @slice(a.ptr as f32*, n),
+        @slice(b.ptr as f32*, n),
+        @slice(out.ptr as mut f32*, n)
+    );
+}
+
+/// Element-wise `out[i] = a[i] * k` over `Vec4` slices.
+pub void scale_slice(Vec4[] a, f32 k, mut Vec4[] out) {
+    assert(a.len == out.len, "vec.scale_slice length mismatch");
+    if (a.len == 0) return;
+    usize n = a.len * 4;
+    backend.scale_f32_slice(
+        @slice(a.ptr as f32*, n),
+        k,
+        @slice(out.ptr as mut f32*, n)
+    );
+}

@@ -1,0 +1,85 @@
+module math.backend_test;
+
+import std.math;
+import std.math.mat;
+import std.math.mat.Mat4;
+import std.math.quat;
+import std.math.quat.Quat;
+import std.math.vec;
+import std.math.vec.Vec3;
+import std.math.vec.Vec4;
+
+test "Vec4 backend operations match scalar reference" {
+    Vec4 a = vec.vec4(1.5, -2.0, 3.25, 0.5);
+    Vec4 b = vec.vec4(-0.5, 4.0, -1.25, 2.0);
+    f32 eps = 1.0e-5;
+
+    Vec4 sum = a.add(b);
+    assert(math.approx_eq(sum.x, a.x + b.x, eps));
+    assert(math.approx_eq(sum.y, a.y + b.y, eps));
+    assert(math.approx_eq(sum.z, a.z + b.z, eps));
+    assert(math.approx_eq(sum.w, a.w + b.w, eps));
+
+    Vec4 diff = a.sub(b);
+    assert(math.approx_eq(diff.x, a.x - b.x, eps));
+    assert(math.approx_eq(diff.y, a.y - b.y, eps));
+    assert(math.approx_eq(diff.z, a.z - b.z, eps));
+    assert(math.approx_eq(diff.w, a.w - b.w, eps));
+
+    Vec4 prod = a.mul(b);
+    assert(math.approx_eq(prod.x, a.x * b.x, eps));
+    assert(math.approx_eq(prod.y, a.y * b.y, eps));
+    assert(math.approx_eq(prod.z, a.z * b.z, eps));
+    assert(math.approx_eq(prod.w, a.w * b.w, eps));
+
+    f32 d = a.dot(b);
+    f32 ref_d = a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w;
+    assert(math.approx_eq(d, ref_d, eps));
+
+    Vec4[2] sa = [a, b];
+    Vec4[2] sb = [b, a];
+    mut Vec4[2] sout = [];
+    vec.add_slices(sa, sb, &mut sout);
+    assert(sout[0].approx_eq(sum, eps));
+    assert(sout[1].approx_eq(sum, eps));
+
+    vec.scale_slice(sa, 2.0, &mut sout);
+    assert(sout[0].approx_eq(a.scale(2.0), eps));
+}
+
+test "Mat4 and Quat backend operations match scalar reference" {
+    f32 eps = 1.0e-4;
+    Mat4 rot = mat.rotate(vec.vec3(1.0, 2.0, 3.0), 0.75);
+    Mat4 tr = mat.translate(vec.vec3(-3.0, 5.0, 1.5));
+    Mat4 m = tr.mul(&rot);
+    Mat4 inv = m.inverse().expect("invertible");
+    Mat4 prod = m.mul(&inv);
+    Mat4 id = mat.identity();
+    mut usize i = 0;
+    while (i < 16) {
+        assert(math.approx_eq(prod.m[i], id.m[i], eps));
+        i += 1;
+    }
+
+    Vec3[3] pts = [
+        vec.vec3(1.0, 0.0, 0.0),
+        vec.vec3(0.0, 2.0, -1.0),
+        vec.vec3(-4.0, 3.0, 5.0),
+    ];
+    mut Vec3[3] out_pts = [];
+    m.transform_points(pts, &mut out_pts);
+    mut usize j = 0;
+    while (j < 3) {
+        Vec3 back = inv.transform_point(out_pts[j]);
+        assert(back.approx_eq(pts[j], eps));
+        j += 1;
+    }
+
+    Quat q1 = quat.from_axis_angle(vec.vec3(0.0, 1.0, 0.0), 0.4);
+    Quat q2 = quat.from_axis_angle(vec.vec3(1.0, 0.0, 0.0), -0.6);
+    Quat q12 = q1.mul(&q2);
+    Vec3 v = vec.vec3(2.0, -1.0, 3.0);
+    Vec3 r_seq = q1.rotate_vec3(q2.rotate_vec3(v));
+    Vec3 r_comb = q12.rotate_vec3(v);
+    assert(r_seq.approx_eq(r_comb, eps));
+}

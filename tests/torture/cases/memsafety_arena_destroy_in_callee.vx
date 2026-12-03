@@ -1,0 +1,15 @@
+// torture: known_unsound
+// E0591 only sees destroy() in the same function: after a callee destroys the arena, the stale
+// pointer writes into freed heap memory.
+
+module memsafety_arena_destroy_in_callee;
+
+void drop_arena(mut Arena* a) { a.destroy(); }
+
+int main() {
+    mut Arena arena = Arena.create(1024);
+    mut int* p = arena.alloc<int>();
+    drop_arena(&mut arena);
+    *p = 3;
+    return 0;
+}

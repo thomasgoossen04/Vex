@@ -1,0 +1,1152 @@
+/// TOML v1.0 parser producing an arena-friendly `Value` tree.
+///
+/// **Memory.** `parse` allocates all `Value` / `Entry` slices and unescaped strings from the
+/// allocator you pass; pass an `ArenaAllocator` and free the entire document at once.
+///
+/// **Features.** Bare, quoted, and dotted keys; `[table]` and `[[array.of.tables]]` headers;
+/// inline tables `{ k = v }`; nested arrays; basic, literal, and multiline strings with Unicode
+/// escapes; decimal/hex/octal/binary integers with `_`; floats (`inf`/`nan`); booleans; and
+/// ISO 8601 / RFC 3339 date-time literals.
+///
+/// ```vex
+/// import std.toml;
+/// import std.toml.Value;
+/// import std.mem.arena_allocator.ArenaAllocator;
+/// import std.mem.heap_allocator.HeapAllocator;
+///
+/// mut HeapAllocator heap = HeapAllocator {};
+/// mut ArenaAllocator arena = ArenaAllocator { child: &mut heap };
+/// defer arena.destroy();
+///
+/// Value doc = toml.parse(&mut arena, "[pkg]\nname = \"vex\"\nports = [80, 443]\n").unwrap();
+/// assert_eq(doc.get("pkg").get("name").as_str().unwrap(), "vex");
+/// assert_eq(doc.get("pkg").get("ports").at(1).as_i64().unwrap(), 443 as i64);
+/// ```
+module std.toml;
+
+import std.collections.list;
+import std.collections.list.List;
+import std.core.*;
+import std.encoding.hex;
+import std.mem;
+import std.mem.Allocator;
+import std.pack;
+import std.string;
+import std.string.builder;
+import std.string.builder.StringBuilder;
+
+/// Maximum nesting depth of inline tables and arrays.
+pub usize MAX_DEPTH = 128;
+
+/// Category of TOML parse failure.
+pub enum ErrorKind {
+    UnexpectedEof,
+    UnexpectedChar,
+    InvalidKey,
+    InvalidString,
+    InvalidEscape,
+    InvalidNumber,
+    DuplicateKey,
+    TypeConflict,
+    TooDeep,
+    InvalidUtf8,
+    OutOfMemory,
+    /// `decode`: a value has the wrong TOML type or does not fit the field.
+    TypeMismatch,
+    /// `decode`: the type has a field that TOML decoding does not support (a pointer, ...).
+    UnsupportedField,
+}
+
+/// Parse error with byte offset into the input string.
+pub struct Error {
+    pub ErrorKind kind;
+    pub usize offset;
+}
+
+/// 1-based line and column corresponding to a byte offset.
+pub struct Position {
+    pub usize line;
+    pub usize col;
+}
+
+/// Computes the 1-based line and column of byte `offset` in `text`.
+pub Position position_of(string text, usize offset) {
+    mut usize line = 1;
+    mut usize col = 1;
+    usize lim = min(offset, text.len);
+    for (i in 0..lim) {
+        if (text[i] == '\n') {
+            line += 1;
+            col = 1;
+        } else {
+            col += 1;
+        }
+    }
+    return Position { line: line, col: col };
+}
+
+/// Key/value entry inside a `Value.Table`.
+pub struct Entry {
+    pub string key;
+    pub Value value;
+}
+
+/// A parsed TOML value.
+pub enum Value {
+    /// Sentinel returned by `get()` / `at()` on missing keys or indices.
+    Null,
+    Bool { bool value },
+    Int { i64 value },
+    Float { f64 value },
+    String { string value },
+    DateTime { string value },
+    Array { Value[] items },
+    Table { Entry[] entries },
+}
+
+Value NULL_VALUE = Value.Null;
+
+pub bool is_null(Value* self) {
+    match (self) {
+        Value.Null => return true,
+        else => return false,
+    }
+}
+
+pub Option<bool> as_bool(Value* self) {
+    match (self) {
+        Value.Bool { value } => return some(*value),
+        else => return none(),
+    }
+}
+
+pub Option<i64> as_i64(Value* self) {
+    match (self) {
+        Value.Int { value } => return some(*value),
+        else => return none(),
+    }
+}
+
+pub Option<f64> as_f64(Value* self) {
+    match (self) {
+        Value.Float { value } => return some(*value),
+        Value.Int { value } => return some((*value) as f64),
+        else => return none(),
+    }
+}
+
+pub Option<string> as_str(Value* self) {
+    match (self) {
+        Value.String { value } => return some(*value),
+        else => return none(),
+    }
+}
+
+pub Option<string> as_datetime(Value* self) {
+    match (self) {
+        Value.DateTime { value } => return some(*value),
+        else => return none(),
+    }
+}
+
+/// Returns the number of elements in an array or entries in a table (`0` otherwise).
+pub usize len(Value* self) {
+    match (self) {
+        Value.Array { items } => return items.len,
+        Value.Table { entries } => return entries.len,
+        else => return 0,
+    }
+}
+
+/// Returns the slice of items for an array, or an empty slice otherwise.
+pub Value[] items(Value* self) {
+    match (self) {
+        Value.Array { items } => return *items,
+        else => {
+            mut Value[] empty;
+            return empty;
+        },
+    }
+}
+
+/// Returns the slice of entries for a table, or an empty slice otherwise.
+pub Entry[] entries(Value* self) {
+    match (self) {
+        Value.Table { entries } => return *entries,
+        else => {
+            mut Entry[] empty;
+            return empty;
+        },
+    }
+}
+
+/// Looks up `key` in a table. Returns `null` if `self` is not a table or `key` is absent.
+pub Value? find(Value* self, string key) {
+    match (self) {
+        Value.Table { entries } => {
+            for (i in 0..entries.len) {
+                if ((*entries)[i].key == key) return &(*entries)[i].value;
+            }
+            return null;
+        },
+        else => return null,
+    }
+}
+
+/// Chaining table lookup: returns a pointer to the value for `key`, or a shared `Value.Null`.
+pub Value* get(Value* self, string key) {
+    if (Value* found = self.find(key)) return found;
+    return &NULL_VALUE;
+}
+
+/// Chaining array lookup: returns a pointer to element `idx`, or a shared `Value.Null`.
+pub Value* at(Value* self, usize idx) {
+    match (self) {
+        Value.Array { items } => {
+            if (idx < items.len) return &(*items)[idx];
+            return &NULL_VALUE;
+        },
+        else => return &NULL_VALUE,
+    }
+}
+
+// ----- Internal mutable AST arena for non-recursive parsing -----
+
+enum NodeKind {
+    Bool,
+    Int,
+    Float,
+    String,
+    DateTime,
+    Array,
+    Table,
+}
+
+struct KeyLink {
+    string key;
+    usize child;
+}
+
+struct Node {
+    NodeKind kind;
+    bool bval;
+    i64 ival;
+    f64 fval;
+    string sval;
+    bool is_array_of_tables;
+    bool explicit_table;
+    List<usize> arr;
+    List<KeyLink> tbl;
+}
+
+struct Parser {
+    mut Allocator out_alloc;
+    string src;
+    usize pos;
+    List<Node> nodes;
+}
+
+Result<usize, Error> add_node(mut Parser* p, Node n) {
+    usize idx = p.nodes.len();
+    p.nodes.push(n) catch return err(Error { kind: ErrorKind.OutOfMemory, offset: p.pos });
+    return ok(idx);
+}
+
+bool push_tbl_link(mut Parser* p, usize tbl_idx, KeyLink lk) {
+    mut Node[] ns = p.nodes.items_mut();
+    mut Node* nd = &mut ns[tbl_idx];
+    return nd.tbl.push(lk).is_ok();
+}
+
+bool push_arr_item(mut Parser* p, usize arr_idx, usize item) {
+    mut Node[] ns = p.nodes.items_mut();
+    mut Node* nd = &mut ns[arr_idx];
+    return nd.arr.push(item).is_ok();
+}
+
+Node make_table_node(mut Allocator alloc, bool explicit) {
+    return Node {
+        kind: NodeKind.Table,
+        bval: false,
+        ival: 0,
+        fval: 0.0,
+        sval: "",
+        is_array_of_tables: false,
+        explicit_table: explicit,
+        arr: list.create<usize>(alloc),
+        tbl: list.create<KeyLink>(alloc),
+    };
+}
+
+Node make_array_node(mut Allocator alloc, bool aot) {
+    return Node {
+        kind: NodeKind.Array,
+        bval: false,
+        ival: 0,
+        fval: 0.0,
+        sval: "",
+        is_array_of_tables: aot,
+        explicit_table: false,
+        arr: list.create<usize>(alloc),
+        tbl: list.create<KeyLink>(alloc),
+    };
+}
+
+Node make_scalar_node(mut Allocator alloc, NodeKind k, bool bv, i64 iv, f64 fv, string sv) {
+    return Node {
+        kind: k,
+        bval: bv,
+        ival: iv,
+        fval: fv,
+        sval: sv,
+        is_array_of_tables: false,
+        explicit_table: false,
+        arr: list.create<usize>(alloc),
+        tbl: list.create<KeyLink>(alloc),
+    };
+}
+
+void destroy_nodes(mut Parser* p) {
+    mut Node[] ns = p.nodes.items_mut();
+    for (mut n* in ns) {
+        n.arr.destroy();
+        n.tbl.destroy();
+    }
+    p.nodes.destroy();
+}
+
+void skip_hws(mut Parser* p) {
+    while (p.pos < p.src.len && (p.src[p.pos] == ' ' || p.src[p.pos] == '\t')) {
+        p.pos += 1;
+    }
+}
+
+void skip_ws_and_comments(mut Parser* p) {
+    while (p.pos < p.src.len) {
+        u8 ch = p.src[p.pos];
+        if (ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n') {
+            p.pos += 1;
+        } else if (ch == '#') {
+            while (p.pos < p.src.len && p.src[p.pos] != '\n') p.pos += 1;
+        } else {
+            break;
+        }
+    }
+}
+
+Status<Error> expect_line_end(mut Parser* p) {
+    skip_hws(p);
+    if (p.pos >= p.src.len) return Status.Ok;
+    u8 ch = p.src[p.pos];
+    if (ch == '#') {
+        while (p.pos < p.src.len && p.src[p.pos] != '\n') p.pos += 1;
+        if (p.pos < p.src.len) p.pos += 1;
+        return Status.Ok;
+    }
+    if (ch == '\r') {
+        p.pos += 1;
+        if (p.pos < p.src.len && p.src[p.pos] == '\n') p.pos += 1;
+        return Status.Ok;
+    }
+    if (ch == '\n') {
+        p.pos += 1;
+        return Status.Ok;
+    }
+    return Status.Err { error: Error { kind: ErrorKind.UnexpectedChar, offset: p.pos } };
+}
+
+bool is_bare_key_char(u8 ch) {
+    return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
+           (ch >= '0' && ch <= '9') || ch == '_' || ch == '-';
+}
+
+Result<string, Error> parse_basic_string(mut Parser* p, bool multiline) {
+    mut StringBuilder sb = builder.create(p.out_alloc);
+    errdefer sb.destroy();
+    if (multiline) {
+        // Trim immediate newline after opening """
+        if (p.pos < p.src.len && p.src[p.pos] == '\r') {
+            p.pos += 1;
+            if (p.pos < p.src.len && p.src[p.pos] == '\n') p.pos += 1;
+        } else if (p.pos < p.src.len && p.src[p.pos] == '\n') {
+            p.pos += 1;
+        }
+    }
+    while (p.pos < p.src.len) {
+        u8 ch = p.src[p.pos];
+        if (multiline) {
+            if (ch == '"' && p.pos + 2 < p.src.len && p.src[p.pos + 1] == '"' && p.src[p.pos + 2] == '"') {
+                p.pos += 3;
+                // Allow up to 2 extra quotes at the end ("""" or """"")
+                mut usize extra = 0;
+                while (p.pos < p.src.len && p.src[p.pos] == '"' && extra < 2) {
+                    sb.append_byte('"') catch return err(Error { kind: ErrorKind.OutOfMemory, offset: p.pos });
+                    p.pos += 1;
+                    extra += 1;
+                }
+                return ok(sb.finish());
+            }
+        } else {
+            if (ch == '"') {
+                p.pos += 1;
+                return ok(sb.finish());
+            }
+            if (ch == '\n' || ch == '\r') {
+                return err(Error { kind: ErrorKind.InvalidString, offset: p.pos });
+            }
+        }
+        if (ch == '\\') {
+            p.pos += 1;
+            if (p.pos >= p.src.len) return err(Error { kind: ErrorKind.UnexpectedEof, offset: p.pos });
+            u8 esc = p.src[p.pos];
+            p.pos += 1;
+            if (esc == 'b') { sb.append_byte(8) catch return err(Error { kind: ErrorKind.OutOfMemory, offset: p.pos }); }
+            else if (esc == 't') { sb.append_byte('\t') catch return err(Error { kind: ErrorKind.OutOfMemory, offset: p.pos }); }
+            else if (esc == 'n') { sb.append_byte('\n') catch return err(Error { kind: ErrorKind.OutOfMemory, offset: p.pos }); }
+            else if (esc == 'f') { sb.append_byte(12) catch return err(Error { kind: ErrorKind.OutOfMemory, offset: p.pos }); }
+            else if (esc == 'r') { sb.append_byte('\r') catch return err(Error { kind: ErrorKind.OutOfMemory, offset: p.pos }); }
+            else if (esc == '"') { sb.append_byte('"') catch return err(Error { kind: ErrorKind.OutOfMemory, offset: p.pos }); }
+            else if (esc == '\\') { sb.append_byte('\\') catch return err(Error { kind: ErrorKind.OutOfMemory, offset: p.pos }); }
+            else if (esc == 'u' || esc == 'U') {
+                usize ndigits = if_u_digits(esc);
+                if (p.pos + ndigits > p.src.len) return err(Error { kind: ErrorKind.InvalidEscape, offset: p.pos });
+                mut u32 cp = 0;
+                for (k in 0..ndigits) {
+                    u8 d = hex.digit_value(p.src[p.pos + k]);
+                    if (d == 255) return err(Error { kind: ErrorKind.InvalidEscape, offset: p.pos + k });
+                    cp = (cp << 4) | (d as u32);
+                }
+                p.pos += ndigits;
+                sb.append_codepoint(cp) catch return err(Error { kind: ErrorKind.OutOfMemory, offset: p.pos });
+            } else if (multiline && (esc == '\n' || esc == '\r' || esc == ' ' || esc == '\t')) {
+                // Line-ending backslash: trim all whitespace/newlines
+                while (p.pos < p.src.len && (p.src[p.pos] == ' ' || p.src[p.pos] == '\t' || p.src[p.pos] == '\r' || p.src[p.pos] == '\n')) {
+                    p.pos += 1;
+                }
+            } else {
+                return err(Error { kind: ErrorKind.InvalidEscape, offset: p.pos - 1 });
+            }
+        } else {
+            p.pos += 1;
+            sb.append_byte(ch) catch return err(Error { kind: ErrorKind.OutOfMemory, offset: p.pos });
+        }
+    }
+    return err(Error { kind: ErrorKind.UnexpectedEof, offset: p.pos });
+}
+
+usize if_u_digits(u8 esc) {
+    if (esc == 'U') return 8;
+    return 4;
+}
+
+Result<string, Error> parse_literal_string(mut Parser* p, bool multiline) {
+    if (multiline) {
+        if (p.pos < p.src.len && p.src[p.pos] == '\r') {
+            p.pos += 1;
+            if (p.pos < p.src.len && p.src[p.pos] == '\n') p.pos += 1;
+        } else if (p.pos < p.src.len && p.src[p.pos] == '\n') {
+            p.pos += 1;
+        }
+    }
+    usize start = p.pos;
+    while (p.pos < p.src.len) {
+        u8 ch = p.src[p.pos];
+        if (multiline) {
+            if (ch == '\'' && p.pos + 2 < p.src.len && p.src[p.pos + 1] == '\'' && p.src[p.pos + 2] == '\'') {
+                usize end = p.pos;
+                p.pos += 3;
+                return ok(string.slice(p.src, start, end));
+            }
+        } else {
+            if (ch == '\'') {
+                usize end = p.pos;
+                p.pos += 1;
+                return ok(string.slice(p.src, start, end));
+            }
+            if (ch == '\n' || ch == '\r') return err(Error { kind: ErrorKind.InvalidString, offset: p.pos });
+        }
+        p.pos += 1;
+    }
+    return err(Error { kind: ErrorKind.UnexpectedEof, offset: p.pos });
+}
+
+Result<string, Error> parse_simple_key(mut Parser* p) {
+    skip_hws(p);
+    if (p.pos >= p.src.len) return err(Error { kind: ErrorKind.UnexpectedEof, offset: p.pos });
+    u8 ch = p.src[p.pos];
+    if (ch == '"') {
+        p.pos += 1;
+        return parse_basic_string(p, false);
+    }
+    if (ch == '\'') {
+        p.pos += 1;
+        return parse_literal_string(p, false);
+    }
+    usize start = p.pos;
+    while (p.pos < p.src.len && is_bare_key_char(p.src[p.pos])) {
+        p.pos += 1;
+    }
+    if (p.pos == start) return err(Error { kind: ErrorKind.InvalidKey, offset: p.pos });
+    return ok(string.slice(p.src, start, p.pos));
+}
+
+struct KeyPath {
+    string[32] segs;
+    usize len;
+}
+
+Result<KeyPath, Error> parse_key_path(mut Parser* p) {
+    mut KeyPath kp;
+    for (_ in 0..32) {
+        string k = try parse_simple_key(p);
+        if (kp.len >= kp.segs.len) return err(Error { kind: ErrorKind.TooDeep, offset: p.pos });
+        kp.segs[kp.len] = k;
+        kp.len += 1;
+        skip_hws(p);
+        if (p.pos < p.src.len && p.src[p.pos] == '.') {
+            p.pos += 1;
+            continue;
+        }
+        return ok(kp);
+    }
+    return err(Error { kind: ErrorKind.TooDeep, offset: p.pos });
+}
+
+Option<usize> table_find(Parser* p, usize tbl_idx, string key) {
+    Node[] ns = p.nodes.items();
+    Node* nd = &ns[tbl_idx];
+    for (lk in nd.tbl.items()) {
+        if (lk.key == key) return some(lk.child);
+    }
+    return none();
+}
+
+/// Ensures intermediate tables exist along `kp[0..kp.len - 1]` starting from `base_tbl`.
+Result<usize, Error> ensure_table_path(mut Parser* p, usize base_tbl, KeyPath kp, usize count) {
+    mut usize cur = base_tbl;
+    for (i in 0..count) {
+        string seg = kp.segs[i];
+        Option<usize> existing = table_find(p, cur, seg);
+        if (existing.is_some()) {
+            usize cid = existing.unwrap();
+            NodeKind k = p.nodes.items()[cid].kind;
+            if (k == NodeKind.Table) {
+                cur = cid;
+            } else if (k == NodeKind.Array && p.nodes.items()[cid].is_array_of_tables) {
+                usize alen = p.nodes.items()[cid].arr.len();
+                if (alen == 0) return err(Error { kind: ErrorKind.TypeConflict, offset: p.pos });
+                cur = p.nodes.items()[cid].arr.items()[alen - 1];
+            } else {
+                return err(Error { kind: ErrorKind.TypeConflict, offset: p.pos });
+            }
+        } else {
+            usize nid = try add_node(p, make_table_node(p.out_alloc, false));
+            if (!push_tbl_link(p, cur, KeyLink { key: seg, child: nid })) {
+                return err(Error { kind: ErrorKind.OutOfMemory, offset: p.pos });
+            }
+            cur = nid;
+        }
+    }
+    return ok(cur);
+}
+
+bool looks_like_datetime(string tok) {
+    // YYYY-MM-DD or HH:MM:SS
+    if (tok.len >= 10 && tok[4] == '-' && tok[7] == '-') return true;
+    if (tok.len >= 8 && tok[2] == ':' && tok[5] == ':') return true;
+    return false;
+}
+
+Result<usize, Error> parse_scalar_value(mut Parser* p) {
+    u8 ch = p.src[p.pos];
+    // Strings
+    if (ch == '"') {
+        if (p.pos + 2 < p.src.len && p.src[p.pos + 1] == '"' && p.src[p.pos + 2] == '"') {
+            p.pos += 3;
+            string s = try parse_basic_string(p, true);
+            return add_node(p, make_scalar_node(p.out_alloc, NodeKind.String, false, 0, 0.0, s));
+        }
+        p.pos += 1;
+        string s = try parse_basic_string(p, false);
+        return add_node(p, make_scalar_node(p.out_alloc, NodeKind.String, false, 0, 0.0, s));
+    }
+    if (ch == '\'') {
+        if (p.pos + 2 < p.src.len && p.src[p.pos + 1] == '\'' && p.src[p.pos + 2] == '\'') {
+            p.pos += 3;
+            string s = try parse_literal_string(p, true);
+            return add_node(p, make_scalar_node(p.out_alloc, NodeKind.String, false, 0, 0.0, s));
+        }
+        p.pos += 1;
+        string s = try parse_literal_string(p, false);
+        return add_node(p, make_scalar_node(p.out_alloc, NodeKind.String, false, 0, 0.0, s));
+    }
+
+    // Bare token: bool, int, float, or datetime
+    usize start = p.pos;
+    while (p.pos < p.src.len) {
+        u8 c = p.src[p.pos];
+        if (c == ',' || c == ']' || c == '}' || c == '#' || c == '\r' || c == '\n' || c == '\t') break;
+        if (c == ' ') {
+            // Allow single space in RFC 3339 datetime (e.g. `2026-11-23 15:00:00`)
+            if (p.pos - start == 10 && p.src[start + 4] == '-' && p.src[start + 7] == '-' &&
+                p.pos + 1 < p.src.len && p.src[p.pos + 1] >= '0' && p.src[p.pos + 1] <= '9') {
+                p.pos += 1;
+                continue;
+            }
+            break;
+        }
+        p.pos += 1;
+    }
+    string tok = string.slice(p.src, start, p.pos);
+    if (tok.len == 0) return err(Error { kind: ErrorKind.UnexpectedChar, offset: start });
+
+    if (tok == "true") return add_node(p, make_scalar_node(p.out_alloc, NodeKind.Bool, true, 0, 0.0, ""));
+    if (tok == "false") return add_node(p, make_scalar_node(p.out_alloc, NodeKind.Bool, false, 0, 0.0, ""));
+    if (tok == "inf" || tok == "+inf") return add_node(p, make_scalar_node(p.out_alloc, NodeKind.Float, false, 0, 1.0 / 0.0, ""));
+    if (tok == "-inf") return add_node(p, make_scalar_node(p.out_alloc, NodeKind.Float, false, 0, -1.0 / 0.0, ""));
+    if (tok == "nan" || tok == "+nan" || tok == "-nan") return add_node(p, make_scalar_node(p.out_alloc, NodeKind.Float, false, 0, 0.0 / 0.0, ""));
+
+    if (looks_like_datetime(tok)) {
+        return add_node(p, make_scalar_node(p.out_alloc, NodeKind.DateTime, false, 0, 0.0, tok));
+    }
+
+    // Strip underscores into a small stack buffer for number parsing.
+    mut u8[128] clean_buf = [];
+    mut usize cn = 0;
+    mut bool is_float = false;
+    for (i, b in tok) {
+        if (b == '_') continue;
+        if (b == '.' || b == 'e' || b == 'E') {
+            if (!(tok.len >= 2 && tok[0] == '0' && (tok[1] == 'x' || tok[1] == 'X'))) {
+                is_float = true;
+            }
+        }
+        if (cn >= clean_buf.len) return err(Error { kind: ErrorKind.InvalidNumber, offset: start });
+        clean_buf[cn] = b;
+        cn += 1;
+    }
+    string clean = string.from_bytes(clean_buf[0..cn]);
+
+    if (is_float) {
+        f64 fv = string.parse_f64(clean) catch return err(Error { kind: ErrorKind.InvalidNumber, offset: start });
+        return add_node(p, make_scalar_node(p.out_alloc, NodeKind.Float, false, 0, fv, ""));
+    }
+
+    // Check 0x / 0o / 0b prefixes
+    if (clean.len > 2 && clean[0] == '0' && (clean[1] == 'x' || clean[1] == 'X')) {
+        u64 hv = string.parse_u64(string.slice(clean, 2, clean.len), 16) catch return err(Error { kind: ErrorKind.InvalidNumber, offset: start });
+        return add_node(p, make_scalar_node(p.out_alloc, NodeKind.Int, false, hv as i64, 0.0, ""));
+    }
+    if (clean.len > 2 && clean[0] == '0' && (clean[1] == 'o' || clean[1] == 'O')) {
+        u64 ov = string.parse_u64(string.slice(clean, 2, clean.len), 8) catch return err(Error { kind: ErrorKind.InvalidNumber, offset: start });
+        return add_node(p, make_scalar_node(p.out_alloc, NodeKind.Int, false, ov as i64, 0.0, ""));
+    }
+    if (clean.len > 2 && clean[0] == '0' && (clean[1] == 'b' || clean[1] == 'B')) {
+        u64 bv = string.parse_u64(string.slice(clean, 2, clean.len), 2) catch return err(Error { kind: ErrorKind.InvalidNumber, offset: start });
+        return add_node(p, make_scalar_node(p.out_alloc, NodeKind.Int, false, bv as i64, 0.0, ""));
+    }
+
+    mut string dec = clean;
+    if (dec.len > 1 && dec[0] == '+') dec = string.slice(dec, 1, dec.len);
+    i64 iv = string.parse_i64(dec, 10) catch return err(Error { kind: ErrorKind.InvalidNumber, offset: start });
+    return add_node(p, make_scalar_node(p.out_alloc, NodeKind.Int, false, iv, 0.0, ""));
+}
+
+/// Frame for iterative parsing of nested arrays and inline tables.
+struct ContainerFrame {
+    bool is_table;
+    usize node_idx;
+    bool need_comma;
+    KeyPath pending_key;
+    bool has_pending_key;
+}
+
+/// Parses a single TOML value (scalar, array, or inline table) iteratively without recursion.
+Result<usize, Error> parse_value(mut Parser* p) {
+    skip_hws(p);
+    if (p.pos >= p.src.len) return err(Error { kind: ErrorKind.UnexpectedEof, offset: p.pos });
+    u8 first = p.src[p.pos];
+    if (first != '[' && first != '{') {
+        return parse_scalar_value(p);
+    }
+
+    mut ContainerFrame[128] stack;
+    mut usize depth = 0;
+
+    if (first == '[') {
+        p.pos += 1;
+        usize ar = try add_node(p, make_array_node(p.out_alloc, false));
+        stack[0] = ContainerFrame { is_table: false, node_idx: ar, need_comma: false, has_pending_key: false };
+        depth = 1;
+    } else {
+        p.pos += 1;
+        usize tr = try add_node(p, make_table_node(p.out_alloc, true));
+        stack[0] = ContainerFrame { is_table: true, node_idx: tr, need_comma: false, has_pending_key: false };
+        depth = 1;
+    }
+
+    for (_ in 0..1_000_000) {
+        if (depth == 0) break;
+        usize top = depth - 1;
+        if (!stack[top].is_table) {
+            skip_ws_and_comments(p);
+            if (p.pos >= p.src.len) return err(Error { kind: ErrorKind.UnexpectedEof, offset: p.pos });
+            if (p.src[p.pos] == ']') {
+                p.pos += 1;
+                usize completed = stack[top].node_idx;
+                depth -= 1;
+                if (depth == 0) return ok(completed);
+                try attach_to_parent(p, &mut stack[depth - 1], completed);
+                continue;
+            }
+            if (stack[top].need_comma) {
+                if (p.src[p.pos] != ',') return err(Error { kind: ErrorKind.UnexpectedChar, offset: p.pos });
+                p.pos += 1;
+                stack[top].need_comma = false;
+                continue;
+            }
+            u8 ch = p.src[p.pos];
+            if (ch == '[' || ch == '{') {
+                if (depth >= MAX_DEPTH) return err(Error { kind: ErrorKind.TooDeep, offset: p.pos });
+                p.pos += 1;
+                bool is_t = ch == '{';
+                Node nd = if_container_node(p.out_alloc, is_t);
+                usize nr = try add_node(p, nd);
+                stack[depth] = ContainerFrame { is_table: is_t, node_idx: nr, need_comma: false, has_pending_key: false };
+                depth += 1;
+            } else {
+                usize vr = try parse_scalar_value(p);
+                try attach_to_parent(p, &mut stack[top], vr);
+            }
+        } else {
+            skip_hws(p);
+            if (p.pos >= p.src.len) return err(Error { kind: ErrorKind.UnexpectedEof, offset: p.pos });
+            if (p.src[p.pos] == '}') {
+                p.pos += 1;
+                usize completed = stack[top].node_idx;
+                depth -= 1;
+                if (depth == 0) return ok(completed);
+                try attach_to_parent(p, &mut stack[depth - 1], completed);
+                continue;
+            }
+            if (stack[top].need_comma) {
+                if (p.src[p.pos] != ',') return err(Error { kind: ErrorKind.UnexpectedChar, offset: p.pos });
+                p.pos += 1;
+                stack[top].need_comma = false;
+                skip_hws(p);
+                if (p.pos < p.src.len && p.src[p.pos] == '}') continue;
+            }
+            KeyPath kp = try parse_key_path(p);
+            skip_hws(p);
+            if (p.pos >= p.src.len || p.src[p.pos] != '=') return err(Error { kind: ErrorKind.UnexpectedChar, offset: p.pos });
+            p.pos += 1;
+            skip_hws(p);
+            if (p.pos >= p.src.len) return err(Error { kind: ErrorKind.UnexpectedEof, offset: p.pos });
+            stack[top].pending_key = kp;
+            stack[top].has_pending_key = true;
+
+            u8 ch = p.src[p.pos];
+            if (ch == '[' || ch == '{') {
+                if (depth >= MAX_DEPTH) return err(Error { kind: ErrorKind.TooDeep, offset: p.pos });
+                p.pos += 1;
+                bool is_t = ch == '{';
+                Node nd = if_container_node(p.out_alloc, is_t);
+                usize nr = try add_node(p, nd);
+                stack[depth] = ContainerFrame { is_table: is_t, node_idx: nr, need_comma: false, has_pending_key: false };
+                depth += 1;
+            } else {
+                usize vr = try parse_scalar_value(p);
+                try attach_to_parent(p, &mut stack[top], vr);
+            }
+        }
+    }
+    return err(Error { kind: ErrorKind.TooDeep, offset: p.pos });
+}
+
+Node if_container_node(mut Allocator alloc, bool is_table) {
+    if (is_table) return make_table_node(alloc, true);
+    return make_array_node(alloc, false);
+}
+
+Status<Error> attach_to_parent(mut Parser* p, mut ContainerFrame* frame, usize child_idx) {
+    if (!frame.is_table) {
+        if (!push_arr_item(p, frame.node_idx, child_idx)) {
+            return Status.Err { error: Error { kind: ErrorKind.OutOfMemory, offset: p.pos } };
+        }
+        frame.need_comma = true;
+        return Status.Ok;
+    }
+    KeyPath kp = frame.pending_key;
+    frame.has_pending_key = false;
+    usize target = try ensure_table_path(p, frame.node_idx, kp, kp.len - 1);
+    string leaf = kp.segs[kp.len - 1];
+    if (table_find(p, target, leaf).is_some()) {
+        return Status.Err { error: Error { kind: ErrorKind.DuplicateKey, offset: p.pos } };
+    }
+    if (!push_tbl_link(p, target, KeyLink { key: leaf, child: child_idx })) {
+        return Status.Err { error: Error { kind: ErrorKind.OutOfMemory, offset: p.pos } };
+    }
+    frame.need_comma = true;
+    return Status.Ok;
+}
+
+/// Freezes the mutable node arena into an immutable `Value` tree in `p.out_alloc` without recursion.
+Result<Value, Error> freeze_nodes(Parser* p) {
+    usize n = p.nodes.len();
+    mut Value[] vals = mem.alloc_slice<Value>(p.out_alloc, n) catch return err(Error { kind: ErrorKind.OutOfMemory, offset: 0 });
+    mut bool[] done = mem.alloc_slice<bool>(p.out_alloc, n) catch return err(Error { kind: ErrorKind.OutOfMemory, offset: 0 });
+    for (i in 0..n) { done[i] = false; }
+
+    // Post-order traversal using an explicit stack of node indices.
+    mut List<usize> work = list.create<usize>(p.out_alloc);
+    defer work.destroy();
+    work.push(0) catch return err(Error { kind: ErrorKind.OutOfMemory, offset: 0 });
+
+    Node[] ns = p.nodes.items();
+    for (_ in 0..(n * 4 + 16)) {
+        if (work.len() == 0) break;
+        usize idx = work.items()[work.len() - 1];
+        if (done[idx]) {
+            _ = work.pop();
+            continue;
+        }
+        NodeKind k = ns[idx].kind;
+        if (k == NodeKind.Bool) {
+            vals[idx] = Value.Bool { value: ns[idx].bval };
+            done[idx] = true;
+            _ = work.pop();
+        } else if (k == NodeKind.Int) {
+            vals[idx] = Value.Int { value: ns[idx].ival };
+            done[idx] = true;
+            _ = work.pop();
+        } else if (k == NodeKind.Float) {
+            vals[idx] = Value.Float { value: ns[idx].fval };
+            done[idx] = true;
+            _ = work.pop();
+        } else if (k == NodeKind.String) {
+            vals[idx] = Value.String { value: ns[idx].sval };
+            done[idx] = true;
+            _ = work.pop();
+        } else if (k == NodeKind.DateTime) {
+            vals[idx] = Value.DateTime { value: ns[idx].sval };
+            done[idx] = true;
+            _ = work.pop();
+        } else if (k == NodeKind.Array) {
+            Node* nd = &ns[idx];
+            usize clen = nd.arr.len();
+            mut bool ready = true;
+            for (c in nd.arr.items()) {
+                if (!done[c]) {
+                    ready = false;
+                    work.push(c) catch return err(Error { kind: ErrorKind.OutOfMemory, offset: 0 });
+                }
+            }
+            if (ready) {
+                mut Value[] arr_out;
+                if (clen > 0) {
+                    arr_out = mem.alloc_slice<Value>(p.out_alloc, clen) catch return err(Error { kind: ErrorKind.OutOfMemory, offset: 0 });
+                    for (i, c in nd.arr.items()) { arr_out[i] = vals[c]; }
+                }
+                vals[idx] = Value.Array { items: arr_out };
+                done[idx] = true;
+                _ = work.pop();
+            }
+        } else {
+            Node* nd = &ns[idx];
+            usize llen = nd.tbl.len();
+            mut bool ready = true;
+            for (lk in nd.tbl.items()) {
+                if (!done[lk.child]) {
+                    ready = false;
+                    work.push(lk.child) catch return err(Error { kind: ErrorKind.OutOfMemory, offset: 0 });
+                }
+            }
+            if (ready) {
+                mut Entry[] ent_out;
+                if (llen > 0) {
+                    ent_out = mem.alloc_slice<Entry>(p.out_alloc, llen) catch return err(Error { kind: ErrorKind.OutOfMemory, offset: 0 });
+                    for (i, lk in nd.tbl.items()) { ent_out[i] = Entry { key: lk.key, value: vals[lk.child] }; }
+                }
+                vals[idx] = Value.Table { entries: ent_out };
+                done[idx] = true;
+                _ = work.pop();
+            }
+        }
+    }
+
+    return ok(vals[0]);
+}
+
+/// Parses a TOML v1.0 document from `text`, allocating the resulting `Value` tree from `alloc`.
+/// Pass an `ArenaAllocator` so the entire tree can be released in one call.
+pub Result<Value, Error> parse(mut Allocator alloc, string text) {
+    if (!string.utf8_valid(text)) return err(Error { kind: ErrorKind.InvalidUtf8, offset: 0 });
+
+    mut Parser p = Parser {
+        out_alloc: alloc,
+        src: text,
+        pos: 0,
+        nodes: list.create<Node>(alloc),
+    };
+    defer destroy_nodes(&mut p);
+
+    usize root = try add_node(&mut p, make_table_node(alloc, true));
+    mut usize current_table = root;
+
+    for (_ in 0..1_000_000) {
+        skip_ws_and_comments(&mut p);
+        if (p.pos >= p.src.len) break;
+
+        if (p.src[p.pos] == '[') {
+            p.pos += 1;
+            bool is_aot = p.pos < p.src.len && p.src[p.pos] == '[';
+            if (is_aot) p.pos += 1;
+
+            KeyPath kp = try parse_key_path(&mut p);
+            skip_hws(&mut p);
+
+            if (p.pos >= p.src.len || p.src[p.pos] != ']') {
+                return err(Error { kind: ErrorKind.UnexpectedChar, offset: p.pos });
+            }
+            p.pos += 1;
+            if (is_aot) {
+                if (p.pos >= p.src.len || p.src[p.pos] != ']') {
+                    return err(Error { kind: ErrorKind.UnexpectedChar, offset: p.pos });
+                }
+                p.pos += 1;
+            }
+            try expect_line_end(&mut p);
+
+            usize parent = try ensure_table_path(&mut p, root, kp, kp.len - 1);
+            string leaf = kp.segs[kp.len - 1];
+
+            if (is_aot) {
+                Option<usize> ex = table_find(&p, parent, leaf);
+                mut usize arr_id = 0;
+                if (ex.is_some()) {
+                    arr_id = ex.unwrap();
+                    if (p.nodes.items()[arr_id].kind != NodeKind.Array || !p.nodes.items()[arr_id].is_array_of_tables) {
+                        return err(Error { kind: ErrorKind.TypeConflict, offset: p.pos });
+                    }
+                } else {
+                    arr_id = try add_node(&mut p, make_array_node(alloc, true));
+                    if (!push_tbl_link(&mut p, parent, KeyLink { key: leaf, child: arr_id })) {
+                        return err(Error { kind: ErrorKind.OutOfMemory, offset: p.pos });
+                    }
+                }
+                usize tid = try add_node(&mut p, make_table_node(alloc, true));
+                if (!push_arr_item(&mut p, arr_id, tid)) {
+                    return err(Error { kind: ErrorKind.OutOfMemory, offset: p.pos });
+                }
+                current_table = tid;
+            } else {
+                Option<usize> ex = table_find(&p, parent, leaf);
+                if (ex.is_some()) {
+                    usize tid = ex.unwrap();
+                    if (p.nodes.items()[tid].kind != NodeKind.Table) {
+                        return err(Error { kind: ErrorKind.TypeConflict, offset: p.pos });
+                    }
+                    if (p.nodes.items()[tid].explicit_table) {
+                        return err(Error { kind: ErrorKind.DuplicateKey, offset: p.pos });
+                    }
+                    mut Node[] ns_mut = p.nodes.items_mut();
+                    ns_mut[tid].explicit_table = true;
+                    current_table = tid;
+                } else {
+                    usize tid = try add_node(&mut p, make_table_node(alloc, true));
+                    if (!push_tbl_link(&mut p, parent, KeyLink { key: leaf, child: tid })) {
+                        return err(Error { kind: ErrorKind.OutOfMemory, offset: p.pos });
+                    }
+                    current_table = tid;
+                }
+            }
+        } else {
+            KeyPath kp = try parse_key_path(&mut p);
+            skip_hws(&mut p);
+            if (p.pos >= p.src.len || p.src[p.pos] != '=') {
+                return err(Error { kind: ErrorKind.UnexpectedChar, offset: p.pos });
+            }
+            p.pos += 1;
+
+            usize val = try parse_value(&mut p);
+            try expect_line_end(&mut p);
+
+            usize target = try ensure_table_path(&mut p, current_table, kp, kp.len - 1);
+            string leaf = kp.segs[kp.len - 1];
+            if (table_find(&p, target, leaf).is_some()) {
+                return err(Error { kind: ErrorKind.DuplicateKey, offset: p.pos });
+            }
+            if (!push_tbl_link(&mut p, target, KeyLink { key: leaf, child: val })) {
+                return err(Error { kind: ErrorKind.OutOfMemory, offset: p.pos });
+            }
+        }
+    }
+
+    return freeze_nodes(&p);
+}
+
+// ----- Typed decoding via @schema -----
+
+/// Fills `out` from the table (or other value) `v`, following its type
+/// ([schemas](spec:attributes/schemas)): tables become structs (keys matched by field name or
+/// `@pack.Was` name; missing keys and `@pack.Skip` fields keep their value), arrays become fixed arrays
+/// or slices (allocated from `alloc`), strings and date-times become `string`s (views of the tree),
+/// simple enums take their variant name, `Option<T>` fields become `Some` when the key is present, and
+/// other tagged unions are `"Variant"` or a table with one `Variant = { fields }` entry.
+///
+/// ```vex
+/// import std.core.*;
+/// import std.toml;
+/// import std.mem.arena_allocator.ArenaAllocator;
+/// import std.mem.heap_allocator.HeapAllocator;
+///
+/// enum Level { Low, High }
+/// struct Window { u32 width; u32 height; bool vsync; }
+/// struct Config { string title; Window window; Level detail; Option<f32> gamma; string[] mods; }
+///
+/// mut HeapAllocator heap = HeapAllocator {};
+/// mut ArenaAllocator arena = ArenaAllocator { child: &mut heap };
+/// defer arena.destroy();
+/// string text = "title = \"demo\"\ndetail = \"High\"\nmods = [\"a\", \"b\"]\n[window]\nwidth = 1280\nheight = 720\n";
+/// toml.Value v = toml.parse(&mut arena, text).unwrap();
+/// mut Config c = Config { window: Window { vsync: true }, gamma: none() };
+/// toml.decode(&v, &mut c, &mut arena).unwrap();
+/// assert_eq(c.window.width, 1280 as u32);
+/// assert(c.window.vsync);
+/// assert(c.detail == Level.High);
+/// assert(c.gamma.is_none());
+/// assert_eq(c.mods[1], "b");
+/// ```
+pub Status<Error> decode<T>(Value* v, mut T* out, mut Allocator alloc) {
+    Schema s = pack.schema_of<T>();
+    return decode_value(v, &s, @slice(out as mut u8*, @sizeof(T)), alloc);
+}
+
+/// `decode` into the value whose bytes are `out` (of schema `s`, root type 0).
+pub Status<Error> decode_value(Value* v, Schema* s, mut u8[] out, mut Allocator alloc) {
+    decode_typed(v, s, 0, out, alloc, 0) catch (e) return Status.Err { error: Error { kind: e } };
+    return Status.Ok;
+}
+
+bool is_table(Value* v) {
+    match (v) {
+        Value.Table => return true,
+        else => return false,
+    }
+}
+
+bool is_array(Value* v) {
+    match (v) {
+        Value.Array => return true,
+        else => return false,
+    }
+}
+
+Status<ErrorKind> decode_typed(Value* v, Schema* s, u32 t, mut u8[] out, mut Allocator alloc, u32 depth) {
+    if (depth > MAX_DEPTH as u32) return Status.Err { error: ErrorKind.TooDeep };
+    SchemaType* ty = &s.types[t];
+    u8 k = ty.kind;
+    if (pack.is_option(s, t)) {
+        pack.zero(pack.sub_mut(out, 4, ty.size - 4));
+        *(out.ptr as mut u32*) = pack.variant_tag(s, t, "Some");
+        SchemaField* f = &s.fields[pack.option_value_field(s, t)];
+        return decode_typed(v, s, f.type, pack.sub_mut(out, f.offset, s.types[f.type].size), alloc, depth + 1);
+    }
+    if (k == pack.KIND_BOOL) {
+        bool b = v.as_bool() catch return Status.Err { error: ErrorKind.TypeMismatch };
+        *(out.ptr as mut bool*) = b;
+        return Status.Ok;
+    }
+    if (pack.is_int(k)) {
+        i64 x = v.as_i64() catch return Status.Err { error: ErrorKind.TypeMismatch };
+        pack.Scalar sx = pack.Scalar.Int { value: x };
+        if (!pack.fits(k, sx)) return Status.Err { error: ErrorKind.TypeMismatch };
+        pack.store(k, out, sx);
+        return Status.Ok;
+    }
+    if (k == pack.KIND_F32 || k == pack.KIND_F64) {
+        f64 f = v.as_f64() catch return Status.Err { error: ErrorKind.TypeMismatch };
+        pack.store(k, out, pack.Scalar.Float { value: f });
+        return Status.Ok;
+    }
+    if (k == pack.KIND_STRING) {
+        mut Option<string> str = v.as_str();
+        if (str.is_none()) str = v.as_datetime();
+        if (str.is_none()) return Status.Err { error: ErrorKind.TypeMismatch };
+        *(out.ptr as mut string*) = str.unwrap();
+        return Status.Ok;
+    }
+    if (k == pack.KIND_ENUM) {
+        var name = v.as_str();
+        if (name.is_some()) {
+            u32 vi = pack.find_variant(s, t, name.unwrap());
+            if (vi == pack.NO_TYPE) return Status.Err { error: ErrorKind.TypeMismatch };
+            pack.store(k, out, pack.Scalar.Int { value: s.variants[vi].discr });
+            return Status.Ok;
+        }
+        i64 d = v.as_i64() catch return Status.Err { error: ErrorKind.TypeMismatch };
+        pack.store(k, out, pack.Scalar.Int { value: d });
+        return Status.Ok;
+    }
+    if (k == pack.KIND_ARRAY || k == pack.KIND_SLICE) {
+        if (!is_array(v)) return Status.Err { error: ErrorKind.TypeMismatch };
+        Value[] items = v.items();
+        SchemaType* el = &s.types[ty.elem];
+        mut u8[] dst = out;
+        if (k == pack.KIND_ARRAY) {
+            if (items.len > ty.len) return Status.Err { error: ErrorKind.TypeMismatch };
+        } else if (items.len > 0) {
+            dst = pack.alloc_zeroed(alloc, items.len, el.size, el.align) catch return Status.Err { error: ErrorKind.OutOfMemory };
+        }
+        for (i, item in items) {
+            try decode_typed(&item, s, ty.elem, pack.sub_mut(dst, i * el.size, el.size), alloc, depth + 1);
+        }
+        if (k == pack.KIND_SLICE) pack.set_slice(out, dst, items.len);
+        return Status.Ok;
+    }
+    if (k == pack.KIND_STRUCT) {
+        if (!is_table(v)) return Status.Err { error: ErrorKind.TypeMismatch };
+        for (i in ty.first..ty.first + ty.count) {
+            SchemaField* f = &s.fields[i];
+            if (pack.is_skipped(f)) continue;
+            Value? mut m = v.find(f.name);
+            if (m == null) {
+                var was = pack.old_name(f);
+                if (was.is_some()) m = v.find(was.unwrap());
+            }
+            if (Value* mv = m) {
+                try decode_typed(mv, s, f.type, pack.sub_mut(out, f.offset, s.types[f.type].size), alloc, depth + 1);
+            }
+        }
+        return Status.Ok;
+    }
+    if (k == pack.KIND_UNION) {
+        mut string name = "";
+        Value? mut body = null;
+        var as_name = v.as_str();
+        if (as_name.is_some()) {
+            name = as_name.unwrap();
+        } else if (is_table(v) && v.len() == 1) {
+            name = v.entries()[0].key;
+            body = &v.entries()[0].value;
+        } else {
+            return Status.Err { error: ErrorKind.TypeMismatch };
+        }
+        u32 vi = pack.find_variant(s, t, name);
+        if (vi == pack.NO_TYPE) return Status.Err { error: ErrorKind.TypeMismatch };
+        SchemaVariant* vr = &s.variants[vi];
+        pack.zero(pack.sub_mut(out, 4, ty.size - 4));
+        *(out.ptr as mut u32*) = vi - ty.first;
+        if (Value* b = body) {
+            if (!is_table(b)) return Status.Err { error: ErrorKind.TypeMismatch };
+            for (i in vr.first..vr.first + vr.count) {
+                SchemaField* f = &s.fields[i];
+                if (Value* mv = b.find(f.name)) {
+                    try decode_typed(mv, s, f.type, pack.sub_mut(out, f.offset, s.types[f.type].size), alloc, depth + 1);
+                }
+            }
+        }
+        return Status.Ok;
+    }
+    return Status.Err { error: ErrorKind.UnsupportedField };
+}

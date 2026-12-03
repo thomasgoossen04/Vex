@@ -1,0 +1,116 @@
+{
+  "$schema": "https://raw.githubusercontent.com/martinring/tmlanguage/master/tmlanguage.json",
+  "name": "Vex",
+  "scopeName": "source.vex",
+  "patterns": [
+    { "include": "#comments" },
+    { "include": "#attributes" },
+    { "include": "#keywords" },
+    { "include": "#types" },
+    { "include": "#strings" },
+    { "include": "#numbers" },
+    { "include": "#functions" }
+  ],
+  "repository": {
+    "comments": {
+      "patterns": [
+        {
+          "name": "comment.line.documentation.vex",
+          "match": "///(?!/).*$"
+        },
+        {
+          "name": "comment.line.double-slash.vex",
+          "match": "//.*$"
+        },
+        {
+          "name": "comment.block.vex",
+          "begin": "/\\*",
+          "end": "\\*/"
+        }
+      ]
+    },
+    "attributes": {
+      "patterns": [
+        {
+          "name": "meta.attribute.vex",
+          "match": "@[A-Za-z_][A-Za-z0-9_]*"
+        }
+      ]
+    },
+    "keywords": {
+      "patterns": [
+        {
+          "name": "keyword.control.vex",
+          "match": "\\b(if|else|while|for|in|match|return|break|continue|defer|errdefer|with|try|catch|parallel|reduce|scope|spawn)\\b"
+        },
+        {
+          "name": "keyword.other.vex",
+          "match": "\\b(module|import|as|pub|mut|var|struct|enum|distinct|interface|attribute|context|fn|test|assert|assert_eq|debug_assert|static_assert|panic)\\b"
+        },
+        {
+          "name": "constant.language.vex",
+          "match": "\\b(true|false|null|self|ctx)\\b"
+        }
+      ]
+    },
+    "types": {
+      "patterns": [
+        {
+          "name": "storage.type.primitive.vex",
+          "match": "\\b(void|bool|int|uint|i8|i16|i32|i64|u8|byte|u16|u32|u64|usize|isize|f32|float|f64|double|char|string|Arena|atomic|Mutex|Job)\\b"
+        },
+        {
+          "name": "entity.name.type.vex",
+          "match": "\\b[A-Z][A-Za-z0-9_]*\\b"
+        }
+      ]
+    },
+    "strings": {
+      "patterns": [
+        {
+          "name": "string.quoted.double.vex",
+          "begin": "\"",
+          "end": "\"",
+          "patterns": [
+            {
+              "name": "constant.character.escape.vex",
+              "match": "\\\\."
+            }
+          ]
+        },
+        {
+          "name": "string.quoted.single.vex",
+          "match": "'([^'\\\\]|\\\\.)'"
+        }
+      ]
+    },
+    "numbers": {
+      "patterns": [
+        {
+          "name": "constant.numeric.hex.vex",
+          "match": "\\b0x[0-9A-Fa-f_]+\\b"
+        },
+        {
+          "name": "constant.numeric.binary.vex",
+          "match": "\\b0b[01_]+\\b"
+        },
+        {
+          "name": "constant.numeric.float.vex",
+          "match": "\\b[0-9][0-9_]*\\.[0-9][0-9_]*([eE][+-]?[0-9_]+)?\\b"
+        },
+        {
+          "name": "constant.numeric.integer.vex",
+          "match": "\\b[0-9][0-9_]*\\b"
+        }
+      ]
+    },
+    "functions": {
+      "patterns": [
+        {
+          "name": "entity.name.function.vex",
+          "match": "\\b([a-z_][A-Za-z0-9_]*)(?=\\s*(<[^>]+>)?\\s*\\()"
+        }
+      ]
+    }
+  }
+}

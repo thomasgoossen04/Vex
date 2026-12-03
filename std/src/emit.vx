@@ -1,0 +1,1073 @@
+/// Custom module kinds (`clib module mylib;`, `gc module app;`): the API emitter programs are written in.
+///
+/// A module kind is a small Vex program whose `main` hands an implementation of `ModuleEmitter` to
+/// `emit.run`. The compiler builds it once into a cached host binary and talks to it over a versioned
+/// text protocol: `describe` reports the kind's `KindInfo` (emission mode, subset policy, prelude and
+/// build defines); `run` receives one module's `ModuleIR` on stdin and answers with diagnostics,
+/// extra files and C symbol renames. The std kinds live in `std/emitters/<kind>/main.vx`; projects map
+/// their own in `vmm.toml` under `[module_kinds]` ([module kinds](spec:module-kinds/custom-kinds)).
+///
+/// ```vex
+/// module my_kind;
+///
+/// import std.emit as kinds;          // not `emit`: the method `emit` below takes that name
+/// import std.emit.*;
+///
+/// struct MyKind : ModuleEmitter {}
+/// KindInfo info(MyKind* self) { return KindInfo { mode: EmitMode.COnly, policy: kinds.permissive() }; }
+/// void check(mut MyKind* self, ModuleIR* m, mut EmitCtx* ec) {}
+/// void emit(mut MyKind* self, ModuleIR* m, mut EmitCtx* ec) {}
+///
+/// int main() { mut MyKind k = MyKind {}; return kinds.run(&mut k); }
+/// ```
+module std.emit;
+
+import std.core.*;
+import std.io;
+import std.os;
+import std.string;
+import std.collections.list;
+import std.collections.list.List;
+import std.string.builder;
+import std.string.builder.StringBuilder;
+
+@c_import("vx_sys.h") as sys;
+
+/// Version of the compiler <-> emitter protocol (`vexir`, `vexkind` and `vexout` headers).
+pub u32 PROTOCOL_VERSION = 4;
+
+/// What the compiler emits for a module of this kind.
+pub enum EmitMode {
+    /// No C for this module's functions: the emitter produces the only output (e.g. shaders).
+    ReplaceC,
+    /// Normal C plus the emitter's extra files (e.g. a C header).
+    AlongsideC,
+    /// Normal C only: the kind exists to enforce its subset policy.
+    COnly
+}
+
+/// Which language features code written in a module of this kind may use. The compiler checks every
+/// expression and declaration in the module (and, with `check_reachable`, every function it calls).
+/// Start from `permissive()` and switch features off.
+pub struct SubsetPolicy {
+    /// Pointer types (`T*`, `T?`), `&` and dereferences.
+    pub bool allow_pointers;
+    /// `as` casts from or to a pointer type (pointer -> pointer, pointer -> integer).
+    pub bool allow_pointer_casts;
+    /// `@slice(ptr, len)`.
+    pub bool allow_raw_slices;
+    /// `@c_import` and calls into C.
+    pub bool allow_c_import;
+    /// Direct or indirect recursion (only checked with `check_reachable`).
+    pub bool allow_recursion;
+    /// The built-in `Arena`.
+    pub bool allow_arena;
+    /// The implicit `ctx`.
+    pub bool allow_ctx;
+    /// Assigning `ctx` fields and `context` blocks (reading `ctx` needs only `allow_ctx`).
+    pub bool allow_ctx_writes;
+    /// `parallel for`, `scope`, `spawn`, `Mutex<T>` and `atomic<T>`.
+    pub bool allow_threads;
+    /// Enums with payloads (tagged unions).
+    pub bool allow_tagged_unions;
+    /// Interface values (dynamic dispatch).
+    pub bool allow_interfaces;
+    /// The whole program (not just this module) must not start threads.
+    pub bool single_threaded_program;
+    /// Also check every function the module reaches in other modules.
+    pub bool check_reachable;
+    /// Fully qualified items the module may not use: `std.mem.arena_allocator.ArenaAllocator`, or a
+    /// whole module with `.*` (`std.mem.arena_allocator.*`).
+    pub string[] deny;
+}
+
+/// A policy that allows everything.
+pub SubsetPolicy permissive() {
+    return SubsetPolicy {
+        allow_pointers: true,
+        allow_pointer_casts: true,
+        allow_raw_slices: true,
+        allow_c_import: true,
+        allow_recursion: true,
+        allow_arena: true,
+        allow_ctx: true,
+        allow_ctx_writes: true,
+        allow_threads: true,
+        allow_tagged_unions: true,
+        allow_interfaces: true,
+    };
+}
+
+/// One `-D NAME=value` style define a kind turns on for the whole build when a module uses it
+/// (visible to `@if(define("NAME"))`).
+pub struct Define {
+    pub string name;
+    pub string value;
+}
+
+/// Everything the compiler needs to know about a kind before compiling modules of it.
+pub struct KindInfo {
+    pub EmitMode mode;
+    pub SubsetPolicy policy;
+    /// Import implicitly added to every module of this kind, e.g. `std.gc` (namespace `gc`) or
+    /// `std.clib.*` (glob); empty for none.
+    pub string prelude;
+    pub Define[] defines;
+}
+
+/// Source location, as the compiler sent it; pass it back to `EmitCtx.error` / `warn`.
+pub struct Span {
+    pub u32 file;
+    pub u32 start;
+    pub u32 end;
+}
+
+/// Shape of a `TypeIR`.
+pub enum TypeKind {
+    /// `void`, `bool`, `char`, `i8`..`u64`, `usize`, `isize`, `f32`, `f64` (see `TypeIR.name`).
+    Prim,
+    String,
+    /// `T*` / `mut T*` / `T?`: `mutable`, `nullable`, `elem`.
+    Ptr,
+    /// `T[]` / `mut T[]`: `mutable`, `elem`.
+    Slice,
+    /// `T[N]`: `len`, `elem`.
+    Array,
+    /// SIMD vector `f32x4` etc.: `len` (lanes), `elem`.
+    Simd,
+    /// A struct: `name`, `c_name`, `owner` (defining module), `local` (index into `ModuleIR.structs`, or -1).
+    Struct,
+    /// An enum: `name`, `c_name`, `owner` (defining module), `local` (index into `ModuleIR.enums`, or -1).
+    Enum,
+    /// A distinct nominal type: `name`, `c_name`, `owner`, `elem` (base type index).
+    Distinct,
+    /// Anything else (interfaces, function pointers, built-ins): `name` is its Vex spelling.
+    Other
+}
+
+/// One entry of `ModuleIR.types`; other IR records refer to types by index.
+pub struct TypeIR {
+    pub TypeKind kind;
+    pub string name;
+    pub bool mutable;
+    pub bool nullable;
+    pub u32 elem;
+    pub u64 len;
+    pub string c_name;
+    pub string owner;
+    pub i64 local;
+}
+
+/// One argument of an attribute use: the attribute field and its constant value as text.
+pub struct AttrArg {
+    pub string field;
+    pub string value;
+}
+
+/// An `@Attr(...)` use on an item.
+pub struct AttrIR {
+    pub string name;
+    pub AttrArg[] args;
+}
+
+pub struct FieldIR {
+    pub string name;
+    pub u32 ty;
+    pub bool is_pub;
+    pub AttrIR[] attrs;
+}
+
+pub struct StructIR {
+    pub string name;
+    pub string c_name;
+    pub bool is_pub;
+    pub Span span;
+    pub string doc;
+    pub FieldIR[] fields;
+    pub AttrIR[] attrs;
+}
+
+pub struct VariantIR {
+    pub string name;
+    pub string c_name;
+    pub i64 discr;
+}
+
+pub struct EnumIR {
+    pub string name;
+    pub string c_name;
+    pub bool is_pub;
+    pub bool is_tagged;
+    pub Span span;
+    pub string doc;
+    pub VariantIR[] variants;
+    pub AttrIR[] attrs;
+}
+
+pub struct ParamIR {
+    pub string name;
+    pub u32 ty;
+    pub bool mutable;
+}
+
+pub struct FuncIR {
+    pub string name;
+    pub string c_name;
+    pub bool is_pub;
+    /// Declares a `self` receiver.
+    pub bool is_method;
+    pub Span span;
+    pub string doc;
+    pub u32 ret;
+    /// Index into `ModuleIR.stmts` for the function body, or -1 if none.
+    pub i64 body;
+    pub ParamIR[] params;
+    pub AttrIR[] attrs;
+}
+
+pub struct GlobalIR {
+    pub string name;
+    pub string c_name;
+    pub bool is_pub;
+    pub bool mutable;
+    pub u32 ty;
+    /// Index into `ModuleIR.exprs` for the initializer, or -1 if none.
+    pub i64 init;
+    pub Span span;
+    pub string doc;
+    pub AttrIR[] attrs;
+}
+
+/// Shape of an `ExprIR`.
+pub enum ExprKindIR {
+    Int,
+    Float,
+    Bool,
+    Char,
+    Str,
+    Null,
+    Local,
+    Global,
+    Func,
+    EnumVariant,
+    Unary,
+    AddrOf,
+    Binary,
+    Assign,
+    Cast,
+    Field,
+    Index,
+    Slice,
+    Call,
+    StructLit,
+    ArrayLit,
+    SizeOf,
+    AlignOf,
+    Other
+}
+
+/// One typed expression in `ModuleIR.exprs`.
+pub struct ExprIR {
+    pub ExprKindIR kind;
+    /// Resolved `TypeIR` index.
+    pub u32 ty;
+    pub Span span;
+    /// Integer / char value, or `recv_adj` for `Call` (0=None, 1=AddrOf, 2=AddrOfMut, 3=Deref).
+    pub u64 uval;
+    /// Signed value (enum discriminant).
+    pub i64 ival;
+    /// Boolean value (`Bool`, `AddrOf.mutable`, `Field.is_ptr`, `Func.is_local`).
+    pub bool flag;
+    /// Primary text: float spelling, string literal, local/global/func/field/enum name, operator, or tag.
+    pub string text;
+    /// Secondary text: C name (`Global`, `Func`, `EnumVariant`, `Call` method) or variant name.
+    pub string c_name;
+    /// Tertiary text: owning module (`Func`, `Call` method) or variant name (`EnumVariant`).
+    pub string owner;
+    /// First sub-expression index (`Unary`, `AddrOf`, `Binary.lhs`, `Assign.target`, `Cast`, `Field.base`, `Index.base`, `Slice.base`, `Call.callee`) or target type (`SizeOf`/`AlignOf`).
+    pub u32 lhs;
+    /// Second sub-expression index (`Binary.rhs`, `Assign.value`, `Index.index`, `Slice.start`).
+    pub u32 rhs;
+    /// Third sub-expression index (`Slice.end`).
+    pub u32 extra;
+    /// Argument / element / field-value expression indices (`Call`, `StructLit`, `ArrayLit`).
+    /// For `Func` naming a generic instance, the `TypeIR` indices of its type arguments.
+    pub u32[] args;
+    /// Field names for `StructLit` (parallel with `args`).
+    pub string[] field_names;
+}
+
+/// One arm of a `StmtKindIR.Match`.
+pub struct MatchArmIR {
+    /// 0 = wildcard, 1 = integer/enum discriminant (`pat_val`), 2 = expression (`pat_val` is an `ExprIR` index).
+    pub u8 pat_kind;
+    pub i64 pat_val;
+    pub u32 body;
+}
+
+/// Shape of a `StmtIR`.
+pub enum StmtKindIR {
+    Block,
+    Var,
+    Expr,
+    Discard,
+    Return,
+    If,
+    While,
+    ForRange,
+    ForC,
+    Break,
+    Continue,
+    Defer,
+    Match,
+    Other
+}
+
+/// One statement in `ModuleIR.stmts`.
+pub struct StmtIR {
+    pub StmtKindIR kind;
+    pub Span span;
+    /// Variable name (`Var`, `ForRange`) or tag (`Other`).
+    pub string name;
+    /// Variable type (`Var`, `ForRange`).
+    pub u32 var_ty;
+    /// Mutability (`Var`).
+    pub bool mutable;
+    /// Primary expression index (`Var.init`, `Expr`, `Discard`, `Return`, `If.cond`, `While.cond`, `ForRange.start`, `ForC.cond`, `Match.scrutinee`), or -1.
+    pub i64 expr;
+    /// Secondary expression index (`ForRange.end`, `ForC.step`), or -1.
+    pub i64 expr2;
+    /// Primary child statement (`If.then`, `While.body`, `ForRange.body`, `ForC.body`, `Defer.body`), or -1.
+    pub i64 body;
+    /// Secondary child statement (`If.else`, `ForC.init`), or -1.
+    pub i64 other_stmt;
+    /// Child statements of a `Block`.
+    pub u32[] stmts;
+    /// Arms of a `Match`.
+    pub MatchArmIR[] arms;
+}
+
+/// The declarations and function bodies of one module (protocol version 2). Generic definitions,
+/// generic instances and tests are left out; structs come in by-value dependency order.
+pub struct ModuleIR {
+    /// Dotted module name (`mylib.math`).
+    pub string path;
+    pub string kind;
+    /// Prefix of the module's mangled C names (`mylib_math`).
+    pub string c_prefix;
+    /// Source file of the module.
+    pub string file;
+    /// Active build defines (`-D NAME=VALUE` and manifest config).
+    pub Define[] defines;
+    pub TypeIR[] types;
+    pub ExprIR[] exprs;
+    pub StmtIR[] stmts;
+    pub StructIR[] structs;
+    pub EnumIR[] enums;
+    pub FuncIR[] funcs;
+    pub GlobalIR[] globals;
+}
+
+/// The type at index `i`.
+pub TypeIR* type_at(ModuleIR* self, u32 i) {
+    return &self.types[i as usize];
+}
+
+/// The expression at index `i`.
+pub ExprIR* expr_at(ModuleIR* self, u32 i) {
+    return &self.exprs[i as usize];
+}
+
+/// The statement at index `i`.
+pub StmtIR* stmt_at(ModuleIR* self, u32 i) {
+    return &self.stmts[i as usize];
+}
+
+/// The value of build define `name`, if set.
+pub Option<string> define_value(ModuleIR* self, string name) {
+    for (d in self.defines) {
+        if (d.name == name) return some(d.value);
+    }
+    return none();
+}
+
+/// The value of attribute `name`'s field `field` on an item, if the item has that attribute.
+pub Option<string> attr_value(AttrIR[] attrs, string name, string field) {
+    for (a in attrs) {
+        if (a.name == name) {
+            for (arg in a.args) {
+                if (arg.field == field) return some(arg.value);
+            }
+        }
+    }
+    return none();
+}
+
+/// Collects what an emitter reports; `run` sends it back to the compiler.
+pub struct EmitCtx {
+    StringBuilder out;
+    usize errors;
+}
+
+/// Reports an error at `span`; the build fails after the emitter finishes.
+pub void error(mut EmitCtx* self, Span span, string msg) {
+    self.errors += 1;
+    self.record("diag error", span, msg);
+}
+
+/// Reports a warning at `span`.
+pub void warn(mut EmitCtx* self, Span span, string msg) {
+    self.record("diag warning", span, msg);
+}
+
+/// True once `error` was called.
+pub bool has_errors(EmitCtx* self) {
+    return self.errors > 0;
+}
+
+/// Adds an output file, `rel_path` relative to the build's output directory.
+pub void add_file(mut EmitCtx* self, string rel_path, string content) {
+    put_word(&mut self.out, "file");
+    put_str(&mut self.out, rel_path);
+    put_str(&mut self.out, content);
+    put_word(&mut self.out, "\n");
+}
+
+/// Renames the C symbol of a function, struct, enum or global of the module from `c_name` (as given in
+/// the IR) to `new_name` in the emitted C (AlongsideC / COnly modes).
+pub void link_name(mut EmitCtx* self, string c_name, string new_name) {
+    put_word(&mut self.out, "link");
+    put_str(&mut self.out, c_name);
+    put_str(&mut self.out, new_name);
+    put_word(&mut self.out, "\n");
+}
+
+/// Appends a C snippet to the program's generated C output (e.g. embedded kernel sources or registration).
+pub void add_c(mut EmitCtx* self, string c_code) {
+    put_word(&mut self.out, "c");
+    put_str(&mut self.out, c_code);
+    put_word(&mut self.out, "\n");
+}
+
+void record(mut EmitCtx* self, string head, Span span, string msg) {
+    put_word(&mut self.out, head);
+    put_uint(&mut self.out, span.file as u64);
+    put_uint(&mut self.out, span.start as u64);
+    put_uint(&mut self.out, span.end as u64);
+    put_str(&mut self.out, msg);
+    put_word(&mut self.out, "\n");
+}
+
+/// A module kind implementation.
+pub interface ModuleEmitter {
+    /// Mode, subset policy, prelude and defines (queried once per emitter build).
+    KindInfo info(self);
+    /// Domain checks beyond the subset policy; report problems with `ec.error`.
+    void check(mut self, ModuleIR* m, mut EmitCtx* ec);
+    /// Produces the kind's artifacts with `ec.add_file` / `ec.link_name`; skipped when `check` failed.
+    void emit(mut self, ModuleIR* m, mut EmitCtx* ec);
+}
+
+/// Entry point of an emitter program: `int main() { mut K k = K {}; return emit.run(&mut k); }`.
+/// Handles the `describe` and `run` commands of the compiler protocol.
+pub int run(mut ModuleEmitter e) {
+    sys.vx_set_binary_stdio();
+    string[] args = os.args();
+    if (args.len < 2) {
+        io.eprintln("this is a Vex module kind emitter; it is run by the `vex` compiler (`describe` | `run`)");
+        return 2;
+    }
+    mut StringBuilder out = builder.create(ctx.allocator);
+    if (args[1] == "describe") {
+        write_info(&mut out, e.info());
+        io.print(out.view());
+        io.flush_stdout();
+        return 0;
+    }
+    if (args[1] != "run") {
+        io.eprintln("unknown emitter command");
+        return 2;
+    }
+    mut io.CFile input = io.stdin();
+    var bytes = io.read_all(&mut input, ctx.allocator) catch {
+        io.eprintln("emitter: cannot read the module IR from stdin");
+        return 1;
+    };
+    mut Parser p = Parser { src: string.from_bytes(bytes) };
+    ModuleIR m = parse_module(&mut p);
+    if (p.failed) {
+        io.eprintln("emitter: malformed module IR (protocol mismatch between vex and this emitter?)");
+        return 1;
+    }
+    mut EmitCtx ec = EmitCtx { out: builder.create(ctx.allocator) };
+    e.check(&m, &mut ec);
+    if (!ec.has_errors()) {
+        e.emit(&m, &mut ec);
+    }
+    put_word(&mut out, "vexout");
+    put_uint(&mut out, PROTOCOL_VERSION as u64);
+    put_word(&mut out, "\n");
+    _ = out.append(ec.out.view());
+    put_word(&mut out, "end\n");
+    io.print(out.view());
+    io.flush_stdout();
+    return 0;
+}
+
+// ----- protocol: writing -----
+
+string mode_name(EmitMode m) {
+    match (m) {
+        EmitMode.ReplaceC => return "ReplaceC",
+        EmitMode.AlongsideC => return "AlongsideC",
+        EmitMode.COnly => return "COnly",
+    }
+}
+
+void put_flag(mut StringBuilder* out, string name, bool v) {
+    put_word(out, "policy");
+    put_word(out, name);
+    put_uint(out, v as u64);
+    put_word(out, "\n");
+}
+
+void write_info(mut StringBuilder* out, KindInfo k) {
+    put_word(out, "vexkind");
+    put_uint(out, PROTOCOL_VERSION as u64);
+    put_word(out, "\nmode");
+    put_word(out, mode_name(k.mode));
+    put_word(out, "\n");
+    SubsetPolicy pol = k.policy;
+    put_flag(out, "allow_pointers", pol.allow_pointers);
+    put_flag(out, "allow_pointer_casts", pol.allow_pointer_casts);
+    put_flag(out, "allow_raw_slices", pol.allow_raw_slices);
+    put_flag(out, "allow_c_import", pol.allow_c_import);
+    put_flag(out, "allow_recursion", pol.allow_recursion);
+    put_flag(out, "allow_arena", pol.allow_arena);
+    put_flag(out, "allow_ctx", pol.allow_ctx);
+    put_flag(out, "allow_ctx_writes", pol.allow_ctx_writes);
+    put_flag(out, "allow_threads", pol.allow_threads);
+    put_flag(out, "allow_tagged_unions", pol.allow_tagged_unions);
+    put_flag(out, "allow_interfaces", pol.allow_interfaces);
+    put_flag(out, "single_threaded_program", pol.single_threaded_program);
+    put_flag(out, "check_reachable", pol.check_reachable);
+    for (d in pol.deny) {
+        put_word(out, "deny");
+        put_str(out, d);
+        put_word(out, "\n");
+    }
+    if (k.prelude.len > 0) {
+        put_word(out, "prelude");
+        put_str(out, k.prelude);
+        put_word(out, "\n");
+    }
+    for (d in k.defines) {
+        put_word(out, "define");
+        put_str(out, d.name);
+        put_str(out, d.value);
+        put_word(out, "\n");
+    }
+    put_word(out, "end\n");
+}
+
+/// Appends `w` followed by a space (a newline `w` is appended as is).
+void put_word(mut StringBuilder* out, string w) {
+    _ = out.append(w);
+    if (w.len > 0 && w[w.len - 1] != '\n') {
+        _ = out.append_byte(' ');
+    }
+}
+
+void put_uint(mut StringBuilder* out, u64 v) {
+    mut u8[20] digits;
+    mut usize n = 0;
+    mut u64 x = v;
+    while (true) {
+        digits[n] = ('0' as u64 + x % 10) as u8;
+        n += 1;
+        x /= 10;
+        if (x == 0) break;
+    }
+    while (n > 0) {
+        n -= 1;
+        _ = out.append_byte(digits[n]);
+    }
+    _ = out.append_byte(' ');
+}
+
+/// A length-prefixed string: `<len>:<bytes>`.
+void put_str(mut StringBuilder* out, string s) {
+    mut u8[20] digits;
+    mut usize n = 0;
+    mut usize x = s.len;
+    while (true) {
+        digits[n] = ('0' as usize + x % 10) as u8;
+        n += 1;
+        x /= 10;
+        if (x == 0) break;
+    }
+    while (n > 0) {
+        n -= 1;
+        _ = out.append_byte(digits[n]);
+    }
+    _ = out.append_byte(':');
+    _ = out.append(s);
+    _ = out.append_byte(' ');
+}
+
+// ----- protocol: reading the module IR -----
+
+struct Parser {
+    string src;
+    usize pos;
+    bool failed;
+}
+
+bool is_space(u8 c) {
+    return c == ' ' || c == '\n' || c == '\r' || c == '\t';
+}
+
+void skip_space(mut Parser* p) {
+    while (p.pos < p.src.len && is_space(p.src[p.pos])) {
+        p.pos += 1;
+    }
+}
+
+string word(mut Parser* p) {
+    skip_space(p);
+    usize start = p.pos;
+    while (p.pos < p.src.len && !is_space(p.src[p.pos])) {
+        p.pos += 1;
+    }
+    if (start == p.pos) p.failed = true;
+    return string.slice(p.src, start, p.pos);
+}
+
+void expect_word(mut Parser* p, string w) {
+    if (word(p) != w) p.failed = true;
+}
+
+u64 read_uint(mut Parser* p) {
+    string w = word(p);
+    mut u64 v = 0;
+    for (c in w) {
+        if (c < '0' || c > '9') {
+            p.failed = true;
+            return 0;
+        }
+        v = v * 10 + (c - '0') as u64;
+    }
+    return v;
+}
+
+i64 read_int(mut Parser* p) {
+    skip_space(p);
+    if (p.pos < p.src.len && p.src[p.pos] == '-') {
+        p.pos += 1;
+        return -(read_uint(p) as i64);
+    }
+    return read_uint(p) as i64;
+}
+
+bool flag(mut Parser* p) {
+    return read_uint(p) != 0;
+}
+
+string str(mut Parser* p) {
+    skip_space(p);
+    mut usize len = 0;
+    mut bool any = false;
+    while (p.pos < p.src.len && p.src[p.pos] >= '0' && p.src[p.pos] <= '9') {
+        len = len * 10 + (p.src[p.pos] - '0') as usize;
+        p.pos += 1;
+        any = true;
+    }
+    if (!any || p.pos >= p.src.len || p.src[p.pos] != ':' || p.pos + 1 + len > p.src.len) {
+        p.failed = true;
+        return "";
+    }
+    usize start = p.pos + 1;
+    p.pos = start + len;
+    return string.slice(p.src, start, p.pos);
+}
+
+Span span(mut Parser* p) {
+    u32 file = read_uint(p) as u32;
+    u32 start = read_uint(p) as u32;
+    u32 end = read_uint(p) as u32;
+    return Span { file: file, start: start, end: end };
+}
+
+AttrIR[] attrs(mut Parser* p) {
+    usize n = read_uint(p) as usize;
+    mut List<AttrIR> out = list.create<AttrIR>(ctx.allocator);
+    for (i in 0 as usize..n) {
+        expect_word(p, "attr");
+        string name = str(p);
+        usize nargs = read_uint(p) as usize;
+        mut List<AttrArg> args = list.create<AttrArg>(ctx.allocator);
+        for (i in 0 as usize..nargs) {
+            string field = str(p);
+            string value = str(p);
+            _ = args.push(AttrArg { field: field, value: value });
+        }
+        _ = out.push(AttrIR { name: name, args: args.take_items().expect("out of memory") });
+        if (p.failed) break;
+    }
+    return out.take_items().expect("out of memory");
+}
+
+TypeIR parse_type(mut Parser* p) {
+    string k = word(p);
+    if (k == "prim") return TypeIR { kind: TypeKind.Prim, name: str(p) };
+    if (k == "string") return TypeIR { kind: TypeKind.String, name: "string" };
+    if (k == "ptr") {
+        bool m = flag(p);
+        bool n = flag(p);
+        u32 elem = read_uint(p) as u32;
+        return TypeIR { kind: TypeKind.Ptr, mutable: m, nullable: n, elem: elem, name: str(p) };
+    }
+    if (k == "slice") {
+        bool m = flag(p);
+        u32 elem = read_uint(p) as u32;
+        return TypeIR { kind: TypeKind.Slice, mutable: m, elem: elem, name: str(p) };
+    }
+    if (k == "array") {
+        u64 len = read_uint(p);
+        u32 elem = read_uint(p) as u32;
+        return TypeIR { kind: TypeKind.Array, len: len, elem: elem, name: str(p) };
+    }
+    if (k == "simd") {
+        u64 len = read_uint(p);
+        u32 elem = read_uint(p) as u32;
+        return TypeIR { kind: TypeKind.Simd, len: len, elem: elem, name: str(p) };
+    }
+    if (k == "struct" || k == "enum") {
+        string name = str(p);
+        string c_name = str(p);
+        string owner = str(p);
+        i64 local = read_int(p);
+        if (k == "enum") {
+            return TypeIR { kind: TypeKind.Enum, name: name, c_name: c_name, owner: owner, local: local };
+        }
+        return TypeIR { kind: TypeKind.Struct, name: name, c_name: c_name, owner: owner, local: local };
+    }
+    if (k == "distinct") {
+        u32 elem = read_int(p) as u32;
+        string name = str(p);
+        string c_name = str(p);
+        string owner = str(p);
+        return TypeIR { kind: TypeKind.Distinct, name: name, elem: elem, c_name: c_name, owner: owner, local: -1 };
+    }
+    if (k == "other") return TypeIR { kind: TypeKind.Other, name: str(p) };
+    p.failed = true;
+    return TypeIR { kind: TypeKind.Other };
+}
+
+ExprIR parse_expr(mut Parser* p) {
+    u32 ty = read_uint(p) as u32;
+    Span sp = span(p);
+    string k = word(p);
+    if (k == "int") return ExprIR { kind: ExprKindIR.Int, ty: ty, span: sp, uval: read_uint(p) };
+    if (k == "float") return ExprIR { kind: ExprKindIR.Float, ty: ty, span: sp, text: str(p) };
+    if (k == "bool") return ExprIR { kind: ExprKindIR.Bool, ty: ty, span: sp, flag: flag(p) };
+    if (k == "char") return ExprIR { kind: ExprKindIR.Char, ty: ty, span: sp, uval: read_uint(p) };
+    if (k == "str") return ExprIR { kind: ExprKindIR.Str, ty: ty, span: sp, text: str(p) };
+    if (k == "null") return ExprIR { kind: ExprKindIR.Null, ty: ty, span: sp };
+    if (k == "local") return ExprIR { kind: ExprKindIR.Local, ty: ty, span: sp, text: str(p) };
+    if (k == "global") {
+        string name = str(p);
+        string cn = str(p);
+        return ExprIR { kind: ExprKindIR.Global, ty: ty, span: sp, text: name, c_name: cn };
+    }
+    if (k == "func") {
+        string name = str(p);
+        string cn = str(p);
+        string owner = str(p);
+        bool is_local = flag(p);
+        usize n = read_uint(p) as usize;
+        mut List<u32> targs = list.create<u32>(ctx.allocator);
+        for (i in 0 as usize..n) {
+            _ = targs.push(read_uint(p) as u32);
+        }
+        return ExprIR { kind: ExprKindIR.Func, ty: ty, span: sp, text: name, c_name: cn, owner: owner, flag: is_local, args: targs.take_items().expect("out of memory") };
+    }
+    if (k == "enum_var") {
+        string ec = str(p);
+        string vn = str(p);
+        i64 discr = read_int(p);
+        return ExprIR { kind: ExprKindIR.EnumVariant, ty: ty, span: sp, c_name: ec, owner: vn, ival: discr };
+    }
+    if (k == "unary") {
+        string op = str(p);
+        u32 o = read_uint(p) as u32;
+        return ExprIR { kind: ExprKindIR.Unary, ty: ty, span: sp, text: op, lhs: o };
+    }
+    if (k == "addrof") {
+        bool m = flag(p);
+        u32 o = read_uint(p) as u32;
+        return ExprIR { kind: ExprKindIR.AddrOf, ty: ty, span: sp, flag: m, lhs: o };
+    }
+    if (k == "binary") {
+        string op = str(p);
+        u32 l = read_uint(p) as u32;
+        u32 r = read_uint(p) as u32;
+        return ExprIR { kind: ExprKindIR.Binary, ty: ty, span: sp, text: op, lhs: l, rhs: r };
+    }
+    if (k == "assign") {
+        string op = str(p);
+        u32 l = read_uint(p) as u32;
+        u32 r = read_uint(p) as u32;
+        return ExprIR { kind: ExprKindIR.Assign, ty: ty, span: sp, text: op, lhs: l, rhs: r };
+    }
+    if (k == "cast") {
+        u32 o = read_uint(p) as u32;
+        return ExprIR { kind: ExprKindIR.Cast, ty: ty, span: sp, lhs: o };
+    }
+    if (k == "field") {
+        u32 base = read_uint(p) as u32;
+        string fname = str(p);
+        bool is_ptr = flag(p);
+        return ExprIR { kind: ExprKindIR.Field, ty: ty, span: sp, lhs: base, text: fname, flag: is_ptr };
+    }
+    if (k == "index") {
+        u32 base = read_uint(p) as u32;
+        u32 idx = read_uint(p) as u32;
+        return ExprIR { kind: ExprKindIR.Index, ty: ty, span: sp, lhs: base, rhs: idx };
+    }
+    if (k == "slice") {
+        u32 base = read_uint(p) as u32;
+        u32 s = read_uint(p) as u32;
+        u32 e = read_uint(p) as u32;
+        return ExprIR { kind: ExprKindIR.Slice, ty: ty, span: sp, lhs: base, rhs: s, extra: e };
+    }
+    if (k == "call") {
+        u32 callee = read_uint(p) as u32;
+        string mname = str(p);
+        string mcname = str(p);
+        string mowner = str(p);
+        u64 adj = read_uint(p);
+        usize nargs = read_uint(p) as usize;
+        mut List<u32> args = list.create<u32>(ctx.allocator);
+        for (i in 0 as usize..nargs) {
+            _ = args.push(read_uint(p) as u32);
+        }
+        return ExprIR {
+            kind: ExprKindIR.Call,
+            ty: ty,
+            span: sp,
+            lhs: callee,
+            text: mname,
+            c_name: mcname,
+            owner: mowner,
+            uval: adj,
+            args: args.take_items().expect("out of memory"),
+        };
+    }
+    if (k == "struct_lit") {
+        usize n = read_uint(p) as usize;
+        mut List<string> fnames = list.create<string>(ctx.allocator);
+        mut List<u32> fargs = list.create<u32>(ctx.allocator);
+        for (i in 0 as usize..n) {
+            _ = fnames.push(str(p));
+            _ = fargs.push(read_uint(p) as u32);
+        }
+        return ExprIR { kind: ExprKindIR.StructLit, ty: ty, span: sp, field_names: fnames.take_items().expect("out of memory"), args: fargs.take_items().expect("out of memory") };
+    }
+    if (k == "array_lit") {
+        usize n = read_uint(p) as usize;
+        mut List<u32> elems = list.create<u32>(ctx.allocator);
+        for (i in 0 as usize..n) {
+            _ = elems.push(read_uint(p) as u32);
+        }
+        return ExprIR { kind: ExprKindIR.ArrayLit, ty: ty, span: sp, args: elems.take_items().expect("out of memory") };
+    }
+    if (k == "sizeof") return ExprIR { kind: ExprKindIR.SizeOf, ty: ty, span: sp, lhs: read_uint(p) as u32 };
+    if (k == "alignof") return ExprIR { kind: ExprKindIR.AlignOf, ty: ty, span: sp, lhs: read_uint(p) as u32 };
+    if (k == "other") return ExprIR { kind: ExprKindIR.Other, ty: ty, span: sp, text: str(p) };
+    p.failed = true;
+    return ExprIR { kind: ExprKindIR.Other, ty: ty, span: sp };
+}
+
+StmtIR parse_stmt(mut Parser* p) {
+    Span sp = span(p);
+    string k = word(p);
+    if (k == "block") {
+        usize n = read_uint(p) as usize;
+        mut List<u32> ss = list.create<u32>(ctx.allocator);
+        for (i in 0 as usize..n) {
+            _ = ss.push(read_uint(p) as u32);
+        }
+        return StmtIR { kind: StmtKindIR.Block, span: sp, stmts: ss.take_items().expect("out of memory") };
+    }
+    if (k == "var") {
+        string name = str(p);
+        u32 vty = read_uint(p) as u32;
+        bool m = flag(p);
+        i64 init = read_int(p);
+        return StmtIR { kind: StmtKindIR.Var, span: sp, name: name, var_ty: vty, mutable: m, expr: init };
+    }
+    if (k == "expr") return StmtIR { kind: StmtKindIR.Expr, span: sp, expr: read_uint(p) as i64 };
+    if (k == "discard") return StmtIR { kind: StmtKindIR.Discard, span: sp, expr: read_uint(p) as i64 };
+    if (k == "return") return StmtIR { kind: StmtKindIR.Return, span: sp, expr: read_int(p) };
+    if (k == "if") {
+        i64 c = read_uint(p) as i64;
+        i64 t = read_uint(p) as i64;
+        i64 e = read_int(p);
+        return StmtIR { kind: StmtKindIR.If, span: sp, expr: c, body: t, other_stmt: e };
+    }
+    if (k == "while") {
+        i64 c = read_uint(p) as i64;
+        i64 b = read_uint(p) as i64;
+        return StmtIR { kind: StmtKindIR.While, span: sp, expr: c, body: b };
+    }
+    if (k == "for_range") {
+        string name = str(p);
+        u32 vty = read_uint(p) as u32;
+        i64 s = read_uint(p) as i64;
+        i64 e = read_uint(p) as i64;
+        i64 b = read_uint(p) as i64;
+        return StmtIR { kind: StmtKindIR.ForRange, span: sp, name: name, var_ty: vty, expr: s, expr2: e, body: b };
+    }
+    if (k == "for_c") {
+        i64 init = read_int(p);
+        i64 cond = read_int(p);
+        i64 step = read_int(p);
+        i64 b = read_uint(p) as i64;
+        return StmtIR { kind: StmtKindIR.ForC, span: sp, other_stmt: init, expr: cond, expr2: step, body: b };
+    }
+    if (k == "break") return StmtIR { kind: StmtKindIR.Break, span: sp };
+    if (k == "continue") return StmtIR { kind: StmtKindIR.Continue, span: sp };
+    if (k == "defer") return StmtIR { kind: StmtKindIR.Defer, span: sp, body: read_uint(p) as i64 };
+    if (k == "match") {
+        i64 sc = read_uint(p) as i64;
+        usize n = read_uint(p) as usize;
+        mut List<MatchArmIR> arms = list.create<MatchArmIR>(ctx.allocator);
+        for (i in 0 as usize..n) {
+            u8 pk = read_uint(p) as u8;
+            i64 pv = read_int(p);
+            u32 b = read_uint(p) as u32;
+            _ = arms.push(MatchArmIR { pat_kind: pk, pat_val: pv, body: b });
+        }
+        return StmtIR { kind: StmtKindIR.Match, span: sp, expr: sc, arms: arms.take_items().expect("out of memory") };
+    }
+    if (k == "other") return StmtIR { kind: StmtKindIR.Other, span: sp, name: str(p) };
+    p.failed = true;
+    return StmtIR { kind: StmtKindIR.Other, span: sp };
+}
+
+ModuleIR parse_module(mut Parser* p) {
+    expect_word(p, "vexir");
+    if (read_uint(p) != PROTOCOL_VERSION as u64) p.failed = true;
+    expect_word(p, "module");
+    string path = str(p);
+    string kind = str(p);
+    string c_prefix = str(p);
+    string file = str(p);
+    mut List<Define> defines = list.create<Define>(ctx.allocator);
+    mut List<TypeIR> types = list.create<TypeIR>(ctx.allocator);
+    mut List<ExprIR> exprs = list.create<ExprIR>(ctx.allocator);
+    mut List<StmtIR> stmts = list.create<StmtIR>(ctx.allocator);
+    mut List<StructIR> structs = list.create<StructIR>(ctx.allocator);
+    mut List<EnumIR> enums = list.create<EnumIR>(ctx.allocator);
+    mut List<FuncIR> funcs = list.create<FuncIR>(ctx.allocator);
+    mut List<GlobalIR> globals = list.create<GlobalIR>(ctx.allocator);
+    while (!p.failed) {
+        string rec = word(p);
+        if (rec == "end") break;
+        if (rec == "define") {
+            string dn = str(p);
+            string dv = str(p);
+            _ = defines.push(Define { name: dn, value: dv });
+        } else if (rec == "type") {
+            _ = types.push(parse_type(p));
+        } else if (rec == "expr") {
+            _ = exprs.push(parse_expr(p));
+        } else if (rec == "stmt") {
+            _ = stmts.push(parse_stmt(p));
+        } else if (rec == "struct") {
+            string name = str(p);
+            string c_name = str(p);
+            bool is_pub = flag(p);
+            Span sp = span(p);
+            string doc = str(p);
+            usize n = read_uint(p) as usize;
+            mut List<FieldIR> fields = list.create<FieldIR>(ctx.allocator);
+            for (i in 0 as usize..n) {
+                expect_word(p, "field");
+                string fname = str(p);
+                u32 ty = read_uint(p) as u32;
+                bool fpub = flag(p);
+                AttrIR[] fa = attrs(p);
+                _ = fields.push(FieldIR { name: fname, ty: ty, is_pub: fpub, attrs: fa });
+            }
+            AttrIR[] a = attrs(p);
+            _ = structs.push(StructIR { name: name, c_name: c_name, is_pub: is_pub, span: sp, doc: doc, fields: fields.take_items().expect("out of memory"), attrs: a });
+        } else if (rec == "enum") {
+            string name = str(p);
+            string c_name = str(p);
+            bool is_pub = flag(p);
+            bool tagged = flag(p);
+            Span sp = span(p);
+            string doc = str(p);
+            usize n = read_uint(p) as usize;
+            mut List<VariantIR> vs = list.create<VariantIR>(ctx.allocator);
+            for (i in 0 as usize..n) {
+                expect_word(p, "variant");
+                string vname = str(p);
+                string vc = str(p);
+                i64 discr = read_int(p);
+                _ = vs.push(VariantIR { name: vname, c_name: vc, discr: discr });
+            }
+            AttrIR[] a = attrs(p);
+            _ = enums.push(EnumIR { name: name, c_name: c_name, is_pub: is_pub, is_tagged: tagged, span: sp, doc: doc, variants: vs.take_items().expect("out of memory"), attrs: a });
+        } else if (rec == "func") {
+            string name = str(p);
+            string c_name = str(p);
+            bool is_pub = flag(p);
+            bool is_method = flag(p);
+            Span sp = span(p);
+            string doc = str(p);
+            u32 ret = read_uint(p) as u32;
+            usize n = read_uint(p) as usize;
+            i64 body = read_int(p);
+            mut List<ParamIR> ps = list.create<ParamIR>(ctx.allocator);
+            for (i in 0 as usize..n) {
+                expect_word(p, "param");
+                string pname = str(p);
+                u32 ty = read_uint(p) as u32;
+                bool m = flag(p);
+                _ = ps.push(ParamIR { name: pname, ty: ty, mutable: m });
+            }
+            AttrIR[] a = attrs(p);
+            _ = funcs.push(FuncIR { name: name, c_name: c_name, is_pub: is_pub, is_method: is_method, span: sp, doc: doc, ret: ret, body: body, params: ps.take_items().expect("out of memory"), attrs: a });
+        } else if (rec == "global") {
+            string name = str(p);
+            string c_name = str(p);
+            bool is_pub = flag(p);
+            bool m = flag(p);
+            u32 ty = read_uint(p) as u32;
+            i64 init = read_int(p);
+            Span sp = span(p);
+            string doc = str(p);
+            AttrIR[] a = attrs(p);
+            _ = globals.push(GlobalIR { name: name, c_name: c_name, is_pub: is_pub, mutable: m, ty: ty, init: init, span: sp, doc: doc, attrs: a });
+        } else {
+            p.failed = true;
+        }
+    }
+    return ModuleIR {
+        path: path,
+        kind: kind,
+        c_prefix: c_prefix,
+        file: file,
+        defines: defines.take_items().expect("out of memory"),
+        types: types.take_items().expect("out of memory"),
+        exprs: exprs.take_items().expect("out of memory"),
+        stmts: stmts.take_items().expect("out of memory"),
+        structs: structs.take_items().expect("out of memory"),
+        enums: enums.take_items().expect("out of memory"),
+        funcs: funcs.take_items().expect("out of memory"),
+        globals: globals.take_items().expect("out of memory"),
+    };
+}

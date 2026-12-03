@@ -1,0 +1,139 @@
+/// Minimal 2D UI button overlay for switching between DirectX 12 RT and Vulkan RT.
+module ui;
+
+import std.math.vec.Vec3;
+import std.math.vec.vec3;
+import shaders;
+
+pub usize MAX_UI_VERTS = 2048;
+
+pub struct Button {
+    pub f32 x;
+    pub f32 y;
+    pub f32 w;
+    pub f32 h;
+    pub bool hovered;
+}
+
+pub bool contains(Button* self, f32 mx, f32 my) {
+    return mx >= self.x && mx <= (self.x + self.w) && my >= self.y && my <= (self.y + self.h);
+}
+
+pub void update_hover(mut Button* self, f32 mx, f32 my) {
+    self.hovered = self.contains(mx, my);
+}
+
+void push_quad(
+    mut shaders.UiVertex[] out,
+    mut usize* count,
+    f32 x, f32 y, f32 w, f32 h,
+    f32 win_w, f32 win_h,
+    Vec3 col
+) {
+    if (*count + 6 > out.len) return;
+    f32 x0 = (x / win_w) * 2.0 - 1.0;
+    f32 x1 = ((x + w) / win_w) * 2.0 - 1.0;
+    f32 y0 = 1.0 - (y / win_h) * 2.0;
+    f32 y1 = 1.0 - ((y + h) / win_h) * 2.0;
+
+    usize i = *count;
+    out[i + 0] = shaders.UiVertex { pos: vec3(x0, y0, 0.0), color: col };
+    out[i + 1] = shaders.UiVertex { pos: vec3(x0, y1, 0.0), color: col };
+    out[i + 2] = shaders.UiVertex { pos: vec3(x1, y1, 0.0), color: col };
+    out[i + 3] = shaders.UiVertex { pos: vec3(x0, y0, 0.0), color: col };
+    out[i + 4] = shaders.UiVertex { pos: vec3(x1, y1, 0.0), color: col };
+    out[i + 5] = shaders.UiVertex { pos: vec3(x1, y0, 0.0), color: col };
+    *count = i + 6;
+}
+
+u8[7] glyph_rows(u8 ch) {
+    if (ch == 'D') return [0x1E, 0x11, 0x11, 0x11, 0x11, 0x11, 0x1E];
+    if (ch == 'X') return [0x11, 0x11, 0x0A, 0x04, 0x0A, 0x11, 0x11];
+    if (ch == '1') return [0x04, 0x0C, 0x04, 0x04, 0x04, 0x04, 0x0E];
+    if (ch == '2') return [0x0E, 0x11, 0x01, 0x02, 0x04, 0x08, 0x1F];
+    if (ch == 'V') return [0x11, 0x11, 0x11, 0x11, 0x11, 0x0A, 0x04];
+    if (ch == 'K') return [0x11, 0x12, 0x14, 0x18, 0x14, 0x12, 0x11];
+    if (ch == 'R') return [0x1E, 0x11, 0x11, 0x1E, 0x14, 0x12, 0x11];
+    if (ch == 'T') return [0x1F, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04];
+    if (ch == 'M') return [0x11, 0x1B, 0x15, 0x15, 0x11, 0x11, 0x11];
+    if (ch == 'L') return [0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x1F];
+    if (ch == '-') return [0x00, 0x00, 0x00, 0x1F, 0x00, 0x00, 0x00];
+    if (ch == '>') return [0x08, 0x04, 0x02, 0x01, 0x02, 0x04, 0x08];
+    return [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00];
+}
+
+void push_text(
+    mut shaders.UiVertex[] out,
+    mut usize* count,
+    string text,
+    f32 start_x, f32 start_y,
+    f32 px,
+    f32 win_w, f32 win_h,
+    Vec3 col
+) {
+    mut f32 cx = start_x;
+    for (ch in text) {
+        u8[7] rows = glyph_rows(ch);
+        for (ry in 0..7) {
+            u8 row = rows[ry];
+            for (rx in 0..5) {
+                u32 bit = (1 as u32) << ((4 - rx) as u32);
+                if (((row as u32) & bit) != 0) {
+                    push_quad(
+                        out, count,
+                        cx + (rx as f32) * px,
+                        start_y + (ry as f32) * px,
+                        px, px,
+                        win_w, win_h,
+                        col
+                    );
+                }
+            }
+        }
+        cx += 6.0 * px;
+    }
+}
+
+/// Builds the backend-switch button mesh (`theme_id`: 0 = DirectX 12 emerald, 1 = Vulkan indigo, 2 = Metal rose).
+pub usize build_button_mesh(
+    Button* btn,
+    f32 win_w,
+    f32 win_h,
+    u32 theme_id,
+    mut shaders.UiVertex[] out
+) {
+    mut usize count = 0;
+    mut f32 w = win_w;
+    mut f32 h = win_h;
+    if (w < 1.0) w = 960.0;
+    if (h < 1.0) h = 640.0;
+
+    mut Vec3 border = vec3(0.35, 0.65, 0.98);
+    mut Vec3 bg = vec3(0.10, 0.15, 0.28);
+    mut string label = "VK->MTL";
+    if (theme_id == 0) {
+        border = vec3(0.25, 0.90, 0.48);
+        bg = vec3(0.07, 0.22, 0.13);
+        label = "DX12->VK";
+    } else if (theme_id == 2) {
+        border = vec3(0.95, 0.35, 0.55);
+        bg = vec3(0.26, 0.09, 0.16);
+        label = "MTL->DX";
+    }
+    if (btn.hovered) {
+        bg = bg.add(vec3(0.08, 0.08, 0.10));
+        border = border.add(vec3(0.12, 0.12, 0.12));
+    }
+
+    push_quad(out, &mut count, btn.x, btn.y, btn.w, btn.h, w, h, border);
+    push_quad(out, &mut count, btn.x + 2.0, btn.y + 2.0, btn.w - 4.0, btn.h - 4.0, w, h, bg);
+
+    f32 px = 2.5;
+    f32 text_w = (label.len as f32) * 6.0 * px - px;
+    f32 text_h = 7.0 * px;
+    f32 tx = btn.x + (btn.w - text_w) * 0.5;
+    f32 ty = btn.y + (btn.h - text_h) * 0.5;
+    push_text(out, &mut count, label, tx, ty, px, w, h, vec3(0.95, 0.98, 1.0));
+
+    return count;
+}

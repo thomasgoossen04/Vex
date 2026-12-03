@@ -1,0 +1,50 @@
+module time_test;
+
+import std.fmt;
+import std.time;
+import std.time.DateTime;
+import std.time.Duration;
+import std.time.Instant;
+import std.time.Stopwatch;
+
+test "Duration conversions and arithmetic" {
+    Duration d = time.from_ms(1500);
+    assert_eq(d.as_ns(), 1500000000 as i64);
+    assert_eq(d.as_us(), 1500000 as i64);
+    assert_eq(d.as_ms(), 1500 as i64);
+    assert_eq(d.as_secs(), 1 as i64);
+    assert(d.as_secs_f64() == 1.5);
+
+    Duration sum = d.add(time.from_ms(500));
+    assert_eq(sum.as_secs(), 2 as i64);
+    Duration diff = sum.sub(time.from_secs(1));
+    assert_eq(diff.as_ms(), 1000 as i64);
+}
+
+test "Instant, Stopwatch, sleep, unix_time, and DateTime ISO 8601 formatting" {
+    Instant t0 = time.now();
+    mut Stopwatch sw = time.start_new();
+    time.sleep(time.from_ms(2));
+    sw.stop();
+    Instant t1 = time.now();
+    assert(t1.since(t0).as_ns() >= 0);
+    assert(sw.elapsed().as_ns() >= 0);
+    sw.reset();
+    assert_eq(sw.elapsed().as_ns(), 0 as i64);
+
+    Duration ut = time.unix_time();
+    assert(ut.as_secs() > 1700000000);
+
+    // 1970-01-01T00:00:00Z
+    DateTime epoch = time.utc_from_unix(time.from_secs(0)).unwrap();
+    assert_eq(epoch.year, 1970);
+    assert_eq(epoch.month, 1);
+    assert_eq(epoch.day, 1);
+    assert_eq(epoch.hour, 0);
+    assert_eq(epoch.minute, 0);
+    assert_eq(epoch.second, 0);
+
+    mut u8[64] buf = [];
+    string formatted = fmt.bufprint(&mut buf, "{}", [fmt.any(&epoch)]);
+    assert_eq(formatted, "1970-01-01T00:00:00Z");
+}

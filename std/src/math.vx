@@ -1,0 +1,226 @@
+/// Scalar and floating-point math utilities: checked integer arithmetic, mathematical constants,
+/// C `math.h` transcendental functions (`f32` and `_f64` variants), interpolation (`lerp`, `remap`,
+/// `smoothstep`), and angle conversions.
+///
+/// Linear algebra, geometry, easing, and procedural noise live in submodules:
+/// `std.math.vec`, `std.math.mat`, `std.math.quat`, `std.math.geom`, `std.math.ease`, `std.math.noise`.
+module std.math;
+
+import std.core.*;
+@c_import("math.h") as cmath;
+@c_import("vx_sys.h") as sys;
+
+// ----- Checked integer math -----
+
+/// Returns `a * b`, or `Option.None` if the product does not fit in a `usize`.
+///
+/// # Example
+///
+/// ```vex
+/// # usize count = 16;
+/// usize bytes = math.checked_mul(count, @sizeof(u64)).expect("size overflow");
+/// ```
+pub Option<usize> checked_mul(usize a, usize b) {
+    if (a != 0 && b > USIZE_MAX / a) return none();
+    return some(a * b);
+}
+
+/// Returns `a + b`, or `Option.None` if the sum does not fit in a `usize`.
+pub Option<usize> checked_add(usize a, usize b) {
+    if (b > USIZE_MAX - a) return none();
+    return some(a + b);
+}
+
+/// Returns `a - b`, or `Option.None` if `b > a` (the result would be negative).
+pub Option<usize> checked_sub(usize a, usize b) {
+    if (b > a) return none();
+    return some(a - b);
+}
+
+/// Returns `true` if `n` is a power of two (`1, 2, 4, 8, ...`). Zero is not a power of two.
+pub bool is_power_of_two(usize n) {
+    return n > 0 && (n & (n - 1)) == 0;
+}
+
+// ----- Constants -----
+
+/// Archimedes' constant π (`f32`).
+pub f32 PI = 3.14159265;
+/// Circle constant τ = 2π (`f32`).
+pub f32 TAU = 6.28318530;
+/// Euler's number e (`f32`).
+pub f32 E = 2.71828182;
+/// Default `f32` comparison tolerance (`1e-5`).
+pub f32 EPSILON = 1.0e-5;
+
+/// Archimedes' constant π (`f64`).
+pub f64 PI_F64 = 3.14159265358979323846;
+/// Circle constant τ = 2π (`f64`).
+pub f64 TAU_F64 = 6.28318530717958647692;
+/// Euler's number e (`f64`).
+pub f64 E_F64 = 2.71828182845904523536;
+/// Default `f64` comparison tolerance (`1e-12`).
+pub f64 EPSILON_F64 = 1.0e-12;
+
+/// Positive infinity (`f32`).
+pub f32 inf() { return sys.vx_f32_from_bits(0x7F800000); }
+/// Quiet NaN (`f32`).
+pub f32 nan() { return sys.vx_f32_from_bits(0x7FC00000); }
+/// Positive infinity (`f64`).
+pub f64 inf_f64() { return sys.vx_f64_from_bits(0x7FF0000000000000); }
+/// Quiet NaN (`f64`).
+pub f64 nan_f64() { return sys.vx_f64_from_bits(0x7FF8000000000000); }
+
+// ----- Classification & bit casts -----
+
+pub u32 f32_to_bits(f32 x) { return sys.vx_f32_to_bits(x); }
+pub f32 f32_from_bits(u32 bits) { return sys.vx_f32_from_bits(bits); }
+pub u64 f64_to_bits(f64 x) { return sys.vx_f64_to_bits(x); }
+pub f64 f64_from_bits(u64 bits) { return sys.vx_f64_from_bits(bits); }
+
+pub bool is_nan(f32 x) { return sys.vx_isnan_f32(x); }
+pub bool is_nan_f64(f64 x) { return sys.vx_isnan_f64(x); }
+pub bool is_finite(f32 x) { return sys.vx_isfinite_f32(x); }
+pub bool is_finite_f64(f64 x) { return sys.vx_isfinite_f64(x); }
+pub bool is_inf(f32 x) { return sys.vx_isinf_f32(x); }
+pub bool is_inf_f64(f64 x) { return sys.vx_isinf_f64(x); }
+
+// ----- Elementary functions (f32) -----
+
+pub f32 sqrt(f32 x) { return cmath.sqrtf(x); }
+pub f32 sin(f32 x) { return cmath.sinf(x); }
+pub f32 cos(f32 x) { return cmath.cosf(x); }
+pub f32 tan(f32 x) { return cmath.tanf(x); }
+pub f32 asin(f32 x) { return cmath.asinf(x); }
+pub f32 acos(f32 x) { return cmath.acosf(x); }
+pub f32 atan(f32 x) { return cmath.atanf(x); }
+pub f32 atan2(f32 y, f32 x) { return cmath.atan2f(y, x); }
+pub f32 pow(f32 base, f32 exp_val) { return cmath.powf(base, exp_val); }
+pub f32 exp(f32 x) { return cmath.expf(x); }
+pub f32 log(f32 x) { return cmath.logf(x); }
+pub f32 log2(f32 x) { return cmath.log2f(x); }
+pub f32 log10(f32 x) { return cmath.log10f(x); }
+pub f32 floor(f32 x) { return cmath.floorf(x); }
+pub f32 ceil(f32 x) { return cmath.ceilf(x); }
+pub f32 round(f32 x) { return cmath.roundf(x); }
+pub f32 trunc(f32 x) { return cmath.truncf(x); }
+pub f32 fmod(f32 x, f32 y) { return cmath.fmodf(x, y); }
+pub f32 abs_f(f32 x) { return cmath.fabsf(x); }
+
+pub f32 min_f(f32 a, f32 b) {
+    if (a < b) return a;
+    return b;
+}
+
+pub f32 max_f(f32 a, f32 b) {
+    if (a > b) return a;
+    return b;
+}
+
+pub f32 clamp_f(f32 x, f32 lo, f32 hi) {
+    assert(lo <= hi, "clamp_f requires lo <= hi");
+    if (x < lo) return lo;
+    if (x > hi) return hi;
+    return x;
+}
+
+pub f32 sign_f(f32 x) {
+    if (x > 0.0) return 1.0;
+    if (x < 0.0) return -1.0;
+    return 0.0;
+}
+
+pub bool approx_eq(f32 a, f32 b, f32 eps) {
+    return abs_f(a - b) <= eps;
+}
+
+// ----- Elementary functions (f64) -----
+
+pub f64 sqrt_f64(f64 x) { return cmath.sqrt(x); }
+pub f64 sin_f64(f64 x) { return cmath.sin(x); }
+pub f64 cos_f64(f64 x) { return cmath.cos(x); }
+pub f64 tan_f64(f64 x) { return cmath.tan(x); }
+pub f64 asin_f64(f64 x) { return cmath.asin(x); }
+pub f64 acos_f64(f64 x) { return cmath.acos(x); }
+pub f64 atan_f64(f64 x) { return cmath.atan(x); }
+pub f64 atan2_f64(f64 y, f64 x) { return cmath.atan2(y, x); }
+pub f64 pow_f64(f64 base, f64 exp_val) { return cmath.pow(base, exp_val); }
+pub f64 exp_f64(f64 x) { return cmath.exp(x); }
+pub f64 log_f64(f64 x) { return cmath.log(x); }
+pub f64 log2_f64(f64 x) { return cmath.log2(x); }
+pub f64 log10_f64(f64 x) { return cmath.log10(x); }
+pub f64 floor_f64(f64 x) { return cmath.floor(x); }
+pub f64 ceil_f64(f64 x) { return cmath.ceil(x); }
+pub f64 round_f64(f64 x) { return cmath.round(x); }
+pub f64 trunc_f64(f64 x) { return cmath.trunc(x); }
+pub f64 fmod_f64(f64 x, f64 y) { return cmath.fmod(x, y); }
+pub f64 abs_f64(f64 x) { return cmath.fabs(x); }
+
+pub f64 min_f64(f64 a, f64 b) {
+    if (a < b) return a;
+    return b;
+}
+
+pub f64 max_f64(f64 a, f64 b) {
+    if (a > b) return a;
+    return b;
+}
+
+pub f64 clamp_f64(f64 x, f64 lo, f64 hi) {
+    assert(lo <= hi, "clamp_f64 requires lo <= hi");
+    if (x < lo) return lo;
+    if (x > hi) return hi;
+    return x;
+}
+
+pub bool approx_eq_f64(f64 a, f64 b, f64 eps) {
+    return abs_f64(a - b) <= eps;
+}
+
+// ----- Interpolation & angles -----
+
+/// Linearly interpolates between `a` and `b` by factor `t`.
+pub f32 lerp(f32 a, f32 b, f32 t) {
+    return a + (b - a) * t;
+}
+
+/// Linearly interpolates between `a` and `b` by factor `t` (`f64`).
+pub f64 lerp_f64(f64 a, f64 b, f64 t) {
+    return a + (b - a) * t;
+}
+
+/// Returns the interpolation parameter `t` such that `lerp(a, b, t) == v`.
+pub f32 inv_lerp(f32 a, f32 b, f32 v) {
+    assert(a != b, "inv_lerp requires a != b");
+    return (v - a) / (b - a);
+}
+
+/// Remaps `v` from input range `[in_lo, in_hi]` to output range `[out_lo, out_hi]`.
+pub f32 remap(f32 in_lo, f32 in_hi, f32 out_lo, f32 out_hi, f32 v) {
+    f32 t = inv_lerp(in_lo, in_hi, v);
+    return lerp(out_lo, out_hi, t);
+}
+
+/// Hermite smoothstep interpolation between edge `e0` and `e1` at `x`, clamped to `[0, 1]`.
+pub f32 smoothstep(f32 e0, f32 e1, f32 x) {
+    assert(e0 < e1, "smoothstep requires e0 < e1");
+    f32 t = clamp_f((x - e0) / (e1 - e0), 0.0, 1.0);
+    return t * t * (3.0 - 2.0 * t);
+}
+
+/// Converts degrees to radians.
+pub f32 deg_to_rad(f32 deg) {
+    return deg * (PI / 180.0);
+}
+
+/// Converts radians to degrees.
+pub f32 rad_to_deg(f32 rad) {
+    return rad * (180.0 / PI);
+}
+
+/// Wraps angle `rad` (in radians) into the range `[-PI, PI)`.
+pub f32 wrap_angle(f32 rad) {
+    mut f32 a = fmod(rad + PI, TAU);
+    if (a < 0.0) a += TAU;
+    return a - PI;
+}

@@ -1,0 +1,79 @@
+// torture: run
+// torture: expect_stdout: enums_and_match ok
+
+module enums_and_match;
+
+import std.io;
+
+struct Vec3 {
+    pub f64 x;
+    pub f64 y;
+    pub f64 z;
+}
+
+enum Expr {
+    Lit { int v },
+    Pair { int a, int b },
+    Point { Vec3 p },
+    Empty,
+}
+
+enum Outer {
+    Wrap { Expr inner, int tag },
+    None,
+}
+
+int eval_expr(Expr* e) {
+    match (e) {
+        Expr.Lit { v } => return *v,
+        Expr.Pair { a, b } => return *a + *b,
+        Expr.Point { p } => return (p.x + p.y + p.z) as int,
+        Expr.Empty => return 0,
+    }
+}
+
+void bump_expr(mut Expr* e, int delta) {
+    match (e) {
+        Expr.Lit { v } => { *v += delta; },
+        Expr.Pair { a, b } => { *a += delta; *b += delta; },
+        Expr.Point { p } => { p.x += delta as f64; },
+        Expr.Empty => {},
+    }
+}
+
+int eval_outer(Outer o) {
+    match (o) {
+        Outer.Wrap { inner, tag } => {
+            match (inner) {
+                Expr.Lit { v } => return v * tag,
+                Expr.Pair { a, b } => return (a - b) * tag,
+                else => return tag,
+            }
+        },
+        Outer.None => return -1,
+    }
+}
+
+int main() {
+    mut Expr e1 = Expr.Lit { v: 10 };
+    bump_expr(&mut e1, 5);
+    assert_eq(eval_expr(&e1), 15);
+
+    mut Expr e2 = Expr.Pair { a: 3, b: 4 };
+    bump_expr(&mut e2, 2);
+    assert_eq(eval_expr(&e2), 11);
+
+    mut Expr e3 = Expr.Point { p: Vec3 { x: 1.0, y: 2.0, z: 3.0 } };
+    bump_expr(&mut e3, 4);
+    assert_eq(eval_expr(&e3), 10);
+
+    Outer o1 = Outer.Wrap { inner: Expr.Lit { v: 6 }, tag: 7 };
+    Outer o2 = Outer.Wrap { inner: Expr.Empty, tag: 9 };
+    Outer o3 = Outer.None;
+    assert_eq(eval_outer(o1), 42);
+    assert_eq(eval_outer(o2), 9);
+    assert_eq(eval_outer(o3), -1);
+
+    io.println("enums_and_match ok");
+    return 0;
+}

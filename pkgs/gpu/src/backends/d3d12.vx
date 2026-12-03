@@ -1,0 +1,751 @@
+/// DirectX 12 GPU backend (`Backend` implementation) for Windows.
+///
+/// Dynamically loads `d3d12.dll`, `dxgi.dll`, and `d3dcompiler_47.dll` at runtime via `vx_d3d12.h`.
+/// Supports rasterization with MSAA and stencil, compute shaders (`cs_5_0`), inline ray queries,
+/// every `TextureFormat` except ASTC, mips / layers / volumes, indirect draws and dispatch, texture
+/// copies, blits and mip generation, timestamp queries, debug labels (PIX, RenderDoc), fenced
+/// command lists and Win32 DXGI flip-model swapchains. Raytracing pipelines are not supported.
+/// Returns `BackendUnavailable` on non-Windows platforms.
+module gpu.backends.d3d12;
+
+import std.core.*;
+import std.collections.list;
+import std.collections.list.List;
+import std.log;
+import std.string;
+import gpu.shader.BufferHandle;
+import gpu.shader.TextureHandle;
+import gpu.shader.SamplerHandle;
+import gpu.shader.BlasHandle;
+import gpu.shader.TlasHandle;
+import gpu.backend.*;
+@c_import("backends/vx_d3d12.h") as dx;
+
+/// DirectX 12 `Backend` implementation.
+pub struct D3D12Backend : Backend {
+    mut dx.vx_d3d12_ctx? raw;
+    string device_name;
+}
+
+void log_cstr_err(char? raw) {
+    if (char* p = raw) {
+        usize n = dx.strlen(p);
+        if (n == 0) return;
+        string text = string.from_bytes(@slice(p as u8*, n));
+        with ctx.tag = "gpu.d3d12";
+        log.err(text);
+    }
+}
+
+/// Attempts to create a DirectX 12 device.
+pub Result<D3D12Backend, GpuError> create(PowerPreference power, Option<u32> adapter_index) {
+    mut u32 pref = 0;
+    match (power) {
+        PowerPreference.HighPerformance => pref = 0,
+        PowerPreference.LowPower => pref = 1,
+    }
+    mut i32 idx = -1;
+    if (adapter_index.is_some()) {
+        idx = adapter_index.unwrap() as i32;
+    }
+    mut dx.vx_d3d12_ctx? raw = dx.vx_d3d12_create(pref, idx);
+    if (dx.vx_d3d12_ctx* c = raw) {
+        mut string dname = "DirectX 12";
+        if (char* np = dx.vx_d3d12_device_name(c)) {
+            usize n = dx.strlen(np);
+            if (n > 0) dname = string.from_bytes(@slice(np as u8*, n));
+        }
+        return ok(D3D12Backend { raw: raw, device_name: dname });
+    }
+    return err(GpuError.BackendUnavailable);
+}
+
+pub Capabilities capabilities(D3D12Backend* self) {
+    mut bool rq = false;
+    mut bool ts = false;
+    mut u32 samples = 1;
+    if (mut dx.vx_d3d12_ctx* c = self.raw) {
+        rq = dx.vx_d3d12_has_ray_query(c);
+        ts = dx.vx_d3d12_has_timestamps(c);
+        samples = dx.vx_d3d12_max_samples(c);
+    }
+    return Capabilities {
+        backend: BackendKind.DirectX12,
+        device_name: self.device_name,
+        compute: true,
+        raytracing_pipeline: false,
+        ray_query: rq,
+        float16: true,
+        int64: true,
+        max_push_constant_size: 256,
+        max_texture_dimension_2d: 16384,
+        parallel_recording: false,
+        multi_draw_indirect: true,
+        indirect_count: true,
+        texture_compression_bc: true,
+        texture_compression_astc: false,
+        max_sample_count: samples,
+        timestamp_queries: ts,
+        debug_labels: true,
+    };
+}
+
+pub void destroy(mut D3D12Backend* self) {
+    if (mut dx.vx_d3d12_ctx* c = self.raw) {
+        dx.vx_d3d12_destroy(c);
+        self.raw = null;
+    }
+}
+
+pub void wait_idle(mut D3D12Backend* self) {
+    if (mut dx.vx_d3d12_ctx* c = self.raw) dx.vx_d3d12_wait_idle(c);
+}
+
+// ----- Enum helpers -----
+
+u32 fmt_u32(TextureFormat f) {
+    return format_code(f);
+}
+
+u32 filter_u32(Filter f) { match (f) { Filter.Linear => return 0, Filter.Nearest => return 1, } }
+u32 addr_u32(AddressMode a) { match (a) { AddressMode.Repeat => return 0, AddressMode.ClampToEdge => return 1, AddressMode.MirroredRepeat => return 2, } }
+
+u32 topo_u32(Topology t) {
+    match (t) {
+        Topology.TriangleList => return 0,
+        Topology.TriangleStrip => return 1,
+        Topology.LineList => return 2,
+        Topology.LineStrip => return 3,
+        Topology.PointList => return 4,
+    }
+}
+
+u32 cull_u32(CullMode c) {
+    match (c) { CullMode.None => return 0, CullMode.Back => return 1, CullMode.Front => return 2, }
+}
+
+u32 front_u32(FrontFace f) {
+    match (f) { FrontFace.CounterClockwise => return 0, FrontFace.Clockwise => return 1, }
+}
+
+u32 blend_u32(BlendMode b) {
+    match (b) {
+        BlendMode.Opaque => return 0,
+        BlendMode.AlphaBlend => return 1,
+        BlendMode.Additive => return 2,
+        BlendMode.PremultipliedAlpha => return 3,
+    }
+}
+
+u32 cmp_u32(CompareOp c) {
+    match (c) {
+        CompareOp.Less => return 0,
+        CompareOp.LessOrEqual => return 1,
+        CompareOp.Equal => return 2,
+        CompareOp.Greater => return 3,
+        CompareOp.GreaterOrEqual => return 4,
+        CompareOp.NotEqual => return 5,
+        CompareOp.Always => return 6,
+        CompareOp.Never => return 7,
+    }
+}
+
+u32 present_u32(PresentMode p) {
+    match (p) { PresentMode.Fifo => return 0, PresentMode.Mailbox => return 1, PresentMode.Immediate => return 2, }
+}
+
+u32 dim_u32(TextureDimension d) {
+    match (d) {
+        TextureDimension.D2 => return 0,
+        TextureDimension.D3 => return 1,
+        TextureDimension.Cube => return 2,
+        TextureDimension.D2Array => return 3,
+    }
+}
+
+u32 load_u32(LoadOp op) {
+    match (op) { LoadOp.Clear => return 0, LoadOp.Load => return 1, LoadOp.DontCare => return 2, }
+}
+
+u32 stencil_op_u32(StencilOp op) {
+    match (op) {
+        StencilOp.Keep => return 0,
+        StencilOp.Zero => return 1,
+        StencilOp.Replace => return 2,
+        StencilOp.IncrementClamp => return 3,
+        StencilOp.DecrementClamp => return 4,
+        StencilOp.Invert => return 5,
+        StencilOp.IncrementWrap => return 6,
+        StencilOp.DecrementWrap => return 7,
+    }
+}
+
+u32 state_u32(ResourceState s) {
+    match (s) {
+        ResourceState.Undefined => return 0,
+        ResourceState.ColorAttachment => return 1,
+        ResourceState.DepthWrite => return 2,
+        ResourceState.DepthRead => return 3,
+        ResourceState.ShaderRead => return 4,
+        ResourceState.ShaderWrite => return 5,
+        ResourceState.TransferSrc => return 6,
+        ResourceState.TransferDst => return 7,
+        ResourceState.Present => return 8,
+        ResourceState.IndirectArgument => return 9,
+        ResourceState.VertexBuffer => return 10,
+        ResourceState.IndexBuffer => return 11,
+    }
+}
+
+dx.vx_d3d_region_in region_in(TextureRegion r) {
+    return dx.vx_d3d_region_in {
+        mip: r.mip, base_layer: r.base_layer, layer_count: r.layer_count,
+        x: r.x, y: r.y, z: r.z, width: r.width, height: r.height, depth: r.depth,
+    };
+}
+
+// ----- Buffers -----
+
+pub Result<BufferHandle, GpuError> create_buffer(mut D3D12Backend* self, usize size_bytes, u32 usage, MemoryLocation loc) {
+    _ = loc;
+    if (mut dx.vx_d3d12_ctx* c = self.raw) {
+        u32 id = dx.vx_d3d12_create_buffer(c, size_bytes, usage);
+        if (id == 0) return err(GpuError.OutOfMemory);
+        return ok(BufferHandle { id: id });
+    }
+    return err(GpuError.DeviceLost);
+}
+
+pub void destroy_buffer(mut D3D12Backend* self, BufferHandle h) {
+    if (mut dx.vx_d3d12_ctx* c = self.raw) dx.vx_d3d12_destroy_buffer(c, h.id);
+}
+
+pub Status<GpuError> write_buffer(mut D3D12Backend* self, BufferHandle h, usize offset, u8[] data) {
+    if (mut dx.vx_d3d12_ctx* c = self.raw) {
+        if (data.len == 0) return Status.Ok;
+        if (!dx.vx_d3d12_write_buffer(c, h.id, offset, &data[0] as void*, data.len)) {
+            return Status.Err { error: GpuError.InvalidHandle };
+        }
+        return Status.Ok;
+    }
+    return Status.Err { error: GpuError.DeviceLost };
+}
+
+pub Status<GpuError> read_buffer(mut D3D12Backend* self, BufferHandle h, usize offset, mut u8[] dst) {
+    if (mut dx.vx_d3d12_ctx* c = self.raw) {
+        if (dst.len == 0) return Status.Ok;
+        if (!dx.vx_d3d12_read_buffer(c, h.id, offset, &mut dst[0] as mut void*, dst.len)) {
+            return Status.Err { error: GpuError.InvalidHandle };
+        }
+        return Status.Ok;
+    }
+    return Status.Err { error: GpuError.DeviceLost };
+}
+
+// ----- Textures & Samplers -----
+
+pub Result<TextureHandle, GpuError> create_texture(mut D3D12Backend* self, TextureDesc desc) {
+    if (mut dx.vx_d3d12_ctx* c = self.raw) {
+        u32 code = fmt_u32(desc.format);
+        if (!dx.vx_d3d12_format_supported(c, code, desc.usage, desc.sample_count)) return err(GpuError.Unsupported);
+        if (desc.width == 0 || desc.height == 0 || desc.mip_levels > full_mip_count(desc.width, desc.height)) {
+            return err(GpuError.InvalidArgument);
+        }
+        u32 id = dx.vx_d3d12_create_texture(c, desc.width, desc.height, desc.depth_or_layers, desc.mip_levels,
+            dim_u32(desc.dimension), code, desc.usage, desc.sample_count);
+        if (id == 0) return err(GpuError.OutOfMemory);
+        return ok(TextureHandle { id: id });
+    }
+    return err(GpuError.DeviceLost);
+}
+
+pub void destroy_texture(mut D3D12Backend* self, TextureHandle h) {
+    if (mut dx.vx_d3d12_ctx* c = self.raw) dx.vx_d3d12_destroy_texture(c, h.id);
+}
+
+pub Status<GpuError> write_texture(mut D3D12Backend* self, TextureHandle h, u32 mip, u32 layer, u8[] data) {
+    if (mut dx.vx_d3d12_ctx* c = self.raw) {
+        if (data.len == 0) return Status.Ok;
+        if (!dx.vx_d3d12_write_texture(c, h.id, mip, layer, &data[0] as void*, data.len)) {
+            return Status.Err { error: GpuError.InvalidHandle };
+        }
+        return Status.Ok;
+    }
+    return Status.Err { error: GpuError.DeviceLost };
+}
+
+pub Status<GpuError> read_texture(mut D3D12Backend* self, TextureHandle h, u32 mip, u32 layer, mut u8[] dst) {
+    if (mut dx.vx_d3d12_ctx* c = self.raw) {
+        if (dst.len == 0) return Status.Ok;
+        if (!dx.vx_d3d12_read_texture(c, h.id, mip, layer, &mut dst[0] as mut void*, dst.len)) {
+            return Status.Err { error: GpuError.InvalidHandle };
+        }
+        return Status.Ok;
+    }
+    return Status.Err { error: GpuError.DeviceLost };
+}
+
+pub Result<SamplerHandle, GpuError> create_sampler(mut D3D12Backend* self, SamplerDesc desc) {
+    if (mut dx.vx_d3d12_ctx* c = self.raw) {
+        u32 id = dx.vx_d3d12_create_sampler(
+            c,
+            filter_u32(desc.mag_filter),
+            filter_u32(desc.min_filter),
+            addr_u32(desc.address_u),
+            addr_u32(desc.address_v)
+        );
+        if (id == 0) return err(GpuError.OutOfMemory);
+        return ok(SamplerHandle { id: id });
+    }
+    return err(GpuError.DeviceLost);
+}
+
+pub void destroy_sampler(mut D3D12Backend* self, SamplerHandle h) {
+    if (mut dx.vx_d3d12_ctx* c = self.raw) dx.vx_d3d12_destroy_sampler(c, h.id);
+}
+
+// ----- Pipelines -----
+
+pub Result<PipelineHandle, GpuError> create_raster_pipeline(mut D3D12Backend* self, RasterPipelineDesc desc) {
+    if (mut dx.vx_d3d12_ctx* c = self.raw) {
+        if (desc.vertex.hlsl.len == 0 || desc.fragment.hlsl.len == 0) {
+            return err(GpuError.ShaderCompilationFailed);
+        }
+        dx.vx_gpu_shader_desc? vs_d = desc.vertex.raw_desc as dx.vx_gpu_shader_desc?;
+        dx.vx_gpu_shader_desc? ps_d = desc.fragment.raw_desc as dx.vx_gpu_shader_desc?;
+        mut u32 color_fmt = 0xFFFFFFFF;
+        if (desc.color_formats.len > 0) {
+            color_fmt = fmt_u32(desc.color_formats[0]);
+        }
+        mut bool has_depth = false;
+        mut u32 depth_fmt = 7;
+        // An omitted `depth_format` zero-fills to Some(RGBA8_UNorm): only depth formats count.
+        if (desc.depth_format.is_some() && format_info(desc.depth_format.unwrap()).depth) {
+            has_depth = true;
+            depth_fmt = fmt_u32(desc.depth_format.unwrap());
+        }
+        StencilState st = desc.stencil;
+        dx.vx_d3d_raster_ext ext = dx.vx_d3d_raster_ext {
+            samples: desc.sample_count,
+            stencil: st.enabled,
+            front_fail: stencil_op_u32(st.front.fail),
+            front_depth_fail: stencil_op_u32(st.front.depth_fail),
+            front_pass: stencil_op_u32(st.front.pass),
+            front_cmp: cmp_u32(st.front.compare),
+            back_fail: stencil_op_u32(st.back.fail),
+            back_depth_fail: stencil_op_u32(st.back.depth_fail),
+            back_pass: stencil_op_u32(st.back.pass),
+            back_cmp: cmp_u32(st.back.compare),
+            read_mask: st.read_mask as u32,
+            write_mask: st.write_mask as u32,
+        };
+        u32 id = dx.vx_d3d12_create_raster_pipeline(
+            c,
+            desc.vertex.hlsl.ptr as char*, desc.vertex.hlsl.len,
+            desc.fragment.hlsl.ptr as char*, desc.fragment.hlsl.len,
+            vs_d, ps_d,
+            topo_u32(desc.raster.topology),
+            cull_u32(desc.raster.cull),
+            front_u32(desc.raster.front_face),
+            desc.raster.wireframe,
+            blend_u32(desc.blend.mode),
+            desc.depth.test_enabled,
+            desc.depth.write_enabled,
+            cmp_u32(desc.depth.compare),
+            color_fmt,
+            has_depth,
+            depth_fmt,
+            &ext
+        );
+        if (id == 0) {
+            log_cstr_err(dx.vx_d3d12_last_error(c));
+            return err(GpuError.PipelineCreationFailed);
+        }
+        return ok(PipelineHandle { id: id });
+    }
+    return err(GpuError.DeviceLost);
+}
+
+pub Result<PipelineHandle, GpuError> create_compute_pipeline(mut D3D12Backend* self, ShaderEntry shader) {
+    if (mut dx.vx_d3d12_ctx* c = self.raw) {
+        if (shader.hlsl.len == 0) return err(GpuError.ShaderCompilationFailed);
+        dx.vx_gpu_shader_desc? cs_d = shader.raw_desc as dx.vx_gpu_shader_desc?;
+        u32 id = dx.vx_d3d12_create_compute_pipeline(c, shader.hlsl.ptr as char*, shader.hlsl.len, cs_d);
+        if (id == 0) {
+            log_cstr_err(dx.vx_d3d12_last_error(c));
+            return err(GpuError.PipelineCreationFailed);
+        }
+        return ok(PipelineHandle { id: id });
+    }
+    return err(GpuError.DeviceLost);
+}
+
+pub Result<PipelineHandle, GpuError> create_rt_pipeline(mut D3D12Backend* self, RtPipelineDesc desc) {
+    _ = self; _ = desc;
+    return err(GpuError.Unsupported);
+}
+
+pub void destroy_pipeline(mut D3D12Backend* self, PipelineHandle h) {
+    if (mut dx.vx_d3d12_ctx* c = self.raw) dx.vx_d3d12_destroy_pipeline(c, h.id);
+}
+
+// ----- Acceleration Structures -----
+
+pub Result<BlasHandle, GpuError> create_blas(mut D3D12Backend* self, BlasDesc desc) {
+    if (mut dx.vx_d3d12_ctx* c = self.raw) {
+        if (!dx.vx_d3d12_has_ray_query(c)) return err(GpuError.Unsupported);
+        u32 id = dx.vx_d3d12_create_blas(
+            c,
+            desc.vertices.id, desc.vertex_stride, desc.vertex_count,
+            desc.indices.id, desc.index_count, desc.opaque
+        );
+        if (id == 0) return err(GpuError.OutOfMemory);
+        return ok(BlasHandle { id: id });
+    }
+    return err(GpuError.DeviceLost);
+}
+
+pub void destroy_blas(mut D3D12Backend* self, BlasHandle h) {
+    if (mut dx.vx_d3d12_ctx* c = self.raw) dx.vx_d3d12_destroy_blas(c, h.id);
+}
+
+pub Result<TlasHandle, GpuError> create_tlas(mut D3D12Backend* self, TlasDesc desc) {
+    if (mut dx.vx_d3d12_ctx* c = self.raw) {
+        if (!dx.vx_d3d12_has_ray_query(c)) return err(GpuError.Unsupported);
+        u32 id = dx.vx_d3d12_create_tlas(c, desc.max_instances);
+        if (id == 0) return err(GpuError.OutOfMemory);
+        return ok(TlasHandle { id: id });
+    }
+    return err(GpuError.DeviceLost);
+}
+
+pub void destroy_tlas(mut D3D12Backend* self, TlasHandle h) {
+    if (mut dx.vx_d3d12_ctx* c = self.raw) dx.vx_d3d12_destroy_tlas(c, h.id);
+}
+
+// ----- Surfaces -----
+
+pub Result<SurfaceHandle, GpuError> create_surface(mut D3D12Backend* self, NativeSurface native, SurfaceConfig cfg) {
+    if (mut dx.vx_d3d12_ctx* c = self.raw) {
+        mut u32 w = cfg.width;
+        if (w == 0) w = native.width;
+        mut u32 h = cfg.height;
+        if (h == 0) h = native.height;
+        u32 id = dx.vx_d3d12_create_surface(c, native.kind, native.window, w, h, present_u32(cfg.present_mode));
+        if (id == 0) return err(GpuError.SurfaceLost);
+        return ok(SurfaceHandle { id: id });
+    }
+    return err(GpuError.DeviceLost);
+}
+
+pub Status<GpuError> resize_surface(mut D3D12Backend* self, SurfaceHandle s, u32 width, u32 height) {
+    _ = s;
+    if (mut dx.vx_d3d12_ctx* c = self.raw) {
+        if (!dx.vx_d3d12_resize_surface(c, width, height)) return Status.Err { error: GpuError.SurfaceLost };
+        return Status.Ok;
+    }
+    return Status.Err { error: GpuError.DeviceLost };
+}
+
+pub Result<Frame, GpuError> acquire_frame(mut D3D12Backend* self, SurfaceHandle s) {
+    if (mut dx.vx_d3d12_ctx* c = self.raw) {
+        mut u32 idx = 0;
+        if (!dx.vx_d3d12_acquire_frame(c, &mut idx)) return err(GpuError.SurfaceLost);
+        return ok(Frame {
+            surface: s,
+            texture: TextureHandle { id: 0x7F000000 | idx },
+            image_index: idx,
+            width: dx.vx_d3d12_swap_w(c),
+            height: dx.vx_d3d12_swap_h(c),
+        });
+    }
+    return err(GpuError.DeviceLost);
+}
+
+pub Status<GpuError> present_frame(mut D3D12Backend* self, Frame frame) {
+    _ = frame;
+    if (mut dx.vx_d3d12_ctx* c = self.raw) {
+        if (!dx.vx_d3d12_present(c)) return Status.Err { error: GpuError.SurfaceLost };
+        return Status.Ok;
+    }
+    return Status.Err { error: GpuError.DeviceLost };
+}
+
+pub TextureFormat surface_format(mut D3D12Backend* self, SurfaceHandle s) {
+    _ = self; _ = s;
+    return TextureFormat.RGBA8_UNorm;
+}
+
+pub void destroy_surface(mut D3D12Backend* self, SurfaceHandle s) {
+    _ = s;
+    if (mut dx.vx_d3d12_ctx* c = self.raw) dx.vx_d3d12_destroy_surface(c);
+}
+
+// ----- Commands -----
+
+/// Starts a command list; up to 64 may be recording or in flight (the oldest is waited for).
+pub u32 cmd_begin(mut D3D12Backend* self) {
+    if (mut dx.vx_d3d12_ctx* c = self.raw) return dx.vx_d3d12_cmd_begin(c);
+    return 0;
+}
+
+pub void cmd_discard(mut D3D12Backend* self, u32 cmd) {
+    if (mut dx.vx_d3d12_ctx* c = self.raw) dx.vx_d3d12_cmd_discard(c, cmd);
+}
+
+pub void cmd_begin_render_pass(mut D3D12Backend* self, u32 cmd, RenderPassDesc desc) {
+    if (mut dx.vx_d3d12_ctx* c = self.raw) {
+        mut dx.vx_d3d_pass_in p = dx.vx_d3d_pass_in { clear_depth: 1.0 };
+        if (desc.color_attachments.len > 0) {
+            ColorAttachment ca = desc.color_attachments[0];
+            p.color_tex = ca.texture.id;
+            p.resolve_tex = ca.resolve_target.id;
+            p.color_load = load_u32(ca.load);
+            p.r = ca.clear_color.x;
+            p.g = ca.clear_color.y;
+            p.b = ca.clear_color.z;
+            p.a = ca.clear_color.w;
+        }
+        if (desc.depth_attachment.is_some()) {
+            DepthAttachment da = desc.depth_attachment.unwrap();
+            p.depth_tex = da.texture.id;
+            p.depth_load = load_u32(da.load);
+            p.clear_depth = da.clear_depth;
+            p.stencil_load = load_u32(da.stencil_load);
+            p.clear_stencil = da.clear_stencil;
+        }
+        dx.vx_d3d12_cmd_begin_render_pass(c, cmd, &p);
+    }
+}
+
+pub void cmd_end_render_pass(mut D3D12Backend* self, u32 cmd) {
+    if (mut dx.vx_d3d12_ctx* c = self.raw) dx.vx_d3d12_cmd_end_render_pass(c, cmd);
+}
+
+pub void cmd_set_viewport(mut D3D12Backend* self, u32 cmd, f32 x, f32 y, f32 w, f32 h, f32 min_depth, f32 max_depth) {
+    if (mut dx.vx_d3d12_ctx* c = self.raw) dx.vx_d3d12_cmd_set_viewport(c, cmd, x, y, w, h, min_depth, max_depth);
+}
+
+pub void cmd_set_scissor(mut D3D12Backend* self, u32 cmd, i32 x, i32 y, u32 w, u32 h) {
+    if (mut dx.vx_d3d12_ctx* c = self.raw) dx.vx_d3d12_cmd_set_scissor(c, cmd, x, y, w, h);
+}
+
+pub void cmd_set_stencil_reference(mut D3D12Backend* self, u32 cmd, u32 reference) {
+    if (mut dx.vx_d3d12_ctx* c = self.raw) dx.vx_d3d12_cmd_set_stencil_reference(c, cmd, reference);
+}
+
+pub void cmd_bind_raster_pipeline(mut D3D12Backend* self, u32 cmd, PipelineHandle pipe) {
+    if (mut dx.vx_d3d12_ctx* c = self.raw) dx.vx_d3d12_cmd_bind_pipeline(c, cmd, pipe.id);
+}
+
+pub void cmd_bind_compute_pipeline(mut D3D12Backend* self, u32 cmd, PipelineHandle pipe) {
+    if (mut dx.vx_d3d12_ctx* c = self.raw) dx.vx_d3d12_cmd_bind_pipeline(c, cmd, pipe.id);
+}
+
+pub void cmd_bind_rt_pipeline(mut D3D12Backend* self, u32 cmd, PipelineHandle pipe) { _ = self; _ = cmd; _ = pipe; }
+
+pub void cmd_push_constants(mut D3D12Backend* self, u32 cmd, u8[] data) {
+    if (mut dx.vx_d3d12_ctx* c = self.raw) {
+        if (data.len > 0) dx.vx_d3d12_cmd_push_constants(c, cmd, &data[0], data.len);
+    }
+}
+
+pub void cmd_bind_vertex_buffer(mut D3D12Backend* self, u32 cmd, u32 slot, BufferHandle buf, usize offset) {
+    if (mut dx.vx_d3d12_ctx* c = self.raw) dx.vx_d3d12_cmd_bind_vertex_buffer(c, cmd, slot, buf.id, offset);
+}
+
+pub void cmd_bind_index_buffer(mut D3D12Backend* self, u32 cmd, BufferHandle buf, usize offset, IndexType idx_type) {
+    if (mut dx.vx_d3d12_ctx* c = self.raw) {
+        mut u32 is_u16 = 0;
+        match (idx_type) { IndexType.U16 => is_u16 = 1, IndexType.U32 => is_u16 = 0, }
+        dx.vx_d3d12_cmd_bind_index_buffer(c, cmd, buf.id, offset, is_u16);
+    }
+}
+
+pub void cmd_draw(mut D3D12Backend* self, u32 cmd, u32 vertex_count, u32 instance_count, u32 first_vertex, u32 first_instance) {
+    if (mut dx.vx_d3d12_ctx* c = self.raw) dx.vx_d3d12_cmd_draw(c, cmd, vertex_count, instance_count, first_vertex, first_instance);
+}
+
+pub void cmd_draw_indexed(mut D3D12Backend* self, u32 cmd, u32 index_count, u32 instance_count, u32 first_index, i32 vertex_offset, u32 first_instance) {
+    if (mut dx.vx_d3d12_ctx* c = self.raw) dx.vx_d3d12_cmd_draw_indexed(c, cmd, index_count, instance_count, first_index, vertex_offset, first_instance);
+}
+
+pub void cmd_dispatch(mut D3D12Backend* self, u32 cmd, u32 group_x, u32 group_y, u32 group_z) {
+    if (mut dx.vx_d3d12_ctx* c = self.raw) dx.vx_d3d12_cmd_dispatch(c, cmd, group_x, group_y, group_z);
+}
+
+pub void cmd_draw_indirect(mut D3D12Backend* self, u32 cmd, bool indexed, BufferHandle args, usize offset, u32 draw_count, u32 stride, BufferHandle count, usize count_offset) {
+    if (mut dx.vx_d3d12_ctx* c = self.raw) {
+        dx.vx_d3d12_cmd_draw_indirect(c, cmd, indexed, args.id, offset, draw_count, stride, count.id, count_offset);
+    }
+}
+
+pub void cmd_dispatch_indirect(mut D3D12Backend* self, u32 cmd, BufferHandle args, usize offset) {
+    if (mut dx.vx_d3d12_ctx* c = self.raw) dx.vx_d3d12_cmd_dispatch_indirect(c, cmd, args.id, offset);
+}
+
+pub void cmd_build_blas(mut D3D12Backend* self, u32 cmd, BlasHandle blas) {
+    if (mut dx.vx_d3d12_ctx* c = self.raw) dx.vx_d3d12_cmd_build_blas(c, cmd, blas.id);
+}
+
+pub void cmd_build_tlas(mut D3D12Backend* self, u32 cmd, TlasHandle tlas, RtInstance[] instances) {
+    if (mut dx.vx_d3d12_ctx* c = self.raw) {
+        if (instances.len == 0) {
+            dx.vx_d3d12_cmd_build_tlas(c, cmd, tlas.id, null, 0);
+            return;
+        }
+        mut List<dx.vx_d3d12_rt_inst_in> raw_insts = list.create<dx.vx_d3d12_rt_inst_in>(ctx.allocator);
+        defer raw_insts.destroy();
+        for (i in 0..instances.len) {
+            _ = raw_insts.push(dx.vx_d3d12_rt_inst_in {
+                transform: &instances[i].transform.m[0],
+                custom_index: instances[i].custom_index,
+                mask: instances[i].mask,
+                sbt_offset: instances[i].sbt_offset,
+                blas_handle: instances[i].blas.id,
+            });
+        }
+        dx.vx_d3d12_cmd_build_tlas(c, cmd, tlas.id, &raw_insts.items()[0], raw_insts.len);
+    }
+}
+
+pub void cmd_trace_rays(mut D3D12Backend* self, u32 cmd, u32 width, u32 height, u32 depth) { _ = self; _ = cmd; _ = width; _ = height; _ = depth; }
+
+pub void cmd_copy_buffer(mut D3D12Backend* self, u32 cmd, BufferHandle src, usize src_off, BufferHandle dst, usize dst_off, usize size) {
+    if (mut dx.vx_d3d12_ctx* c = self.raw) dx.vx_d3d12_cmd_copy_buffer(c, cmd, src.id, src_off, dst.id, dst_off, size);
+}
+
+pub void cmd_copy_buffer_to_texture(mut D3D12Backend* self, u32 cmd, BufferTextureLayout src, TextureHandle dst, TextureRegion region) {
+    if (mut dx.vx_d3d12_ctx* c = self.raw) {
+        dx.vx_d3d_region_in r = region_in(region);
+        dx.vx_d3d12_cmd_copy_buffer_to_texture(c, cmd, src.buffer.id, src.offset, src.bytes_per_row, src.rows_per_image, dst.id, &r);
+    }
+}
+
+pub void cmd_copy_texture_to_buffer(mut D3D12Backend* self, u32 cmd, TextureHandle src, TextureRegion region, BufferTextureLayout dst) {
+    if (mut dx.vx_d3d12_ctx* c = self.raw) {
+        dx.vx_d3d_region_in r = region_in(region);
+        dx.vx_d3d12_cmd_copy_texture_to_buffer(c, cmd, src.id, &r, dst.buffer.id, dst.offset, dst.bytes_per_row, dst.rows_per_image);
+    }
+}
+
+pub void cmd_copy_texture(mut D3D12Backend* self, u32 cmd, TextureHandle src, TextureRegion src_region, TextureHandle dst, TextureRegion dst_region) {
+    if (mut dx.vx_d3d12_ctx* c = self.raw) {
+        dx.vx_d3d_region_in sr = region_in(src_region);
+        dx.vx_d3d_region_in dr = region_in(dst_region);
+        dx.vx_d3d12_cmd_copy_texture(c, cmd, src.id, &sr, dst.id, &dr);
+    }
+}
+
+/// Draws a full-screen triangle that samples the source (D3D has no native blit).
+pub void cmd_blit_texture(mut D3D12Backend* self, u32 cmd, TextureHandle src, TextureRegion src_region, TextureHandle dst, TextureRegion dst_region, Filter filter) {
+    if (mut dx.vx_d3d12_ctx* c = self.raw) {
+        dx.vx_d3d_region_in sr = region_in(src_region);
+        dx.vx_d3d_region_in dr = region_in(dst_region);
+        dx.vx_d3d12_cmd_blit_texture(c, cmd, src.id, &sr, dst.id, &dr, filter_u32(filter));
+    }
+}
+
+pub void cmd_generate_mipmaps(mut D3D12Backend* self, u32 cmd, TextureHandle tex) {
+    if (mut dx.vx_d3d12_ctx* c = self.raw) dx.vx_d3d12_cmd_generate_mipmaps(c, cmd, tex.id);
+}
+
+pub void cmd_barrier(mut D3D12Backend* self, u32 cmd, Barrier barrier) {
+    _ = barrier;
+    if (mut dx.vx_d3d12_ctx* c = self.raw) dx.vx_d3d12_cmd_barrier(c, cmd);
+}
+
+/// Buffers transition to the state matching `after`. Texture layouts already follow the commands
+/// that use them, so a texture barrier only orders unordered-access writes. Mip, layer and byte
+/// ranges cover the whole resource.
+pub void cmd_resource_barriers(mut D3D12Backend* self, u32 cmd, TextureBarrier[] textures, BufferBarrier[] buffers) {
+    if (mut dx.vx_d3d12_ctx* c = self.raw) {
+        for (t in textures) {
+            dx.vx_d3d12_cmd_texture_barrier(c, cmd, t.texture.id, state_u32(t.before), state_u32(t.after));
+        }
+        for (b in buffers) {
+            dx.vx_d3d12_cmd_buffer_barrier(c, cmd, b.buffer.id, state_u32(b.before), state_u32(b.after));
+        }
+    }
+}
+
+pub void cmd_reset_queries(mut D3D12Backend* self, u32 cmd, QuerySetHandle qs, u32 first, u32 count) {
+    if (mut dx.vx_d3d12_ctx* c = self.raw) dx.vx_d3d12_cmd_reset_queries(c, cmd, qs.id, first, count);
+}
+
+pub void cmd_write_timestamp(mut D3D12Backend* self, u32 cmd, QuerySetHandle qs, u32 index) {
+    if (mut dx.vx_d3d12_ctx* c = self.raw) dx.vx_d3d12_cmd_write_timestamp(c, cmd, qs.id, index);
+}
+
+pub void cmd_push_debug_group(mut D3D12Backend* self, u32 cmd, string label) {
+    if (mut dx.vx_d3d12_ctx* c = self.raw) dx.vx_d3d12_cmd_push_debug_group(c, cmd, label.ptr as char*, label.len);
+}
+
+pub void cmd_pop_debug_group(mut D3D12Backend* self, u32 cmd) {
+    if (mut dx.vx_d3d12_ctx* c = self.raw) dx.vx_d3d12_cmd_pop_debug_group(c, cmd);
+}
+
+pub void cmd_insert_debug_marker(mut D3D12Backend* self, u32 cmd, string label) {
+    if (mut dx.vx_d3d12_ctx* c = self.raw) dx.vx_d3d12_cmd_insert_debug_marker(c, cmd, label.ptr as char*, label.len);
+}
+
+pub Result<u64, GpuError> cmd_submit(mut D3D12Backend* self, u32[] cmds, bool wait) {
+    if (mut dx.vx_d3d12_ctx* c = self.raw) {
+        if (cmds.len == 0) return err(GpuError.InvalidArgument);
+        u64 v = dx.vx_d3d12_cmd_submit(c, &cmds[0], cmds.len, wait);
+        if (v == 0) return err(GpuError.InvalidArgument);
+        if (v == 0xFFFFFFFFFFFFFFFF) {
+            log_cstr_err(dx.vx_d3d12_last_error(c));
+            return err(GpuError.DeviceLost);
+        }
+        return ok(v);
+    }
+    return err(GpuError.DeviceLost);
+}
+
+// ----- Submission timeline & queries -----
+
+pub void release_thread(mut D3D12Backend* self) {
+    _ = self;
+}
+
+pub u64 completed_submission(mut D3D12Backend* self) {
+    if (mut dx.vx_d3d12_ctx* c = self.raw) return dx.vx_d3d12_completed_value(c);
+    return 0;
+}
+
+pub Status<GpuError> wait_submission(mut D3D12Backend* self, u64 value, u64 timeout_ns) {
+    if (mut dx.vx_d3d12_ctx* c = self.raw) {
+        u32 r = dx.vx_d3d12_wait_value(c, value, timeout_ns);
+        if (r == 1) return Status.Err { error: GpuError.Timeout };
+        if (r != 0) return Status.Err { error: GpuError.InvalidArgument };
+        return Status.Ok;
+    }
+    return Status.Err { error: GpuError.DeviceLost };
+}
+
+pub Result<QuerySetHandle, GpuError> create_query_set(mut D3D12Backend* self, QueryKind kind, u32 count) {
+    _ = kind;
+    if (mut dx.vx_d3d12_ctx* c = self.raw) {
+        if (!dx.vx_d3d12_has_timestamps(c)) return err(GpuError.Unsupported);
+        u32 id = dx.vx_d3d12_create_query_set(c, count);
+        if (id == 0) return err(GpuError.OutOfMemory);
+        return ok(QuerySetHandle { id: id });
+    }
+    return err(GpuError.DeviceLost);
+}
+
+pub void destroy_query_set(mut D3D12Backend* self, QuerySetHandle h) {
+    if (mut dx.vx_d3d12_ctx* c = self.raw) dx.vx_d3d12_destroy_query_set(c, h.id);
+}
+
+pub Status<GpuError> read_query_results(mut D3D12Backend* self, QuerySetHandle h, u32 first, mut u64[] dst) {
+    if (mut dx.vx_d3d12_ctx* c = self.raw) {
+        if (dst.len == 0) return Status.Ok;
+        u32 r = dx.vx_d3d12_read_query_results(c, h.id, first, dst.len as u32, &mut dst[0]);
+        if (r == 1) return Status.Err { error: GpuError.Timeout };
+        if (r != 0) return Status.Err { error: GpuError.InvalidArgument };
+        return Status.Ok;
+    }
+    return Status.Err { error: GpuError.DeviceLost };
+}

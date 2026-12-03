@@ -1,0 +1,78 @@
+/// HMAC-SHA256 (RFC 2104 / RFC 4231) message authentication: one-shot `sha256`, timing-safe
+/// `verify_sha256`, and the streaming `HmacSha256`.
+///
+/// ```vex
+/// import std.crypto.hmac;
+/// import std.string;
+///
+/// u8[] key = string.as_bytes("secret key");
+/// u8[] msg = string.as_bytes("amount=10&to=bob");
+/// var tag = hmac.sha256(key, msg);
+/// assert(hmac.verify_sha256(key, msg, tag.bytes));
+/// ```
+module std.crypto.hmac;
+
+import std.crypto;
+import std.crypto.sha256 as sha;
+import std.crypto.sha256.Digest;
+import std.crypto.sha256.Sha256;
+import std.string;
+
+/// Streaming HMAC-SHA256 state: `create_sha256(key)`, any number of `update(bytes)`, then `finish()`.
+pub struct HmacSha256 {
+    Sha256 inner;
+    Sha256 outer;
+}
+
+/// Creates an HMAC-SHA256 keyed with `key` (any length; keys longer than 64 bytes are hashed first).
+pub HmacSha256 create_sha256(u8[] key) {
+    mut u8[64] k = [];
+    if (key.len > sha.BLOCK_LEN) {
+        Digest kd = sha.hash(key);
+        for (i, b in kd.bytes) { k[i] = b; }
+    } else {
+        for (i, b in key) { k[i] = b; }
+    }
+    mut u8[64] pad = [];
+    mut HmacSha256 m = HmacSha256 { inner: sha.create(), outer: sha.create() };
+    for (i, b in k) { pad[i] = b ^ 0x36; }
+    m.inner.update(pad);
+    for (i, b in k) { pad[i] = b ^ 0x5c; }
+    m.outer.update(pad);
+    crypto.secure_zero(&mut k);
+    crypto.secure_zero(&mut pad);
+    return m;
+}
+
+/// Feeds message bytes into the MAC.
+pub void update(mut HmacSha256* self, u8[] data) {
+    self.inner.update(data);
+}
+
+/// Feeds the bytes of `s` into the MAC.
+pub void update_str(mut HmacSha256* self, string s) {
+    self.inner.update(string.as_bytes(s));
+}
+
+/// Returns the authentication tag of everything fed so far. `self` is not changed.
+pub Digest finish(HmacSha256* self) {
+    Digest inner = self.inner.finish();
+    mut Sha256 outer = self.outer;
+    outer.update(inner.bytes);
+    return outer.finish();
+}
+
+/// Returns the HMAC-SHA256 tag of `msg` under `key`.
+pub Digest sha256(u8[] key, u8[] msg) {
+    mut HmacSha256 m = create_sha256(key);
+    m.update(msg);
+    return m.finish();
+}
+
+/// Returns `true` if `tag` is the HMAC-SHA256 of `msg` under `key`, comparing in constant time.
+/// `tag` may be truncated (at least 16 bytes); only its length's prefix of the full tag is compared.
+pub bool verify_sha256(u8[] key, u8[] msg, u8[] tag) {
+    if ((tag.len < 16) || (tag.len > sha.DIGEST_LEN)) return false;
+    Digest full = sha256(key, msg);
+    return crypto.constant_time_eq(full.bytes[0..tag.len], tag);
+}

@@ -1,0 +1,141 @@
+/// Operating system environment: command-line arguments (`args`), environment variables (`env`, `set_env`, `unset_env`),
+/// process termination (`exit`), target `OS` / `ARCH` constants, `cpu_count`, and `home_dir`.
+///
+/// ```vex
+/// import std.os;
+///
+/// for (arg in os.args()) { assert(arg.len > 0); }
+/// bool has_home = os.env("HOME").is_some();
+/// ```
+module std.os;
+
+import std.core.*;
+import std.io;
+import std.io.IoError;
+import std.string;
+
+@c_import("stdlib.h") as stdlib;
+@c_import("string.h") as cstring;
+@c_import("vx_sys.h") as sys;
+
+@if (target.os == "linux") {
+    /// Target operating system name (`"linux"`, `"windows"`, `"macos"`, ...).
+    pub string OS = "linux";
+} @else @if (target.os == "windows") {
+    /// Target operating system name (`"linux"`, `"windows"`, `"macos"`, ...).
+    pub string OS = "windows";
+} @else @if (target.os == "macos") {
+    /// Target operating system name (`"linux"`, `"windows"`, `"macos"`, ...).
+    pub string OS = "macos";
+} @else {
+    /// Target operating system name (`"linux"`, `"windows"`, `"macos"`, ...).
+    pub string OS = "other";
+}
+
+@if (target.arch == "x86_64") {
+    /// Target CPU architecture name (`"x86_64"`, `"aarch64"`, ...).
+    pub string ARCH = "x86_64";
+} @else @if (target.arch == "aarch64") {
+    /// Target CPU architecture name (`"x86_64"`, `"aarch64"`, ...).
+    pub string ARCH = "aarch64";
+} @else {
+    /// Target CPU architecture name (`"x86_64"`, `"aarch64"`, ...).
+    pub string ARCH = "other";
+}
+
+/// Static cache of up to 256 command-line argument string views over C `argv`.
+mut string[256] cached_args = [];
+mut usize cached_args_len = 0;
+mut bool cached_args_ready = false;
+
+/// Returns the process's command-line arguments (up to 256 arguments) as a `string[]` slice.
+/// Views point directly into the C runtime's `argv` strings (no heap allocation).
+pub string[] args() {
+    if (!cached_args_ready) {
+        int argc = sys.vx_sys_argc();
+        mut int count = argc;
+        if (count < 0) count = 0;
+        if ((count as usize) > cached_args.len) count = cached_args.len as int;
+        mut int i = 0;
+        mut usize n = 0;
+        while (i < count) {
+            if (char* p = sys.vx_sys_argv(i)) {
+                usize slen = cstring.strlen(p);
+                cached_args[n] = string.from_bytes(@slice(p as u8*, slen));
+                n += 1;
+            }
+            i += 1;
+        }
+        cached_args_len = n;
+        cached_args_ready = true;
+    }
+    return cached_args[0..cached_args_len];
+}
+
+/// Copies `s` into a 1024-byte NUL-terminated buffer, or returns `false` if empty, too long, or containing NUL.
+bool to_cstr1024(string s, mut u8[] out) {
+    if (s.len == 0 || s.len >= out.len) return false;
+    for (i, b in s) {
+        if (b == 0) return false;
+        out[i] = b;
+    }
+    out[s.len] = 0;
+    return true;
+}
+
+/// Looks up environment variable `name`, returning a borrowed `string` view or `Option.None` if unset.
+pub Option<string> env(string name) {
+    mut u8[1024] cname = [];
+    if (!to_cstr1024(name, &mut cname)) return none();
+    if (char* val = stdlib.getenv(&cname[0] as char*)) {
+        usize n = cstring.strlen(val);
+        return some(string.from_bytes(@slice(val as u8*, n)));
+    }
+    return none();
+}
+
+/// Sets environment variable `name` to `value`.
+/// Note: modifying the process environment is not thread-safe in C/POSIX; call only before spawning threads.
+pub Status<IoError> set_env(string name, string value) {
+    mut u8[1024] cname = [];
+    mut u8[4096] cval = [];
+    if (!to_cstr1024(name, &mut cname)) return Status.Err { error: IoError.InvalidInput };
+    if (value.len >= cval.len) return Status.Err { error: IoError.InvalidInput };
+    for (i, b in value) {
+        if (b == 0) return Status.Err { error: IoError.InvalidInput };
+        cval[i] = b;
+    }
+    cval[value.len] = 0;
+    sys.vx_sys_set_errno(0);
+    if (sys.vx_setenv_var(&cname[0] as char*, &cval[0] as char*) != 0) {
+        return Status.Err { error: io.last_os_error() };
+    }
+    return Status.Ok;
+}
+
+/// Unsets environment variable `name`.
+/// Note: modifying the process environment is not thread-safe in C/POSIX.
+pub Status<IoError> unset_env(string name) {
+    mut u8[1024] cname = [];
+    if (!to_cstr1024(name, &mut cname)) return Status.Err { error: IoError.InvalidInput };
+    sys.vx_sys_set_errno(0);
+    if (sys.vx_unsetenv_var(&cname[0] as char*) != 0) {
+        return Status.Err { error: io.last_os_error() };
+    }
+    return Status.Ok;
+}
+
+/// Terminates the process immediately with exit status `code`.
+pub void exit(int code) {
+    stdlib.exit(code);
+}
+
+/// Returns the number of logical CPU cores available on the host (`>= 1`).
+pub usize cpu_count() {
+    return sys.vx_cpu_count();
+}
+
+/// Returns the current user's home directory from `HOME` (or `USERPROFILE` on Windows), or `Option.None`.
+pub Option<string> home_dir() {
+    return env("HOME") ?? env("USERPROFILE");
+}

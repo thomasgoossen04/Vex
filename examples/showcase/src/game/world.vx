@@ -1,0 +1,106 @@
+module game.world;
+
+import std.collections.pool;
+import std.collections.pool.Pool;
+import std.collections.pool.Handle;
+import game.math.Vec2;
+import game.combat.*;
+
+pub struct Entity {
+    pub string name;
+    pub Faction faction;
+    pub Vec2 pos;
+    pub int hp;
+    pub Handle<Entity> target;
+    int armor; // private to game.world
+}
+
+pub Entity make_entity(string name, Faction faction, Vec2 pos, int hp, int armor) {
+    return Entity {
+        name: name,
+        faction: faction,
+        pos: pos,
+        hp: hp,
+        armor: armor,
+    };
+}
+
+pub bool is_alive(Entity* self) {
+    return self.hp > 0;
+}
+
+pub int apply_action(mut Entity* self, Action action) {
+    match (action) {
+        Action.Idle => return 0,
+        Action.Move { delta } => {
+            self.pos.translate(delta);
+            return 0;
+        }
+        Action.Heal { amount } => {
+            self.hp += amount;
+            return amount;
+        }
+        Action.Attack { power, critical } => {
+            int raw = if_crit(power, critical);
+            mut int dmg = raw - self.armor;
+            if (dmg < 1) {
+                dmg = 1;
+            }
+            self.hp -= dmg;
+            if (self.hp < 0) {
+                self.hp = 0;
+            }
+            return dmg;
+        }
+    }
+}
+
+int if_crit(int power, bool critical) {
+    if (critical) {
+        return power * 2;
+    }
+    return power;
+}
+
+pub string format_status(Entity* self, mut Arena* arena) {
+    string fac = faction_label(self.faction);
+    return string.format(
+        arena,
+        "[%.*s] %.*s at (%.1f, %.1f) hp=%d armor=%d",
+        fac.len as int,
+        fac.ptr,
+        self.name.len as int,
+        self.name.ptr,
+        self.pos.x as f64,
+        self.pos.y as f64,
+        self.hp,
+        self.armor
+    );
+}
+
+test "Entity private armor calculation and pool lifecycle" {
+    mut Pool<Entity> entities = pool.with_capacity<Entity>(ctx.allocator, 4).unwrap();
+    defer entities.destroy();
+
+    Handle<Entity> h_knight = entities.spawn(make_entity("Knight", Faction.Hero, Vec2 { x: 0, y: 0 }, 50, 5)).unwrap();
+    Handle<Entity> h_orc = entities.spawn(make_entity("Orc", Faction.Monster, Vec2 { x: 3, y: 4 }, 20, 2)).unwrap();
+
+    if (mut Entity* orc = entities.get_mut(h_orc)) {
+        orc.target = h_knight;
+        int taken = orc.apply_action(Action.Attack { power: 12, critical: true });
+        assert_eq(taken, 22); // 12*2 - 2 armor
+        assert_eq(orc.hp, 0);
+        assert(!orc.is_alive());
+    }
+
+    bool despawned = entities.despawn(h_orc);
+    assert(despawned);
+    assert(entities.get(h_orc) == null);
+
+    mut Arena scratch = Arena.create(512);
+    defer scratch.destroy();
+    if (Entity* k = entities.get(h_knight)) {
+        string status = k.format_status(&mut scratch);
+        assert(status.len > 10);
+    }
+}

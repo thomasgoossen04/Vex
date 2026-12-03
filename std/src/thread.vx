@@ -1,0 +1,126 @@
+/// OS threads: `Thread` (`spawn`, `join`, `detach`), `yield_now`, `current_id` and `sleep`.
+///
+/// A `Thread` runs a plain function `void entry(mut void* arg)` on a new operating-system thread.
+/// Use it for long-lived background work (servers, I/O loops, watchers); for data-parallel work and
+/// short tasks prefer the built-in job system (`parallel for`, `scope` / `spawn`), see
+/// [Concurrency](spec:concurrency). Share state between threads with `std.sync` primitives,
+/// built-in `Mutex<T>` or `atomic<T>`.
+///
+/// A new thread starts with the **default** context (`ctx.allocator` is the global heap allocator,
+/// `ctx.temp` is a fresh arena); it does not inherit the spawning thread's context.
+///
+/// ```vex
+/// import std.thread;
+///
+/// struct Work { u64 sum; }
+///
+/// void worker(mut void* arg) {
+///     mut Work* w = arg as mut Work*;
+///     for (i in 1..101) { w.sum += i as u64; }
+/// }
+///
+/// mut Work w = Work {};
+/// mut thread.Thread t = thread.spawn(ctx.allocator, worker, &mut w).unwrap();
+/// t.join();
+/// assert_eq(w.sum, 5050 as u64);
+/// ```
+module std.thread;
+
+import std.core.*;
+import std.mem;
+import std.mem.Allocator;
+import std.time;
+import std.time.Duration;
+
+@c_import("vx_thread.h") as sys;
+
+/// Why a thread operation failed.
+pub enum ThreadError {
+    /// The allocator could not provide the thread's control block.
+    OutOfMemory,
+    /// The operating system refused to create the thread (resource limits).
+    SpawnFailed,
+}
+
+/// Human-readable name for a `ThreadError`.
+pub string error_name(ThreadError e) {
+    match (e) {
+        ThreadError.OutOfMemory => return "OutOfMemory";
+        ThreadError.SpawnFailed => return "SpawnFailed";
+    }
+}
+
+/// A handle to a running OS thread. Every `Thread` must be finished exactly once with `join` (wait
+/// for it) or `detach` (let it run on its own); both release the control block.
+pub struct Thread {
+    mut Allocator alloc;
+    mut u64[] block;
+}
+
+/// Starts `entry(arg)` on a new OS thread. The control block is allocated from `alloc` and released
+/// by `join` or `detach`.
+///
+/// `arg` must stay valid until the thread no longer uses it (typically: until `join` returns).
+pub Result<Thread, ThreadError> spawn(mut Allocator alloc, fn(mut void*) -> void entry, mut void* arg) {
+    usize words = (sys.vx_thread_size() + 7) / 8;
+    assert(words > 0, "thread control block has a size");
+    mut u64[] block = mem.alloc_slice<u64>(alloc, words) catch {
+        return err(ThreadError.OutOfMemory);
+    };
+    errdefer mem.free_slice<u64>(alloc, block);
+    if (!sys.vx_thread_start(block.ptr, entry, arg)) {
+        return err(ThreadError.SpawnFailed);
+    }
+    return ok(Thread { alloc: alloc, block: block });
+}
+
+/// Returns `true` until the thread has been joined or detached.
+pub bool is_active(Thread* self) {
+    return self.block.len > 0;
+}
+
+/// Blocks until the thread's entry function has returned, then releases its control block.
+///
+/// # Panics
+///
+/// Panics if the thread was already joined or detached.
+pub void join(mut Thread* self) {
+    assert(self.block.len > 0, "Thread.join: thread already joined or detached");
+    bool joined = sys.vx_thread_join(self.block.ptr);
+    assert(joined, "Thread.join: the OS failed to join the thread");
+    self.release();
+}
+
+/// Lets the thread run to completion on its own and releases its control block. The thread can no
+/// longer be joined; its process-wide resources are freed when it returns.
+///
+/// # Panics
+///
+/// Panics if the thread was already joined or detached.
+pub void detach(mut Thread* self) {
+    assert(self.block.len > 0, "Thread.detach: thread already joined or detached");
+    bool detached = sys.vx_thread_detach(self.block.ptr);
+    assert(detached, "Thread.detach: the OS failed to detach the thread");
+    self.release();
+}
+
+/// Frees the control block and marks `self` finished.
+void release(mut Thread* self) {
+    mem.free_slice<u64>(self.alloc, self.block);
+    self.block = @slice(self.block.ptr, 0);
+}
+
+/// Gives up the rest of the current thread's time slice to other runnable threads.
+pub void yield_now() {
+    sys.vx_thread_yield();
+}
+
+/// Returns an identifier of the calling thread that differs from every other live thread's.
+pub u64 current_id() {
+    return sys.vx_thread_current_id();
+}
+
+/// Suspends the calling thread for at least `d` (same as `time.sleep`).
+pub void sleep(Duration d) {
+    time.sleep(d);
+}

@@ -1,0 +1,87 @@
+module gc_test;
+
+import std.gc;
+
+struct Node {
+    u64 value;
+    Node? next;
+}
+
+Node? mut kept_global = null;
+
+Node? build(int n) {
+    Node? mut head = null;
+    for (i in 0..n) {
+        head = gc.new(Node { value: i as u64, next: head });
+    }
+    return head;
+}
+
+u64 sum(Node? head) {
+    mut u64 total = 0;
+    Node? mut cur = head;
+    while (true) {
+        if (Node* n = cur) {
+            total += n.value;
+            cur = n.next;
+        } else {
+            break;
+        }
+    }
+    return total;
+}
+
+test "new initializes and new_slice zeroes" {
+    mut Node* n = gc.new(Node { value: 42 });
+    assert_eq(n.value, 42 as u64);
+    assert(n.next == null);
+    mut u64[] xs = gc.new_slice<u64>(16);
+    assert_eq(xs.len, 16 as usize);
+    for (x in xs) {
+        assert_eq(x, 0 as u64);
+    }
+    xs[15] = 7;
+    assert_eq(xs[15], 7 as u64);
+}
+
+test "live data on the stack and in globals survives collections" {
+    Node? local = build(1000);
+    kept_global = build(500);
+    for (round in 0..20) {
+        _ = build(2000);
+    }
+    gc.collect();
+    assert_eq(sum(local), 499500 as u64);
+    assert_eq(sum(kept_global), 124750 as u64);
+    kept_global = null;
+}
+
+/// Allocates `n` unlinked nodes (garbage as soon as the loop moves on).
+void churn(int n) {
+    for (i in 0..n) {
+        _ = gc.new(Node { value: i as u64 });
+    }
+}
+
+test "garbage is reclaimed" {
+    gc.collect();
+    var before = gc.stats();
+    churn(50000);
+    gc.collect();
+    var after = gc.stats();
+    assert(after.collections > before.collections);
+    assert(after.total_allocated >= before.total_allocated + 50000 * @sizeof(Node));
+    // Unlinked garbage: a stale register or stack word keeps at most a few nodes alive (a stale
+    // pointer into a linked list would keep the rest of the list, so this test avoids chains).
+    assert(after.blocks < before.blocks + 100);
+}
+
+test "set_enabled pauses automatic collection" {
+    gc.set_enabled(false);
+    var before = gc.stats();
+    _ = build(100000);
+    var during = gc.stats();
+    assert_eq(during.collections, before.collections);
+    gc.set_enabled(true);
+    gc.collect();
+}

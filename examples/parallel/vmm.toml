@@ -1,0 +1,5 @@
+[package]
+name = "parallel"
+version = "0.1.0"
+
+[dependencies]

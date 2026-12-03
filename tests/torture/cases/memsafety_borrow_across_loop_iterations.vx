@@ -1,0 +1,23 @@
+// torture: expect_fail
+// torture: expect_error: E0595
+// A @borrow pointer used at the top of the next iteration, after push() at the bottom of the
+// previous one: loop bodies are analyzed as if they run twice.
+
+module memsafety_borrow_across_loop_iterations;
+
+import std.collections.list;
+import std.collections.list.List;
+
+int main() {
+    mut List<int> xs = list.create<int>(ctx.allocator);
+    defer xs.destroy();
+    _ = xs.push(1);
+    mut int total = 0;
+    if (int* f = xs.first()) {
+        for (i in 0..1000) {
+            total += *f;
+            _ = xs.push(i);
+        }
+    }
+    return total;
+}

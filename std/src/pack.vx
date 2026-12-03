@@ -1,0 +1,1557 @@
+/// Fast serialization driven by [`@schema`](spec:attributes/schemas): one data model, three encodings.
+///
+/// - **Binary** (`encode` / `decode`, this module): values are written as their in-memory images, so plain
+///   data (`pod` structs, arrays and slices of them) costs one `memcpy`; strings and slices follow their
+///   image as length-prefixed data. By default the file also carries the writer's schema, so data saved
+///   by an older build still loads after fields were added, removed, reordered, renamed (`@Was`) or
+///   changed between numeric types. When the layouts match, decoding takes the fast path.
+/// - **Text** (`std.pack.text`): a readable, diff-friendly format over the same model.
+/// - **Wire** (`std.pack.wire`): a bit-packed network format with `@Quant` and delta encoding.
+///
+/// Attributes: `@Pack(name, version)` on a struct (optional: display name and a version number stored in
+/// the header), and on fields `@Skip` (never written; kept on decode), `@Was("old_name")` (still read
+/// data written under the old name) and `@Quant(bits, min, max)` (lossy, wire format only).
+///
+/// Supported field types: `bool`, integers, `f32`/`f64`, simple enums, `string`, fixed arrays, slices,
+/// structs, tagged unions (including `Option<T>`) and SIMD vectors. Pointers, interfaces and other
+/// opaque values must be `@Skip`ped.
+///
+/// **Memory.** `decode` allocates strings and slices from the allocator you pass (use an arena and free it
+/// at once). Strings, and read-only slices of plain data that are suitably aligned, are **views of the
+/// input** instead: keep the input alive as long as the decoded value.
+///
+/// ```vex
+/// import std.pack;
+/// import std.pack.*;
+/// import std.mem.arena_allocator.ArenaAllocator;
+/// import std.mem.heap_allocator.HeapAllocator;
+///
+/// struct Vec3 { f32 x; f32 y; f32 z; }
+///
+/// @Pack(version: 2)
+/// struct Entity {
+///     string name;
+///     Vec3 pos;
+///     u32[] children;
+///     @Skip u64 gpu_handle;
+/// }
+///
+/// mut HeapAllocator heap = HeapAllocator {};
+/// mut ArenaAllocator arena = ArenaAllocator { child: &mut heap };
+/// defer arena.destroy();
+///
+/// u32[3] kids = [4, 7, 9];
+/// Entity e = Entity { name: "crate", pos: Vec3 { x: 1, y: 2, z: 3 }, children: kids, gpu_handle: 77 };
+/// mut pack.Buffer buf = pack.buffer(&mut heap);
+/// defer buf.destroy();
+/// pack.encode(&mut buf, &e).unwrap();
+///
+/// mut Entity back = Entity { gpu_handle: 5 };
+/// pack.decode(buf.view(), &mut back, &mut arena).unwrap();
+/// assert_eq(back.name, "crate");
+/// assert_eq(back.pos.z, 3.0 as f32);
+/// assert_eq(back.children[2], 9 as u32);
+/// assert_eq(back.gpu_handle, 5 as u64);          // @Skip: untouched
+/// assert_eq(pack.info(buf.view()).unwrap().version, 2 as u32);
+/// ```
+module std.pack;
+
+import std.core.*;
+import std.bytes as raw;
+import std.mem;
+import std.mem.Allocator;
+import std.string;
+@c_import("string.h") as cstring;
+
+// ----- Attributes -----
+
+/// Optional metadata of a serialized struct: `name` replaces the type name in schemas and the text
+/// format, `version` (of the root type) is stored in the binary header (`Info.version`).
+pub attribute Pack for struct {
+    pub string name;
+    pub u32 version;
+}
+
+/// The field is never written. Decoding leaves it unchanged; the text format omits it.
+pub attribute Skip;
+
+/// The field was called `name` before: data written under that name still decodes into it.
+pub attribute Was {
+    pub string name;
+}
+
+/// Wire format only: store the number in `bits` bits. Floats are clamped to `[min, max]` and
+/// quantized uniformly; integers are stored as `value - min` (clamped to the `bits` range).
+pub attribute Quant {
+    pub u32 bits;
+    pub f64 min;
+    pub f64 max;
+}
+
+/// The schema of `T` with this module's attributes, in the slots the codecs read (`Pack`, `Skip`,
+/// `Was`, `Quant`). Pass it to the `*_value` functions to work on values whose type is only known at
+/// run time.
+pub Schema schema_of<T>() {
+    return @schema(T, Pack, Skip, Was, Quant);
+}
+
+usize A_PACK = 0;
+usize A_SKIP = 1;
+usize A_WAS = 2;
+usize A_QUANT = 3;
+
+// ----- Schema kinds -----
+
+/// `SchemaType.kind` codes (see [Schemas](spec:attributes/schemas)).
+pub u8 KIND_OPAQUE = 0;
+pub u8 KIND_BOOL = 1;
+pub u8 KIND_I8 = 2;
+pub u8 KIND_I16 = 3;
+pub u8 KIND_I32 = 4;
+pub u8 KIND_I64 = 5;
+pub u8 KIND_U8 = 6;
+pub u8 KIND_U16 = 7;
+pub u8 KIND_U32 = 8;
+pub u8 KIND_U64 = 9;
+pub u8 KIND_ISIZE = 10;
+pub u8 KIND_USIZE = 11;
+pub u8 KIND_F32 = 12;
+pub u8 KIND_F64 = 13;
+pub u8 KIND_STRING = 14;
+pub u8 KIND_ARRAY = 15;
+pub u8 KIND_SLICE = 16;
+pub u8 KIND_STRUCT = 17;
+pub u8 KIND_ENUM = 18;
+pub u8 KIND_UNION = 19;
+pub u8 KIND_POINTER = 20;
+
+/// "No type" for a schema type index.
+pub u32 NO_TYPE = 0xFFFF_FFFF;
+
+/// Deepest nesting of slices / structs the decoders follow.
+pub u32 MAX_DEPTH = 256;
+
+/// Version of the binary format written by `encode`.
+pub u8 FORMAT_VERSION = 1;
+
+// ----- Errors -----
+
+/// What went wrong.
+pub enum ErrorKind {
+    /// The data ended early.
+    UnexpectedEof,
+    /// Not binary pack data (wrong magic bytes).
+    BadMagic,
+    /// Written by a newer, unknown format version.
+    BadVersion,
+    /// Raw data (no schema) whose layout differs from the reader's, or a dynamic decode of data from a
+    /// machine with another byte order or pointer size.
+    Incompatible,
+    /// The embedded schema is malformed.
+    BadSchema,
+    /// The data is malformed (bad tag, length or value).
+    BadData,
+    /// A type that cannot be serialized (a pointer, interface, ...): mark the field `@Skip`.
+    Unsupported,
+    /// Text format: unexpected character or token.
+    Syntax,
+    /// Text format: a value does not fit the field's type.
+    TypeMismatch,
+    /// Nesting deeper than `MAX_DEPTH`.
+    TooDeep,
+    /// The allocator failed.
+    OutOfMemory
+}
+
+/// A failure and the byte offset in the input where it happened (0 when not tied to the input).
+pub struct Error {
+    pub ErrorKind kind;
+    pub usize offset;
+}
+
+/// The name of an error kind (`"BadData"`).
+pub string error_name(ErrorKind k) {
+    match (k) {
+        ErrorKind.UnexpectedEof => return "UnexpectedEof",
+        ErrorKind.BadMagic => return "BadMagic",
+        ErrorKind.BadVersion => return "BadVersion",
+        ErrorKind.Incompatible => return "Incompatible",
+        ErrorKind.BadSchema => return "BadSchema",
+        ErrorKind.BadData => return "BadData",
+        ErrorKind.Unsupported => return "Unsupported",
+        ErrorKind.Syntax => return "Syntax",
+        ErrorKind.TypeMismatch => return "TypeMismatch",
+        ErrorKind.TooDeep => return "TooDeep",
+        ErrorKind.OutOfMemory => return "OutOfMemory",
+    }
+}
+
+/// `Status.Err` with `kind` at `offset`.
+pub Status<Error> fail(ErrorKind kind, usize offset) {
+    return Status.Err { error: Error { kind: kind, offset: offset } };
+}
+
+Status<Error> oom() {
+    return fail(ErrorKind.OutOfMemory, 0);
+}
+
+// ----- Buffer -----
+
+/// A growable byte buffer the encoders append to. Reuse one across frames with `clear`.
+pub struct Buffer {
+    pub mut Allocator alloc;
+    mut u8[] data;
+    pub usize len;
+}
+
+/// An empty buffer allocating from `alloc`.
+pub Buffer buffer(mut Allocator alloc) {
+    return Buffer { alloc: alloc, len: 0 };
+}
+
+/// Frees the storage.
+pub void destroy(mut Buffer* self) {
+    if (self.data.len > 0) mem.free_slice<u8>(self.alloc, self.data);
+    self.data = @slice(self.data.ptr, 0);
+    self.len = 0;
+}
+
+/// Forgets the contents, keeping the storage.
+pub void clear(mut Buffer* self) {
+    self.len = 0;
+}
+
+/// The bytes written so far.
+@view
+pub u8[] view(Buffer* self) {
+    if (self.len == 0) return self.data[0..0];
+    return self.data[0..self.len];
+}
+
+/// The bytes written so far as a string (the text formats write UTF-8).
+@view
+pub string as_str(Buffer* self) {
+    return string.from_bytes(self.view());
+}
+
+/// Makes room for `extra` more bytes.
+pub Status<Error> reserve(mut Buffer* self, usize extra) {
+    if (extra > USIZE_MAX - self.len) return oom();
+    usize need = self.len + extra;
+    if (need <= self.data.len) return Status.Ok;
+    mut usize cap = max(self.data.len, 64 as usize);
+    while (cap < need) {
+        if (cap > USIZE_MAX / 2) {
+            cap = need;
+        } else {
+            cap = cap * 2;
+        }
+    }
+    if (self.data.len == 0) {
+        self.data = mem.alloc_slice<u8>(self.alloc, cap) catch return oom();
+    } else {
+        self.data = mem.realloc_slice<u8>(self.alloc, self.data, cap) catch return oom();
+    }
+    return Status.Ok;
+}
+
+/// Appends `src`.
+pub Status<Error> append(mut Buffer* self, u8[] src) {
+    if (src.len == 0) return Status.Ok;
+    try self.reserve(src.len);
+    _ = cstring.memcpy(&mut self.data[self.len], src.ptr, src.len);
+    self.len += src.len;
+    return Status.Ok;
+}
+
+/// Appends the bytes of `s`.
+pub Status<Error> append_str(mut Buffer* self, string s) {
+    return self.append(string.as_bytes(s));
+}
+
+/// Appends one byte.
+pub Status<Error> append_byte(mut Buffer* self, u8 b) {
+    try self.reserve(1);
+    self.data[self.len] = b;
+    self.len += 1;
+    return Status.Ok;
+}
+
+/// Appends `v` as an unsigned LEB128 varint.
+pub Status<Error> append_varint(mut Buffer* self, u64 v) {
+    mut u8[10] tmp = [];
+    mut usize n = 0;
+    mut u64 x = v;
+    while (x >= 0x80) {
+        tmp[n] = ((x & 0x7f) | 0x80) as u8;
+        x = x >> 7;
+        n += 1;
+    }
+    tmp[n] = x as u8;
+    n += 1;
+    return self.append(tmp[0..n]);
+}
+
+/// Writes `n` zero bytes at `at` (inside what was written).
+void zero_at(mut Buffer* self, usize at, usize n) {
+    if (n > 0) raw.fill(@slice(&mut self.data[at], n), 0);
+}
+
+/// Overwrites bytes at `at` (inside what was written) with `src`.
+void write_at(mut Buffer* self, usize at, u8[] src) {
+    if (src.len > 0) _ = cstring.memcpy(&mut self.data[at], src.ptr, src.len);
+}
+
+/// Appends zero bytes until `len - base` is a multiple of `align`.
+Status<Error> pad_to(mut Buffer* self, usize base, usize align) {
+    while ((self.len - base) % align != 0) {
+        try self.append_byte(0);
+    }
+    return Status.Ok;
+}
+
+/// Gives up ownership of the bytes (trimmed to `len`); free them with `mem.free_slice(alloc, b)`.
+pub Result<mut u8[], Error> finish(mut Buffer* self) {
+    if (self.len == 0) {
+        self.destroy();
+        return ok(self.data);
+    }
+    mut u8[] out = mem.realloc_slice<u8>(self.alloc, self.data, self.len) catch return err(Error { kind: ErrorKind.OutOfMemory });
+    self.data = @slice(out.ptr, 0);
+    self.len = 0;
+    return ok(out);
+}
+
+// ----- Schema helpers -----
+
+/// True if field `f` is marked `@Skip`.
+pub bool is_skipped(SchemaField* f) {
+    if (f.attrs.len > A_SKIP) {
+        if (void* p = f.attrs[A_SKIP]) return true;
+    }
+    return false;
+}
+
+/// The `@Was` name of field `f`, if any.
+pub Option<string> old_name(SchemaField* f) {
+    if (f.attrs.len > A_WAS) {
+        if (void* p = f.attrs[A_WAS]) {
+            Was* w = p as Was*;
+            return some(w.name);
+        }
+    }
+    return none();
+}
+
+/// The `@Quant` settings of field `f`, if any.
+pub Quant? quant_of(SchemaField* f) {
+    if (f.attrs.len > A_QUANT) {
+        if (void* p = f.attrs[A_QUANT]) return p as Quant*;
+    }
+    return null;
+}
+
+/// The display name of type `t`: its `@Pack(name: ..)` if set, else the type name.
+pub string type_name(Schema* s, u32 t) {
+    SchemaType* ty = &s.types[t];
+    if (ty.attrs.len > A_PACK) {
+        if (void* p = ty.attrs[A_PACK]) {
+            Pack* a = p as Pack*;
+            if (a.name.len > 0) return a.name;
+        }
+    }
+    return ty.name;
+}
+
+/// The `@Pack(version: ..)` of type `t` (0 without one).
+pub u32 version_of(Schema* s, u32 t) {
+    SchemaType* ty = &s.types[t];
+    if (ty.attrs.len > A_PACK) {
+        if (void* p = ty.attrs[A_PACK]) {
+            Pack* a = p as Pack*;
+            return a.version;
+        }
+    }
+    return 0;
+}
+
+/// True for `bool`, integer and float kinds.
+pub bool is_scalar(u8 kind) {
+    return kind >= KIND_BOOL && kind <= KIND_F64;
+}
+
+/// True for integer kinds.
+pub bool is_int(u8 kind) {
+    return kind >= KIND_I8 && kind <= KIND_USIZE;
+}
+
+/// True for signed integer kinds.
+pub bool is_signed(u8 kind) {
+    return (kind >= KIND_I8 && kind <= KIND_I64) || kind == KIND_ISIZE;
+}
+
+/// The index of the field of struct type `t` named `name` (or `@Was(name)`), skipping `@Skip` fields.
+pub u32 find_field(Schema* s, u32 t, string name) {
+    SchemaType* ty = &s.types[t];
+    if (ty.kind != KIND_STRUCT) return NO_TYPE;
+    for (i in ty.first..ty.first + ty.count) {
+        SchemaField* f = &s.fields[i];
+        if (is_skipped(f)) continue;
+        if (f.name == name) return i;
+    }
+    for (i in ty.first..ty.first + ty.count) {
+        SchemaField* f = &s.fields[i];
+        if (is_skipped(f)) continue;
+        var was = old_name(f);
+        if (was.is_some() && was.unwrap() == name) return i;
+    }
+    return NO_TYPE;
+}
+
+/// The index (into `s.variants`) of the variant of enum / union type `t` named `name`.
+pub u32 find_variant(Schema* s, u32 t, string name) {
+    SchemaType* ty = &s.types[t];
+    for (i in ty.first..ty.first + ty.count) {
+        if (s.variants[i].name == name) return i;
+    }
+    return NO_TYPE;
+}
+
+/// True if `t` is `Option<T>`-shaped: a union of `None` and `Some { value }`, in either order
+/// (data written before `None` was declared first has them the other way round).
+pub bool is_option(Schema* s, u32 t) {
+    SchemaType* ty = &s.types[t];
+    if (ty.kind != KIND_UNION || ty.count != 2) return false;
+    u32 present = find_variant(s, t, "Some");
+    u32 absent = find_variant(s, t, "None");
+    if (present == NO_TYPE || absent == NO_TYPE) return false;
+    SchemaVariant* v = &s.variants[present];
+    return v.count == 1 && s.fields[v.first].name == "value" && s.variants[absent].count == 0;
+}
+
+/// The memory tag of variant `name` of union type `t`, which must have it.
+pub u32 variant_tag(Schema* s, u32 t, string name) {
+    return find_variant(s, t, name) - s.types[t].first;
+}
+
+/// The index (into `s.fields`) of `Some.value` of an `Option`-shaped type (see `is_option`).
+pub u32 option_value_field(Schema* s, u32 t) {
+    return s.variants[find_variant(s, t, "Some")].first;
+}
+
+/// Memo of "flat" types: plain data without `@Skip` fields, copied as one block.
+pub struct FlatCache {
+    u8[256] memo;
+}
+
+/// True if values of type `t` are plain bytes without `@Skip`ped parts.
+pub bool flat(mut FlatCache* self, Schema* s, u32 t) {
+    if (t < 256) {
+        u8 m = self.memo[t];
+        if (m != 0) return m == 1;
+    }
+    bool r = compute_flat(s, t, 0);
+    if (t < 256) {
+        mut u8 m = 2;
+        if (r) m = 1;
+        self.memo[t] = m;
+    }
+    return r;
+}
+
+bool compute_flat(Schema* s, u32 t, u32 depth) {
+    SchemaType* ty = &s.types[t];
+    if (!ty.pod || depth > MAX_DEPTH) return false;
+    if (ty.kind == KIND_STRUCT) {
+        for (i in ty.first..ty.first + ty.count) {
+            SchemaField* f = &s.fields[i];
+            if (is_skipped(f) || !compute_flat(s, f.type, depth + 1)) return false;
+        }
+    } else if (ty.kind == KIND_ARRAY) {
+        return compute_flat(s, ty.elem, depth + 1);
+    } else if (ty.kind == KIND_UNION) {
+        for (vi in ty.first..ty.first + ty.count) {
+            SchemaVariant* v = &s.variants[vi];
+            for (i in v.first..v.first + v.count) {
+                if (!compute_flat(s, s.fields[i].type, depth + 1)) return false;
+            }
+        }
+    }
+    return true;
+}
+
+/// A 64-bit hash of everything about `s` that the binary format depends on (layouts, names, `@Skip`).
+pub u64 layout_hash(Schema* s) {
+    mut u64 h = 0xcbf2_9ce4_8422_2325;
+    h = mix(h, s.types.len as u64);
+    for (t in s.types) {
+        h = mix(h, t.kind as u64);
+        h = mix(h, t.size as u64);
+        h = mix(h, t.align as u64);
+        h = mix(h, t.elem as u64);
+        h = mix(h, t.len as u64);
+        h = mix(h, t.first as u64);
+        h = mix(h, t.count as u64);
+        if (t.mutable) h = mix(h, 1);
+    }
+    h = mix(h, s.fields.len as u64);
+    for (f in s.fields) {
+        h = mix_str(h, f.name);
+        h = mix(h, f.type as u64);
+        h = mix(h, f.offset as u64);
+        if (is_skipped(&f)) h = mix(h, 0x5c);
+    }
+    h = mix(h, s.variants.len as u64);
+    for (v in s.variants) {
+        h = mix_str(h, v.name);
+        h = mix(h, v.discr as u64);
+        h = mix(h, v.first as u64);
+        h = mix(h, v.count as u64);
+    }
+    return h;
+}
+
+/// FNV-1a over the 8 little-endian bytes of `v`.
+u64 mix(u64 h, u64 v) {
+    mut u64 x = h;
+    for (i in 0..8) {
+        x = (x ^ ((v >> ((i as u64) * 8)) & 0xff)) * 0x0000_0100_0000_01b3;
+    }
+    return x;
+}
+
+u64 mix_str(u64 h, string s) {
+    mut u64 x = mix(h, s.len as u64);
+    for (c in s) {
+        x = (x ^ (c as u64)) * 0x0000_0100_0000_01b3;
+    }
+    return x;
+}
+
+/// True when this machine stores integers big-endian.
+pub bool host_big_endian() {
+    u16 probe = 1;
+    u8[] b = @slice(&probe as u8*, 2);
+    return b[0] == 0;
+}
+
+// ----- Scalars -----
+
+/// A number or `bool` loaded from a value (integers widened, floats as `f64`).
+pub enum Scalar {
+    Bool { bool value },
+    Int { i64 value },
+    UInt { u64 value },
+    Float { f64 value }
+}
+
+/// Loads the scalar of kind `kind` stored natively at `v`.
+pub Scalar load(u8 kind, u8[] v) {
+    u8* p = v.ptr;
+    if (kind == KIND_BOOL) return Scalar.Bool { value: *p != 0 };
+    if (kind == KIND_I8) return Scalar.Int { value: *(p as i8*) as i64 };
+    if (kind == KIND_I16) return Scalar.Int { value: *(p as i16*) as i64 };
+    if (kind == KIND_I32) return Scalar.Int { value: *(p as i32*) as i64 };
+    if (kind == KIND_I64) return Scalar.Int { value: *(p as i64*) };
+    if (kind == KIND_ISIZE) return Scalar.Int { value: *(p as isize*) as i64 };
+    if (kind == KIND_U8) return Scalar.UInt { value: *p as u64 };
+    if (kind == KIND_U16) return Scalar.UInt { value: *(p as u16*) as u64 };
+    if (kind == KIND_U32) return Scalar.UInt { value: *(p as u32*) as u64 };
+    if (kind == KIND_U64) return Scalar.UInt { value: *(p as u64*) };
+    if (kind == KIND_USIZE) return Scalar.UInt { value: *(p as usize*) as u64 };
+    if (kind == KIND_F32) return Scalar.Float { value: *(p as f32*) as f64 };
+    if (kind == KIND_F64) return Scalar.Float { value: *(p as f64*) };
+    if (kind == KIND_ENUM) return Scalar.Int { value: *(p as i32*) as i64 };
+    return Scalar.Int { value: 0 };
+}
+
+/// Loads a scalar of kind `kind` and byte size `size` written by a machine of the given byte order
+/// (the bytes need not be aligned).
+pub Scalar load_wire(u8 kind, u8[] b, usize size, bool big) {
+    if (kind == KIND_BOOL) return Scalar.Bool { value: b[0] != 0 };
+    if (kind == KIND_I8) return Scalar.Int { value: b[0] as i8 as i64 };
+    if (kind == KIND_U8) return Scalar.UInt { value: b[0] as u64 };
+    if (kind == KIND_F32) {
+        if (big) return Scalar.Float { value: raw.get_f32_be(b) as f64 };
+        return Scalar.Float { value: raw.get_f32_le(b) as f64 };
+    }
+    if (kind == KIND_F64) {
+        if (big) return Scalar.Float { value: raw.get_f64_be(b) };
+        return Scalar.Float { value: raw.get_f64_le(b) };
+    }
+    mut u64 bits = 0;
+    if (size == 2) {
+        if (big) bits = raw.get_u16_be(b) as u64; else bits = raw.get_u16_le(b) as u64;
+    } else if (size == 4) {
+        if (big) bits = raw.get_u32_be(b) as u64; else bits = raw.get_u32_le(b) as u64;
+    } else {
+        if (big) bits = raw.get_u64_be(b); else bits = raw.get_u64_le(b);
+    }
+    if (is_signed(kind) || kind == KIND_ENUM) {
+        // Sign-extend from `size` bytes.
+        if (size == 2) return Scalar.Int { value: (bits as u16) as i16 as i64 };
+        if (size == 4) return Scalar.Int { value: (bits as u32) as i32 as i64 };
+        return Scalar.Int { value: bits as i64 };
+    }
+    return Scalar.UInt { value: bits };
+}
+
+/// The scalar as an `i64` (floats truncated and clamped).
+pub i64 as_i64(Scalar x) {
+    match (x) {
+        Scalar.Bool { value } => {
+            if (value) return 1;
+            return 0;
+        }
+        Scalar.Int { value } => return value,
+        Scalar.UInt { value } => return value as i64,
+        Scalar.Float { value } => {
+            if (!(value == value)) return 0;
+            if (value >= 9.2233720368547758e18) return I64_MAX;
+            if (value <= -9.2233720368547758e18) return I64_MIN;
+            return value as i64;
+        }
+    }
+}
+
+/// The scalar as a `u64` (negative values and floats clamped).
+pub u64 as_u64(Scalar x) {
+    match (x) {
+        Scalar.Int { value } => return value as u64,
+        Scalar.UInt { value } => return value,
+        Scalar.Float { value } => {
+            if (!(value == value) || value <= 0.0) return 0;
+            if (value >= 1.8446744073709552e19) return U64_MAX;
+            return value as u64;
+        }
+        else => return as_i64(x) as u64,
+    }
+}
+
+/// The scalar as an `f64`.
+pub f64 as_f64(Scalar x) {
+    match (x) {
+        Scalar.Bool { value } => {
+            if (value) return 1.0;
+            return 0.0;
+        }
+        Scalar.Int { value } => return value as f64,
+        Scalar.UInt { value } => return value as f64,
+        Scalar.Float { value } => return value,
+    }
+}
+
+/// True if `x` is representable in integer kind `k` (floats must be integral); always true for floats.
+pub bool fits(u8 k, Scalar x) {
+    if (k == KIND_F32 || k == KIND_F64) return true;
+    mut bool neg = false;
+    mut u64 mag = 0;
+    match (x) {
+        Scalar.Bool { value } => return false,
+        Scalar.Int { value } => {
+            neg = value < 0;
+            if (neg) mag = (0 as u64) - (value as u64); else mag = value as u64;
+        }
+        Scalar.UInt { value } => mag = value,
+        Scalar.Float { value } => {
+            if (!(value == value) || value != (value as i64) as f64) return false;
+            neg = value < 0.0;
+            i64 iv = value as i64;
+            if (neg) mag = (0 as u64) - (iv as u64); else mag = iv as u64;
+        }
+    }
+    u64 bits = (scalar_bytes(k) * 8) as u64;
+    if (is_signed(k)) {
+        u64 lim = (1 as u64) << (bits - 1);
+        if (neg) return mag <= lim;
+        return mag < lim;
+    }
+    if (neg) return mag == 0;
+    if (bits == 64) return true;
+    return mag < ((1 as u64) << bits);
+}
+
+/// Stores `x` converted to kind `kind` at `v` (native layout).
+pub void store(u8 kind, mut u8[] v, Scalar x) {
+    mut u8* p = v.ptr;
+    if (kind == KIND_BOOL) {
+        *(p as mut bool*) = as_u64(x) != 0;
+    } else if (kind == KIND_F32) {
+        *(p as mut f32*) = as_f64(x) as f32;
+    } else if (kind == KIND_F64) {
+        *(p as mut f64*) = as_f64(x);
+    } else if (kind == KIND_I8) {
+        *(p as mut i8*) = as_i64(x) as i8;
+    } else if (kind == KIND_I16) {
+        *(p as mut i16*) = as_i64(x) as i16;
+    } else if (kind == KIND_I32 || kind == KIND_ENUM) {
+        *(p as mut i32*) = as_i64(x) as i32;
+    } else if (kind == KIND_I64) {
+        *(p as mut i64*) = as_i64(x);
+    } else if (kind == KIND_ISIZE) {
+        *(p as mut isize*) = as_i64(x) as isize;
+    } else if (kind == KIND_U8) {
+        *p = as_u64(x) as u8;
+    } else if (kind == KIND_U16) {
+        *(p as mut u16*) = as_u64(x) as u16;
+    } else if (kind == KIND_U32) {
+        *(p as mut u32*) = as_u64(x) as u32;
+    } else if (kind == KIND_U64) {
+        *(p as mut u64*) = as_u64(x);
+    } else if (kind == KIND_USIZE) {
+        *(p as mut usize*) = as_u64(x) as usize;
+    }
+}
+
+// ----- Raw memory views -----
+
+/// The `{ ptr, len }` header shared by every slice type.
+pub struct RawSlice {
+    pub u8* ptr;
+    pub usize len;
+}
+
+/// The `size` bytes of `v` starting at `off`.
+pub u8[] sub(u8[] v, usize off, usize size) {
+    return v[off..off + size];
+}
+
+/// The writable `size` bytes of `v` starting at `off`.
+pub mut u8[] sub_mut(mut u8[] v, usize off, usize size) {
+    if (size == 0) return @slice(v.ptr, 0);
+    return @slice(&mut v[off], size);
+}
+
+/// The element bytes of the slice whose header is stored at `v` (elements of `elem_size` bytes).
+pub u8[] slice_data(u8[] v, usize elem_size) {
+    RawSlice* h = v.ptr as RawSlice*;
+    if (h.len == 0) return v[0..0];
+    return @slice(h.ptr, h.len * elem_size);
+}
+
+/// The element count of the slice whose header is stored at `v`.
+pub usize slice_len(u8[] v) {
+    RawSlice* h = v.ptr as RawSlice*;
+    return h.len;
+}
+
+/// Stores a slice header (`count` elements at `data`) at `v`.
+pub void set_slice(mut u8[] v, u8[] data, usize count) {
+    if (count == 0) {
+        raw.fill(v, 0);
+        return;
+    }
+    mut RawSlice* h = v.ptr as mut RawSlice*;
+    h.ptr = data.ptr;
+    h.len = count;
+}
+
+/// Allocates `count` zeroed elements of `size` bytes aligned to `align`.
+pub Result<mut u8[], Error> alloc_zeroed(mut Allocator a, usize count, usize size, usize align) {
+    if (count == 0) return err(Error { kind: ErrorKind.BadData });
+    if (size != 0 && count > USIZE_MAX / size) return err(Error { kind: ErrorKind.BadData });
+    mut u8[] m = a.alloc(count * size, max(align, 1 as usize)) catch return err(Error { kind: ErrorKind.OutOfMemory });
+    raw.fill(m, 0);
+    return ok(m);
+}
+
+// ----- Binary encoding -----
+
+/// Header layout: magic, format version, flags, pointer size, reserved, user version (u32 LE),
+/// layout hash (u64 LE), then (with a schema) its byte length (u32 LE) and bytes.
+usize HEADER_LEN = 20;
+u8 FLAG_SCHEMA = 1;
+u8 FLAG_BIG_ENDIAN = 2;
+
+/// Header facts of binary pack data.
+pub struct Info {
+    /// `@Pack(version: ..)` of the root type when it was written.
+    pub u32 version;
+    /// `layout_hash` of the writer's schema.
+    pub u64 hash;
+    /// The writer's schema is embedded (`encode`, not `encode_raw`).
+    pub bool has_schema;
+    pub bool big_endian;
+    pub usize pointer_size;
+    /// Offset of the encoded value.
+    pub usize body;
+}
+
+/// Encodes `value` with its schema into `out` (appended). Readers with a different version of `T` can
+/// still decode it.
+pub Status<Error> encode<T>(mut Buffer* out, T* value) {
+    Schema s = schema_of<T>();
+    return encode_value(out, &s, @slice(value as u8*, @sizeof(T)), true);
+}
+
+/// Encodes `value` without a schema (smaller): only readers with exactly the same layout decode it.
+pub Status<Error> encode_raw<T>(mut Buffer* out, T* value) {
+    Schema s = schema_of<T>();
+    return encode_value(out, &s, @slice(value as u8*, @sizeof(T)), false);
+}
+
+/// Encodes the value whose bytes are `value` (of schema `s`, root type 0) into `out`.
+pub Status<Error> encode_value(mut Buffer* out, Schema* s, u8[] value, bool with_schema) {
+    usize base = out.len;
+    errdefer out.len = base;
+    try out.append_str("VXPK");
+    mut u8 flags = 0;
+    if (with_schema) flags = flags | FLAG_SCHEMA;
+    if (host_big_endian()) flags = flags | FLAG_BIG_ENDIAN;
+    u8[4] head = [FORMAT_VERSION, flags, @sizeof(usize) as u8, 0];
+    try out.append(head);
+    mut u8[12] nums = [];
+    raw.put_u32_le(&mut nums, version_of(s, 0));
+    raw.put_u64_le(@slice(&mut nums[4], 8), layout_hash(s));
+    try out.append(nums);
+    mut Enc e = Enc { s: s, out: out, base: base };
+    if (with_schema) {
+        usize at = out.len;
+        try out.append(nums[0..4]);
+        try e.put_schema();
+        mut u8[4] n = [];
+        raw.put_u32_le(&mut n, (out.len - at - 4) as u32);
+        out.write_at(at, n);
+    }
+    return e.put_value(0, value, 0);
+}
+
+struct Enc {
+    Schema* s;
+    mut Buffer* out;
+    usize base;
+    FlatCache flats;
+}
+
+Status<Error> put_value(mut Enc* self, u32 t, u8[] v, u32 depth) {
+    usize at = self.out.len;
+    try self.out.append(v);
+    return self.fix(t, at, v, depth);
+}
+
+/// Clears the non-data parts of the image of `v` (type `t`) written at `at`, and appends its tail.
+Status<Error> fix(mut Enc* self, u32 t, usize at, u8[] v, u32 depth) {
+    if (self.flats.flat(self.s, t)) return Status.Ok;
+    if (depth > MAX_DEPTH) return fail(ErrorKind.TooDeep, 0);
+    SchemaType* ty = &self.s.types[t];
+    u8 k = ty.kind;
+    if (k == KIND_STRING) {
+        string str = *(v.ptr as string*);
+        self.out.zero_at(at, ty.size);
+        try self.out.append_varint(str.len as u64);
+        return self.out.append(string.as_bytes(str));
+    }
+    if (k == KIND_SLICE) {
+        SchemaType* el = &self.s.types[ty.elem];
+        usize n = slice_len(v);
+        u8[] data = slice_data(v, el.size);
+        self.out.zero_at(at, ty.size);
+        try self.out.append_varint(n as u64);
+        if (n == 0) return Status.Ok;
+        if (self.flats.flat(self.s, ty.elem)) {
+            try self.out.pad_to(self.base, min(el.align, 16 as usize));
+            return self.out.append(data);
+        }
+        for (i in 0..n) {
+            try self.put_value(ty.elem, sub(data, i * el.size, el.size), depth + 1);
+        }
+        return Status.Ok;
+    }
+    if (k == KIND_STRUCT) {
+        for (i in ty.first..ty.first + ty.count) {
+            SchemaField* f = &self.s.fields[i];
+            SchemaType* ft = &self.s.types[f.type];
+            if (is_skipped(f)) {
+                self.out.zero_at(at + f.offset, ft.size);
+                continue;
+            }
+            try self.fix(f.type, at + f.offset, sub(v, f.offset, ft.size), depth + 1);
+        }
+        return Status.Ok;
+    }
+    if (k == KIND_ARRAY) {
+        SchemaType* el = &self.s.types[ty.elem];
+        for (i in 0..ty.len) {
+            try self.fix(ty.elem, at + i * el.size, sub(v, i * el.size, el.size), depth + 1);
+        }
+        return Status.Ok;
+    }
+    if (k == KIND_UNION) {
+        u32 tag = *(v.ptr as u32*);
+        if (tag >= ty.count) return fail(ErrorKind.BadData, 0);
+        self.out.zero_at(at + 4, ty.size - 4);
+        SchemaVariant* vr = &self.s.variants[ty.first + tag];
+        for (i in vr.first..vr.first + vr.count) {
+            SchemaField* f = &self.s.fields[i];
+            SchemaType* ft = &self.s.types[f.type];
+            u8[] fv = sub(v, f.offset, ft.size);
+            self.out.write_at(at + f.offset, fv);
+            try self.fix(f.type, at + f.offset, fv, depth + 1);
+        }
+        return Status.Ok;
+    }
+    return fail(ErrorKind.Unsupported, 0);
+}
+
+/// Appends the schema: types, fields (without `@Skip`ped ones) and variants.
+Status<Error> put_schema(mut Enc* self) {
+    Schema* s = self.s;
+    mut usize kept = 0;
+    for (f in s.fields) {
+        if (!is_skipped(&f)) kept += 1;
+    }
+    try self.out.append_varint(s.types.len as u64);
+    try self.out.append_varint(kept as u64);
+    try self.out.append_varint(s.variants.len as u64);
+    for (ti, t in s.types) {
+        mut u8 fl = 0;
+        if (self.flats.flat(s, ti as u32)) fl = fl | 1;
+        if (t.mutable) fl = fl | 2;
+        try self.out.append_byte(t.kind);
+        try self.out.append_byte(fl);
+        try self.out.append_varint(t.size as u64);
+        try self.out.append_varint(t.align as u64);
+        try self.out.append_varint(t.elem as u64);
+        try self.out.append_varint(t.len as u64);
+        if (t.kind == KIND_STRUCT) {
+            usize lo = kept_before(s, t.first);
+            try self.out.append_varint(lo as u64);
+            try self.out.append_varint((kept_before(s, t.first + t.count) - lo) as u64);
+        } else {
+            try self.out.append_varint(t.first as u64);
+            try self.out.append_varint(t.count as u64);
+        }
+        try self.put_str(type_name(s, ti as u32));
+    }
+    for (f in s.fields) {
+        if (is_skipped(&f)) continue;
+        try self.put_str(f.name);
+        try self.put_str(old_name(&f) ?? "");
+        try self.out.append_varint(f.type as u64);
+        try self.out.append_varint(f.offset as u64);
+    }
+    for (v in s.variants) {
+        try self.put_str(v.name);
+        try self.out.append_varint(raw.zigzag_encode(v.discr));
+        try self.out.append_varint(kept_before(s, v.first) as u64);
+        try self.out.append_varint(v.count as u64);
+    }
+    return Status.Ok;
+}
+
+/// Number of fields before index `i` that are not `@Skip`ped.
+usize kept_before(Schema* s, u32 i) {
+    mut usize n = 0;
+    for (j in 0..i) {
+        if (!is_skipped(&s.fields[j])) n += 1;
+    }
+    return n;
+}
+
+Status<Error> put_str(mut Enc* self, string text) {
+    try self.out.append_varint(text.len as u64);
+    return self.out.append_str(text);
+}
+
+// ----- Binary decoding -----
+
+/// Reads the header of binary pack data.
+pub Result<Info, Error> info(u8[] data) {
+    if (data.len < HEADER_LEN) return err(Error { kind: ErrorKind.UnexpectedEof, offset: data.len });
+    if (string.from_bytes(data[0..4]) != "VXPK") return err(Error { kind: ErrorKind.BadMagic });
+    if (data[4] == 0 || data[4] > FORMAT_VERSION) return err(Error { kind: ErrorKind.BadVersion, offset: 4 });
+    u8 flags = data[5];
+    mut Info i = Info {
+        version: raw.get_u32_le(data[8..12]),
+        hash: raw.get_u64_le(data[12..20]),
+        has_schema: (flags & FLAG_SCHEMA) != 0,
+        big_endian: (flags & FLAG_BIG_ENDIAN) != 0,
+        pointer_size: data[6] as usize,
+        body: HEADER_LEN,
+    };
+    if (i.has_schema) {
+        if (data.len < HEADER_LEN + 4) return err(Error { kind: ErrorKind.UnexpectedEof, offset: data.len });
+        usize n = raw.get_u32_le(data[HEADER_LEN..HEADER_LEN + 4]) as usize;
+        if (n > data.len - HEADER_LEN - 4) return err(Error { kind: ErrorKind.UnexpectedEof, offset: data.len });
+        i.body = HEADER_LEN + 4 + n;
+    }
+    return ok(i);
+}
+
+/// Decodes binary data into `out`. Strings and slices are allocated from `alloc` or view `data`.
+/// Fields missing from the data, and `@Skip` fields, keep their current value.
+pub Status<Error> decode<T>(u8[] data, mut T* out, mut Allocator alloc) {
+    Schema s = schema_of<T>();
+    return decode_value(data, &s, @slice(out as mut u8*, @sizeof(T)), alloc);
+}
+
+/// Decodes binary data into the value whose bytes are `out` (of schema `r`, root type 0).
+pub Status<Error> decode_value(u8[] data, Schema* r, mut u8[] out, mut Allocator alloc) {
+    Info i = info(data) catch (e) return Status.Err { error: e };
+    bool same_order = i.big_endian == host_big_endian() && i.pointer_size == @sizeof(usize);
+    mut Dec d = Dec { data: data, pos: i.body, big: i.big_endian, alloc: alloc, w: r, r: r };
+    if (same_order && i.hash == layout_hash(r)) {
+        u8[] img = try d.next(r.types[0].size);
+        return d.get_into(0, img, out, 0);
+    }
+    if (!i.has_schema) return fail(ErrorKind.Incompatible, 0);
+    mut OwnedSchema ow = read_schema(data[HEADER_LEN + 4..i.body], alloc) catch (e) {
+        return Status.Err { error: Error { kind: e.kind, offset: e.offset + HEADER_LEN + 4 } };
+    }
+    defer ow.free(alloc);
+    Schema w = ow.view();
+    d.w = &w;
+    d.aliases = ow.aliases;
+    d.fmap = mem.alloc_slice<u32>(alloc, max(w.fields.len, 1 as usize)) catch return oom();
+    defer mem.free_slice(alloc, d.fmap);
+    d.fmap_rt = mem.alloc_slice<u32>(alloc, w.types.len) catch return oom();
+    defer mem.free_slice(alloc, d.fmap_rt);
+    for (mut p* in d.fmap_rt) {
+        *p = NO_TYPE;
+    }
+    u8[] img = try d.next(w.types[0].size);
+    return d.convert(0, img, 0, out, 0);
+}
+
+/// A value decoded with the schema stored in the data (see `decode_dynamic`).
+pub struct Dynamic {
+    pub Schema schema;
+    /// The root value's bytes (layout of `schema`, type 0).
+    pub mut u8[] value;
+    pub u32 version;
+}
+
+/// Decodes data written with a schema without knowing its type: the value is laid out as described by
+/// the embedded schema. Needs data from a machine with the same byte order and pointer size
+/// (`Incompatible` otherwise). Everything is allocated from `alloc` (use an arena).
+pub Result<Dynamic, Error> decode_dynamic(u8[] data, mut Allocator alloc) {
+    Info i = try info(data);
+    if (!i.has_schema) return err(Error { kind: ErrorKind.Incompatible });
+    if (i.big_endian != host_big_endian() || i.pointer_size != @sizeof(usize)) return err(Error { kind: ErrorKind.Incompatible });
+    OwnedSchema ow = read_schema(data[HEADER_LEN + 4..i.body], alloc) catch (e) {
+        return err(Error { kind: e.kind, offset: e.offset + HEADER_LEN + 4 });
+    }
+    Schema w = ow.view();
+    for (t in w.types) {
+        // Native string / slice headers are written into these slots.
+        if ((t.kind == KIND_STRING || t.kind == KIND_SLICE) && t.size != @sizeof(RawSlice)) return err(Error { kind: ErrorKind.BadSchema });
+    }
+    SchemaType* root = &w.types[0];
+    mut u8[] value = try alloc_zeroed(alloc, 1, root.size, root.align);
+    mut Dec d = Dec { data: data, pos: i.body, big: i.big_endian, alloc: alloc, w: &w, r: &w };
+    u8[] img = d.next(root.size) catch (e) return err(e);
+    d.get_into(0, img, value, 0) catch (e) return err(e);
+    return ok(Dynamic { schema: w, value: value, version: i.version });
+}
+
+struct Dec {
+    u8[] data;
+    usize pos;
+    bool big;
+    mut Allocator alloc;
+    Schema* w;
+    Schema* r;
+    FlatCache flats;
+    /// Slow path: W field → R field index (valid for R type `fmap_rt[W struct]`).
+    mut u32[] fmap;
+    mut u32[] fmap_rt;
+    /// Slow path: the writer's `@Was` name of each writer field.
+    string[] aliases;
+}
+
+Result<u8[], Error> next(mut Dec* self, usize n) {
+    if (n > self.data.len - self.pos) return err(Error { kind: ErrorKind.UnexpectedEof, offset: self.data.len });
+    u8[] b = self.data[self.pos..self.pos + n];
+    self.pos += n;
+    return ok(b);
+}
+
+Result<u64, Error> varint(mut Dec* self) {
+    mut u64 v = 0;
+    mut u32 shift = 0;
+    while (true) {
+        if (self.pos >= self.data.len) return err(Error { kind: ErrorKind.UnexpectedEof, offset: self.pos });
+        u8 b = self.data[self.pos];
+        self.pos += 1;
+        if (shift == 63 && b > 1) return err(Error { kind: ErrorKind.BadData, offset: self.pos - 1 });
+        v = v | (((b & 0x7f) as u64) << (shift as u64));
+        if ((b & 0x80) == 0) break;
+        shift += 7;
+        if (shift > 63) return err(Error { kind: ErrorKind.BadData, offset: self.pos - 1 });
+    }
+    return ok(v);
+}
+
+/// Reads a length that must fit the remaining data (each unit at least `unit` bytes).
+Result<usize, Error> count(mut Dec* self, usize unit) {
+    usize at = self.pos;
+    u64 n = try self.varint();
+    usize rest = self.data.len - self.pos;
+    if (n > (rest / max(unit, 1 as usize)) as u64) return err(Error { kind: ErrorKind.BadData, offset: at });
+    return ok(n as usize);
+}
+
+Status<Error> align_to(mut Dec* self, usize align) {
+    usize a = min(max(align, 1 as usize), 16 as usize);
+    while (self.pos % a != 0) {
+        if (self.pos >= self.data.len) return fail(ErrorKind.UnexpectedEof, self.pos);
+        self.pos += 1;
+    }
+    return Status.Ok;
+}
+
+/// Fast path (writer layout == reader layout): copies the image `img` of type `t` into `v` and reads
+/// its tail.
+Status<Error> get_into(mut Dec* self, u32 t, u8[] img, mut u8[] v, u32 depth) {
+    if (self.flats.flat(self.r, t)) {
+        _ = cstring.memcpy(v.ptr, img.ptr, img.len);
+        return Status.Ok;
+    }
+    if (depth > MAX_DEPTH) return fail(ErrorKind.TooDeep, self.pos);
+    SchemaType* ty = &self.r.types[t];
+    u8 k = ty.kind;
+    if (k == KIND_STRING) {
+        usize n = try self.count(1);
+        u8[] b = try self.next(n);
+        *(v.ptr as mut string*) = string.from_bytes(b);
+        return Status.Ok;
+    }
+    if (k == KIND_SLICE) {
+        SchemaType* el = &self.r.types[ty.elem];
+        if (self.flats.flat(self.r, ty.elem)) {
+            u64 n64 = try self.varint();
+            if (n64 == 0) {
+                set_slice(v, v[0..0], 0);
+                return Status.Ok;
+            }
+            try self.align_to(el.align);
+            if (n64 > ((self.data.len - self.pos) / el.size) as u64) return fail(ErrorKind.BadData, self.pos);
+            usize n = n64 as usize;
+            u8[] src = try self.next(n * el.size);
+            if (!ty.mutable && (src.ptr as usize) % el.align == 0) {
+                set_slice(v, src, n);
+            } else {
+                mut u8[] dst = alloc_zeroed(self.alloc, n, el.size, el.align) catch (e) return Status.Err { error: e };
+                _ = cstring.memcpy(dst.ptr, src.ptr, src.len);
+                set_slice(v, dst, n);
+            }
+            return Status.Ok;
+        }
+        usize n = try self.count(el.size);
+        if (n == 0) {
+            set_slice(v, v[0..0], 0);
+            return Status.Ok;
+        }
+        mut u8[] dst = alloc_zeroed(self.alloc, n, el.size, el.align) catch (e) return Status.Err { error: e };
+        for (i in 0..n) {
+            u8[] eimg = try self.next(el.size);
+            try self.get_into(ty.elem, eimg, sub_mut(dst, i * el.size, el.size), depth + 1);
+        }
+        set_slice(v, dst, n);
+        return Status.Ok;
+    }
+    if (k == KIND_STRUCT) {
+        for (i in ty.first..ty.first + ty.count) {
+            SchemaField* f = &self.r.fields[i];
+            if (is_skipped(f)) continue;
+            usize fs = self.r.types[f.type].size;
+            try self.get_into(f.type, sub(img, f.offset, fs), sub_mut(v, f.offset, fs), depth + 1);
+        }
+        return Status.Ok;
+    }
+    if (k == KIND_ARRAY) {
+        usize es = self.r.types[ty.elem].size;
+        for (i in 0..ty.len) {
+            try self.get_into(ty.elem, sub(img, i * es, es), sub_mut(v, i * es, es), depth + 1);
+        }
+        return Status.Ok;
+    }
+    if (k == KIND_UNION) {
+        u32 tag = raw.get_u32_le(img[0..4]);
+        mut u32 native = tag;
+        if (self.big) native = raw.get_u32_be(img[0..4]);
+        if (native >= ty.count) return fail(ErrorKind.BadData, self.pos);
+        raw.fill(sub_mut(v, 4, ty.size - 4), 0);
+        *(v.ptr as mut u32*) = native;
+        SchemaVariant* vr = &self.r.variants[ty.first + native];
+        for (i in vr.first..vr.first + vr.count) {
+            SchemaField* f = &self.r.fields[i];
+            usize fs = self.r.types[f.type].size;
+            try self.get_into(f.type, sub(img, f.offset, fs), sub_mut(v, f.offset, fs), depth + 1);
+        }
+        return Status.Ok;
+    }
+    return fail(ErrorKind.Unsupported, self.pos);
+}
+
+/// Slow path: reads a value of writer type `wt` (image `img`) and converts it into reader type `rt`
+/// at `v` (`rt == NO_TYPE`: read and drop it).
+Status<Error> convert(mut Dec* self, u32 wt, u8[] img, u32 rt, mut u8[] v, u32 depth) {
+    if (depth > MAX_DEPTH) return fail(ErrorKind.TooDeep, self.pos);
+    SchemaType* w = &self.w.types[wt];
+    u8 k = w.kind;
+    bool want = rt != NO_TYPE;
+    if (want && k != KIND_UNION && is_option(self.r, rt)) return self.into_some(wt, img, rt, v, depth);
+    if (is_scalar(k) || k == KIND_ENUM) {
+        if (!want) return Status.Ok;
+        SchemaType* r = &self.r.types[rt];
+        Scalar x = load_wire(k, img, w.size, self.big);
+        if (k == KIND_ENUM && r.kind == KIND_ENUM) {
+            // Match the variant by name.
+            i64 discr = as_i64(x);
+            for (vi in w.first..w.first + w.count) {
+                SchemaVariant* wv = &self.w.variants[vi];
+                if (wv.discr != discr) continue;
+                u32 rv = find_variant(self.r, rt, wv.name);
+                if (rv != NO_TYPE) store(KIND_ENUM, v, Scalar.Int { value: self.r.variants[rv].discr });
+                break;
+            }
+            return Status.Ok;
+        }
+        if (is_scalar(r.kind) || r.kind == KIND_ENUM) store(r.kind, v, x);
+        return Status.Ok;
+    }
+    if (k == KIND_STRING) {
+        usize n = try self.count(1);
+        u8[] b = try self.next(n);
+        if (want && self.r.types[rt].kind == KIND_STRING) {
+            *(v.ptr as mut string*) = string.from_bytes(b);
+        }
+        return Status.Ok;
+    }
+    if (k == KIND_SLICE || k == KIND_ARRAY) {
+        SchemaType* wel = &self.w.types[w.elem];
+        bool wflat = wel.pod;
+        mut usize n = w.len;
+        u8[] mut data = img;
+        if (k == KIND_SLICE) {
+            if (wflat) {
+                u64 n64 = try self.varint();
+                if (n64 > 0) {
+                    try self.align_to(wel.align);
+                    if (n64 > ((self.data.len - self.pos) / wel.size) as u64) return fail(ErrorKind.BadData, self.pos);
+                    n = n64 as usize;
+                    data = try self.next(n * wel.size);
+                } else {
+                    n = 0;
+                }
+            } else {
+                n = try self.count(wel.size);
+            }
+        }
+        // Destination: a slice (allocated), an array (first elements) or nothing.
+        mut u32 relem = NO_TYPE;
+        mut usize rlen = 0;
+        mut usize res = 0;
+        mut u8[] dst = v;
+        bool r_slice = want && self.r.types[rt].kind == KIND_SLICE;
+        if (want) {
+            SchemaType* r = &self.r.types[rt];
+            if (r.kind == KIND_SLICE || r.kind == KIND_ARRAY) {
+                relem = r.elem;
+                res = self.r.types[relem].size;
+                rlen = r.len;
+                if (r_slice) {
+                    rlen = n;
+                    if (n > 0) dst = alloc_zeroed(self.alloc, n, res, self.r.types[relem].align) catch (e) return Status.Err { error: e };
+                }
+            }
+        }
+        for (i in 0..n) {
+            mut u8[] slot = @slice(v.ptr, 0);
+            mut u32 et = NO_TYPE;
+            if (i < rlen && relem != NO_TYPE) {
+                et = relem;
+                slot = sub_mut(dst, i * res, res);
+            }
+            if (k == KIND_ARRAY || wflat) {
+                try self.convert(w.elem, sub(data, i * wel.size, wel.size), et, slot, depth + 1);
+            } else {
+                u8[] eimg = try self.next(wel.size);
+                try self.convert(w.elem, eimg, et, slot, depth + 1);
+            }
+        }
+        if (r_slice) set_slice(v, dst, n);
+        return Status.Ok;
+    }
+    if (k == KIND_STRUCT) {
+        bool r_struct = want && self.r.types[rt].kind == KIND_STRUCT;
+        for (fi in w.first..w.first + w.count) {
+            SchemaField* f = &self.w.fields[fi];
+            SchemaType* ft = &self.w.types[f.type];
+            u8[] fimg = sub(img, f.offset, ft.size);
+            mut u32 rfi = NO_TYPE;
+            if (r_struct) rfi = self.field_for(wt, fi, rt);
+            if (rfi == NO_TYPE) {
+                try self.convert(f.type, fimg, NO_TYPE, v, depth + 1);
+            } else {
+                SchemaField* rf = &self.r.fields[rfi];
+                try self.convert(f.type, fimg, rf.type, sub_mut(v, rf.offset, self.r.types[rf.type].size), depth + 1);
+            }
+        }
+        return Status.Ok;
+    }
+    if (k == KIND_UNION) {
+        u64 tag = as_u64(load_wire(KIND_U32, img, 4, self.big));
+        if (tag >= w.count as u64) return fail(ErrorKind.BadData, self.pos);
+        SchemaVariant* wv = &self.w.variants[w.first + tag as u32];
+        mut u32 rvi = NO_TYPE;
+        if (want && self.r.types[rt].kind == KIND_UNION) {
+            rvi = find_variant(self.r, rt, wv.name);
+        } else if (want && wv.count == 1 && is_option(self.w, wt) && wv.name == "Some") {
+            // `Option<T>` became `T`: keep the value.
+            SchemaField* f = &self.w.fields[wv.first];
+            return self.convert(f.type, sub(img, f.offset, self.w.types[f.type].size), rt, v, depth + 1);
+        }
+        if (rvi == NO_TYPE) {
+            for (fi in wv.first..wv.first + wv.count) {
+                SchemaField* f = &self.w.fields[fi];
+                try self.convert(f.type, sub(img, f.offset, self.w.types[f.type].size), NO_TYPE, v, depth + 1);
+            }
+            return Status.Ok;
+        }
+        SchemaType* r = &self.r.types[rt];
+        SchemaVariant* rv = &self.r.variants[rvi];
+        raw.fill(sub_mut(v, 4, r.size - 4), 0);
+        *(v.ptr as mut u32*) = rvi - r.first;
+        for (fi in wv.first..wv.first + wv.count) {
+            SchemaField* f = &self.w.fields[fi];
+            u8[] fimg = sub(img, f.offset, self.w.types[f.type].size);
+            mut u32 rfi = NO_TYPE;
+            for (j in rv.first..rv.first + rv.count) {
+                if (self.r.fields[j].name == f.name) rfi = j;
+            }
+            if (rfi == NO_TYPE) {
+                try self.convert(f.type, fimg, NO_TYPE, v, depth + 1);
+            } else {
+                SchemaField* rf = &self.r.fields[rfi];
+                try self.convert(f.type, fimg, rf.type, sub_mut(v, rf.offset, self.r.types[rf.type].size), depth + 1);
+            }
+        }
+        return Status.Ok;
+    }
+    return fail(ErrorKind.BadSchema, self.pos);
+}
+
+/// Stores a writer value of type `wt` into the `Some` payload of the reader's `Option` type `rt`.
+Status<Error> into_some(mut Dec* self, u32 wt, u8[] img, u32 rt, mut u8[] v, u32 depth) {
+    SchemaType* r = &self.r.types[rt];
+    u32 some = find_variant(self.r, rt, "Some");
+    SchemaField* f = &self.r.fields[self.r.variants[some].first];
+    raw.fill(sub_mut(v, 4, r.size - 4), 0);
+    *(v.ptr as mut u32*) = some - r.first;
+    return self.convert(wt, img, f.type, sub_mut(v, f.offset, self.r.types[f.type].size), depth + 1);
+}
+
+/// The reader field (of struct `rt`) that writer field `wfi` (of struct `wt`) decodes into.
+u32 field_for(mut Dec* self, u32 wt, u32 wfi, u32 rt) {
+    u32 cached = self.fmap_rt[wt];
+    if (cached == rt) return self.fmap[wfi];
+    if (cached == NO_TYPE) {
+        SchemaType* w = &self.w.types[wt];
+        for (i in w.first..w.first + w.count) {
+            self.fmap[i] = self.match_field(i, rt);
+        }
+        self.fmap_rt[wt] = rt;
+        return self.fmap[wfi];
+    }
+    return self.match_field(wfi, rt);
+}
+
+/// The reader field for writer field `wfi`: by name, by the reader's `@Was`, or by the writer's `@Was`.
+u32 match_field(Dec* self, u32 wfi, u32 rt) {
+    u32 f = find_field(self.r, rt, self.w.fields[wfi].name);
+    if (f != NO_TYPE || wfi as usize >= self.aliases.len) return f;
+    string alias = self.aliases[wfi];
+    if (alias.len == 0) return NO_TYPE;
+    return find_field(self.r, rt, alias);
+}
+
+// ----- Embedded schemas -----
+
+/// Reads and validates an embedded schema; names are views of `data`.
+Result<OwnedSchema, Error> read_schema(u8[] data, mut Allocator alloc) {
+    mut Dec d = Dec { data: data, pos: 0, alloc: alloc };
+    usize nt = try d.count(8);
+    usize nf = try d.count(3);
+    usize nv = try d.count(4);
+    if (nt == 0) return err(Error { kind: ErrorKind.BadSchema });
+    mut OwnedSchema o = OwnedSchema {};
+    errdefer o.free(alloc);
+    o.types = mem.alloc_slice<SchemaType>(alloc, nt) catch return err(Error { kind: ErrorKind.OutOfMemory });
+    if (nf > 0) {
+        o.fields = mem.alloc_slice<SchemaField>(alloc, nf) catch return err(Error { kind: ErrorKind.OutOfMemory });
+        o.aliases = mem.alloc_slice<string>(alloc, nf) catch return err(Error { kind: ErrorKind.OutOfMemory });
+    }
+    if (nv > 0) o.variants = mem.alloc_slice<SchemaVariant>(alloc, nv) catch return err(Error { kind: ErrorKind.OutOfMemory });
+    mut SchemaType[] types = o.types;
+    mut SchemaField[] fields = o.fields;
+    mut SchemaVariant[] variants = o.variants;
+    for (mut t* in types) {
+        u8[] kb = try d.next(2);
+        u64 size = try d.varint();
+        u64 align = try d.varint();
+        u64 elem = try d.varint();
+        u64 len = try d.varint();
+        u64 first = try d.varint();
+        u64 cnt = try d.varint();
+        string name = try d.str();
+        if (size > 0xFFFF_FFFF || align == 0 || align > 4096 || (align & (align - 1)) != 0 || elem >= nt as u64 || first > 0xFFFF_FFFF || cnt > 0xFFFF_FFFF || len > 0xFFFF_FFFF) {
+            return err(Error { kind: ErrorKind.BadSchema, offset: d.pos });
+        }
+        *t = SchemaType {
+            kind: kb[0],
+            pod: (kb[1] & 1) != 0,
+            mutable: (kb[1] & 2) != 0,
+            size: size as usize,
+            align: align as usize,
+            elem: elem as u32,
+            len: len as usize,
+            first: first as u32,
+            count: cnt as u32,
+            name: name,
+        };
+    }
+    for (i, mut f* in fields) {
+        string name = try d.str();
+        o.aliases[i] = try d.str();
+        u64 ty = try d.varint();
+        u64 off = try d.varint();
+        if (ty >= nt as u64 || off > 0xFFFF_FFFF) return err(Error { kind: ErrorKind.BadSchema, offset: d.pos });
+        *f = SchemaField { name: name, type: ty as u32, offset: off as usize };
+    }
+    for (mut v* in variants) {
+        string name = try d.str();
+        u64 discr = try d.varint();
+        u64 first = try d.varint();
+        u64 cnt = try d.varint();
+        if (first > nf as u64 || cnt > nf as u64 - first) return err(Error { kind: ErrorKind.BadSchema, offset: d.pos });
+        *v = SchemaVariant { name: name, discr: raw.zigzag_decode(discr), first: first as u32, count: cnt as u32 };
+    }
+    Schema s = o.view();
+    if (!valid_schema(&s)) return err(Error { kind: ErrorKind.BadSchema });
+    return ok(o);
+}
+
+/// A schema read from data (owns its tables).
+struct OwnedSchema {
+    mut SchemaType[] types;
+    mut SchemaField[] fields;
+    mut SchemaVariant[] variants;
+    /// The writer's `@Was` name of each field ("" for none).
+    mut string[] aliases;
+}
+
+Schema view(OwnedSchema* self) {
+    return Schema { types: self.types, fields: self.fields, variants: self.variants };
+}
+
+/// Frees the tables (no-op for arenas).
+void free(mut OwnedSchema* self, mut Allocator alloc) {
+    if (self.types.len > 0) mem.free_slice(alloc, self.types);
+    if (self.fields.len > 0) mem.free_slice(alloc, self.fields);
+    if (self.variants.len > 0) mem.free_slice(alloc, self.variants);
+    if (self.aliases.len > 0) mem.free_slice(alloc, self.aliases);
+    self.aliases = @slice(self.aliases.ptr, 0);
+    self.types = @slice(self.types.ptr, 0);
+    self.fields = @slice(self.fields.ptr, 0);
+    self.variants = @slice(self.variants.ptr, 0);
+}
+
+Result<string, Error> str(mut Dec* self) {
+    usize n = try self.count(1);
+    u8[] b = try self.next(n);
+    return ok(string.from_bytes(b));
+}
+
+/// Checks that every index and offset of `s` is in range.
+bool valid_schema(Schema* s) {
+    usize nf = s.fields.len;
+    usize nv = s.variants.len;
+    for (t in s.types) {
+        u8 k = t.kind;
+        if (k > KIND_POINTER) return false;
+        if (k != KIND_OPAQUE && t.size == 0) return false;
+        usize want = scalar_size(k);
+        if (want != 0 && t.size != want) return false;
+        if ((k == KIND_ISIZE || k == KIND_USIZE) && t.size != 4 && t.size != 8) return false;
+        if (k == KIND_ARRAY || k == KIND_SLICE) {
+            usize es = s.types[t.elem].size;
+            if (es == 0) return false;
+            if (k == KIND_ARRAY && (t.len > t.size / es)) return false;
+        }
+        if (k == KIND_STRUCT) {
+            if (t.first as usize > nf || t.count as usize > nf - t.first as usize) return false;
+            if (!fields_ok(s, t.first, t.count, 0, t.size)) return false;
+        }
+        if (k == KIND_ENUM || k == KIND_UNION) {
+            if (t.first as usize > nv || t.count as usize > nv - t.first as usize) return false;
+        }
+        if (t.pod && !pod_ok(s, &t)) return false;
+        if (k == KIND_UNION) {
+            if (t.size < 4) return false;
+            for (vi in t.first..t.first + t.count) {
+                SchemaVariant* v = &s.variants[vi];
+                if (!fields_ok(s, v.first, v.count, 4, t.size)) return false;
+            }
+        }
+    }
+    return true;
+}
+
+/// Fields `first .. first + count` lie inside `[lo, size)` in increasing, non-overlapping order (as C
+/// lays them out).
+bool fields_ok(Schema* s, u32 first, u32 count, usize lo, usize size) {
+    mut usize end = lo;
+    for (i in first..first + count) {
+        SchemaField* f = &s.fields[i];
+        usize fs = s.types[f.type].size;
+        if ((f.offset < end) || (f.offset > size) || (fs > size - f.offset)) return false;
+        end = f.offset + fs;
+    }
+    return true;
+}
+
+/// A type flagged plain data may only contain plain data (checked one level deep; every type is
+/// checked, so this covers the whole tree).
+bool pod_ok(Schema* s, SchemaType* t) {
+    u8 k = t.kind;
+    if (is_scalar(k) || k == KIND_ENUM) return true;
+    if (k == KIND_ARRAY) return s.types[t.elem].pod;
+    if (k == KIND_STRUCT) {
+        for (i in t.first..t.first + t.count) {
+            if (!s.types[s.fields[i].type].pod) return false;
+        }
+        return true;
+    }
+    if (k == KIND_UNION) {
+        for (vi in t.first..t.first + t.count) {
+            SchemaVariant* v = &s.variants[vi];
+            for (i in v.first..v.first + v.count) {
+                if (!s.types[s.fields[i].type].pod) return false;
+            }
+        }
+        return true;
+    }
+    return false;
+}
+
+/// The byte size of scalar kind `k` on this machine (0 for non-scalars).
+pub usize scalar_bytes(u8 k) {
+    if (k == KIND_ISIZE || k == KIND_USIZE) return @sizeof(usize);
+    return scalar_size(k);
+}
+
+/// Sets every byte of `v` to zero.
+pub void zero(mut u8[] v) {
+    if (v.len > 0) raw.fill(v, 0);
+}
+
+/// The byte size of fixed-size scalar kinds (0 for others).
+usize scalar_size(u8 k) {
+    if (k == KIND_BOOL || k == KIND_I8 || k == KIND_U8) return 1;
+    if (k == KIND_I16 || k == KIND_U16) return 2;
+    if (k == KIND_I32 || k == KIND_U32 || k == KIND_F32 || k == KIND_ENUM) return 4;
+    if (k == KIND_I64 || k == KIND_U64 || k == KIND_F64) return 8;
+    return 0;
+}

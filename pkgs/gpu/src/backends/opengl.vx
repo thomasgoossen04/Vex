@@ -1,0 +1,715 @@
+/// OpenGL 4.5 / 3.3 GPU backend with transparent bindless push-constant emulation.
+module gpu.backends.opengl;
+
+import std.core.*;
+import std.log;
+import std.string;
+import gpu.shader.BufferHandle;
+import gpu.shader.TextureHandle;
+import gpu.shader.SamplerHandle;
+import gpu.shader.BlasHandle;
+import gpu.shader.TlasHandle;
+import gpu.backend.*;
+@c_import("backends/vx_opengl.h") as gl;
+
+/// OpenGL 4.5 / 3.3 `Backend` implementation.
+pub struct OpenGLBackend : Backend {
+    mut gl.vx_gl_ctx? raw;
+}
+
+void log_cstr_lines(char? raw, bool is_err) {
+    if (char* p = raw) {
+        usize n = gl.strlen(p);
+        if (n == 0) return;
+        string text = string.from_bytes(@slice(p as u8*, n));
+        with ctx.tag = "gpu.opengl";
+        mut string.SplitIter it = string.lines(text);
+        while (true) {
+            Option<string> next_line = it.next();
+            if (next_line.is_none()) break;
+            string line = string.trim(next_line.unwrap());
+            if (line.len == 0) continue;
+            if (is_err) log.err(line);
+            else log.debug(line);
+        }
+    }
+}
+
+/// Attempts to create an OpenGL 4.5 (or 3.3 fallback) backend context.
+pub Result<OpenGLBackend, GpuError> create() {
+    mut gl.vx_gl_ctx? raw = gl.vx_gl_create();
+    if (mut gl.vx_gl_ctx* c = raw) {
+        log_cstr_lines(gl.vx_gl_init_log(c), false);
+        return ok(OpenGLBackend { raw: raw });
+    }
+    return err(GpuError.BackendUnavailable);
+}
+
+string renderer_name(gl.vx_gl_ctx* c) {
+    if (char* p = gl.vx_gl_renderer(c)) {
+        usize n = gl.strlen(p);
+        return string.from_bytes(@slice(p as u8*, n));
+    }
+    return "OpenGL";
+}
+
+/// The driver's default adapter, the only one OpenGL can open, allocated in `arena`; empty
+/// without a usable OpenGL driver.
+pub mut AdapterInfo[] adapters(mut Arena* arena) {
+    mut gl.vx_gl_ctx? raw = gl.vx_gl_create();
+    if (mut gl.vx_gl_ctx* c = raw) {
+        string name = renderer_name(c);
+        mut u8[] copy = arena.alloc_slice<u8>(name.len);
+        for (k in 0 as usize..name.len) copy[k] = name[k];
+        gl.vx_gl_destroy(c);
+        mut AdapterInfo[] one = arena.alloc_slice<AdapterInfo>(1);
+        one[0] = AdapterInfo { name: string.from_bytes(copy), kind: AdapterType.Other, backend: BackendKind.OpenGL };
+        return one;
+    }
+    return arena.alloc_slice<AdapterInfo>(0);
+}
+
+/// The context, bound to the calling thread first (a device may move between threads after
+/// `release_thread`).
+mut gl.vx_gl_ctx? cur(mut OpenGLBackend* self) {
+    if (mut gl.vx_gl_ctx* c = self.raw) {
+        _ = gl.vx_gl_make_current(c);
+        return c;
+    }
+    return null;
+}
+
+pub Capabilities capabilities(OpenGLBackend* self) {
+    if (gl.vx_gl_ctx* c = self.raw) {
+        bool has_comp = (c.major > 4) || (c.major == 4 && c.minor >= 3);
+        return Capabilities {
+            backend: BackendKind.OpenGL,
+            device_name: renderer_name(c),
+            compute: has_comp,
+            raytracing_pipeline: false,
+            ray_query: false,
+            float16: false,
+            int64: false,
+            max_push_constant_size: 256,
+            max_texture_dimension_2d: c.max_tex_2d as u32,
+            parallel_recording: false,
+            multi_draw_indirect: c.glDrawArraysIndirect != null,
+            indirect_count: c.glMultiDrawArraysIndirectCount != null,
+            texture_compression_bc: c.has_bc,
+            texture_compression_astc: c.has_astc,
+            max_sample_count: c.max_samples as u32,
+            timestamp_queries: c.glQueryCounter != null && c.glGetQueryObjectui64v != null,
+            debug_labels: c.has_debug,
+        };
+    }
+    return Capabilities { backend: BackendKind.OpenGL, device_name: "OpenGL (closed)" };
+}
+
+pub void destroy(mut OpenGLBackend* self) {
+    if (mut gl.vx_gl_ctx* c = cur(self)) {
+        gl.vx_gl_destroy(c);
+        self.raw = null;
+    }
+}
+
+pub void wait_idle(mut OpenGLBackend* self) {
+    if (mut gl.vx_gl_ctx* c = cur(self)) {
+        gl.vx_gl_finish(c);
+        _ = gl.vx_gl_wait_value(c, c.submitted_value, 0xFFFFFFFFFFFFFFFF);
+    }
+}
+
+/// Unbinds the GL context from the calling thread so another thread can make it current.
+pub void release_thread(mut OpenGLBackend* self) {
+    if (mut gl.vx_gl_ctx* c = self.raw) gl.vx_gl_release_thread(c);
+}
+
+pub u64 completed_submission(mut OpenGLBackend* self) {
+    if (mut gl.vx_gl_ctx* c = cur(self)) return gl.vx_gl_poll(c);
+    return 0;
+}
+
+pub Status<GpuError> wait_submission(mut OpenGLBackend* self, u64 value, u64 timeout_ns) {
+    if (mut gl.vx_gl_ctx* c = cur(self)) {
+        u32 r = gl.vx_gl_wait_value(c, value, timeout_ns);
+        if (r == 1) return Status.Err { error: GpuError.Timeout };
+        if (r != 0) return Status.Err { error: GpuError.InvalidArgument };
+        return Status.Ok;
+    }
+    return Status.Err { error: GpuError.DeviceLost };
+}
+
+// ----- Buffers -----
+
+pub Result<BufferHandle, GpuError> create_buffer(mut OpenGLBackend* self, usize size_bytes, u32 usage, MemoryLocation loc) {
+    _ = usage; _ = loc;
+    if (mut gl.vx_gl_ctx* c = cur(self)) {
+        u32 id = gl.vx_gl_create_buffer(c, size_bytes);
+        if (id == 0) return err(GpuError.OutOfMemory);
+        return ok(BufferHandle { id: id });
+    }
+    return err(GpuError.DeviceLost);
+}
+
+pub void destroy_buffer(mut OpenGLBackend* self, BufferHandle h) {
+    if (mut gl.vx_gl_ctx* c = cur(self)) gl.vx_gl_destroy_buffer(c, h.id);
+}
+
+pub Status<GpuError> write_buffer(mut OpenGLBackend* self, BufferHandle h, usize offset, u8[] data) {
+    if (mut gl.vx_gl_ctx* c = cur(self)) {
+        if (data.len == 0) return Status.Ok;
+        if (!gl.vx_gl_write_buffer(c, h.id, offset, &data[0] as void*, data.len)) {
+            return Status.Err { error: GpuError.InvalidHandle };
+        }
+        return Status.Ok;
+    }
+    return Status.Err { error: GpuError.DeviceLost };
+}
+
+pub Status<GpuError> read_buffer(mut OpenGLBackend* self, BufferHandle h, usize offset, mut u8[] dst) {
+    if (mut gl.vx_gl_ctx* c = cur(self)) {
+        if (dst.len == 0) return Status.Ok;
+        if (!gl.vx_gl_read_buffer(c, h.id, offset, &mut dst[0] as mut void*, dst.len)) {
+            return Status.Err { error: GpuError.InvalidHandle };
+        }
+        return Status.Ok;
+    }
+    return Status.Err { error: GpuError.DeviceLost };
+}
+
+// ----- Textures & Samplers -----
+
+u32 format_to_u32(TextureFormat fmt) {
+    return format_code(fmt);
+}
+
+u32 dim_u32(TextureDimension d) {
+    match (d) {
+        TextureDimension.D2 => return 0,
+        TextureDimension.D3 => return 1,
+        TextureDimension.Cube => return 2,
+        TextureDimension.D2Array => return 3,
+    }
+}
+
+u32 stencil_op_u32(StencilOp op) {
+    match (op) {
+        StencilOp.Keep => return 0,
+        StencilOp.Zero => return 1,
+        StencilOp.Replace => return 2,
+        StencilOp.IncrementClamp => return 3,
+        StencilOp.DecrementClamp => return 4,
+        StencilOp.Invert => return 5,
+        StencilOp.IncrementWrap => return 6,
+        StencilOp.DecrementWrap => return 7,
+    }
+}
+
+u32 cmp_u32(CompareOp c) {
+    match (c) {
+        CompareOp.Less => return 0,
+        CompareOp.LessOrEqual => return 1,
+        CompareOp.Equal => return 2,
+        CompareOp.Greater => return 3,
+        CompareOp.GreaterOrEqual => return 4,
+        CompareOp.NotEqual => return 5,
+        CompareOp.Always => return 6,
+        CompareOp.Never => return 7,
+    }
+}
+
+u32 load_u32(LoadOp op) {
+    match (op) { LoadOp.Clear => return 0, LoadOp.Load => return 1, LoadOp.DontCare => return 2, }
+}
+
+gl.vx_gl_region_in region_in(TextureRegion r) {
+    return gl.vx_gl_region_in {
+        mip: r.mip, base_layer: r.base_layer, layer_count: r.layer_count,
+        x: r.x, y: r.y, z: r.z, width: r.width, height: r.height, depth: r.depth,
+    };
+}
+
+pub Result<TextureHandle, GpuError> create_texture(mut OpenGLBackend* self, TextureDesc desc) {
+    if (mut gl.vx_gl_ctx* c = cur(self)) {
+        FormatInfo fi = format_info(desc.format);
+        u32 code = format_to_u32(desc.format);
+        if (fi.compressed && !((code <= 27 && c.has_bc) || (code >= 28 && c.has_astc))) return err(GpuError.Unsupported);
+        if (desc.sample_count > c.max_samples as u32) return err(GpuError.Unsupported);
+        if (desc.mip_levels > full_mip_count(desc.width, desc.height)) return err(GpuError.InvalidArgument);
+        u32 id = gl.vx_gl_create_texture(c, desc.width, desc.height, desc.depth_or_layers, desc.mip_levels,
+            dim_u32(desc.dimension), code, desc.sample_count);
+        if (id == 0) return err(GpuError.OutOfMemory);
+        return ok(TextureHandle { id: id });
+    }
+    return err(GpuError.DeviceLost);
+}
+
+pub void destroy_texture(mut OpenGLBackend* self, TextureHandle h) {
+    if (mut gl.vx_gl_ctx* c = cur(self)) gl.vx_gl_destroy_texture(c, h.id);
+}
+
+pub Status<GpuError> write_texture(mut OpenGLBackend* self, TextureHandle h, u32 mip, u32 layer, u8[] data) {
+    if (mut gl.vx_gl_ctx* c = cur(self)) {
+        if (data.len == 0) return Status.Ok;
+        if (!gl.vx_gl_write_texture(c, h.id, mip, layer, &data[0] as void*, data.len)) return Status.Err { error: GpuError.InvalidArgument };
+        return Status.Ok;
+    }
+    return Status.Err { error: GpuError.DeviceLost };
+}
+
+pub Status<GpuError> read_texture(mut OpenGLBackend* self, TextureHandle h, u32 mip, u32 layer, mut u8[] dst) {
+    if (mut gl.vx_gl_ctx* c = cur(self)) {
+        if (dst.len == 0) return Status.Ok;
+        if (!gl.vx_gl_read_texture(c, h.id, mip, layer, &mut dst[0] as mut void*, dst.len)) return Status.Err { error: GpuError.InvalidArgument };
+        return Status.Ok;
+    }
+    return Status.Err { error: GpuError.DeviceLost };
+}
+
+u32 filter_u32(Filter f) {
+    match (f) { Filter.Linear => return 0, Filter.Nearest => return 1, }
+}
+
+u32 addr_u32(AddressMode a) {
+    match (a) { AddressMode.Repeat => return 0, AddressMode.ClampToEdge => return 1, AddressMode.MirroredRepeat => return 2, }
+}
+
+pub Result<SamplerHandle, GpuError> create_sampler(mut OpenGLBackend* self, SamplerDesc desc) {
+    if (mut gl.vx_gl_ctx* c = cur(self)) {
+        u32 id = gl.vx_gl_create_sampler(
+            c,
+            filter_u32(desc.mag_filter),
+            filter_u32(desc.min_filter),
+            addr_u32(desc.address_u),
+            addr_u32(desc.address_v)
+        );
+        if (id == 0) return err(GpuError.OutOfMemory);
+        return ok(SamplerHandle { id: id });
+    }
+    return err(GpuError.DeviceLost);
+}
+
+pub void destroy_sampler(mut OpenGLBackend* self, SamplerHandle h) {
+    if (mut gl.vx_gl_ctx* c = cur(self)) gl.vx_gl_destroy_sampler(c, h.id);
+}
+
+// ----- Pipelines -----
+
+u32 topo_u32(Topology t) {
+    match (t) {
+        Topology.TriangleList => return 0,
+        Topology.TriangleStrip => return 1,
+        Topology.LineList => return 2,
+        Topology.LineStrip => return 3,
+        Topology.PointList => return 4,
+    }
+}
+
+u32 cull_u32(CullMode m) {
+    match (m) {
+        CullMode.None => return 0,
+        CullMode.Back => return 1,
+        CullMode.Front => return 2,
+    }
+}
+
+u32 blend_u32(BlendMode m) {
+    match (m) {
+        BlendMode.Opaque => return 0,
+        BlendMode.AlphaBlend => return 1,
+        BlendMode.Additive => return 2,
+        BlendMode.PremultipliedAlpha => return 3,
+    }
+}
+
+pub Result<PipelineHandle, GpuError> create_raster_pipeline(mut OpenGLBackend* self, RasterPipelineDesc desc) {
+    if (mut gl.vx_gl_ctx* c = cur(self)) {
+        if (desc.vertex.glsl.len == 0 || desc.fragment.glsl.len == 0) {
+            return err(GpuError.ShaderCompilationFailed);
+        }
+        gl.vx_gpu_shader_desc? vs_d = desc.vertex.raw_desc as gl.vx_gpu_shader_desc?;
+        gl.vx_gpu_shader_desc? fs_d = desc.fragment.raw_desc as gl.vx_gpu_shader_desc?;
+        u32 id = gl.vx_gl_create_raster_pipeline(
+            c,
+            desc.vertex.glsl.ptr as char*, desc.vertex.glsl.len,
+            desc.fragment.glsl.ptr as char*, desc.fragment.glsl.len,
+            vs_d, fs_d,
+            topo_u32(desc.raster.topology),
+            blend_u32(desc.blend.mode),
+            desc.depth.test_enabled,
+            desc.depth.write_enabled
+        );
+        if (id == 0) {
+            log_cstr_lines(gl.vx_gl_last_error(c), true);
+            return err(GpuError.PipelineCreationFailed);
+        }
+        StencilState st = desc.stencil;
+        gl.vx_gl_raster_ext ext = gl.vx_gl_raster_ext {
+            samples: desc.sample_count,
+            stencil: st.enabled,
+            front_fail: stencil_op_u32(st.front.fail),
+            front_depth_fail: stencil_op_u32(st.front.depth_fail),
+            front_pass: stencil_op_u32(st.front.pass),
+            front_cmp: cmp_u32(st.front.compare),
+            back_fail: stencil_op_u32(st.back.fail),
+            back_depth_fail: stencil_op_u32(st.back.depth_fail),
+            back_pass: stencil_op_u32(st.back.pass),
+            back_cmp: cmp_u32(st.back.compare),
+            read_mask: st.read_mask as u32,
+            write_mask: st.write_mask as u32,
+            cull: cull_u32(desc.raster.cull),
+            front_cw: desc.raster.front_face == FrontFace.Clockwise,
+            wireframe: desc.raster.wireframe,
+            depth_cmp: cmp_u32(desc.depth.compare),
+        };
+        gl.vx_gl_set_raster_ext(c, id, &ext);
+        return ok(PipelineHandle { id: id });
+    }
+    return err(GpuError.DeviceLost);
+}
+
+pub Result<PipelineHandle, GpuError> create_compute_pipeline(mut OpenGLBackend* self, ShaderEntry shader) {
+    if (mut gl.vx_gl_ctx* c = cur(self)) {
+        if (shader.glsl.len == 0) return err(GpuError.ShaderCompilationFailed);
+        gl.vx_gpu_shader_desc? cs_d = shader.raw_desc as gl.vx_gpu_shader_desc?;
+        u32 id = gl.vx_gl_create_compute_pipeline(c, shader.glsl.ptr as char*, shader.glsl.len, cs_d);
+        if (id == 0) {
+            log_cstr_lines(gl.vx_gl_last_error(c), true);
+            return err(GpuError.PipelineCreationFailed);
+        }
+        return ok(PipelineHandle { id: id });
+    }
+    return err(GpuError.DeviceLost);
+}
+
+pub Result<PipelineHandle, GpuError> create_rt_pipeline(mut OpenGLBackend* self, RtPipelineDesc desc) {
+    _ = self; _ = desc;
+    return err(GpuError.Unsupported);
+}
+
+pub void destroy_pipeline(mut OpenGLBackend* self, PipelineHandle h) {
+    if (mut gl.vx_gl_ctx* c = cur(self)) gl.vx_gl_destroy_pipeline(c, h.id);
+}
+
+// ----- Acceleration structures (not supported on OpenGL) -----
+
+pub Result<BlasHandle, GpuError> create_blas(mut OpenGLBackend* self, BlasDesc desc) {
+    _ = self; _ = desc;
+    return err(GpuError.Unsupported);
+}
+pub void destroy_blas(mut OpenGLBackend* self, BlasHandle h) { _ = self; _ = h; }
+
+pub Result<TlasHandle, GpuError> create_tlas(mut OpenGLBackend* self, TlasDesc desc) {
+    _ = self; _ = desc;
+    return err(GpuError.Unsupported);
+}
+pub void destroy_tlas(mut OpenGLBackend* self, TlasHandle h) { _ = self; _ = h; }
+
+// ----- Queries -----
+
+pub Result<QuerySetHandle, GpuError> create_query_set(mut OpenGLBackend* self, QueryKind kind, u32 count) {
+    _ = kind;
+    if (mut gl.vx_gl_ctx* c = cur(self)) {
+        u32 id = gl.vx_gl_create_query_set(c, count);
+        if (id == 0) return err(GpuError.Unsupported);
+        return ok(QuerySetHandle { id: id });
+    }
+    return err(GpuError.DeviceLost);
+}
+
+pub void destroy_query_set(mut OpenGLBackend* self, QuerySetHandle h) {
+    if (mut gl.vx_gl_ctx* c = cur(self)) gl.vx_gl_destroy_query_set(c, h.id);
+}
+
+pub Status<GpuError> read_query_results(mut OpenGLBackend* self, QuerySetHandle h, u32 first, mut u64[] dst) {
+    if (mut gl.vx_gl_ctx* c = cur(self)) {
+        if (dst.len == 0) return Status.Ok;
+        u32 r = gl.vx_gl_read_query_results(c, h.id, first, dst.len as u32, &mut dst[0]);
+        if (r == 1) return Status.Err { error: GpuError.Timeout };
+        if (r != 0) return Status.Err { error: GpuError.InvalidArgument };
+        return Status.Ok;
+    }
+    return Status.Err { error: GpuError.DeviceLost };
+}
+
+// ----- Surfaces -----
+
+pub Result<SurfaceHandle, GpuError> create_surface(mut OpenGLBackend* self, NativeSurface native, SurfaceConfig cfg) {
+    if (mut gl.vx_gl_ctx* c = cur(self)) {
+        mut u32 w = cfg.width;
+        if (w == 0) w = native.width;
+        mut u32 h = cfg.height;
+        if (h == 0) h = native.height;
+        u32 id = gl.vx_gl_create_surface(c, native.kind, native.display, native.window, w, h, cfg.transparent);
+        if (id == 0) return err(GpuError.SurfaceLost);
+        return ok(SurfaceHandle { id: id });
+    }
+    return err(GpuError.DeviceLost);
+}
+
+pub Status<GpuError> resize_surface(mut OpenGLBackend* self, SurfaceHandle s, u32 width, u32 height) {
+    _ = s;
+    if (mut gl.vx_gl_ctx* c = cur(self)) {
+        gl.vx_gl_resize_surface(c, width, height);
+        return Status.Ok;
+    }
+    return Status.Err { error: GpuError.DeviceLost };
+}
+
+pub Result<Frame, GpuError> acquire_frame(mut OpenGLBackend* self, SurfaceHandle s) {
+    if (mut gl.vx_gl_ctx* c = cur(self)) {
+        u32 fi = c.surf_frame;
+        c.surf_frame += 1;
+        return ok(Frame {
+            surface: s,
+            texture: TextureHandle { id: 0x7F000001 },
+            image_index: fi,
+            width: c.surf_w,
+            height: c.surf_h,
+        });
+    }
+    return err(GpuError.DeviceLost);
+}
+
+pub Status<GpuError> present_frame(mut OpenGLBackend* self, Frame frame) {
+    _ = frame;
+    if (mut gl.vx_gl_ctx* c = cur(self)) {
+        gl.vx_gl_present_surface(c);
+        return Status.Ok;
+    }
+    return Status.Err { error: GpuError.DeviceLost };
+}
+
+pub TextureFormat surface_format(mut OpenGLBackend* self, SurfaceHandle s) {
+    _ = self; _ = s;
+    return TextureFormat.RGBA8_UNorm;
+}
+
+pub void destroy_surface(mut OpenGLBackend* self, SurfaceHandle s) {
+    _ = s;
+    if (mut gl.vx_gl_ctx* c = cur(self)) gl.vx_gl_destroy_surface(c);
+}
+
+// ----- Commands -----
+
+/// OpenGL has no command buffers: commands go to the driver as they are recorded, so a list id
+/// only identifies the recording and lists execute in recording order.
+pub u32 cmd_begin(mut OpenGLBackend* self) {
+    if (mut gl.vx_gl_ctx* c = cur(self)) return gl.vx_gl_cmd_begin(c);
+    return 0;
+}
+
+/// Already-recorded OpenGL commands have executed; discarding only drops the id.
+pub void cmd_discard(mut OpenGLBackend* self, u32 cmd) {
+    _ = self; _ = cmd;
+}
+
+pub void cmd_begin_render_pass(mut OpenGLBackend* self, u32 cmd, RenderPassDesc desc) {
+    _ = cmd;
+    if (mut gl.vx_gl_ctx* c = cur(self)) {
+        mut u32 color_id = 0;
+        mut u32 resolve_id = 0;
+        mut u32 color_load = 1;
+        mut f32 cr = 0.0; mut f32 cg = 0.0; mut f32 cb = 0.0; mut f32 ca = 1.0;
+        if (desc.color_attachments.len > 0) {
+            ColorAttachment ca0 = desc.color_attachments[0];
+            color_id = ca0.texture.id;
+            resolve_id = ca0.resolve_target.id;
+            color_load = load_u32(ca0.load);
+            cr = ca0.clear_color.x; cg = ca0.clear_color.y; cb = ca0.clear_color.z; ca = ca0.clear_color.w;
+        }
+        mut u32 depth_id = 0;
+        mut u32 depth_load = 1;
+        mut f32 dv = 1.0;
+        mut u32 st_load = 1;
+        mut u32 st_v = 0;
+        if (desc.depth_attachment.is_some()) {
+            DepthAttachment da = desc.depth_attachment.unwrap();
+            depth_id = da.texture.id;
+            depth_load = load_u32(da.load);
+            dv = da.clear_depth;
+            st_load = load_u32(da.stencil_load);
+            st_v = da.clear_stencil;
+        }
+        gl.vx_gl_begin_render_pass(c, color_id, color_load, cr, cg, cb, ca, resolve_id, depth_id, depth_load, dv, st_load, st_v);
+    }
+}
+
+pub void cmd_end_render_pass(mut OpenGLBackend* self, u32 cmd) {
+    _ = cmd;
+    if (mut gl.vx_gl_ctx* c = cur(self)) gl.vx_gl_end_render_pass(c);
+}
+
+pub void cmd_set_viewport(mut OpenGLBackend* self, u32 cmd, f32 x, f32 y, f32 w, f32 h, f32 min_depth, f32 max_depth) {
+    _ = cmd; _ = min_depth; _ = max_depth;
+    if (mut gl.vx_gl_ctx* c = cur(self)) gl.vx_gl_viewport(c, x as i32, y as i32, w as i32, h as i32, min_depth, max_depth);
+}
+
+pub void cmd_set_scissor(mut OpenGLBackend* self, u32 cmd, i32 x, i32 y, u32 w, u32 h) {
+    _ = cmd;
+    if (mut gl.vx_gl_ctx* c = cur(self)) gl.vx_gl_scissor(c, x, y, w as i32, h as i32);
+}
+
+pub void cmd_bind_raster_pipeline(mut OpenGLBackend* self, u32 cmd, PipelineHandle pipe) {
+    _ = cmd;
+    if (mut gl.vx_gl_ctx* c = cur(self)) gl.vx_gl_bind_pipeline(c, pipe.id);
+}
+
+pub void cmd_bind_compute_pipeline(mut OpenGLBackend* self, u32 cmd, PipelineHandle pipe) {
+    _ = cmd;
+    if (mut gl.vx_gl_ctx* c = cur(self)) gl.vx_gl_bind_pipeline(c, pipe.id);
+}
+
+pub void cmd_bind_rt_pipeline(mut OpenGLBackend* self, u32 cmd, PipelineHandle pipe) {
+    _ = self; _ = cmd; _ = pipe;
+}
+
+pub void cmd_push_constants(mut OpenGLBackend* self, u32 cmd, u8[] data) {
+    _ = cmd;
+    if (mut gl.vx_gl_ctx* c = cur(self)) {
+        if (data.len > 0) gl.vx_gl_push_constants(c, &data[0], data.len);
+    }
+}
+
+pub void cmd_bind_vertex_buffer(mut OpenGLBackend* self, u32 cmd, u32 slot, BufferHandle buf, usize offset) {
+    _ = cmd; _ = slot;
+    if (mut gl.vx_gl_ctx* c = cur(self)) gl.vx_gl_bind_vertex_buffer(c, buf.id, offset);
+}
+
+pub void cmd_bind_index_buffer(mut OpenGLBackend* self, u32 cmd, BufferHandle buf, usize offset, IndexType idx_type) {
+    _ = cmd;
+    if (mut gl.vx_gl_ctx* c = cur(self)) {
+        mut u32 is_u16 = 0;
+        match (idx_type) { IndexType.U16 => is_u16 = 1, IndexType.U32 => is_u16 = 0, }
+        gl.vx_gl_bind_index_buffer(c, buf.id, offset, is_u16);
+    }
+}
+
+pub void cmd_draw(mut OpenGLBackend* self, u32 cmd, u32 vertex_count, u32 instance_count, u32 first_vertex, u32 first_instance) {
+    _ = cmd; _ = instance_count; _ = first_instance;
+    if (mut gl.vx_gl_ctx* c = cur(self)) gl.vx_gl_draw(c, vertex_count, first_vertex);
+}
+
+pub void cmd_draw_indexed(mut OpenGLBackend* self, u32 cmd, u32 index_count, u32 instance_count, u32 first_index, i32 vertex_offset, u32 first_instance) {
+    _ = cmd; _ = instance_count; _ = vertex_offset; _ = first_instance;
+    if (mut gl.vx_gl_ctx* c = cur(self)) gl.vx_gl_draw_indexed(c, index_count, first_index);
+}
+
+pub void cmd_dispatch(mut OpenGLBackend* self, u32 cmd, u32 group_x, u32 group_y, u32 group_z) {
+    _ = cmd;
+    if (mut gl.vx_gl_ctx* c = cur(self)) gl.vx_gl_dispatch(c, group_x, group_y, group_z);
+}
+
+pub void cmd_build_blas(mut OpenGLBackend* self, u32 cmd, BlasHandle blas) { _ = self; _ = cmd; _ = blas; }
+pub void cmd_build_tlas(mut OpenGLBackend* self, u32 cmd, TlasHandle tlas, RtInstance[] instances) { _ = self; _ = cmd; _ = tlas; _ = instances; }
+pub void cmd_trace_rays(mut OpenGLBackend* self, u32 cmd, u32 width, u32 height, u32 depth) { _ = self; _ = cmd; _ = width; _ = height; _ = depth; }
+
+pub void cmd_copy_buffer(mut OpenGLBackend* self, u32 cmd, BufferHandle src, usize src_off, BufferHandle dst, usize dst_off, usize size) {
+    _ = cmd;
+    if (mut gl.vx_gl_ctx* c = cur(self)) gl.vx_gl_copy_buffer(c, src.id, src_off, dst.id, dst_off, size);
+}
+
+pub void cmd_barrier(mut OpenGLBackend* self, u32 cmd, Barrier barrier) {
+    _ = cmd; _ = barrier;
+    if (mut gl.vx_gl_ctx* c = cur(self)) gl.vx_gl_barrier(c);
+}
+
+/// GL synchronises resources itself except for shader writes (storage buffers/images), which
+/// need glMemoryBarrier before anything reads them.
+pub void cmd_resource_barriers(mut OpenGLBackend* self, u32 cmd, TextureBarrier[] textures, BufferBarrier[] buffers) {
+    _ = cmd;
+    mut bool shader_write = false;
+    for (t in textures) if (t.before == ResourceState.ShaderWrite) shader_write = true;
+    for (b in buffers) if (b.before == ResourceState.ShaderWrite) shader_write = true;
+    if (!shader_write) return;
+    if (mut gl.vx_gl_ctx* c = cur(self)) gl.vx_gl_barrier(c);
+}
+
+pub void cmd_set_stencil_reference(mut OpenGLBackend* self, u32 cmd, u32 reference) {
+    _ = cmd;
+    if (mut gl.vx_gl_ctx* c = cur(self)) gl.vx_gl_set_stencil_reference(c, reference);
+}
+
+pub void cmd_draw_indirect(mut OpenGLBackend* self, u32 cmd, bool indexed, BufferHandle args, usize offset, u32 draw_count, u32 stride, BufferHandle count, usize count_offset) {
+    _ = cmd;
+    if (mut gl.vx_gl_ctx* c = cur(self)) gl.vx_gl_draw_indirect(c, indexed, args.id, offset, draw_count, stride, count.id, count_offset);
+}
+
+pub void cmd_dispatch_indirect(mut OpenGLBackend* self, u32 cmd, BufferHandle args, usize offset) {
+    _ = cmd;
+    if (mut gl.vx_gl_ctx* c = cur(self)) gl.vx_gl_dispatch_indirect(c, args.id, offset);
+}
+
+pub void cmd_copy_buffer_to_texture(mut OpenGLBackend* self, u32 cmd, BufferTextureLayout src, TextureHandle dst, TextureRegion region) {
+    _ = cmd;
+    if (mut gl.vx_gl_ctx* c = cur(self)) {
+        gl.vx_gl_region_in r = region_in(region);
+        gl.vx_gl_copy_buffer_to_texture(c, src.buffer.id, src.offset, src.bytes_per_row, src.rows_per_image, dst.id, &r);
+    }
+}
+
+pub void cmd_copy_texture_to_buffer(mut OpenGLBackend* self, u32 cmd, TextureHandle src, TextureRegion region, BufferTextureLayout dst) {
+    _ = cmd;
+    if (mut gl.vx_gl_ctx* c = cur(self)) {
+        gl.vx_gl_region_in r = region_in(region);
+        gl.vx_gl_copy_texture_to_buffer(c, src.id, &r, dst.buffer.id, dst.offset, dst.bytes_per_row, dst.rows_per_image);
+    }
+}
+
+pub void cmd_copy_texture(mut OpenGLBackend* self, u32 cmd, TextureHandle src, TextureRegion src_region, TextureHandle dst, TextureRegion dst_region) {
+    _ = cmd;
+    if (mut gl.vx_gl_ctx* c = cur(self)) {
+        gl.vx_gl_region_in sr = region_in(src_region);
+        gl.vx_gl_region_in dr = region_in(dst_region);
+        gl.vx_gl_copy_texture(c, src.id, &sr, dst.id, &dr);
+    }
+}
+
+pub void cmd_blit_texture(mut OpenGLBackend* self, u32 cmd, TextureHandle src, TextureRegion src_region, TextureHandle dst, TextureRegion dst_region, Filter filter) {
+    _ = cmd;
+    if (mut gl.vx_gl_ctx* c = cur(self)) {
+        gl.vx_gl_region_in sr = region_in(src_region);
+        gl.vx_gl_region_in dr = region_in(dst_region);
+        gl.vx_gl_blit_texture(c, src.id, &sr, dst.id, &dr, filter_u32(filter));
+    }
+}
+
+pub void cmd_generate_mipmaps(mut OpenGLBackend* self, u32 cmd, TextureHandle tex) {
+    _ = cmd;
+    if (mut gl.vx_gl_ctx* c = cur(self)) gl.vx_gl_generate_mipmaps(c, tex.id);
+}
+
+/// GL query objects need no reset.
+pub void cmd_reset_queries(mut OpenGLBackend* self, u32 cmd, QuerySetHandle qs, u32 first, u32 count) {
+    _ = self; _ = cmd; _ = qs; _ = first; _ = count;
+}
+
+pub void cmd_write_timestamp(mut OpenGLBackend* self, u32 cmd, QuerySetHandle qs, u32 index) {
+    _ = cmd;
+    if (mut gl.vx_gl_ctx* c = cur(self)) gl.vx_gl_write_timestamp(c, qs.id, index);
+}
+
+pub void cmd_push_debug_group(mut OpenGLBackend* self, u32 cmd, string label) {
+    _ = cmd;
+    if (mut gl.vx_gl_ctx* c = cur(self)) gl.vx_gl_push_debug_group(c, label.ptr as char*, label.len);
+}
+
+pub void cmd_pop_debug_group(mut OpenGLBackend* self, u32 cmd) {
+    _ = cmd;
+    if (mut gl.vx_gl_ctx* c = cur(self)) gl.vx_gl_pop_debug_group(c);
+}
+
+pub void cmd_insert_debug_marker(mut OpenGLBackend* self, u32 cmd, string label) {
+    _ = cmd;
+    if (mut gl.vx_gl_ctx* c = cur(self)) gl.vx_gl_insert_debug_marker(c, label.ptr as char*, label.len);
+}
+
+pub Result<u64, GpuError> cmd_submit(mut OpenGLBackend* self, u32[] cmds, bool wait) {
+    for (id in cmds) if (id == 0) return err(GpuError.InvalidArgument);
+    if (mut gl.vx_gl_ctx* c = cur(self)) {
+        u64 v = gl.vx_gl_submit(c, wait);
+        if (v == 0) return err(GpuError.DeviceLost);
+        return ok(v);
+    }
+    return err(GpuError.DeviceLost);
+}

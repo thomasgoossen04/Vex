@@ -1,0 +1,67 @@
+/// `geom`: a Vex library callable from C. `vmm build` writes `target/debug/libgeom.a` and the header
+/// `target/debug/geom.h` generated from the `clib` module below; `c/main.c` uses them:
+///
+///     vmm build
+///     cc c/main.c -Itarget/debug target/debug/libgeom.a -lm -o demo && ./demo
+clib module geom;
+
+import std.math;
+
+/// A point in the plane.
+pub struct Point {
+    pub f64 x;
+    pub f64 y;
+}
+
+/// How `distance` measures.
+pub enum Metric { Euclidean, Manhattan }
+
+/// A growable polygon; C only sees an opaque `geom_Polygon*`.
+pub struct Polygon {
+    Point[64] points;
+    usize len;
+}
+
+/// Distance between `a` and `b`.
+pub f64 distance(Point a, Point b, Metric m) {
+    f64 dx = a.x - b.x;
+    f64 dy = a.y - b.y;
+    match (m) {
+        Metric.Euclidean => return math.sqrt_f64(dx * dx + dy * dy),
+        Metric.Manhattan => return math.abs_f64(dx) + math.abs_f64(dy),
+    }
+}
+
+/// Appends `p`; returns false when the polygon is full.
+@c_name("geom_polygon_push") pub bool push(mut Polygon* self, Point p) {
+    if (self.len == self.points.len) return false;
+    self.points[self.len] = p;
+    self.len += 1;
+    return true;
+}
+
+/// Area of the polygon (shoelace formula).
+@c_name("geom_polygon_area") pub f64 area(Polygon* self) {
+    mut f64 twice = 0;
+    for (i in 0 as usize..self.len) {
+        Point a = self.points[i];
+        Point b = self.points[(i + 1) % self.len];
+        twice += a.x * b.y - b.x * a.y;
+    }
+    return math.abs_f64(twice) / 2;
+}
+
+/// Size of `Polygon` in bytes, so C can allocate one.
+pub usize polygon_size() {
+    return @sizeof(Polygon);
+}
+
+test "area of a unit square" {
+    mut Polygon sq = Polygon {};
+    _ = sq.push(Point { x: 0, y: 0 });
+    _ = sq.push(Point { x: 1, y: 0 });
+    _ = sq.push(Point { x: 1, y: 1 });
+    _ = sq.push(Point { x: 0, y: 1 });
+    assert_eq(sq.area(), 1.0);
+    assert_eq(distance(Point { x: 0, y: 0 }, Point { x: 3, y: 4 }, Metric.Euclidean), 5.0);
+}

@@ -1,0 +1,17 @@
+// torture: expect_fail
+// torture: expect_error: E0595
+// Using a @borrow pointer from List.first() after push() may have reallocated.
+
+module memsafety_list_first_across_push;
+import std.collections.list;
+import std.collections.list.List;
+int main() {
+    mut List<int> xs = list.create<int>(ctx.allocator);
+    defer xs.destroy();
+    _ = xs.push(1);
+    if (int* f = xs.first()) {
+        for (i in 0..1000) { _ = xs.push(i); }
+        return *f;
+    }
+    return 0;
+}

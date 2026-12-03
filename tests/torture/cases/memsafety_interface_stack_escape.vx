@@ -1,0 +1,13 @@
+// torture: expect_fail
+// torture: expect_error: E0515
+// Returning an interface value that points at a local.
+
+module memsafety_interface_stack_escape;
+interface Shape { f32 area(self); }
+struct Sq : Shape { f32 s; }
+f32 area(Sq* self) { return self.s * self.s; }
+Shape leak() {
+    Sq q = Sq { s: 2.0 };
+    return &q;
+}
+int main() { return leak().area() as int; }

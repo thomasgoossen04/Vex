@@ -1,0 +1,428 @@
+/// On-disk page format of `std.kv` (internal; the stable API is `std.kv`).
+///
+/// All integers are little-endian. A file is an array of `page_size` pages; pages 0 and 1 are the two
+/// meta pages, written alternately. Every other page starts with a 16-byte header:
+///
+/// | bytes | field |
+/// |---|---|
+/// | 0 | kind: 1 leaf, 2 branch, 3 overflow, 4 list |
+/// | 2..4 | entry count (leaf, branch, list) |
+/// | 4..8 | payload bytes (overflow) |
+/// | 8..16 | id of the transaction that wrote the page |
+///
+/// Leaf and branch pages hold a slot array of `u16` cell offsets after the header, then the cells in key
+/// order. A leaf cell is `u16 key_len, u8 flags, u32 value_len`, then for an overflow value `u64 page,
+/// u32 crc`, then the key and (inline) value bytes. A branch cell is `u16 key_len, u64 child, u32 crc`,
+/// then the key; cell 0's key is ignored (it covers everything below cell 1's key). Overflow and list
+/// pages continue the header with `u64 next, u32 next_crc` (bytes 16..28) and data from byte 32.
+///
+/// Checksums are CRC-32C of the whole page and are stored by whoever points at the page (parent cell,
+/// previous chain page, or meta page), so misplaced and lost writes are detected as well as bit rot.
+module std.kv.page;
+
+import std.bytes;
+import std.core.*;
+import std.hash;
+
+/// Page kinds (header byte 0).
+pub u8 KIND_LEAF = 1;
+pub u8 KIND_BRANCH = 2;
+pub u8 KIND_OVERFLOW = 3;
+pub u8 KIND_LIST = 4;
+
+/// Bytes of the common page header.
+pub usize HEADER = 16;
+/// Bytes of the overflow / list page header (common header + next page + next crc + padding).
+pub usize CHAIN_HEADER = 32;
+/// Bytes of one list entry (`u64 a, u64 b`).
+pub usize LIST_ENTRY = 16;
+/// Fixed part of a leaf cell (`u16 key_len, u8 flags, u32 value_len`).
+pub usize LEAF_CELL = 7;
+/// Extra bytes of a leaf cell whose value lives in an overflow chain (`u64 page, u32 crc`).
+pub usize OVERFLOW_REF = 12;
+/// Fixed part of a branch cell (`u16 key_len, u64 child, u32 crc`).
+pub usize BRANCH_CELL = 14;
+/// Leaf cell flag: the value is stored in an overflow chain.
+pub u8 FLAG_OVERFLOW = 1;
+
+/// Smallest and largest supported page sizes.
+pub usize MIN_PAGE_SIZE = 1024;
+pub usize MAX_PAGE_SIZE = 65536;
+
+/// Meta page magic (`"VEXKVDB\0"` as a little-endian `u64`).
+pub u64 MAGIC = 0x0042_4456_4b58_4556;
+/// On-disk format version.
+pub u32 FORMAT_VERSION = 1;
+/// Bytes of a meta page covered by its checksum (stored at `META_BYTES`).
+pub usize META_BYTES = 508;
+/// Most commits a meta page records (the current one plus `MAX_HISTORY` older ones).
+pub usize MAX_HISTORY = 7;
+
+/// Largest cell, so that every leaf or branch page holds at least four cells.
+pub usize max_cell(usize page_size) {
+    return (page_size - HEADER) / 4 - 2;
+}
+
+/// Largest key for `page_size` (a leaf cell with an overflow value must still fit `max_cell`).
+pub usize max_key(usize page_size) {
+    return max_cell(page_size) - LEAF_CELL - OVERFLOW_REF;
+}
+
+/// Payload bytes an overflow page carries.
+pub usize overflow_capacity(usize page_size) {
+    return page_size - CHAIN_HEADER;
+}
+
+/// Entries a list page carries.
+pub usize list_capacity(usize page_size) {
+    return (page_size - CHAIN_HEADER) / LIST_ENTRY;
+}
+
+/// CRC-32C of a whole page.
+pub u32 checksum(u8[] page) {
+    return hash.crc32c(page);
+}
+
+// ----- header -----
+
+/// Clears `p` and writes a page header.
+pub void init(mut u8[] p, u8 kind, u64 txn) {
+    bytes.fill(p, 0);
+    p[0] = kind;
+    bytes.put_u64_le(@slice(&mut p[8], 8), txn);
+}
+
+/// Page kind byte.
+pub u8 kind(u8[] p) {
+    return p[0];
+}
+
+/// Entry count of a leaf, branch or list page.
+pub usize count(u8[] p) {
+    return bytes.get_u16_le(p[2..4]) as usize;
+}
+
+/// Sets the entry count.
+pub void set_count(mut u8[] p, usize n) {
+    assert(n <= 0xffff, "page entry count fits u16");
+    bytes.put_u16_le(@slice(&mut p[2], 2), n as u16);
+}
+
+/// Transaction that wrote the page.
+pub u64 txn(u8[] p) {
+    return bytes.get_u64_le(p[8..16]);
+}
+
+/// Offset of cell `i` (from the slot array).
+pub usize slot(u8[] p, usize i) {
+    usize at = HEADER + 2 * i;
+    return bytes.get_u16_le(p[at..(at + 2)]) as usize;
+}
+
+/// Writes the slot of cell `i`.
+pub void set_slot(mut u8[] p, usize i, usize off) {
+    assert(off < p.len, "cell offset inside the page");
+    bytes.put_u16_le(@slice(&mut p[HEADER + 2 * i], 2), off as u16);
+}
+
+// ----- leaf cells -----
+
+/// Size of a leaf cell (inline value, or overflow reference when `overflow`).
+pub usize leaf_cell_size(usize key_len, usize val_len, bool overflow) {
+    if (overflow) return LEAF_CELL + OVERFLOW_REF + key_len;
+    return LEAF_CELL + key_len + val_len;
+}
+
+/// Key of leaf cell `i`.
+pub u8[] leaf_key(u8[] p, usize i) {
+    usize o = slot(p, i);
+    usize klen = bytes.get_u16_le(p[o..(o + 2)]) as usize;
+    usize start = o + LEAF_CELL + if_overflow(p, o);
+    return p[start..(start + klen)];
+}
+
+/// Extra reference bytes of the leaf cell at `o`.
+usize if_overflow(u8[] p, usize o) {
+    if ((p[o + 2] & FLAG_OVERFLOW) != 0) return OVERFLOW_REF;
+    return 0;
+}
+
+/// `true` when leaf cell `i` stores its value in an overflow chain.
+pub bool leaf_is_overflow(u8[] p, usize i) {
+    return (p[slot(p, i) + 2] & FLAG_OVERFLOW) != 0;
+}
+
+/// Value length of leaf cell `i` (total length for an overflow value).
+pub usize leaf_val_len(u8[] p, usize i) {
+    usize o = slot(p, i);
+    return bytes.get_u32_le(p[(o + 3)..(o + 7)]) as usize;
+}
+
+/// Inline value of leaf cell `i`.
+pub u8[] leaf_val(u8[] p, usize i) {
+    assert(!leaf_is_overflow(p, i), "leaf_val on an overflow cell");
+    usize o = slot(p, i);
+    usize klen = bytes.get_u16_le(p[o..(o + 2)]) as usize;
+    usize vlen = leaf_val_len(p, i);
+    usize start = o + LEAF_CELL + klen;
+    return p[start..(start + vlen)];
+}
+
+/// First overflow page of leaf cell `i`.
+pub u64 leaf_ovf_page(u8[] p, usize i) {
+    usize o = slot(p, i) + LEAF_CELL;
+    return bytes.get_u64_le(p[o..(o + 8)]);
+}
+
+/// Checksum of the first overflow page of leaf cell `i`.
+pub u32 leaf_ovf_crc(u8[] p, usize i) {
+    usize o = slot(p, i) + LEAF_CELL + 8;
+    return bytes.get_u32_le(p[o..(o + 4)]);
+}
+
+/// Writes leaf cell `i` at offset `off` and returns the offset after it. For an overflow value pass
+/// `val` empty and the chain's `ovf_page` / `ovf_crc` / total `val_len`.
+pub usize put_leaf_cell(
+    mut u8[] p, usize i, usize off, u8[] key, u8[] val, bool overflow, u64 ovf_page, u32 ovf_crc, usize val_len
+) {
+    usize size = leaf_cell_size(key.len, val.len, overflow);
+    assert(off + size <= p.len, "leaf cell fits the page");
+    set_slot(p, i, off);
+    bytes.put_u16_le(@slice(&mut p[off], 2), key.len as u16);
+    mut usize at = off + LEAF_CELL;
+    if (overflow) {
+        p[off + 2] = FLAG_OVERFLOW;
+        bytes.put_u64_le(@slice(&mut p[at], 8), ovf_page);
+        bytes.put_u32_le(@slice(&mut p[at + 8], 4), ovf_crc);
+        at += OVERFLOW_REF;
+    }
+    bytes.put_u32_le(@slice(&mut p[off + 3], 4), val_len as u32);
+    _ = bytes.copy(@slice(&mut p[at], key.len), key);
+    at += key.len;
+    if (!overflow && val.len > 0) {
+        _ = bytes.copy(@slice(&mut p[at], val.len), val);
+        at += val.len;
+    }
+    return at;
+}
+
+// ----- branch cells -----
+
+/// Size of a branch cell.
+pub usize branch_cell_size(usize key_len) {
+    return BRANCH_CELL + key_len;
+}
+
+/// Separator key of branch cell `i`.
+pub u8[] branch_key(u8[] p, usize i) {
+    usize o = slot(p, i);
+    usize klen = bytes.get_u16_le(p[o..(o + 2)]) as usize;
+    return p[(o + BRANCH_CELL)..(o + BRANCH_CELL + klen)];
+}
+
+/// Child page of branch cell `i`.
+pub u64 branch_child(u8[] p, usize i) {
+    usize o = slot(p, i) + 2;
+    return bytes.get_u64_le(p[o..(o + 8)]);
+}
+
+/// Child checksum of branch cell `i`.
+pub u32 branch_crc(u8[] p, usize i) {
+    usize o = slot(p, i) + 10;
+    return bytes.get_u32_le(p[o..(o + 4)]);
+}
+
+/// Writes branch cell `i` at `off` and returns the offset after it.
+pub usize put_branch_cell(mut u8[] p, usize i, usize off, u8[] key, u64 child, u32 crc) {
+    usize size = branch_cell_size(key.len);
+    assert(off + size <= p.len, "branch cell fits the page");
+    set_slot(p, i, off);
+    bytes.put_u16_le(@slice(&mut p[off], 2), key.len as u16);
+    bytes.put_u64_le(@slice(&mut p[off + 2], 8), child);
+    bytes.put_u32_le(@slice(&mut p[off + 10], 4), crc);
+    _ = bytes.copy(@slice(&mut p[off + BRANCH_CELL], key.len), key);
+    return off + size;
+}
+
+/// Index of the child of branch page `p` that covers `key`: the last cell whose separator is `<= key`
+/// (cell 0 covers everything below cell 1).
+pub usize branch_search(u8[] p, u8[] key) {
+    usize n = count(p);
+    assert(n > 0, "branch page has children");
+    mut usize lo = 1;
+    mut usize hi = n;
+    while (lo < hi) {
+        usize mid = lo + (hi - lo) / 2;
+        if (bytes.compare(branch_key(p, mid), key) == Ordering.Greater) hi = mid;
+        else lo = mid + 1;
+    }
+    return lo - 1;
+}
+
+/// Position of `key` in leaf page `p`: `found` and its index, or the index it would be inserted at.
+pub struct Search {
+    pub bool found;
+    pub usize index;
+}
+
+/// Binary-searches leaf page `p` for `key`.
+pub Search leaf_search(u8[] p, u8[] key) {
+    mut usize lo = 0;
+    mut usize hi = count(p);
+    while (lo < hi) {
+        usize mid = lo + (hi - lo) / 2;
+        Ordering c = bytes.compare(leaf_key(p, mid), key);
+        if (c == Ordering.Equal) return Search { found: true, index: mid };
+        if (c == Ordering.Less) lo = mid + 1;
+        else hi = mid;
+    }
+    return Search { found: false, index: lo };
+}
+
+// ----- chain pages (overflow, list) -----
+
+/// Next page of an overflow / list chain (0 = end).
+pub u64 chain_next(u8[] p) {
+    return bytes.get_u64_le(p[16..24]);
+}
+
+/// Checksum of the next chain page.
+pub u32 chain_next_crc(u8[] p) {
+    return bytes.get_u32_le(p[24..28]);
+}
+
+/// Links a chain page to its successor.
+pub void set_chain_next(mut u8[] p, u64 next, u32 next_crc) {
+    bytes.put_u64_le(@slice(&mut p[16], 8), next);
+    bytes.put_u32_le(@slice(&mut p[24], 4), next_crc);
+}
+
+/// Payload bytes of an overflow page.
+pub u8[] overflow_data(u8[] p) {
+    usize n = bytes.get_u32_le(p[4..8]) as usize;
+    assert(CHAIN_HEADER + n <= p.len, "overflow payload inside the page");
+    return p[CHAIN_HEADER..(CHAIN_HEADER + n)];
+}
+
+/// Stores `data` as the payload of overflow page `p`.
+pub void set_overflow_data(mut u8[] p, u8[] data) {
+    assert(CHAIN_HEADER + data.len <= p.len, "overflow payload fits the page");
+    bytes.put_u32_le(@slice(&mut p[4], 4), data.len as u32);
+    if (data.len > 0) _ = bytes.copy(@slice(&mut p[CHAIN_HEADER], data.len), data);
+}
+
+/// First word of list entry `i`.
+pub u64 list_a(u8[] p, usize i) {
+    usize o = CHAIN_HEADER + i * LIST_ENTRY;
+    return bytes.get_u64_le(p[o..(o + 8)]);
+}
+
+/// Second word of list entry `i`.
+pub u64 list_b(u8[] p, usize i) {
+    usize o = CHAIN_HEADER + i * LIST_ENTRY + 8;
+    return bytes.get_u64_le(p[o..(o + 8)]);
+}
+
+/// Writes list entry `i`.
+pub void set_list(mut u8[] p, usize i, u64 a, u64 b) {
+    usize o = CHAIN_HEADER + i * LIST_ENTRY;
+    assert(o + LIST_ENTRY <= p.len, "list entry fits the page");
+    bytes.put_u64_le(@slice(&mut p[o], 8), a);
+    bytes.put_u64_le(@slice(&mut p[o + 8], 8), b);
+}
+
+// ----- meta pages -----
+
+/// One committed state: transaction id, catalog root and file high-water mark.
+pub struct Commit {
+    pub u64 txn;
+    pub u64 catalog_root;
+    pub u32 catalog_crc;
+    pub u64 page_count;
+}
+
+/// Decoded meta page.
+pub struct Meta {
+    pub u32 page_size;
+    pub Commit cur;
+    /// Free-page list chain (entries: page, txn that freed it).
+    pub u64 freelist_page;
+    pub u32 freelist_crc;
+    pub u64 freelist_count;
+    /// Chain of the pages written by `cur` (entries: page, crc), verified when opening.
+    pub u64 dirty_page;
+    pub u32 dirty_crc;
+    pub u64 dirty_count;
+    /// Older commits kept for rollback, newest first.
+    pub usize history_len;
+    pub Commit[7] history;
+}
+
+/// Writes commit record `c` at byte `o`.
+void put_commit(mut u8[] p, usize o, Commit c) {
+    bytes.put_u64_le(@slice(&mut p[o], 8), c.txn);
+    bytes.put_u64_le(@slice(&mut p[o + 8], 8), c.catalog_root);
+    bytes.put_u64_le(@slice(&mut p[o + 16], 8), c.page_count);
+    bytes.put_u32_le(@slice(&mut p[o + 24], 4), c.catalog_crc);
+}
+
+/// Reads the commit record at byte `o`.
+Commit get_commit(u8[] p, usize o) {
+    return Commit {
+        txn: bytes.get_u64_le(p[o..(o + 8)]),
+        catalog_root: bytes.get_u64_le(p[(o + 8)..(o + 16)]),
+        page_count: bytes.get_u64_le(p[(o + 16)..(o + 24)]),
+        catalog_crc: bytes.get_u32_le(p[(o + 24)..(o + 28)]),
+    };
+}
+
+/// Serializes `m` into meta page `p` (at least `META_BYTES + 4` bytes; the rest is zeroed).
+pub void encode_meta(Meta* m, mut u8[] p) {
+    assert(p.len >= META_BYTES + 4, "meta page holds the meta record");
+    assert(m.history_len <= MAX_HISTORY, "meta history fits");
+    bytes.fill(p, 0);
+    bytes.put_u64_le(@slice(&mut p[0], 8), MAGIC);
+    bytes.put_u32_le(@slice(&mut p[8], 4), FORMAT_VERSION);
+    bytes.put_u32_le(@slice(&mut p[12], 4), m.page_size);
+    put_commit(p, 16, m.cur);
+    bytes.put_u64_le(@slice(&mut p[48], 8), m.freelist_page);
+    bytes.put_u32_le(@slice(&mut p[56], 4), m.freelist_crc);
+    bytes.put_u64_le(@slice(&mut p[64], 8), m.freelist_count);
+    bytes.put_u64_le(@slice(&mut p[72], 8), m.dirty_page);
+    bytes.put_u32_le(@slice(&mut p[80], 4), m.dirty_crc);
+    bytes.put_u64_le(@slice(&mut p[88], 8), m.dirty_count);
+    bytes.put_u32_le(@slice(&mut p[96], 4), m.history_len as u32);
+    for (i in 0..m.history_len) { put_commit(p, 104 + 32 * i, m.history[i]); }
+    bytes.put_u32_le(@slice(&mut p[META_BYTES], 4), hash.crc32c(p[0..META_BYTES]));
+}
+
+/// Why a meta page was rejected.
+pub enum MetaError {
+    /// Wrong magic or checksum (never written, torn, or damaged).
+    Invalid,
+    /// A valid meta page of an unsupported format version.
+    Version,
+}
+
+/// Decodes and checks a meta page.
+pub Result<Meta, MetaError> decode_meta(u8[] p) {
+    if (p.len < META_BYTES + 4) return err(MetaError.Invalid);
+    if (bytes.get_u64_le(p[0..8]) != MAGIC) return err(MetaError.Invalid);
+    u32 crc = bytes.get_u32_le(p[META_BYTES..(META_BYTES + 4)]);
+    if (crc != hash.crc32c(p[0..META_BYTES])) return err(MetaError.Invalid);
+    if (bytes.get_u32_le(p[8..12]) != FORMAT_VERSION) return err(MetaError.Version);
+    mut Meta m = Meta {
+        page_size: bytes.get_u32_le(p[12..16]),
+        cur: get_commit(p, 16),
+        freelist_page: bytes.get_u64_le(p[48..56]),
+        freelist_crc: bytes.get_u32_le(p[56..60]),
+        freelist_count: bytes.get_u64_le(p[64..72]),
+        dirty_page: bytes.get_u64_le(p[72..80]),
+        dirty_crc: bytes.get_u32_le(p[80..84]),
+        dirty_count: bytes.get_u64_le(p[88..96]),
+        history_len: bytes.get_u32_le(p[96..100]) as usize,
+    };
+    if (m.history_len > MAX_HISTORY) return err(MetaError.Invalid);
+    for (i in 0..m.history_len) { m.history[i] = get_commit(p, 104 + 32 * i); }
+    return ok(m);
+}

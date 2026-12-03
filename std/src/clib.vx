@@ -1,0 +1,15 @@
+/// Prelude of `clib` modules ([clib modules](spec:module-kinds/clib-modules)): imported implicitly as `import std.clib.*;` into every
+/// `clib module` file.
+///
+/// ```vex
+/// clib module mylib;
+///
+/// @c_name("mylib_version") pub int version() { return 3; }
+/// ```
+module std.clib;
+
+/// Exports a function, struct, enum or global of a `clib` module under `name` instead of its
+/// mangled C name (`mylib_add`).
+pub attribute c_name {
+    pub string name;
+}

@@ -1,0 +1,210 @@
+/// Hashing utilities: FNV-1a (32/64-bit), 64-bit fast byte hash (`wyhash`), CRC32, CRC32C, integer mixing,
+/// typed hash helpers, and an incremental `Hasher`.
+///
+/// ```vex
+/// import std.hash;
+///
+/// u64 h = hash.hash_string("player_1");
+/// u8[4] bytes = [1, 2, 3, 4];
+/// u32 crc = hash.crc32(bytes);
+/// ```
+module std.hash;
+
+import std.string;
+
+@c_import("vx_crc32c.h") as crcsys;
+
+/// 32-bit FNV-1a offset basis.
+pub u32 FNV32_OFFSET = 0x811c9dc5;
+/// 32-bit FNV-1a prime multiplier.
+pub u32 FNV32_PRIME = 0x01000193;
+
+/// 64-bit FNV-1a offset basis.
+pub u64 FNV64_OFFSET = 0xcbf29ce484222325;
+/// 64-bit FNV-1a prime multiplier.
+pub u64 FNV64_PRIME = 0x00000100000001b3;
+
+/// Computes the 32-bit FNV-1a hash of `bytes`.
+pub u32 fnv1a_32(u8[] bytes) {
+    mut u32 h = FNV32_OFFSET;
+    for (b in bytes) {
+        h ^= b as u32;
+        h *= FNV32_PRIME;
+    }
+    return h;
+}
+
+/// Computes the 64-bit FNV-1a hash of `bytes`.
+pub u64 fnv1a_64(u8[] bytes) {
+    mut u64 h = FNV64_OFFSET;
+    for (b in bytes) {
+        h ^= b as u64;
+        h *= FNV64_PRIME;
+    }
+    return h;
+}
+
+/// Avalanche finalizer (64-bit bit mixer) suitable for integer keys and hash combining.
+pub u64 mix64(u64 x) {
+    mut u64 z = x + 0x9e3779b97f4a7c15;
+    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9;
+    z = (z ^ (z >> 27)) * 0x94d049bb133111eb;
+    return z ^ (z >> 31);
+}
+
+/// Combines an existing hash `seed` with another 64-bit hash `value`.
+pub u64 combine(u64 seed, u64 value) {
+    return mix64(seed ^ (value + 0x9e3779b97f4a7c15 + (seed << 6) + (seed >> 2)));
+}
+
+/// Reads up to 8 bytes in little-endian order starting at `bytes[off]`.
+u64 read_le64(u8[] bytes, usize off) {
+    return (bytes[off] as u64)
+        | ((bytes[off + 1] as u64) << 8)
+        | ((bytes[off + 2] as u64) << 16)
+        | ((bytes[off + 3] as u64) << 24)
+        | ((bytes[off + 4] as u64) << 32)
+        | ((bytes[off + 5] as u64) << 40)
+        | ((bytes[off + 6] as u64) << 48)
+        | ((bytes[off + 7] as u64) << 56);
+}
+
+/// Reads 4 bytes in little-endian order starting at `bytes[off]`.
+u64 read_le32(u8[] bytes, usize off) {
+    return (bytes[off] as u64)
+        | ((bytes[off + 1] as u64) << 8)
+        | ((bytes[off + 2] as u64) << 16)
+        | ((bytes[off + 3] as u64) << 24);
+}
+
+/// Fast 64-bit seeded byte hash (processes 8-byte blocks with 64-bit mixing).
+pub u64 wyhash(u8[] bytes, u64 seed) {
+    mut u64 h = seed ^ ((bytes.len as u64) * 0x9e3779b97f4a7c15);
+    mut usize off = 0;
+    while (off + 8 <= bytes.len) {
+        u64 w = read_le64(bytes, off);
+        h = mix64(h ^ w);
+        off += 8;
+    }
+    usize rem = bytes.len - off;
+    if (rem >= 4) {
+        u64 lo = read_le32(bytes, off);
+        u64 hi = read_le32(bytes, bytes.len - 4);
+        h = mix64(h ^ ((hi << 32) | lo));
+    } else if (rem > 0) {
+        u64 tail = ((bytes[off] as u64) << 16)
+            | ((bytes[off + (rem >> 1)] as u64) << 8)
+            | (bytes[bytes.len - 1] as u64);
+        h = mix64(h ^ tail);
+    }
+    return mix64(h ^ (bytes.len as u64));
+}
+
+/// Computes the IEEE 802.3 CRC-32 checksum of `bytes` (polynomial `0xEDB88320`, nibble table).
+pub u32 crc32(u8[] bytes) {
+    u32[16] tbl = [
+        0x00000000, 0x1db71064, 0x3b6e20c8, 0x26d930ac,
+        0x76dc4190, 0x6b6b51f4, 0x4db26158, 0x5005713c,
+        0xedb88320, 0xf00f9344, 0xd6d6a3e8, 0xcb61b38c,
+        0x9b64c2b0, 0x86d3d2d4, 0xa00ae278, 0xbdbdf21c,
+    ];
+    mut u32 crc = 0xffffffff;
+    for (b in bytes) {
+        u32 v = b as u32;
+        crc = (crc >> 4) ^ tbl[((crc ^ v) & 0x0f) as usize];
+        crc = (crc >> 4) ^ tbl[((crc ^ (v >> 4)) & 0x0f) as usize];
+    }
+    return ~crc;
+}
+
+/// Computes the CRC-32C (Castagnoli, polynomial `0x82F63B78`) checksum of `bytes`, using the CPU's CRC32C
+/// instructions when available (SSE4.2 / ARMv8 CRC) and a lookup table otherwise. Detects random bit errors
+/// and bursts; it is not a cryptographic hash (use `std.crypto.sha256` against tampering).
+///
+/// ```vex
+/// import std.hash;
+/// import std.string;
+///
+/// assert_eq(hash.crc32c(string.as_bytes("123456789")), 0xe3069283 as u32);
+/// ```
+pub u32 crc32c(u8[] bytes) {
+    return crc32c_update(0, bytes);
+}
+
+/// Continues a CRC-32C: `crc32c_update(crc32c(a), b) == crc32c(a ++ b)`. Start with `0`.
+pub u32 crc32c_update(u32 crc, u8[] bytes) {
+    if (bytes.len == 0) return crc;
+    return crcsys.vx_crc32c_update(crc, bytes.ptr, bytes.len);
+}
+
+/// Returns `true` when `crc32c` runs on the CPU's CRC32C instructions rather than the table fallback.
+pub bool crc32c_hardware() {
+    return crcsys.vx_crc32c_has_hw();
+}
+
+/// Table-only CRC-32C (same result as `crc32c_update`); for tests and benchmarks of the fallback path.
+pub u32 crc32c_update_table(u32 crc, u8[] bytes) {
+    if (bytes.len == 0) return crc;
+    return crcsys.vx_crc32c_update_sw(crc, bytes.ptr, bytes.len);
+}
+
+/// Default 64-bit hash of a `string` (using `wyhash` with seed 0).
+pub u64 hash_string(string s) {
+    return wyhash(string.as_bytes(s), 0);
+}
+
+/// Default 64-bit hash of a `u64`.
+pub u64 hash_u64(u64 x) {
+    return mix64(x);
+}
+
+/// Default 64-bit hash of an `i64`.
+pub u64 hash_i64(i64 x) {
+    return mix64(x as u64);
+}
+
+/// Hashes the raw in-memory bytes of `*val` (`@sizeof(T)` bytes).
+///
+/// Suitable for integers, enums, handles, pointers, and padding-free POD structs.
+/// Do not use raw-byte hashing for floating-point values (`-0.0` vs `+0.0`, `NaN`) or structs with uninitialized padding.
+pub u64 bytes_of<T>(T* val) {
+    u8[] raw = @slice(val as u8*, @sizeof(T));
+    return wyhash(raw, 0);
+}
+
+// ----- Incremental Hasher -----
+
+/// Streaming 64-bit hasher for composite keys.
+pub struct Hasher {
+    pub u64 state;
+}
+
+/// Creates a new `Hasher` seeded with `0`.
+pub Hasher create() {
+    return Hasher { state: FNV64_OFFSET };
+}
+
+/// Creates a new `Hasher` with the given `seed`.
+pub Hasher with_seed(u64 seed) {
+    return Hasher { state: mix64(seed ^ FNV64_OFFSET) };
+}
+
+/// Feeds `bytes` into `self`.
+pub void update(mut Hasher* self, u8[] bytes) {
+    self.state = combine(self.state, wyhash(bytes, self.state));
+}
+
+/// Feeds a `string` into `self`.
+pub void update_str(mut Hasher* self, string s) {
+    self.update(string.as_bytes(s));
+}
+
+/// Feeds a 64-bit unsigned integer into `self`.
+pub void update_u64(mut Hasher* self, u64 v) {
+    self.state = combine(self.state, mix64(v));
+}
+
+/// Returns the finalized 64-bit hash value.
+pub u64 finish(Hasher* self) {
+    return mix64(self.state);
+}

@@ -1,0 +1,8 @@
+[package]
+name = "billion_rows"
+version = "0.1.0"
+
+[dependencies]
+
+[compute]
+backend = "opencl"   # "opencl" (default) or "cuda" (override with -D COMPUTE_BACKEND=cuda)

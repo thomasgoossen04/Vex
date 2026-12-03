@@ -1,0 +1,187 @@
+/// SIMD backend for `std.math` vector, matrix, and quaternion hot operations using built-in `f32x4`.
+///
+/// Selected automatically on `x86_64` and `aarch64` unless `-D VEX_MATH_BACKEND=scalar` is passed.
+/// Targets without SIMD hardware (such as ESP32 `xtensa`/`riscv32`) automatically select
+/// `std.math.backend.scalar` via `@if` so no SIMD code is emitted.
+module std.math.backend.simd;
+
+import std.core.*;
+import std.math;
+import std.math.backend.scalar.F4;
+import std.math.backend.scalar.M4;
+
+f32x4 load_f4(F4 v) {
+    return f32x4(v.x, v.y, v.z, v.w);
+}
+
+F4 store_f4(f32x4 v) {
+    return F4 { x: v[0], y: v[1], z: v[2], w: v[3] };
+}
+
+// ----- Vec4 kernels -----
+
+pub F4 vec4_add(F4 a, F4 b) {
+    return store_f4(load_f4(a) + load_f4(b));
+}
+
+pub F4 vec4_sub(F4 a, F4 b) {
+    return store_f4(load_f4(a) - load_f4(b));
+}
+
+pub F4 vec4_mul(F4 a, F4 b) {
+    return store_f4(load_f4(a) * load_f4(b));
+}
+
+pub F4 vec4_scale(F4 a, f32 s) {
+    return store_f4(load_f4(a) * f32x4.splat(s));
+}
+
+pub f32 vec4_dot(F4 a, F4 b) {
+    return (load_f4(a) * load_f4(b)).sum();
+}
+
+pub F4 vec4_min(F4 a, F4 b) {
+    return store_f4(load_f4(a).min(load_f4(b)));
+}
+
+pub F4 vec4_max(F4 a, F4 b) {
+    return store_f4(load_f4(a).max(load_f4(b)));
+}
+
+// ----- Bulk slice kernels -----
+
+/// Element-wise `out[i] = a[i] + b[i]` for `a.len` floats using 4-wide SIMD with scalar tail.
+pub void add_f32_slices(f32[] a, f32[] b, mut f32[] out) {
+    assert(a.len == b.len && a.len == out.len, "add_f32_slices length mismatch");
+    mut usize i = 0;
+    while (i + 4 <= a.len) {
+        (f32x4.load_slice(a, i) + f32x4.load_slice(b, i)).store_slice(out, i);
+        i += 4;
+    }
+    while (i < a.len) {
+        out[i] = a[i] + b[i];
+        i += 1;
+    }
+}
+
+/// Element-wise `out[i] = a[i] * scale` for `a.len` floats using 4-wide SIMD with scalar tail.
+pub void scale_f32_slice(f32[] a, f32 scale, mut f32[] out) {
+    assert(a.len == out.len, "scale_f32_slice length mismatch");
+    f32x4 vs = f32x4.splat(scale);
+    mut usize i = 0;
+    while (i + 4 <= a.len) {
+        (f32x4.load_slice(a, i) * vs).store_slice(out, i);
+        i += 4;
+    }
+    while (i < a.len) {
+        out[i] = a[i] * scale;
+        i += 1;
+    }
+}
+
+// ----- Mat4 kernels (column-major: col * 4 + row) -----
+
+pub M4 mat4_mul(M4* a, M4* b) {
+    f32x4 c0 = f32x4.load(&a.m[0]);
+    f32x4 c1 = f32x4.load(&a.m[4]);
+    f32x4 c2 = f32x4.load(&a.m[8]);
+    f32x4 c3 = f32x4.load(&a.m[12]);
+
+    mut M4 res = M4 {};
+    mut usize col = 0;
+    while (col < 4) {
+        usize off = col * 4;
+        f32x4 r = c0 * f32x4.splat(b.m[off + 0])
+                + c1 * f32x4.splat(b.m[off + 1])
+                + c2 * f32x4.splat(b.m[off + 2])
+                + c3 * f32x4.splat(b.m[off + 3]);
+        r.store(&mut res.m[off]);
+        col += 1;
+    }
+    return res;
+}
+
+pub F4 mat4_mul_vec4(M4* m, F4 v) {
+    f32x4 r = f32x4.load(&m.m[0]) * f32x4.splat(v.x)
+            + f32x4.load(&m.m[4]) * f32x4.splat(v.y)
+            + f32x4.load(&m.m[8]) * f32x4.splat(v.z)
+            + f32x4.load(&m.m[12]) * f32x4.splat(v.w);
+    return store_f4(r);
+}
+
+/// Computes the inverse of column-major 4x4 matrix `a`, or `Option.None` if singular.
+pub Option<M4> mat4_inverse(M4* a) {
+    f32x4 c0 = f32x4.load(&a.m[0]);
+    f32x4 c1 = f32x4.load(&a.m[4]);
+    f32x4 c2 = f32x4.load(&a.m[8]);
+    f32x4 c3 = f32x4.load(&a.m[12]);
+
+    // 2x2 sub-determinants of columns (c2, c3) and (c0, c1).
+    f32x4 fac0 = c2.swizzle(2, 2, 1, 1) * c3.swizzle(3, 3, 3, 2) - c3.swizzle(2, 2, 1, 1) * c2.swizzle(3, 3, 3, 2);
+    f32x4 fac1 = c2.swizzle(1, 0, 0, 0) * c3.swizzle(3, 3, 3, 2) - c3.swizzle(1, 0, 0, 0) * c2.swizzle(3, 3, 3, 2);
+    f32x4 fac2 = c2.swizzle(1, 0, 0, 0) * c3.swizzle(2, 2, 1, 1) - c3.swizzle(1, 0, 0, 0) * c2.swizzle(2, 2, 1, 1);
+
+    f32x4 fac3 = c0.swizzle(2, 2, 1, 1) * c1.swizzle(3, 3, 3, 2) - c1.swizzle(2, 2, 1, 1) * c0.swizzle(3, 3, 3, 2);
+    f32x4 fac4 = c0.swizzle(1, 0, 0, 0) * c1.swizzle(3, 3, 3, 2) - c1.swizzle(1, 0, 0, 0) * c0.swizzle(3, 3, 3, 2);
+    f32x4 fac5 = c0.swizzle(1, 0, 0, 0) * c1.swizzle(2, 2, 1, 1) - c1.swizzle(1, 0, 0, 0) * c0.swizzle(2, 2, 1, 1);
+
+    // Transpose rows of adjugate via 4-wide cofactors.
+    f32x4 sign_a = f32x4(1.0, -1.0, 1.0, -1.0);
+    f32x4 sign_b = f32x4(-1.0, 1.0, -1.0, 1.0);
+
+    // Adjugate rows (stored as columns of the inverse):
+    // row0 = (c1.y*fac0.x - c1.z*fac1.x + c1.w*fac2.x, ...)
+    f32x4 v0 = c1.swizzle(1, 0, 0, 0);
+    f32x4 v1 = c1.swizzle(2, 2, 1, 1);
+    f32x4 v2 = c1.swizzle(3, 3, 3, 2);
+    f32x4 row0 = (v0 * fac0 - v1 * fac1 + v2 * fac2) * sign_a;
+
+    f32x4 u0 = c0.swizzle(1, 0, 0, 0);
+    f32x4 u1 = c0.swizzle(2, 2, 1, 1);
+    f32x4 u2 = c0.swizzle(3, 3, 3, 2);
+    f32x4 row1 = (u0 * fac0 - u1 * fac1 + u2 * fac2) * sign_b;
+
+    f32x4 w0 = c3.swizzle(1, 0, 0, 0);
+    f32x4 w1 = c3.swizzle(2, 2, 1, 1);
+    f32x4 w2 = c3.swizzle(3, 3, 3, 2);
+    f32x4 row2 = (w0 * fac3 - w1 * fac4 + w2 * fac5) * sign_a;
+
+    f32x4 z0 = c2.swizzle(1, 0, 0, 0);
+    f32x4 z1 = c2.swizzle(2, 2, 1, 1);
+    f32x4 z2 = c2.swizzle(3, 3, 3, 2);
+    f32x4 row3 = (z0 * fac3 - z1 * fac4 + z2 * fac5) * sign_b;
+
+    f32 det = (c0 * row0).sum();
+    if (math.abs_f(det) < 1.0e-8) return none();
+    f32x4 inv_det = f32x4.splat(1.0 / det);
+
+    // Transpose (row0, row1, row2, row3) into column-major output columns.
+    f32x4 t0 = row0.shuffle(row1, 0, 1, 4, 5);
+    f32x4 t1 = row2.shuffle(row3, 0, 1, 4, 5);
+    f32x4 t2 = row0.shuffle(row1, 2, 3, 6, 7);
+    f32x4 t3 = row2.shuffle(row3, 2, 3, 6, 7);
+
+    f32x4 out0 = t0.shuffle(t1, 0, 2, 4, 6) * inv_det;
+    f32x4 out1 = t0.shuffle(t1, 1, 3, 5, 7) * inv_det;
+    f32x4 out2 = t2.shuffle(t3, 0, 2, 4, 6) * inv_det;
+    f32x4 out3 = t2.shuffle(t3, 1, 3, 5, 7) * inv_det;
+
+    mut M4 out = M4 {};
+    out0.store(&mut out.m[0]);
+    out1.store(&mut out.m[4]);
+    out2.store(&mut out.m[8]);
+    out3.store(&mut out.m[12]);
+    return some(out);
+}
+
+// ----- Quat kernels -----
+
+pub F4 quat_mul(F4 a, F4 b) {
+    f32x4 va = load_f4(a);
+    f32x4 vb = load_f4(b);
+    f32x4 t0 = va.swizzle(3, 3, 3, 3) * vb;
+    f32x4 t1 = va.swizzle(0, 1, 2, 0) * vb.swizzle(3, 3, 3, 0) * f32x4(1.0, 1.0, 1.0, -1.0);
+    f32x4 t2 = va.swizzle(1, 2, 0, 1) * vb.swizzle(2, 0, 1, 1) * f32x4(1.0, 1.0, 1.0, -1.0);
+    f32x4 t3 = va.swizzle(2, 0, 1, 2) * vb.swizzle(1, 2, 0, 2);
+    return store_f4(t0 + t1 + t2 - t3);
+}

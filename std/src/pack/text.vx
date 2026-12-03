@@ -1,0 +1,719 @@
+/// The readable text format of `std.pack`: the same data model as the binary format, laid
+/// out for humans and version control (one field per line, stable order, exact floats).
+///
+/// ```text
+/// Entity {
+///   name = "crate"
+///   pos = { x = 1.5, y = 0, z = -3 }
+///   children = [4, 7]
+///   parent = none
+///   shape = Rect { w = 2, h = 3 }
+///   blob = x"00ff10"
+/// }
+/// ```
+///
+/// - Structs are `{ name = value ... }` (the root may be preceded by its type name); fields may come
+///   in any order, unknown fields are ignored and missing ones keep their value; `@Was` names are
+///   accepted; `@Skip` fields are never written.
+/// - Arrays and slices are `[a, b, c]`; `u8` arrays and slices are written as hex strings `x"0aff"`.
+/// - Strings use `\"`, `\\`, `\n`, `\r`, `\t`, `\0` and `\xNN` escapes; numbers are decimal (`0x` hex
+///   and `0b` binary integers are read too), floats round-trip exactly and may be `inf`, `-inf` or `nan`.
+/// - Enums are variant names (or integers); tagged unions are `Variant` or `Variant { fields }`;
+///   `Option<T>` is `none` or the value itself.
+/// - Commas are optional separators; `#` and `//` start comments.
+///
+/// ```vex
+/// import std.core.*;
+/// import std.pack;
+/// import std.pack.text;
+/// import std.mem.arena_allocator.ArenaAllocator;
+/// import std.mem.heap_allocator.HeapAllocator;
+///
+/// enum Mode { Idle, Run }
+/// struct Item { string name; Mode mode; f32[2] at; Option<u32> owner; }
+///
+/// mut HeapAllocator heap = HeapAllocator {};
+/// mut ArenaAllocator arena = ArenaAllocator { child: &mut heap };
+/// defer arena.destroy();
+///
+/// Item it = Item { name: "lamp", mode: Mode.Run, at: [0.5, 2], owner: none() };
+/// mut pack.Buffer buf = pack.buffer(&mut heap);
+/// defer buf.destroy();
+/// text.write(&mut buf, &it).unwrap();
+/// assert_eq(buf.as_str(), "Item {\n  name = \"lamp\"\n  mode = Run\n  at = [0.5, 2]\n  owner = none\n}\n");
+///
+/// mut Item back = Item {};
+/// text.read("{ owner = 7, name = \"desk\" }", &mut back, &mut arena).unwrap();
+/// assert_eq(back.name, "desk");
+/// assert_eq(back.owner.unwrap(), 7 as u32);
+/// ```
+module std.pack.text;
+
+import std.core.*;
+import std.fmt;
+import std.math;
+import std.mem.Allocator;
+import std.pack;
+import std.pack.*;
+import std.string;
+@c_import("vx_sys.h") as sys;
+
+/// Most fields a struct may have to be written on one line.
+usize INLINE_FIELDS = 6;
+
+// ----- Writing -----
+
+/// Appends `value` as text (one line for small values, indented otherwise) and a newline.
+pub Status<Error> write<T>(mut Buffer* out, T* value) {
+    Schema s = pack.schema_of<T>();
+    return write_value(out, &s, @slice(value as u8*, @sizeof(T)));
+}
+
+/// Appends the value whose bytes are `value` (of schema `s`, root type 0) as text.
+pub Status<Error> write_value(mut Buffer* out, Schema* s, u8[] value) {
+    usize base = out.len;
+    errdefer out.len = base;
+    mut Writer w = Writer { s: s, out: out };
+    if (s.types[0].kind == KIND_STRUCT) {
+        try out.append_str(pack.type_name(s, 0));
+        try out.append_byte(' ');
+    }
+    try w.value(0, value, 0);
+    return out.append_byte('\n');
+}
+
+/// Converts binary pack data with an embedded schema (see `pack.decode_dynamic`) to text, without
+/// knowing its type. Temporary memory comes from `alloc` (use an arena).
+pub Status<Error> dump(u8[] data, mut Buffer* out, mut Allocator alloc) {
+    pack.Dynamic d = pack.decode_dynamic(data, alloc) catch (e) return Status.Err { error: e };
+    return write_value(out, &d.schema, d.value);
+}
+
+struct Writer {
+    Schema* s;
+    mut Buffer* out;
+}
+
+Status<Error> put(mut Writer* self, string text) {
+    return self.out.append_str(text);
+}
+
+Status<Error> newline(mut Writer* self, u32 depth) {
+    try self.out.append_byte('\n');
+    for (_ in 0..depth) {
+        try self.put("  ");
+    }
+    return Status.Ok;
+}
+
+/// True if a value of type `t` is written on one line.
+bool is_inline(Schema* s, u32 t, u32 depth) {
+    SchemaType* ty = &s.types[t];
+    u8 k = ty.kind;
+    if (is_scalar(k) || k == KIND_ENUM || k == KIND_STRING) return true;
+    if (depth > 4) return false;
+    if (k == KIND_ARRAY || k == KIND_SLICE) {
+        u8 ek = s.types[ty.elem].kind;
+        return is_scalar(ek) || ek == KIND_ENUM;
+    }
+    if (pack.is_option(s, t)) return is_inline(s, s.fields[pack.option_value_field(s, t)].type, depth + 1);
+    if (k == KIND_STRUCT) {
+        if (ty.count as usize > INLINE_FIELDS) return false;
+        for (i in ty.first..ty.first + ty.count) {
+            SchemaField* f = &s.fields[i];
+            if (pack.is_skipped(f)) continue;
+            u8 fk = s.types[f.type].kind;
+            if (!(is_scalar(fk) || fk == KIND_ENUM || fk == KIND_STRING)) return false;
+        }
+        return true;
+    }
+    if (k == KIND_UNION) {
+        for (vi in ty.first..ty.first + ty.count) {
+            SchemaVariant* v = &s.variants[vi];
+            if (v.count as usize > INLINE_FIELDS) return false;
+            for (i in v.first..v.first + v.count) {
+                u8 fk = s.types[s.fields[i].type].kind;
+                if (!(is_scalar(fk) || fk == KIND_ENUM || fk == KIND_STRING)) return false;
+            }
+        }
+        return true;
+    }
+    return false;
+}
+
+Status<Error> value(mut Writer* self, u32 t, u8[] v, u32 depth) {
+    if (depth > MAX_DEPTH) return pack.fail(ErrorKind.TooDeep, 0);
+    SchemaType* ty = &self.s.types[t];
+    u8 k = ty.kind;
+    if (is_scalar(k)) return self.scalar(k, pack.load(k, v));
+    if (k == KIND_STRING) return self.quoted(*(v.ptr as string*));
+    if (k == KIND_ENUM) {
+        i64 d = pack.as_i64(pack.load(KIND_ENUM, v));
+        for (vi in ty.first..ty.first + ty.count) {
+            if (self.s.variants[vi].discr == d) return self.put(self.s.variants[vi].name);
+        }
+        return self.scalar(KIND_I64, Scalar.Int { value: d });
+    }
+    if (k == KIND_ARRAY || k == KIND_SLICE) {
+        SchemaType* el = &self.s.types[ty.elem];
+        mut usize n = ty.len;
+        u8[] mut data = v;
+        if (k == KIND_SLICE) {
+            n = pack.slice_len(v);
+            data = pack.slice_data(v, el.size);
+        }
+        if (el.kind == KIND_U8) return self.hex(data[0..n]);
+        bool one_line = is_inline(self.s, t, depth);
+        try self.put("[");
+        for (i in 0..n) {
+            if (one_line) {
+                if (i > 0) try self.put(", ");
+            } else {
+                try self.newline(depth + 1);
+            }
+            try self.value(ty.elem, pack.sub(data, i * el.size, el.size), depth + 1);
+        }
+        if (!one_line && n > 0) try self.newline(depth);
+        return self.put("]");
+    }
+    if (k == KIND_STRUCT) {
+        return self.fields(ty.first, ty.count, v, depth, is_inline(self.s, t, depth));
+    }
+    if (k == KIND_UNION) {
+        u32 tag = *(v.ptr as u32*);
+        if (tag >= ty.count) return pack.fail(ErrorKind.BadData, 0);
+        SchemaVariant* var_ = &self.s.variants[ty.first + tag];
+        if (pack.is_option(self.s, t)) {
+            if (var_.name == "None") return self.put("none");
+            SchemaField* f = &self.s.fields[var_.first];
+            return self.value(f.type, pack.sub(v, f.offset, self.s.types[f.type].size), depth);
+        }
+        try self.put(var_.name);
+        if (var_.count == 0) return Status.Ok;
+        try self.put(" ");
+        return self.fields(var_.first, var_.count, v, depth, is_inline(self.s, t, depth));
+    }
+    return pack.fail(ErrorKind.Unsupported, 0);
+}
+
+/// Writes `{ name = value ... }` for fields `first .. first + count` of the value at `v`.
+Status<Error> fields(mut Writer* self, u32 first, u32 count, u8[] v, u32 depth, bool one_line) {
+    try self.put("{");
+    mut bool any = false;
+    for (i in first..first + count) {
+        SchemaField* f = &self.s.fields[i];
+        if (pack.is_skipped(f)) continue;
+        if (one_line) {
+            if (any) {
+                try self.put(", ");
+            } else {
+                try self.put(" ");
+            }
+        } else {
+            try self.newline(depth + 1);
+        }
+        any = true;
+        try self.put(f.name);
+        try self.put(" = ");
+        try self.value(f.type, pack.sub(v, f.offset, self.s.types[f.type].size), depth + 1);
+    }
+    if (one_line) {
+        if (any) try self.put(" ");
+    } else if (any) {
+        try self.newline(depth);
+    }
+    return self.put("}");
+}
+
+Status<Error> scalar(mut Writer* self, u8 k, Scalar x) {
+    mut u8[48] buf = [];
+    match (x) {
+        Scalar.Bool { value } => {
+            if (value) return self.put("true");
+            return self.put("false");
+        }
+        Scalar.Int { value } => return self.put(fmt.bufprint(&mut buf, "{}", [fmt.i(value)])),
+        Scalar.UInt { value } => return self.put(fmt.bufprint(&mut buf, "{}", [fmt.u(value)])),
+        Scalar.Float { value } => return self.put(float_text(&mut buf, value, k == KIND_F32)),
+    }
+}
+
+/// The shortest text that reads back as exactly `v` (as `f32` when `single`).
+string float_text(mut u8[] buf, f64 v, bool single) {
+    if (!(v == v)) return "nan";
+    if (!sys.vx_isfinite_f64(v)) {
+        if (v > 0.0) return "inf";
+        return "-inf";
+    }
+    mut usize lo = 15;
+    mut usize hi = 18;
+    if (single) {
+        lo = 6;
+        hi = 10;
+    }
+    mut usize n = 0;
+    for (prec in lo..hi) {
+        int r = sys.vx_fmt_f64(&mut buf[0] as mut char*, buf.len, v, 'g' as int, prec as int, false);
+        n = r as usize;
+        var back = string.parse_f64(string.from_bytes(buf[0..n]));
+        if (back.is_ok()) {
+            f64 b = back.unwrap();
+            if (single && (b as f32) == (v as f32)) break;
+            if (!single && b == v) break;
+        }
+    }
+    return string.from_bytes(buf[0..n]);
+}
+
+Status<Error> quoted(mut Writer* self, string s) {
+    try self.out.append_byte('"');
+    mut usize start = 0;
+    for (i, c in s) {
+        mut string esc = "";
+        if (c == '"') esc = "\\\"";
+        else if (c == '\\') esc = "\\\\";
+        else if (c == '\n') esc = "\\n";
+        else if (c == '\r') esc = "\\r";
+        else if (c == '\t') esc = "\\t";
+        else if (c < 0x20 || c == 0x7f) esc = "x";
+        if (esc.len == 0) continue;
+        try self.put(string.slice(s, start, i));
+        if (esc == "x") {
+            try self.put("\\x");
+            try self.hex_byte(c);
+        } else {
+            try self.put(esc);
+        }
+        start = i + 1;
+    }
+    try self.put(string.slice(s, start, s.len));
+    return self.out.append_byte('"');
+}
+
+Status<Error> hex_byte(mut Writer* self, u8 c) {
+    string digits = "0123456789abcdef";
+    try self.out.append_byte(digits[(c >> 4) as usize]);
+    return self.out.append_byte(digits[(c & 15) as usize]);
+}
+
+Status<Error> hex(mut Writer* self, u8[] data) {
+    try self.put("x\"");
+    for (c in data) {
+        try self.hex_byte(c);
+    }
+    return self.put("\"");
+}
+
+// ----- Reading -----
+
+/// A 1-based line and column in a text.
+pub struct Position {
+    pub usize line;
+    pub usize column;
+}
+
+/// The line and column of byte `offset` in `text` (for error messages).
+pub Position position_of(string text, usize offset) {
+    mut Position p = Position { line: 1, column: 1 };
+    for (i, c in text) {
+        if (i >= offset) break;
+        if (c == '\n') {
+            p.line += 1;
+            p.column = 1;
+        } else {
+            p.column += 1;
+        }
+    }
+    return p;
+}
+
+/// Reads `text` into `out`. Fields missing from the text keep their value. Strings without escapes
+/// are views of `text`; other strings and all slices are allocated from `alloc`.
+pub Status<Error> read<T>(string text, mut T* out, mut Allocator alloc) {
+    Schema s = pack.schema_of<T>();
+    return read_value(text, &s, @slice(out as mut u8*, @sizeof(T)), alloc);
+}
+
+/// Reads `text` into the value whose bytes are `out` (of schema `s`, root type 0).
+pub Status<Error> read_value(string text, Schema* s, mut u8[] out, mut Allocator alloc) {
+    mut Reader r = Reader { src: text, s: s, alloc: alloc };
+    r.ws();
+    if (s.types[0].kind == KIND_STRUCT && r.is_ident_start()) {
+        // Optional type name before the root struct.
+        usize save = r.pos;
+        _ = r.ident();
+        r.ws();
+        if (r.peek() != '{') r.pos = save;
+    }
+    try r.value(0, out, 0);
+    r.ws();
+    if (r.pos != text.len) return pack.fail(ErrorKind.Syntax, r.pos);
+    return Status.Ok;
+}
+
+struct Reader {
+    string src;
+    usize pos;
+    Schema* s;
+    mut Allocator alloc;
+}
+
+u8 peek(Reader* self) {
+    if (self.pos >= self.src.len) return 0;
+    return self.src[self.pos];
+}
+
+u8 peek_at(Reader* self, usize ahead) {
+    if (self.pos + ahead >= self.src.len) return 0;
+    return self.src[self.pos + ahead];
+}
+
+/// Skips whitespace, commas and comments.
+void ws(mut Reader* self) {
+    while (self.pos < self.src.len) {
+        u8 c = self.src[self.pos];
+        if (c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == ',') {
+            self.pos += 1;
+        } else if (c == '#' || (c == '/' && self.peek_at(1) == '/')) {
+            while (self.pos < self.src.len && self.src[self.pos] != '\n') {
+                self.pos += 1;
+            }
+        } else {
+            return;
+        }
+    }
+}
+
+bool is_ident_char(u8 c) {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_';
+}
+
+bool is_ident_start(Reader* self) {
+    u8 c = self.peek();
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_';
+}
+
+string ident(mut Reader* self) {
+    usize start = self.pos;
+    while (self.pos < self.src.len && is_ident_char(self.src[self.pos])) {
+        self.pos += 1;
+    }
+    return string.slice(self.src, start, self.pos);
+}
+
+Status<Error> want(mut Reader* self, u8 c) {
+    self.ws();
+    if (self.peek() != c) return pack.fail(ErrorKind.Syntax, self.pos);
+    self.pos += 1;
+    return Status.Ok;
+}
+
+/// Reads one value into type `t` at `v`; `t == NO_TYPE` reads and drops it.
+Status<Error> value(mut Reader* self, u32 t, mut u8[] v, u32 depth) {
+    if (depth > MAX_DEPTH) return pack.fail(ErrorKind.TooDeep, self.pos);
+    self.ws();
+    if (t == NO_TYPE) return self.skip(depth);
+    SchemaType* ty = &self.s.types[t];
+    u8 k = ty.kind;
+    usize at = self.pos;
+    u8 c = self.peek();
+    if (pack.is_option(self.s, t)) {
+        if (self.is_ident_start()) {
+            usize save = self.pos;
+            if (self.ident() == "none") {
+                pack.store(KIND_U32, v, Scalar.UInt { value: pack.variant_tag(self.s, t, "None") as u64 });
+                pack.zero(pack.sub_mut(v, 4, ty.size - 4));
+                return Status.Ok;
+            }
+            self.pos = save;
+        }
+        SchemaField* f = &self.s.fields[pack.option_value_field(self.s, t)];
+        pack.zero(pack.sub_mut(v, 4, ty.size - 4));
+        pack.store(KIND_U32, v, Scalar.UInt { value: pack.variant_tag(self.s, t, "Some") as u64 });
+        return self.value(f.type, pack.sub_mut(v, f.offset, self.s.types[f.type].size), depth + 1);
+    }
+    if (k == KIND_STRUCT) {
+        return self.fields(t, ty.first, ty.count, v, depth);
+    }
+    if (k == KIND_UNION) {
+        if (!self.is_ident_start()) return pack.fail(ErrorKind.Syntax, at);
+        string name = self.ident();
+        u32 vi = pack.find_variant(self.s, t, name);
+        if (vi == NO_TYPE) return pack.fail(ErrorKind.TypeMismatch, at);
+        SchemaVariant* var_ = &self.s.variants[vi];
+        pack.zero(pack.sub_mut(v, 4, ty.size - 4));
+        pack.store(KIND_U32, v, Scalar.UInt { value: (vi - ty.first) as u64 });
+        self.ws();
+        if (self.peek() == '{') return self.fields(NO_TYPE, var_.first, var_.count, v, depth);
+        return Status.Ok;
+    }
+    if (k == KIND_ENUM) {
+        if (self.is_ident_start()) {
+            string name = self.ident();
+            u32 vi = pack.find_variant(self.s, t, name);
+            if (vi == NO_TYPE) return pack.fail(ErrorKind.TypeMismatch, at);
+            pack.store(KIND_ENUM, v, Scalar.Int { value: self.s.variants[vi].discr });
+            return Status.Ok;
+        }
+        Scalar x = try self.number();
+        pack.store(KIND_ENUM, v, x);
+        return Status.Ok;
+    }
+    if (k == KIND_STRING) {
+        if (c != '"') return pack.fail(ErrorKind.TypeMismatch, at);
+        string s = try self.string_lit();
+        *(v.ptr as mut string*) = s;
+        return Status.Ok;
+    }
+    if (k == KIND_ARRAY || k == KIND_SLICE) {
+        return self.list(t, v, depth);
+    }
+    if (k == KIND_BOOL) {
+        string word = self.ident();
+        if (word == "true") {
+            pack.store(KIND_BOOL, v, Scalar.Bool { value: true });
+        } else if (word == "false") {
+            pack.store(KIND_BOOL, v, Scalar.Bool { value: false });
+        } else {
+            return pack.fail(ErrorKind.TypeMismatch, at);
+        }
+        return Status.Ok;
+    }
+    if (is_scalar(k)) {
+        Scalar x = try self.number();
+        if (!pack.fits(k, x)) return pack.fail(ErrorKind.TypeMismatch, at);
+        pack.store(k, v, x);
+        return Status.Ok;
+    }
+    return pack.fail(ErrorKind.Unsupported, at);
+}
+
+/// Reads `{ name = value ... }` into the fields `first .. first + count` (of struct `t`, or of a
+/// union variant when `t == NO_TYPE`).
+Status<Error> fields(mut Reader* self, u32 t, u32 first, u32 count, mut u8[] v, u32 depth) {
+    try self.want('{');
+    while (true) {
+        self.ws();
+        if (self.peek() == '}') {
+            self.pos += 1;
+            return Status.Ok;
+        }
+        if (!self.is_ident_start()) return pack.fail(ErrorKind.Syntax, self.pos);
+        string name = self.ident();
+        try self.want('=');
+        mut u32 fi = NO_TYPE;
+        if (t != NO_TYPE) {
+            fi = pack.find_field(self.s, t, name);
+        } else {
+            for (i in first..first + count) {
+                if (self.s.fields[i].name == name) fi = i;
+            }
+        }
+        if (fi == NO_TYPE) {
+            try self.value(NO_TYPE, v, depth + 1);
+        } else {
+            SchemaField* f = &self.s.fields[fi];
+            try self.value(f.type, pack.sub_mut(v, f.offset, self.s.types[f.type].size), depth + 1);
+        }
+    }
+    return Status.Ok;
+}
+
+/// Reads `[a, b, ...]` (or `x"hex"` for bytes) into an array or slice.
+Status<Error> list(mut Reader* self, u32 t, mut u8[] v, u32 depth) {
+    SchemaType* ty = &self.s.types[t];
+    SchemaType* el = &self.s.types[ty.elem];
+    usize at = self.pos;
+    if (self.peek() == 'x' && self.peek_at(1) == '"') {
+        if (el.kind != KIND_U8) return pack.fail(ErrorKind.TypeMismatch, at);
+        self.pos += 1;
+        string hex = try self.string_lit();
+        if (hex.len % 2 != 0) return pack.fail(ErrorKind.BadData, at);
+        usize n = hex.len / 2;
+        mut u8[] dst = v;
+        if (ty.kind == KIND_ARRAY) {
+            if (n != ty.len) return pack.fail(ErrorKind.TypeMismatch, at);
+        } else if (n > 0) {
+            dst = pack.alloc_zeroed(self.alloc, n, 1, 1) catch (e) return Status.Err { error: e };
+        }
+        for (i in 0..n) {
+            u8 hi = hex_value(hex[2 * i]);
+            u8 lo = hex_value(hex[2 * i + 1]);
+            if (hi > 15 || lo > 15) return pack.fail(ErrorKind.BadData, at);
+            dst[i] = (hi << 4) | lo;
+        }
+        if (ty.kind == KIND_SLICE) pack.set_slice(v, dst, n);
+        return Status.Ok;
+    }
+    if (self.peek() != '[') return pack.fail(ErrorKind.TypeMismatch, at);
+    // Count the elements first.
+    self.pos += 1;
+    usize start = self.pos;
+    mut usize n = 0;
+    while (true) {
+        self.ws();
+        if (self.peek() == ']') break;
+        if (self.pos >= self.src.len) return pack.fail(ErrorKind.Syntax, self.pos);
+        try self.skip(depth + 1);
+        n += 1;
+    }
+    self.pos = start;
+    mut u8[] dst = v;
+    if (ty.kind == KIND_ARRAY) {
+        if (n > ty.len) return pack.fail(ErrorKind.TypeMismatch, at);
+    } else if (n > 0) {
+        dst = pack.alloc_zeroed(self.alloc, n, el.size, el.align) catch (e) return Status.Err { error: e };
+    }
+    for (i in 0..n) {
+        try self.value(ty.elem, pack.sub_mut(dst, i * el.size, el.size), depth + 1);
+    }
+    try self.want(']');
+    if (ty.kind == KIND_SLICE) pack.set_slice(v, dst, n);
+    return Status.Ok;
+}
+
+u8 hex_value(u8 c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return 255;
+}
+
+/// Skips one value of any shape.
+Status<Error> skip(mut Reader* self, u32 depth) {
+    if (depth > MAX_DEPTH) return pack.fail(ErrorKind.TooDeep, self.pos);
+    self.ws();
+    u8 c = self.peek();
+    if (c == '"') {
+        _ = try self.string_lit();
+        return Status.Ok;
+    }
+    if (c == 'x' && self.peek_at(1) == '"') {
+        self.pos += 1;
+        _ = try self.string_lit();
+        return Status.Ok;
+    }
+    if (c == '[' || c == '{') {
+        mut u8 close = ']';
+        if (c == '{') close = '}';
+        self.pos += 1;
+        while (true) {
+            self.ws();
+            if (self.peek() == close) {
+                self.pos += 1;
+                return Status.Ok;
+            }
+            if (self.pos >= self.src.len) return pack.fail(ErrorKind.Syntax, self.pos);
+            if (c == '{') {
+                if (!self.is_ident_start()) return pack.fail(ErrorKind.Syntax, self.pos);
+                _ = self.ident();
+                try self.want('=');
+            }
+            try self.skip(depth + 1);
+        }
+    }
+    if (self.is_ident_start()) {
+        _ = self.ident();
+        self.ws();
+        if (self.peek() == '{') return self.skip(depth + 1);
+        return Status.Ok;
+    }
+    _ = try self.number();
+    return Status.Ok;
+}
+
+/// Reads a number token: integer (decimal, `0x`, `0b`), float, `inf`, `-inf` or `nan`.
+Result<Scalar, Error> number(mut Reader* self) {
+    usize start = self.pos;
+    if (self.peek() == '-' || self.peek() == '+') self.pos += 1;
+    while (self.pos < self.src.len) {
+        u8 c = self.src[self.pos];
+        bool sign_after_e = (c == '-' || c == '+') && self.pos > start && (self.src[self.pos - 1] == 'e' || self.src[self.pos - 1] == 'E');
+        if (!(is_ident_char(c) || c == '.' || sign_after_e)) break;
+        self.pos += 1;
+    }
+    string tok = string.slice(self.src, start, self.pos);
+    if (tok.len == 0) return err(Error { kind: ErrorKind.Syntax, offset: start });
+    mut bool neg = false;
+    mut string body = tok;
+    if (tok[0] == '-' || tok[0] == '+') {
+        neg = tok[0] == '-';
+        body = string.slice(tok, 1, tok.len);
+    }
+    if (body == "inf") {
+        if (neg) return ok(Scalar.Float { value: -math.inf_f64() });
+        return ok(Scalar.Float { value: math.inf_f64() });
+    }
+    if (body == "nan") return ok(Scalar.Float { value: math.nan_f64() });
+    mut u32 base = 10;
+    if (string.starts_with(body, "0x") || string.starts_with(body, "0X")) {
+        base = 16;
+        body = string.slice(body, 2, body.len);
+    } else if (string.starts_with(body, "0b") || string.starts_with(body, "0B")) {
+        base = 2;
+        body = string.slice(body, 2, body.len);
+    }
+    if (base == 10 && (string.contains(body, ".") || string.contains(body, "e") || string.contains(body, "E"))) {
+        f64 f = string.parse_f64(body) catch return err(Error { kind: ErrorKind.Syntax, offset: start });
+        if (neg) return ok(Scalar.Float { value: -f });
+        return ok(Scalar.Float { value: f });
+    }
+    u64 u = string.parse_u64(body, base) catch return err(Error { kind: ErrorKind.Syntax, offset: start });
+    if (!neg) return ok(Scalar.UInt { value: u });
+    if (u > 0x8000_0000_0000_0000) return err(Error { kind: ErrorKind.TypeMismatch, offset: start });
+    return ok(Scalar.Int { value: (0 as u64 - u) as i64 });
+}
+
+/// Reads a `"..."` literal (the cursor is on the quote).
+Result<string, Error> string_lit(mut Reader* self) {
+    usize start = self.pos;
+    self.pos += 1;
+    usize body = self.pos;
+    mut bool escaped = false;
+    while (true) {
+        if (self.pos >= self.src.len) return err(Error { kind: ErrorKind.Syntax, offset: start });
+        u8 c = self.src[self.pos];
+        if (c == '"') break;
+        if (c == '\\') {
+            escaped = true;
+            self.pos += 1;
+        }
+        self.pos += 1;
+    }
+    string raw = string.slice(self.src, body, self.pos);
+    self.pos += 1;
+    if (!escaped) return ok(raw);
+    mut u8[] out = pack.alloc_zeroed(self.alloc, raw.len, 1, 1) catch (e) return err(e);
+    mut usize n = 0;
+    mut usize i = 0;
+    while (i < raw.len) {
+        u8 c = raw[i];
+        i += 1;
+        if (c != '\\') {
+            out[n] = c;
+            n += 1;
+            continue;
+        }
+        if (i >= raw.len) return err(Error { kind: ErrorKind.Syntax, offset: body + i });
+        u8 e = raw[i];
+        i += 1;
+        mut u8 r = e;
+        if (e == 'n') r = '\n';
+        else if (e == 'r') r = '\r';
+        else if (e == 't') r = '\t';
+        else if (e == '0') r = 0;
+        else if (e == 'x') {
+            if (i + 2 > raw.len) return err(Error { kind: ErrorKind.Syntax, offset: body + i });
+            u8 hi = hex_value(raw[i]);
+            u8 lo = hex_value(raw[i + 1]);
+            if (hi > 15 || lo > 15) return err(Error { kind: ErrorKind.Syntax, offset: body + i });
+            r = (hi << 4) | lo;
+            i += 2;
+        } else if (e != '"' && e != '\\') {
+            return err(Error { kind: ErrorKind.Syntax, offset: body + i - 1 });
+        }
+        out[n] = r;
+        n += 1;
+    }
+    return ok(string.from_bytes(out[0..n]));
+}

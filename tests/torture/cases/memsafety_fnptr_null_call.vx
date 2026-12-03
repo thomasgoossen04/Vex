@@ -1,0 +1,9 @@
+// torture: expect_fail
+// torture: expect_error: E0801
+// Calling a nullable function pointer without a check.
+
+module memsafety_fnptr_null_call;
+int main() {
+    (fn() -> int)? f = null;
+    return f();
+}

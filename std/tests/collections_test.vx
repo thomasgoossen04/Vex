@@ -1,0 +1,331 @@
+module collections_test;
+
+import std.collections.bit_set;
+import std.collections.bit_set.BitSet;
+import std.collections.bit_set.FixedBitSet;
+import std.collections.deque;
+import std.collections.deque.Deque;
+import std.collections.fixed_list.CapacityError;
+import std.collections.fixed_list.FixedList;
+import std.collections.list;
+import std.collections.list.List;
+import std.collections.map;
+import std.collections.map.Map;
+import std.collections.priority_queue;
+import std.collections.priority_queue.PriorityQueue;
+import std.collections.ring.RingBuffer;
+import std.collections.set;
+import std.collections.set.Set;
+import std.collections.sparse_set;
+import std.collections.sparse_set.SparseSet;
+import std.mem;
+import std.mem.heap_allocator.HeapAllocator;
+import std.sort;
+
+int deref_int(int? p) {
+    if (int* v = p) return *v;
+    panic("expected non-null int?");
+}
+
+u32 deref_u32(u32? p) {
+    if (u32* v = p) return *v;
+    panic("expected non-null u32?");
+}
+
+test "List push, pop, insert, remove, swap_remove, extend, index_of, contains" {
+    mut HeapAllocator heap = HeapAllocator {};
+    mut List<int> xs = list.create<int>(&mut heap);
+    defer xs.destroy();
+
+    assert(xs.is_empty());
+    xs.push(10).unwrap();
+    xs.push(20).unwrap();
+    xs.push(30).unwrap();
+    assert_eq(xs.len(), 3 as usize);
+    assert_eq(deref_int(xs.first()), 10);
+    assert_eq(deref_int(xs.last()), 30);
+
+    xs.insert(1, 15).unwrap();
+    assert_eq(xs.len(), 4 as usize);
+    assert_eq(deref_int(xs.get(1)), 15);
+    assert(xs.contains(20));
+    assert_eq(xs.index_of(20).unwrap(), 2 as usize);
+
+    int rem = xs.remove(1);
+    assert_eq(rem, 15);
+    int srem = xs.swap_remove(0);
+    assert_eq(srem, 10);
+    assert_eq(deref_int(xs.get(0)), 30);
+    assert_eq(deref_int(xs.get(1)), 20);
+
+    int[2] extra = [40, 50];
+    xs.extend(extra).unwrap();
+    assert_eq(xs.len(), 4 as usize);
+
+    mut int sum = 0;
+    for (v in xs.items()) {
+        sum += v;
+    }
+    assert_eq(sum, 140);
+
+    int popped = xs.pop().unwrap();
+    assert_eq(popped, 50);
+}
+
+test "List take_items moves the elements out and leaves the list empty" {
+    mut HeapAllocator heap = HeapAllocator {};
+    mut List<int> xs = list.create<int>(&mut heap);
+    defer xs.destroy();
+    for (i in 0..5) xs.push(i * 10).unwrap();
+
+    mut int[] owned = xs.take_items().unwrap();
+    defer mem.free_slice(&mut heap, owned);
+    assert_eq(owned.len, 5 as usize);
+    assert_eq(owned[4], 40);
+    assert(xs.is_empty());
+    assert_eq(xs.capacity(), 0 as usize);
+
+    xs.push(7).unwrap();
+    assert_eq(xs.items()[0], 7);
+    assert_eq(owned[0], 0);
+
+    mut List<int> empty = list.create<int>(&mut heap);
+    int[] none = empty.take_items().unwrap();
+    assert_eq(none.len, 0 as usize);
+}
+
+test "FixedList operations and CapacityError.Full" {
+    mut int[3] storage = [];
+    mut FixedList<int> fl = FixedList<int> { storage: &mut storage };
+    assert(fl.is_empty());
+    assert_eq(fl.capacity(), 3 as usize);
+
+    fl.push(1).unwrap();
+    fl.push(2).unwrap();
+    fl.push(3).unwrap();
+    assert(fl.is_full());
+    var err_res = fl.push(4);
+    assert_eq(err_res.unwrap_err(), CapacityError.Full);
+
+    int p = fl.pop().unwrap();
+    assert_eq(p, 3);
+    fl.insert(1, 99).unwrap();
+    assert_eq(deref_int(fl.get(1)), 99);
+}
+
+test "Map string and integer keys, get_or_put, remove, and dense iteration" {
+    mut HeapAllocator heap = HeapAllocator {};
+    mut Map<string, int> m = map.create_string<int>(&mut heap);
+    defer m.destroy();
+
+    var p1 = m.put("hp", 100).unwrap();
+    assert(p1.is_none());
+    var p2 = m.put("mp", 50).unwrap();
+    assert(p2.is_none());
+    var p3 = m.put("hp", 120).unwrap();
+    assert_eq(p3.unwrap(), 100);
+    assert_eq(m.len(), 2 as usize);
+    assert_eq(deref_int(m.get("hp")), 120);
+    assert(m.contains("mp"));
+    assert(!m.contains("stamina"));
+
+    var gop1 = m.get_or_put("stamina", 75).unwrap();
+    assert(gop1.inserted);
+    *gop1.value_ptr += 5;
+    assert_eq(deref_int(m.get("stamina")), 80);
+
+    var gop2 = m.get_or_put("stamina", 0).unwrap();
+    assert(!gop2.inserted);
+    assert_eq(*gop2.value_ptr, 80);
+
+    var rem = m.remove("mp");
+    assert_eq(rem.unwrap(), 50);
+    assert(!m.contains("mp"));
+    assert_eq(m.len(), 2 as usize);
+
+    mut int total = 0;
+    for (e in m.entries()) {
+        total += e.value;
+    }
+    assert_eq(total, 200);
+
+    // Raw-byte map with integer keys across rehashes and removals
+    mut Map<u32, u32> im = map.create<u32, u32>(&mut heap);
+    defer im.destroy();
+    mut u32 i = 0;
+    while (i < 50) {
+        _ = im.put(i, i * 10).unwrap();
+        i += 1;
+    }
+    assert_eq(im.len(), 50 as usize);
+    mut u32 j = 0;
+    while (j < 50) {
+        if (j % 2 == 0) {
+            var r = im.remove(j);
+            assert_eq(r.unwrap(), j * 10);
+        }
+        j += 1;
+    }
+    assert_eq(im.len(), 25 as usize);
+    mut u32 k = 0;
+    while (k < 50) {
+        if (k % 2 == 1) {
+            assert_eq(deref_u32(im.get(k)), k * 10);
+        } else {
+            assert(!im.contains(k));
+        }
+        k += 1;
+    }
+}
+
+test "Set add, contains, remove, and items iteration" {
+    mut HeapAllocator heap = HeapAllocator {};
+    mut Set<string> s = set.create_string(&mut heap);
+    defer s.destroy();
+
+    bool a1 = s.add("alpha").unwrap();
+    bool a2 = s.add("beta").unwrap();
+    bool a3 = s.add("alpha").unwrap();
+    assert(a1 && a2 && !a3);
+    assert_eq(s.len(), 2 as usize);
+    assert(s.contains("alpha"));
+    assert(s.contains("beta"));
+
+    bool r1 = s.remove("alpha");
+    assert(r1);
+    assert(!s.contains("alpha"));
+    assert_eq(s.items().len, 1 as usize);
+    assert_eq(s.items()[0], "beta");
+}
+
+test "Deque and RingBuffer" {
+    mut HeapAllocator heap = HeapAllocator {};
+    mut Deque<int> d = deque.create<int>(&mut heap);
+    defer d.destroy();
+
+    mut int i = 0;
+    while (i < 10) {
+        d.push_back(i).unwrap();
+        d.push_front(-i - 1).unwrap();
+        i += 1;
+    }
+    assert_eq(d.len(), 20 as usize);
+    assert_eq(deref_int(d.front()), -10);
+    assert_eq(deref_int(d.back()), 9);
+
+    int pf = d.pop_front().unwrap();
+    int pb = d.pop_back().unwrap();
+    assert_eq(pf, -10);
+    assert_eq(pb, 9);
+
+    var slices = d.as_slices();
+    assert_eq(slices.first.len + slices.second.len, d.len());
+
+    mut int[3] rbuf = [];
+    mut RingBuffer<int> rb = RingBuffer<int> { storage: &mut rbuf, overwrite: true };
+    rb.push(1).unwrap();
+    rb.push(2).unwrap();
+    rb.push(3).unwrap();
+    rb.push(4).unwrap();
+    assert_eq(rb.len(), 3 as usize);
+    int rp1 = rb.pop().unwrap();
+    int rp2 = rb.pop().unwrap();
+    int rp3 = rb.pop().unwrap();
+    assert_eq(rp1, 2);
+    assert_eq(rp2, 3);
+    assert_eq(rp3, 4);
+}
+
+test "PriorityQueue min-heap ordering" {
+    mut HeapAllocator heap = HeapAllocator {};
+    mut PriorityQueue<int> pq = priority_queue.create<int>(&mut heap, sort.less_i32);
+    defer pq.destroy();
+
+    int[6] vals = [40, 10, 50, 20, 60, 30];
+    for (v in vals) {
+        pq.push(v).unwrap();
+    }
+    assert_eq(pq.len(), 6 as usize);
+    assert_eq(deref_int(pq.peek()), 10);
+
+    int p0 = pq.pop().unwrap();
+    int p1 = pq.pop().unwrap();
+    int p2 = pq.pop().unwrap();
+    int p3 = pq.pop().unwrap();
+    int p4 = pq.pop().unwrap();
+    int p5 = pq.pop().unwrap();
+    assert_eq(p0, 10);
+    assert_eq(p1, 20);
+    assert_eq(p2, 30);
+    assert_eq(p3, 40);
+    assert_eq(p4, 50);
+    assert_eq(p5, 60);
+    assert(pq.is_empty());
+}
+
+test "BitSet and FixedBitSet" {
+    mut HeapAllocator heap = HeapAllocator {};
+    mut BitSet a = bit_set.create(&mut heap);
+    defer a.destroy();
+    mut BitSet b = bit_set.create(&mut heap);
+    defer b.destroy();
+
+    a.set(0).unwrap();
+    a.set(63).unwrap();
+    a.set(64).unwrap();
+    a.set(130).unwrap();
+    assert(a.test_bit(0) && a.test_bit(63) && a.test_bit(64) && a.test_bit(130));
+    assert(!a.test_bit(1) && !a.test_bit(500));
+    assert_eq(a.count(), 4 as usize);
+
+    a.unset(63);
+    assert(!a.test_bit(63));
+    assert_eq(a.count(), 3 as usize);
+
+    b.set(64).unwrap();
+    b.set(200).unwrap();
+    a.union_with(&b).unwrap();
+    assert_eq(a.count(), 4 as usize);
+    a.intersect_with(&b);
+    assert_eq(a.count(), 2 as usize);
+    assert(a.test_bit(64) && a.test_bit(200));
+
+    mut u64[2] fwords = [];
+    mut FixedBitSet fbs = FixedBitSet { words: &mut fwords };
+    assert_eq(fbs.bit_capacity(), 128 as usize);
+    fbs.set(127);
+    fbs.toggle(5);
+    assert(fbs.test_bit(127) && fbs.test_bit(5));
+    assert_eq(fbs.count(), 2 as usize);
+}
+
+test "SparseSet insert, lookup, remove, and dense iteration" {
+    mut HeapAllocator heap = HeapAllocator {};
+    mut SparseSet<int> ss = sparse_set.create<int>(&mut heap);
+    defer ss.destroy();
+
+    _ = ss.put(100, 1).unwrap();
+    _ = ss.put(5, 2).unwrap();
+    _ = ss.put(42, 3).unwrap();
+    assert_eq(ss.len(), 3 as usize);
+    assert(ss.contains(100) && ss.contains(5) && ss.contains(42));
+    assert(!ss.contains(7));
+    assert_eq(deref_int(ss.get(42)), 3);
+
+    var old = ss.put(5, 20).unwrap();
+    assert_eq(old.unwrap(), 2);
+    assert_eq(deref_int(ss.get(5)), 20);
+
+    var rem = ss.remove(100);
+    assert_eq(rem.unwrap(), 1);
+    assert(!ss.contains(100));
+    assert_eq(ss.len(), 2 as usize);
+    assert_eq(deref_int(ss.get(42)), 3);
+    assert_eq(deref_int(ss.get(5)), 20);
+
+    mut int total = 0;
+    for (v in ss.items()) {
+        total += v;
+    }
+    assert_eq(total, 23);
+}

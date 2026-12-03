@@ -1,0 +1,454 @@
+/// Child process execution: spawn subprocesses, pipe `stdin`/`stdout`/`stderr` as `io.Reader` /
+/// `io.Writer`, override working directory and environment variables, wait or kill.
+///
+/// ```vex no_run
+/// import std.process;
+/// import std.process.Command;
+/// import std.process.Output;
+///
+/// mut Command cmd = process.command(ctx.allocator, "echo");
+/// defer cmd.destroy();
+/// cmd.arg("hello").unwrap();
+/// mut Output out = cmd.output(ctx.allocator).unwrap();
+/// defer out.destroy(ctx.allocator);
+/// assert(out.status.success());
+/// ```
+module std.process;
+
+import std.collections.list;
+import std.collections.list.List;
+import std.core.*;
+import std.io;
+import std.io.IoError;
+import std.mem;
+import std.mem.Allocator;
+import std.string;
+import std.string.builder;
+import std.string.builder.StringBuilder;
+
+@c_import("vx_process.h") as proc;
+
+/// How a child process's standard stream (`stdin`, `stdout`, or `stderr`) is configured.
+pub enum Stdio {
+    /// Inherit the parent process's stream.
+    Inherit,
+    /// Create an OS pipe connected to the parent (`Child.take_stdin` / `take_stdout` / `take_stderr`).
+    Pipe,
+    /// Redirect to `/dev/null` (or `NUL` on Windows).
+    Null,
+}
+
+/// An environment variable override (`KEY=VALUE`) for a child process.
+pub struct EnvVar {
+    pub string key;
+    pub string value;
+}
+
+/// Exit status of a completed child process.
+pub struct ExitStatus {
+    /// Exit code if `exited` is `true` (0 typically means success), `-1` otherwise.
+    pub i32 code;
+    /// Terminating signal number on POSIX if `exited` is `false`, `0` otherwise.
+    pub i32 signal;
+    /// `true` if the child exited normally; `false` if terminated by a signal.
+    pub bool exited;
+}
+
+/// Returns `true` if the child exited normally with code `0`.
+pub bool success(ExitStatus* self) {
+    return self.exited && self.code == 0;
+}
+
+/// Readable end of a child process's `stdout` or `stderr` pipe. Implements `io.Reader`.
+pub struct PipeReader : io.Reader {
+    i64 fd;
+}
+
+/// Reads bytes from the pipe into `buf`. Returns `0` at end-of-file.
+pub Result<usize, IoError> read(mut PipeReader* self, mut u8[] buf) {
+    if (self.fd < 0) return ok(0 as usize);
+    if (buf.len == 0) return ok(0 as usize);
+    i64 n = proc.vx_pipe_read(self.fd, buf.ptr, buf.len);
+    if (n < 0) return err(io.last_os_error());
+    return ok(n as usize);
+}
+
+/// Closes the pipe read end. Safe to call more than once.
+pub void close(mut PipeReader* self) {
+    if (self.fd >= 0) {
+        proc.vx_pipe_close(self.fd);
+        self.fd = -1;
+    }
+}
+
+/// Returns `true` if the pipe is still open.
+pub bool is_open(PipeReader* self) {
+    return self.fd >= 0;
+}
+
+/// Writable end of a child process's `stdin` pipe. Implements `io.Writer`.
+pub struct PipeWriter : io.Writer {
+    i64 fd;
+}
+
+/// Writes bytes from `buf` to the pipe.
+pub Result<usize, IoError> write(mut PipeWriter* self, u8[] buf) {
+    if (self.fd < 0) return err(IoError.BrokenPipe);
+    if (buf.len == 0) return ok(0 as usize);
+    i64 n = proc.vx_pipe_write(self.fd, buf.ptr, buf.len);
+    if (n < 0) return err(io.last_os_error());
+    return ok(n as usize);
+}
+
+/// Flushes the pipe (no-op for unbuffered OS pipes).
+pub Status<IoError> flush(mut PipeWriter* self) {
+    _ = self;
+    return Status.Ok;
+}
+
+/// Closes the pipe write end (signals EOF to the child's stdin). Safe to call more than once.
+pub void close(mut PipeWriter* self) {
+    if (self.fd >= 0) {
+        proc.vx_pipe_close(self.fd);
+        self.fd = -1;
+    }
+}
+
+/// Returns `true` if the pipe is still open.
+pub bool is_open(PipeWriter* self) {
+    return self.fd >= 0;
+}
+
+/// A running (or recently exited) child process. Call `wait()` to reap it and `destroy()` to
+/// release any remaining OS handles and pipes.
+pub struct Child {
+    i64 handle;
+    i64 child_pid;
+    bool reaped;
+    ExitStatus cached_status;
+    i64 stdin_fd;
+    i64 stdout_fd;
+    i64 stderr_fd;
+}
+
+/// Returns the child's OS process id.
+pub i64 pid(Child* self) {
+    return self.child_pid;
+}
+
+/// Takes ownership of the child's `stdin` `PipeWriter` (if spawned with `Stdio.Pipe`).
+/// Subsequent calls return `none`.
+pub Option<PipeWriter> take_stdin(mut Child* self) {
+    if (self.stdin_fd < 0) return none();
+    i64 fd = self.stdin_fd;
+    self.stdin_fd = -1;
+    return some(PipeWriter { fd: fd });
+}
+
+/// Takes ownership of the child's `stdout` `PipeReader` (if spawned with `Stdio.Pipe`).
+/// Subsequent calls return `none`.
+pub Option<PipeReader> take_stdout(mut Child* self) {
+    if (self.stdout_fd < 0) return none();
+    i64 fd = self.stdout_fd;
+    self.stdout_fd = -1;
+    return some(PipeReader { fd: fd });
+}
+
+/// Takes ownership of the child's `stderr` `PipeReader` (if spawned with `Stdio.Pipe`).
+/// Subsequent calls return `none`.
+pub Option<PipeReader> take_stderr(mut Child* self) {
+    if (self.stderr_fd < 0) return none();
+    i64 fd = self.stderr_fd;
+    self.stderr_fd = -1;
+    return some(PipeReader { fd: fd });
+}
+
+/// Blocks until the child process exits and returns its `ExitStatus`.
+pub Result<ExitStatus, IoError> wait(mut Child* self) {
+    if (self.reaped) return ok(self.cached_status);
+    mut bool done = false;
+    mut i32 code = -1;
+    mut i32 sig = 0;
+    mut bool exited = false;
+    if (proc.vx_proc_wait(self.handle, self.child_pid, false, &mut done, &mut code, &mut sig, &mut exited) != 0) {
+        return err(io.last_os_error());
+    }
+    self.reaped = true;
+    self.cached_status = ExitStatus { code: code, signal: sig, exited: exited };
+    proc.vx_proc_close_handle(self.handle);
+    self.handle = -1;
+    return ok(self.cached_status);
+}
+
+/// Checks whether the child has exited without blocking. Returns `none` if still running.
+pub Result<Option<ExitStatus>, IoError> try_wait(mut Child* self) {
+    if (self.reaped) return ok(some(self.cached_status));
+    mut bool done = false;
+    mut i32 code = -1;
+    mut i32 sig = 0;
+    mut bool exited = false;
+    if (proc.vx_proc_wait(self.handle, self.child_pid, true, &mut done, &mut code, &mut sig, &mut exited) != 0) {
+        return err(io.last_os_error());
+    }
+    if (!done) return ok(none<ExitStatus>());
+    self.reaped = true;
+    self.cached_status = ExitStatus { code: code, signal: sig, exited: exited };
+    proc.vx_proc_close_handle(self.handle);
+    self.handle = -1;
+    return ok(some(self.cached_status));
+}
+
+/// Forcefully terminates the child process (`SIGKILL` on POSIX, `TerminateProcess` on Windows).
+pub Status<IoError> kill(mut Child* self) {
+    if (self.reaped) return Status.Ok;
+    if (proc.vx_proc_kill(self.handle, self.child_pid) != 0) {
+        return Status.Err { error: io.last_os_error() };
+    }
+    return Status.Ok;
+}
+
+/// Closes any un-taken pipes and OS process handle.
+pub void destroy(mut Child* self) {
+    if (self.stdin_fd >= 0) { proc.vx_pipe_close(self.stdin_fd); self.stdin_fd = -1; }
+    if (self.stdout_fd >= 0) { proc.vx_pipe_close(self.stdout_fd); self.stdout_fd = -1; }
+    if (self.stderr_fd >= 0) { proc.vx_pipe_close(self.stderr_fd); self.stderr_fd = -1; }
+    if (self.handle >= 0) { proc.vx_proc_close_handle(self.handle); self.handle = -1; }
+}
+
+/// Captured output of a completed child process. Free buffers with `destroy(alloc)`.
+pub struct Output {
+    pub ExitStatus status;
+    pub mut u8[] out;
+    pub mut u8[] err;
+}
+
+/// Releases `out` and `err` buffers allocated by `Command.output`.
+pub void destroy(mut Output* self, mut Allocator alloc) {
+    if (self.out.len > 0) mem.free_slice(alloc, self.out);
+    if (self.err.len > 0) mem.free_slice(alloc, self.err);
+}
+
+/// Returns captured `stdout` as a `string` view.
+pub string stdout_str(Output* self) {
+    return string.from_bytes(self.out);
+}
+
+/// Returns captured `stderr` as a `string` view.
+pub string stderr_str(Output* self) {
+    return string.from_bytes(self.err);
+}
+
+/// Builder for configuring and spawning a child process.
+pub struct Command {
+    mut Allocator alloc;
+    string program;
+    List<string> arg_list;
+    List<EnvVar> env_list;
+    bool env_cleared;
+    string work_dir;
+    Stdio in_mode;
+    Stdio out_mode;
+    Stdio err_mode;
+}
+
+/// Creates a new `Command` to execute `program` (searched on `PATH` if not a path).
+pub Command command(mut Allocator alloc, string program) {
+    assert(program.len > 0, "process.command: program must not be empty");
+    return Command {
+        alloc: alloc,
+        program: program,
+        arg_list: list.create<string>(alloc),
+        env_list: list.create<EnvVar>(alloc),
+        env_cleared: false,
+        work_dir: "",
+        in_mode: Stdio.Inherit,
+        out_mode: Stdio.Inherit,
+        err_mode: Stdio.Inherit,
+    };
+}
+
+/// Releases internal argument and environment lists.
+pub void destroy(mut Command* self) {
+    self.arg_list.destroy();
+    self.env_list.destroy();
+}
+
+/// Appends a single argument to the command.
+pub Status<mem.AllocError> arg(mut Command* self, string a) {
+    return self.arg_list.push(a);
+}
+
+/// Appends multiple arguments to the command.
+pub Status<mem.AllocError> args(mut Command* self, string[] xs) {
+    for (x in xs) {
+        try self.arg_list.push(x);
+    }
+    return Status.Ok;
+}
+
+/// Sets or overrides an environment variable for the child process.
+pub Status<mem.AllocError> env(mut Command* self, string key, string value) {
+    assert(key.len > 0, "process.Command.env: key must not be empty");
+    return self.env_list.push(EnvVar { key: key, value: value });
+}
+
+/// Starts the child with an empty environment (only variables added via `env()` are visible).
+pub void clear_env(mut Command* self) {
+    self.env_cleared = true;
+}
+
+/// Sets the working directory for the child process.
+pub void cwd(mut Command* self, string dir) {
+    self.work_dir = dir;
+}
+
+/// Configures the child's `stdin` handling (`Inherit`, `Pipe`, or `Null`).
+pub void stdin_mode(mut Command* self, Stdio m) {
+    self.in_mode = m;
+}
+
+/// Configures the child's `stdout` handling (`Inherit`, `Pipe`, or `Null`).
+pub void stdout_mode(mut Command* self, Stdio m) {
+    self.out_mode = m;
+}
+
+/// Configures the child's `stderr` handling (`Inherit`, `Pipe`, or `Null`).
+pub void stderr_mode(mut Command* self, Stdio m) {
+    self.err_mode = m;
+}
+
+int stdio_code(Stdio m) {
+    match (m) {
+        Stdio.Inherit => return 0,
+        Stdio.Pipe => return 1,
+        Stdio.Null => return 2,
+    }
+}
+
+Status<IoError> append_cstr(mut StringBuilder* sb, string s) {
+    for (b in s) {
+        if (b == 0) return Status.Err { error: IoError.InvalidInput };
+    }
+    sb.append(s) catch return Status.Err { error: IoError.NoSpace };
+    sb.append_byte(0) catch return Status.Err { error: IoError.NoSpace };
+    return Status.Ok;
+}
+
+/// Spawns the configured child process and returns a `Child` handle.
+pub Result<Child, IoError> spawn(Command* self) {
+    mut StringBuilder argv_sb = builder.create(self.alloc);
+    defer argv_sb.destroy();
+    try append_cstr(&mut argv_sb, self.program);
+    string[] arg_items = self.arg_list.items();
+    for (a in arg_items) {
+        try append_cstr(&mut argv_sb, a);
+    }
+    usize argc = 1 + arg_items.len;
+
+    mut StringBuilder cwd_sb = builder.create(self.alloc);
+    defer cwd_sb.destroy();
+    if (self.work_dir.len > 0) {
+        try append_cstr(&mut cwd_sb, self.work_dir);
+    }
+
+    mut StringBuilder env_sb = builder.create(self.alloc);
+    defer env_sb.destroy();
+    EnvVar[] envs = self.env_list.items();
+    for (ev in envs) {
+        try append_cstr(&mut env_sb, ev.key);
+        try append_cstr(&mut env_sb, ev.value);
+    }
+
+    string argv_view = argv_sb.view();
+    string cwd_view = cwd_sb.view();
+    string env_view = env_sb.view();
+    char? cwd_ptr = if_cstr_ptr(cwd_view);
+    char? env_ptr = if_cstr_ptr(env_view);
+
+    mut i64 handle = -1;
+    mut i64 cpid = -1;
+    mut i64 in_fd = -1;
+    mut i64 out_fd = -1;
+    mut i64 err_fd = -1;
+
+    int r = proc.vx_proc_spawn(
+        argv_view.ptr as char*,
+        argc,
+        cwd_ptr,
+        self.env_cleared,
+        env_ptr,
+        envs.len,
+        stdio_code(self.in_mode),
+        stdio_code(self.out_mode),
+        stdio_code(self.err_mode),
+        &mut handle,
+        &mut cpid,
+        &mut in_fd,
+        &mut out_fd,
+        &mut err_fd
+    );
+    if (r != 0) return err(io.last_os_error());
+
+    return ok(Child {
+        handle: handle,
+        child_pid: cpid,
+        reaped: false,
+        cached_status: ExitStatus { code: -1, signal: 0, exited: false },
+        stdin_fd: in_fd,
+        stdout_fd: out_fd,
+        stderr_fd: err_fd,
+    });
+}
+
+char? if_cstr_ptr(string s) {
+    if (s.len == 0) return null;
+    return s.ptr as char*;
+}
+
+/// Spawns the command, waits for it to finish, and returns its `ExitStatus`.
+pub Result<ExitStatus, IoError> status(Command* self) {
+    mut Child child = try self.spawn();
+    defer child.destroy();
+    return child.wait();
+}
+
+/// Spawns the command with `stdout` and `stderr` piped (and `stdin` null), collects both outputs
+/// into `alloc`, waits for exit, and returns `Output`.
+pub Result<Output, IoError> output(mut Command* self, mut Allocator alloc) {
+    with self.in_mode = Stdio.Null;
+    with self.out_mode = Stdio.Pipe;
+    with self.err_mode = Stdio.Pipe;
+
+    mut Child child = try self.spawn();
+    defer child.destroy();
+
+    mut u8[] out_bytes;
+    errdefer if (out_bytes.len > 0) mem.free_slice(alloc, out_bytes);
+    mut u8[] err_bytes;
+    errdefer if (err_bytes.len > 0) mem.free_slice(alloc, err_bytes);
+
+    Option<PipeReader> opt_out = child.take_stdout();
+    if (opt_out.is_some()) {
+        mut PipeReader pr = opt_out.unwrap();
+        defer pr.close();
+        out_bytes = try io.read_all(&mut pr, alloc);
+    }
+    Option<PipeReader> opt_err = child.take_stderr();
+    if (opt_err.is_some()) {
+        mut PipeReader er = opt_err.unwrap();
+        defer er.close();
+        err_bytes = try io.read_all(&mut er, alloc);
+    }
+
+    ExitStatus st = try child.wait();
+    return ok(Output {
+        status: st,
+        out: out_bytes,
+        err: err_bytes,
+    });
+}
+
+/// Returns the OS process id of the current process.
+pub i64 current_pid() {
+    return proc.vx_proc_current_pid();
+}

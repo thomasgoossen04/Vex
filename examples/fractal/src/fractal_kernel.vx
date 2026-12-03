@@ -1,0 +1,150 @@
+// GPU compute kernel that renders an 8K supersampled, smoothly colored Mandelbrot fractal
+// in single precision (`f32`). Kept in its own module with zero `f64` usage so GPUs without
+// FP64 support (e.g. Apple Silicon OpenCL) can compile and run it.
+//
+// Compiles to OpenCL C (`.cl`) by default, or CUDA C (`.cu`) when `[compute] backend = "cuda"`
+// in `vmm.toml` or `-D COMPUTE_BACKEND=cuda` is passed to `vmm`/`vex`.
+compute module fractal_kernel;
+
+/// Camera and quality parameters shared between CPU and GPU (FP32).
+pub struct Params {
+    pub u32 width;
+    pub u32 height;
+    pub u32 max_iter;
+    pub u32 aa;          // supersampling grid per axis (e.g. 2 -> 2x2 = 4 samples/pixel)
+    pub f32 center_x;
+    pub f32 center_y;
+    pub f32 span_x;      // width of the view in complex-plane units
+}
+
+/// Pure-arithmetic base-2 logarithm for positive `x` (portable across OpenCL and CUDA).
+f32 log2_approx_f32(f32 x) {
+    mut f32 m = x;
+    mut f32 exp = 0.0;
+    while (m >= 2.0) {
+        m *= 0.5;
+        exp += 1.0;
+    }
+    while (m < 1.0) {
+        m *= 2.0;
+        exp -= 1.0;
+    }
+    f32 u = (m - 1.0) / (m + 1.0);
+    f32 u2 = u * u;
+    f32 ln_m = 2.0 * u * (1.0 + u2 * (0.33333334 + u2 * (0.2 + u2 * 0.14285715)));
+    return exp + ln_m * 1.44269504;
+}
+
+/// Cosine of `2 * pi * turns` via range reduction + Taylor polynomial.
+f32 cos_turns_f32(f32 turns) {
+    f32 k = (turns as i32) as f32;
+    mut f32 f = turns - k;
+    if (f < 0.0) f += 1.0;
+    if (f > 0.5) f = 1.0 - f;
+
+    mut f32 sign = 1.0;
+    if (f > 0.25) {
+        f = 0.5 - f;
+        sign = -1.0;
+    }
+
+    f32 x = f * 6.2831853;
+    f32 x2 = x * x;
+    f32 c = 1.0 - x2 * (0.5 - x2 * (0.041666668 - x2 * 0.0013888889));
+    return sign * c;
+}
+
+f32 mandelbrot_smooth_f32(f32 cx, f32 cy, u32 max_iter, mut u32* iters_out) {
+    f32 qx = cx - 0.25;
+    f32 q = qx * qx + cy * cy;
+    if (q * (q + qx) <= 0.25 * cy * cy) return -1.0;
+    f32 bx = cx + 1.0;
+    f32 b2 = bx * bx + cy * cy;
+    if (b2 <= 0.0625) return -1.0;
+
+    mut f32 zx = 0.0;
+    mut f32 zy = 0.0;
+    mut f32 zx2 = 0.0;
+    mut f32 zy2 = 0.0;
+    mut u32 iter = 0;
+
+    // 8 FP32 FLOPs per iteration.
+    while (iter < max_iter && zx2 + zy2 <= 65536.0) {
+        zy = 2.0 * zx * zy + cy;
+        zx = zx2 - zy2 + cx;
+        zx2 = zx * zx;
+        zy2 = zy * zy;
+        iter += 1;
+    }
+
+    *iters_out += iter;
+    if (iter >= max_iter) return -1.0;
+
+    f32 log_zn = 0.5 * log2_approx_f32(zx2 + zy2);
+    f32 nu = log2_approx_f32(log_zn);
+    return (iter as f32) + 1.0 - nu;
+}
+
+u8 to_u8_f32(f32 v) {
+    mut f32 x = v;
+    if (x < 0.0) x = 0.0;
+    if (x > 1.0) x = 1.0;
+    return (x * 255.0 + 0.5) as u8;
+}
+
+/// Renders `width * height` RGB pixels in FP32 and accumulates total iterations into `iter_counts`.
+@compute.kernel
+pub void render_mandelbrot_f32(Params[] cfg, mut u8[] pixels, mut u32[] iter_counts) {
+    if (cfg.len == 0) return;
+    Params p = cfg[0];
+    usize gid = compute.global_id(0);
+    usize total = (p.width as usize) * (p.height as usize);
+    if (gid >= total) return;
+
+    u32 px = (gid % (p.width as usize)) as u32;
+    u32 py = (gid / (p.width as usize)) as u32;
+
+    f32 w = p.width as f32;
+    f32 h = p.height as f32;
+    f32 span_x = p.span_x;
+    f32 span_y = span_x * (h / w);
+    f32 x0 = p.center_x - 0.5 * span_x;
+    f32 y0 = p.center_y - 0.5 * span_y;
+
+    mut u32 aa = p.aa;
+    if (aa < 1) aa = 1;
+    f32 inv_aa = 1.0 / (aa as f32);
+
+    mut f32 acc_r = 0.0;
+    mut f32 acc_g = 0.0;
+    mut f32 acc_b = 0.0;
+    mut u32 pixel_iters = 0;
+
+    for (mut u32 sy = 0; sy < aa; sy += 1) {
+        for (mut u32 sx = 0; sx < aa; sx += 1) {
+            f32 u = ((px as f32) + ((sx as f32) + 0.5) * inv_aa) / w;
+            f32 v = ((py as f32) + ((sy as f32) + 0.5) * inv_aa) / h;
+            f32 cx = x0 + u * span_x;
+            f32 cy = y0 + v * span_y;
+
+            f32 smooth = mandelbrot_smooth_f32(cx, cy, p.max_iter, &mut pixel_iters);
+            if (smooth >= 0.0) {
+                f32 t = log2_approx_f32(smooth + 1.0) * 0.42;
+                acc_r += 0.52 + 0.48 * cos_turns_f32(t + 0.02);
+                acc_g += 0.50 + 0.48 * cos_turns_f32(t + 0.16);
+                acc_b += 0.54 + 0.46 * cos_turns_f32(t + 0.34);
+            }
+        }
+    }
+
+    f32 inv_samples = 1.0 / ((aa * aa) as f32);
+    usize off = gid * 3;
+    pixels[off] = to_u8_f32(acc_r * inv_samples);
+    pixels[off + 1] = to_u8_f32(acc_g * inv_samples);
+    pixels[off + 2] = to_u8_f32(acc_b * inv_samples);
+
+    if (iter_counts.len > 0 && pixel_iters > 0) {
+        usize slot = gid % iter_counts.len;
+        _ = compute.atomic_add_u32(&mut iter_counts[slot], pixel_iters);
+    }
+}

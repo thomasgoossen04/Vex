@@ -1,0 +1,106 @@
+// GPU compute kernel for the One Billion Row Challenge (`compute module`).
+//
+// Compiles to OpenCL C by default, or CUDA C with `[compute] backend = "cuda"` in vmm.toml
+// (or `-D COMPUTE_BACKEND=cuda`). Each GPU thread scans one byte slice of the uploaded chunk,
+// parses `<station>;<temp>` lines into integer tenths, and merges directly into a lock-free
+// open-addressed hash table in device memory using 64-bit atomics.
+compute module brc_gpu;
+
+/// One slot of the device hash table (144 bytes, 8-byte aligned on CPU and GPU).
+pub struct Slot {
+    pub u64 hash;
+    pub i64 min;
+    pub i64 max;
+    pub i64 sum;
+    pub i64 count;
+    pub u32 name_len;
+    pub u8[100] name;
+}
+
+/// FNV-1a 64-bit hash of `data[start..end]`, guaranteed non-zero (0 marks an empty slot).
+u64 hash_name(u8[] data, usize start, usize end) {
+    mut u64 h = 14695981039346656037 as u64;
+    for (mut usize i = start; i < end; i += 1) {
+        h ^= data[i] as u64;
+        h *= 1099511628211 as u64;
+    }
+    if (h == 0) h = 1;
+    return h;
+}
+
+/// Parses `-12.3` / `4.5` in `data[start..end]` into integer tenths (`-123` / `45`).
+i64 parse_temp(u8[] data, usize start, usize end) {
+    mut i64 v = 0;
+    mut bool neg = false;
+    for (mut usize i = start; i < end; i += 1) {
+        u8 ch = data[i];
+        if (ch == '-') {
+            neg = true;
+        } else if (ch >= '0' && ch <= '9') {
+            v = v * 10 + (ch - '0') as i64;
+        }
+    }
+    if (neg) return -v;
+    return v;
+}
+
+/// Aggregates a chunk of `data` (valid length `data_len`) into `table` (power-of-two capacity).
+/// Each thread owns `[tid * stride, (tid + 1) * stride)` and processes every line whose first
+/// byte falls inside that range.
+@compute.kernel
+pub void process_chunk(u8[] data, u64 data_len, u64 stride, mut Slot[] table) {
+    usize tid = compute.global_id(0);
+    usize start = tid * stride as usize;
+    usize len = data_len as usize;
+    if (start >= len) return;
+
+    mut usize end = start + stride as usize;
+    if (end > len) end = len;
+
+    mut usize pos = start;
+    // If we didn't start right after a newline (or at byte 0), skip the partial line tail.
+    if (pos > 0 && data[pos - 1] != '\n') {
+        while (pos < len && data[pos] != '\n') pos += 1;
+        if (pos < len) pos += 1;
+    }
+
+    usize mask = table.len - 1;
+    while (pos < end) {
+        usize line_start = pos;
+        mut usize semi = pos;
+        while (semi < len && data[semi] != ';' && data[semi] != '\n') semi += 1;
+        if (semi >= len || data[semi] != ';') {
+            pos = semi + 1;
+            continue;
+        }
+        mut usize line_end = semi + 1;
+        while (line_end < len && data[line_end] != '\n') line_end += 1;
+
+        u64 h = hash_name(data, line_start, semi);
+        i64 temp = parse_temp(data, semi + 1, line_end);
+        usize nlen = semi - line_start;
+
+        mut usize slot = (h as usize) & mask;
+        while (true) {
+            u64 prev = compute.atomic_cas_u64(&mut table[slot].hash, 0, h);
+            if (prev == 0) {
+                table[slot].name_len = nlen as u32;
+                mut usize limit = nlen;
+                if (limit > 100) limit = 100;
+                for (mut usize k = 0; k < limit; k += 1) {
+                    table[slot].name[k] = data[line_start + k];
+                }
+            }
+            if (prev == 0 || prev == h) {
+                _ = compute.atomic_min_i64(&mut table[slot].min, temp);
+                _ = compute.atomic_max_i64(&mut table[slot].max, temp);
+                _ = compute.atomic_add_i64(&mut table[slot].sum, temp);
+                _ = compute.atomic_add_i64(&mut table[slot].count, 1);
+                break;
+            }
+            slot = (slot + 1) & mask;
+        }
+
+        pos = line_end + 1;
+    }
+}

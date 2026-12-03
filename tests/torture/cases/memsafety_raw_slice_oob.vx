@@ -1,0 +1,10 @@
+// torture: known_unsound
+// @slice(ptr, len) trusts len: bounds checks then run against a fake length.
+
+module memsafety_raw_slice_oob;
+int main() {
+    mut int x = 1;
+    mut int[] big = @slice(&mut x, 1000000);
+    big[999999] = 7;
+    return 0;
+}

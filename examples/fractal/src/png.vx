@@ -1,0 +1,82 @@
+/// Minimal, zero-dependency 8-bit RGB PNG encoder built on `std.compress`, `std.hash`, and `std.bytes`.
+module png;
+
+import std.bytes;
+import std.collections.list;
+import std.collections.list.List;
+import std.compress;
+import std.core.*;
+import std.fs;
+import std.hash;
+import std.io;
+import std.mem;
+import std.string;
+
+void append_u32_be(mut List<u8>* out, u32 v) {
+    mut u8[4] buf;
+    bytes.put_u32_be(&mut buf, v);
+    _ = out.extend(buf);
+}
+
+void append_chunk(mut List<u8>* out, string tag, u8[] payload) {
+    append_u32_be(out, payload.len as u32);
+    usize type_start = out.len();
+    _ = out.extend(string.as_bytes(tag));
+    _ = out.extend(payload);
+    // CRC-32 covers the 4-byte chunk type plus payload bytes.
+    u8[] view = out.items();
+    u32 crc = hash.crc32(view[type_start..view.len]);
+    append_u32_be(out, crc);
+}
+
+/// Encodes `width * height * 3` tightly packed RGB bytes and writes a PNG file to `path`.
+pub Result<usize, string> write_rgb(string path, u32 width, u32 height, u8[] rgb) {
+    usize row_bytes = (width as usize) * 3;
+    usize expected = row_bytes * (height as usize);
+    if (rgb.len != expected) return err("pixel buffer size mismatch");
+
+    // Prepend filter byte 0 (None) to each scanline.
+    usize raw_len = (row_bytes + 1) * (height as usize);
+    mut u8[] scanlines = mem.alloc_slice<u8>(ctx.allocator, raw_len).expect("oom");
+    defer mem.free_slice(ctx.allocator, scanlines);
+
+    for (y in 0 as usize..(height as usize)) {
+        usize dst_off = y * (row_bytes + 1);
+        usize src_off = y * row_bytes;
+        scanlines[dst_off] = 0;
+        _ = bytes.copy(@slice(&mut scanlines[dst_off + 1], row_bytes), rgb[src_off..(src_off + row_bytes)]);
+    }
+
+    mut u8[] idat = compress.zlib_compress(ctx.allocator, scanlines) catch {
+        return err("zlib compression failed");
+    };
+    defer mem.free_slice(ctx.allocator, idat);
+
+    mut List<u8> out = list.with_capacity<u8>(ctx.allocator, idat.len + 64).expect("oom");
+    defer out.destroy();
+
+    // Standard 8-byte PNG signature.
+    u8[8] sig = [137, 80, 78, 71, 13, 10, 26, 10];
+    _ = out.extend(sig);
+
+    // IHDR: width, height, bit_depth=8, color_type=2 (RGB), compression=0, filter=0, interlace=0.
+    mut u8[13] ihdr;
+    bytes.put_u32_be(&mut ihdr, width);
+    bytes.put_u32_be(@slice(&mut ihdr[4], 4), height);
+    ihdr[8] = 8;
+    ihdr[9] = 2;
+    ihdr[10] = 0;
+    ihdr[11] = 0;
+    ihdr[12] = 0;
+    append_chunk(&mut out, "IHDR", ihdr);
+
+    append_chunk(&mut out, "IDAT", idat);
+
+    append_chunk(&mut out, "IEND", sig[0..0]);
+
+    u8[] png_bytes = out.items();
+    fs.write_file(path, png_bytes) catch (e) {
+        return err(io.error_name(e));
+    }
+    return ok(png_bytes.len);
+}

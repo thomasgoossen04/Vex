@@ -1,0 +1,108 @@
+module std.tests.compress_test;
+
+import std.compress;
+import std.compress.CompressError;
+import std.compress.Level;
+import std.core.*;
+import std.io;
+import std.mem;
+import std.string;
+import std.string.builder;
+import std.string.builder.StringBuilder;
+
+test "compress adler32 known vector" {
+    assert_eq(compress.adler32(string.as_bytes("Wikipedia")), 0x11E60398 as u32);
+}
+
+test "compress deflate zlib gzip round-trip" {
+    mut StringBuilder sb = builder.create(ctx.allocator);
+    defer sb.destroy();
+    for (_ in 0..40) {
+        sb.append("The quick brown fox jumps over the lazy dog. ").unwrap();
+    }
+    u8[] input = string.as_bytes(sb.view());
+
+    // Raw DEFLATE (default + stored)
+    mut u8[] def = compress.deflate_compress(ctx.allocator, input).unwrap();
+    defer mem.free_slice(ctx.allocator, def);
+    assert(def.len < input.len / 2);
+    mut u8[] def_out = compress.deflate_decompress(ctx.allocator, def).unwrap();
+    defer mem.free_slice(ctx.allocator, def_out);
+    assert_eq(string.from_bytes(def_out), sb.view());
+
+    mut u8[] stored = compress.deflate_compress_with_level(ctx.allocator, input, Level.None).unwrap();
+    defer mem.free_slice(ctx.allocator, stored);
+    mut u8[] stored_out = compress.deflate_decompress(ctx.allocator, stored).unwrap();
+    defer mem.free_slice(ctx.allocator, stored_out);
+    assert_eq(string.from_bytes(stored_out), sb.view());
+
+    // zlib
+    mut u8[] zl = compress.zlib_compress(ctx.allocator, input).unwrap();
+    defer mem.free_slice(ctx.allocator, zl);
+    mut u8[] zl_out = compress.zlib_decompress(ctx.allocator, zl).unwrap();
+    defer mem.free_slice(ctx.allocator, zl_out);
+    assert_eq(string.from_bytes(zl_out), sb.view());
+
+    // gzip
+    mut u8[] gz = compress.gzip_compress(ctx.allocator, input).unwrap();
+    defer mem.free_slice(ctx.allocator, gz);
+    mut u8[] gz_out = compress.gzip_decompress(ctx.allocator, gz).unwrap();
+    defer mem.free_slice(ctx.allocator, gz_out);
+    assert_eq(string.from_bytes(gz_out), sb.view());
+}
+
+test "compress streaming api" {
+    string payload = "aaaaabbbbbcccccdddddaaaaabbbbbcccccddddd";
+    mut io.BufferReader r1 = io.BufferReader { data: string.as_bytes(payload) };
+    mut StringBuilder compressed = builder.create(ctx.allocator);
+    defer compressed.destroy();
+    compress.gzip_compress_stream(ctx.allocator, &mut r1, &mut compressed, Level.Default).unwrap();
+
+    mut io.BufferReader r2 = io.BufferReader { data: string.as_bytes(compressed.view()) };
+    mut StringBuilder restored = builder.create(ctx.allocator);
+    defer restored.destroy();
+    compress.gzip_decompress_stream(ctx.allocator, &mut r2, &mut restored).unwrap();
+    assert_eq(restored.view(), payload);
+}
+
+test "compress dynamic huffman external gzip vector" {
+    // Real Python gzip.compress(b"Vex systems language: data-oriented, zero-cost, C23 transpiler! " * 10 + bytes(range(32, 127)), mtime=0)
+    // Uses dynamic Huffman (BTYPE=2).
+    u8[181] vec = [
+        0x1F, 0x8B, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0xFF, 0xED, 0xCB, 0x55, 0x02, 0x82, 0x30,
+        0x00, 0x00, 0xD0, 0xAB, 0xCC, 0x2E, 0xB0, 0xBB, 0xBB, 0x3B, 0xB0, 0x63, 0xC2, 0x44, 0x94, 0x72,
+        0x9B, 0x1D, 0x67, 0xF7, 0x10, 0xFE, 0xFA, 0xFE, 0x1F, 0x87, 0x6E, 0x80, 0xDC, 0x09, 0x45, 0x0A,
+        0x01, 0x32, 0x54, 0xC5, 0x33, 0x14, 0x51, 0x1C, 0x08, 0x90, 0x42, 0x56, 0xC3, 0x12, 0x52, 0x29,
+        0x12, 0x18, 0xF0, 0x40, 0x58, 0x63, 0x79, 0x8D, 0x50, 0x06, 0x14, 0xFC, 0x01, 0x40, 0x31, 0x54,
+        0x89, 0x2E, 0xC9, 0x08, 0x1B, 0x00, 0xF7, 0xFF, 0xFF, 0xFF, 0xC3, 0x07, 0x06, 0xA3, 0xC9, 0x6C,
+        0xB1, 0xDA, 0xEC, 0x0E, 0xA7, 0x8B, 0x61, 0xDD, 0x1E, 0xAF, 0xCF, 0x1F, 0x08, 0x86, 0xC2, 0x91,
+        0x68, 0x2C, 0x9E, 0x48, 0xA6, 0xD2, 0x99, 0x6C, 0x2E, 0x5F, 0x28, 0x96, 0xCA, 0x95, 0x6A, 0xAD,
+        0xDE, 0x68, 0xB6, 0xDA, 0x9D, 0x6E, 0xAF, 0x3F, 0x18, 0x8E, 0xB8, 0xF1, 0x64, 0x3A, 0x9B, 0x2F,
+        0x96, 0xAB, 0xF5, 0x06, 0x6E, 0x79, 0x01, 0xED, 0xC4, 0xBD, 0x74, 0x38, 0xCA, 0x8A, 0xAA, 0xE9,
+        0x27, 0x4C, 0xE8, 0xF9, 0x72, 0xBD, 0xDD, 0x1F, 0xCF, 0xD7, 0xFB, 0xF3, 0x05, 0x36, 0x37, 0xE7,
+        0xE1, 0xDF, 0x02, 0x00, 0x00,
+    ];
+    mut u8[] out = compress.gzip_decompress(ctx.allocator, vec).unwrap();
+    defer mem.free_slice(ctx.allocator, out);
+    assert_eq(out.len, 735 as usize);
+    assert(string.starts_with(string.from_bytes(out), "Vex systems language: data-oriented, zero-cost, C23 transpiler! "));
+    assert_eq(out[734], 126 as u8);
+}
+
+test "compress corruption and limits" {
+    mut u8[] gz = compress.gzip_compress(ctx.allocator, string.as_bytes("integrity check")).unwrap();
+    defer mem.free_slice(ctx.allocator, gz);
+
+    // Flip a CRC byte -> ChecksumMismatch
+    gz[gz.len - 5] ^= 0xFF;
+    assert_eq(compress.gzip_decompress(ctx.allocator, gz).unwrap_err(), CompressError.ChecksumMismatch);
+    gz[gz.len - 5] ^= 0xFF;
+
+    // OutputTooLarge
+    assert_eq(compress.gzip_decompress_limited(ctx.allocator, gz, 4).unwrap_err(), CompressError.OutputTooLarge);
+
+    // Invalid header
+    u8[4] junk = [0, 1, 2, 3];
+    assert_eq(compress.gzip_decompress(ctx.allocator, junk).unwrap_err(), CompressError.InvalidHeader);
+    assert_eq(compress.zlib_decompress(ctx.allocator, junk).unwrap_err(), CompressError.InvalidHeader);
+}

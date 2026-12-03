@@ -1,0 +1,619 @@
+module d3d_features_test;
+
+import std.core.*;
+import std.math.vec.vec3;
+import std.math.vec.vec4;
+import std.math.mat;
+import gpu;
+import gpu.backend.*;
+import test_shaders;
+
+// Direct3D edge cases beyond `renderer_features_test`: layouts D3D cannot copy directly, blits
+// (drawn with a shader on D3D), command list lifetimes and capability limits. Each test runs on
+// both Direct3D backends and skips when the backend is unavailable.
+
+test "directx formats round-trip through every mip" {
+    check_formats(BackendKind.DirectX12);
+    check_formats(BackendKind.DirectX11);
+}
+
+test "directx buffer copies with unaligned layouts, volumes and cube faces" {
+    check_layouts(BackendKind.DirectX12);
+    check_layouts(BackendKind.DirectX11);
+}
+
+test "directx blits keep orientation and generate mips for arrays and volumes" {
+    check_blits(BackendKind.DirectX12);
+    check_blits(BackendKind.DirectX11);
+}
+
+test "directx command lists, fences and queries" {
+    check_lists(BackendKind.DirectX12);
+    check_lists(BackendKind.DirectX11);
+}
+
+test "directx indirect draws, many draws, scissor, MSAA with depth and sampled depth" {
+    check_draws(BackendKind.DirectX12);
+    check_draws(BackendKind.DirectX11);
+}
+
+void check_formats(BackendKind kind) {
+    var dev_r = gpu.open_with(kind);
+    if (dev_r.is_err()) return;
+    mut gpu.Device dev = dev_r.unwrap();
+    defer dev.destroy();
+
+    TextureFormat[28] formats = [
+        TextureFormat.RGBA8_UNorm, TextureFormat.RGBA8_sRGB, TextureFormat.BGRA8_UNorm,
+        TextureFormat.RGBA16_Float, TextureFormat.RGBA32_Float, TextureFormat.R32_Float,
+        TextureFormat.RG16_Float, TextureFormat.Depth32_Float, TextureFormat.Depth24_Stencil8,
+        TextureFormat.R8_UNorm, TextureFormat.RG8_UNorm, TextureFormat.R16_Float,
+        TextureFormat.R32_Uint, TextureFormat.RG32_Float, TextureFormat.R11G11B10_Float,
+        TextureFormat.RGB10A2_UNorm, TextureFormat.BGRA8_sRGB, TextureFormat.Depth16_UNorm,
+        TextureFormat.Depth32_Float_Stencil8, TextureFormat.BC1_UNorm, TextureFormat.BC1_sRGB,
+        TextureFormat.BC3_UNorm, TextureFormat.BC3_sRGB, TextureFormat.BC4_UNorm,
+        TextureFormat.BC5_UNorm, TextureFormat.BC6H_UFloat, TextureFormat.BC7_UNorm,
+        TextureFormat.BC7_sRGB,
+    ];
+    for (fmt in formats) {
+        FormatInfo fi = format_info(fmt);
+        mut gpu.Texture t = dev.create_texture(TextureDesc { width: 16, height: 16, mip_levels: 5, format: fmt }).unwrap();
+        defer t.destroy();
+        // Direct3D 11 cannot upload depth data; the other formats round-trip every mip.
+        if (fi.depth) continue;
+        for (mip in 0 as u32..5) {
+            usize n = texture_data_size(fmt, mip_extent(16, mip), mip_extent(16, mip), 1);
+            mut u8[4096] data;
+            mut u8[4096] back;
+            for (i in 0..n) data[i] = ((i * 7 + (mip as usize)) % 61) as u8;
+            t.write_mip(mip, 0, data[0..n]).unwrap();
+            t.read_mip(mip, 0, back[0..n]).unwrap();
+            for (i in 0..n) assert_eq(back[i], data[i]);
+        }
+    }
+
+    var astc = dev.create_texture(TextureDesc { width: 16, height: 16, format: TextureFormat.ASTC4x4_UNorm });
+    assert(astc.is_err(), "Direct3D has no ASTC");
+    var too_many = dev.create_texture(TextureDesc { width: 4, height: 4, mip_levels: 9, format: TextureFormat.RGBA8_UNorm });
+    assert(too_many.is_err(), "more mips than a full chain are rejected");
+
+    // Depth reads return the depth plane of a cleared attachment.
+    TextureFormat[4] depths = [
+        TextureFormat.Depth32_Float, TextureFormat.Depth24_Stencil8,
+        TextureFormat.Depth16_UNorm, TextureFormat.Depth32_Float_Stencil8,
+    ];
+    for (fmt in depths) {
+        mut gpu.Texture d = dev.create_texture(TextureDesc { width: 4, height: 4, format: fmt, usage: TEX_DEPTH_ATTACHMENT }).unwrap();
+        defer d.destroy();
+        mut gpu.CommandList c = dev.begin_commands();
+        c.begin_render_pass(RenderPassDesc {
+            depth_attachment: some(DepthAttachment { texture: d.handle(), clear_depth: 1.0, clear_stencil: 3 }),
+        });
+        c.end_render_pass();
+        _ = dev.submit_and_wait(&mut c).unwrap();
+        mut u8[64] px;
+        d.read_into(&mut px).unwrap();
+        if (fmt == TextureFormat.Depth24_Stencil8) {
+            // 24-bit 1.0 with the stencil byte masked off
+            assert(px[60] == 0xFF && px[62] == 0xFF && px[63] == 0, "D24 depth plane");
+        } else if (fmt == TextureFormat.Depth16_UNorm) {
+            assert(px[30] == 0xFF && px[31] == 0xFF, "D16 clear value");
+        } else {
+            // 1.0f = 0x3F800000
+            assert(px[60] == 0 && px[63] == 0x3F, "32-bit depth clear value");
+        }
+    }
+}
+
+void check_layouts(BackendKind kind) {
+    var dev_r = gpu.open_with(kind);
+    if (dev_r.is_err()) return;
+    mut gpu.Device dev = dev_r.unwrap();
+    defer dev.destroy();
+
+    // 3 x 5 R8 region at an odd buffer offset with a 7-byte pitch and 6 rows per image, in two
+    // array layers: nothing here meets D3D12's 256 / 512 byte placement rules.
+    mut u8[100] src;
+    for (i in 0..src.len) src[i] = (i + 1) as u8;
+    mut gpu.Buffer<u8> staging = dev.create_buffer_from<u8>(src, USAGE_TRANSFER_SRC, MemoryLocation.CpuToGpu).unwrap();
+    defer staging.destroy();
+    mut gpu.Texture arr = dev.create_texture(TextureDesc {
+        width: 8, height: 8, depth_or_layers: 2, dimension: TextureDimension.D2Array, format: TextureFormat.R8_UNorm,
+    }).unwrap();
+    defer arr.destroy();
+    mut u8[64] zero_layer;
+    arr.write_mip(0, 0, zero_layer).unwrap();
+    arr.write_mip(0, 1, zero_layer).unwrap();
+    mut u8[100] fill;
+    for (i in 0..fill.len) fill[i] = 255;
+    mut gpu.Buffer<u8> out = dev.create_buffer_from<u8>(fill, USAGE_TRANSFER_DST, MemoryLocation.GpuToCpu).unwrap();
+    defer out.destroy();
+
+    mut gpu.CommandList c = dev.begin_commands();
+    c.copy_buffer_to_texture(
+        BufferTextureLayout { buffer: staging.handle(), offset: 3, bytes_per_row: 7, rows_per_image: 6 },
+        arr.handle(),
+        TextureRegion { x: 2, y: 1, width: 3, height: 5, layer_count: 2 }
+    );
+    c.copy_texture_to_buffer(
+        arr.handle(),
+        TextureRegion { x: 2, y: 1, width: 3, height: 5, layer_count: 2 },
+        BufferTextureLayout { buffer: out.handle(), offset: 3, bytes_per_row: 7, rows_per_image: 6 }
+    );
+    _ = dev.submit_and_wait(&mut c).unwrap();
+    mut u8[100] got;
+    out.read_into(&mut got).unwrap();
+    for (i in 0..got.len) {
+        mut bool inside = false;
+        for (layer in 0..2) {
+            for (y in 0..5) {
+                usize start = (3 + (layer * 6 + y) * 7) as usize;
+                if (i >= start && i < start + 3) inside = true;
+            }
+        }
+        if (inside) assert_eq(got[i], src[i]);
+        else assert_eq(got[i], 255 as u8);
+    }
+    mut u8[64] layer1;
+    arr.read_mip(0, 1, &mut layer1).unwrap();
+    assert_eq(layer1[1 * 8 + 2], src[3 + 6 * 7]);
+    assert_eq(layer1[0], 0 as u8);
+
+    // 256-byte aligned layout: the direct path.
+    mut u8[1024] wide;
+    for (i in 0..wide.len) wide[i] = (i % 251) as u8;
+    mut gpu.Buffer<u8> wide_buf = dev.create_buffer_from<u8>(wide, USAGE_TRANSFER_SRC, MemoryLocation.CpuToGpu).unwrap();
+    defer wide_buf.destroy();
+    mut gpu.Texture flat = dev.create_texture(TextureDesc { width: 4, height: 4, format: TextureFormat.RGBA8_UNorm }).unwrap();
+    defer flat.destroy();
+    mut gpu.CommandList a = dev.begin_commands();
+    a.copy_buffer_to_texture(BufferTextureLayout { buffer: wide_buf.handle(), bytes_per_row: 256 }, flat.handle(), TextureRegion {});
+    _ = dev.submit_and_wait(&mut a).unwrap();
+    mut u8[64] flat_px;
+    flat.read_into(&mut flat_px).unwrap();
+    assert_eq(flat_px[16], wide[256]);
+    assert_eq(flat_px[63], wide[3 * 256 + 15]);
+
+    // A 4 x 4 x 4 volume: write, copy to a second volume, read back.
+    mut gpu.Texture vol = dev.create_texture(TextureDesc {
+        width: 4, height: 4, depth_or_layers: 4, dimension: TextureDimension.D3, format: TextureFormat.R8_UNorm,
+    }).unwrap();
+    defer vol.destroy();
+    mut gpu.Texture vol2 = dev.create_texture(TextureDesc {
+        width: 4, height: 4, depth_or_layers: 4, dimension: TextureDimension.D3, format: TextureFormat.R8_UNorm,
+    }).unwrap();
+    defer vol2.destroy();
+    mut u8[64] voxels;
+    for (i in 0..voxels.len) voxels[i] = i as u8;
+    vol.write(voxels).unwrap();
+    mut gpu.CommandList v = dev.begin_commands();
+    v.copy_texture(vol.handle(), TextureRegion {}, vol2.handle(), TextureRegion {});
+    _ = dev.submit_and_wait(&mut v).unwrap();
+    mut u8[64] voxels_back;
+    vol2.read_into(&mut voxels_back).unwrap();
+    for (i in 0..voxels.len) assert_eq(voxels_back[i], voxels[i]);
+
+    // Cube faces are independent layers.
+    mut gpu.Texture cube = dev.create_texture(TextureDesc {
+        width: 2, height: 2, dimension: TextureDimension.Cube, format: TextureFormat.RGBA8_UNorm,
+    }).unwrap();
+    defer cube.destroy();
+    mut u8[16] face;
+    for (i in 0..face.len) face[i] = 90;
+    cube.write_mip(0, 5, face).unwrap();
+    mut u8[16] face_back;
+    cube.read_mip(0, 5, &mut face_back).unwrap();
+    assert_eq(face_back[7], 90 as u8);
+
+    // Block-compressed copies, including the 2 x 2 mip that is smaller than a block.
+    mut gpu.Texture bc = dev.create_texture(TextureDesc { width: 8, height: 8, mip_levels: 4, format: TextureFormat.BC1_UNorm }).unwrap();
+    defer bc.destroy();
+    mut u8[8] one_block;
+    for (i in 0..one_block.len) one_block[i] = (i * 3 + 5) as u8;
+    mut gpu.Buffer<u8> block_buf = dev.create_buffer_from<u8>(one_block, USAGE_TRANSFER_SRC, MemoryLocation.CpuToGpu).unwrap();
+    defer block_buf.destroy();
+    mut gpu.Buffer<u8> block_out = dev.create_buffer<u8>(8, USAGE_TRANSFER_DST, MemoryLocation.GpuToCpu).unwrap();
+    defer block_out.destroy();
+    mut gpu.CommandList bcl = dev.begin_commands();
+    bcl.copy_buffer_to_texture(BufferTextureLayout { buffer: block_buf.handle() }, bc.handle(), TextureRegion { mip: 2 });
+    bcl.copy_texture_to_buffer(bc.handle(), TextureRegion { mip: 2 }, BufferTextureLayout { buffer: block_out.handle() });
+    _ = dev.submit_and_wait(&mut bcl).unwrap();
+    mut u8[8] block_back;
+    block_out.read_into(&mut block_back).unwrap();
+    for (i in 0..one_block.len) assert_eq(block_back[i], one_block[i]);
+
+    // A copy within one buffer.
+    u32[4] words = [11, 22, 0, 0];
+    mut gpu.Buffer<u32> same = dev.create_buffer_from<u32>(words, USAGE_TRANSFER_SRC, MemoryLocation.CpuToGpu).unwrap();
+    defer same.destroy();
+    mut gpu.CommandList sc = dev.begin_commands();
+    sc.copy_buffer(same.handle(), 0, same.handle(), 8, 8);
+    _ = dev.submit_and_wait(&mut sc).unwrap();
+    mut u32[4] words_back;
+    same.read_into(&mut words_back).unwrap();
+    assert_eq(words_back[2], 11 as u32);
+    assert_eq(words_back[3], 22 as u32);
+}
+
+void check_blits(BackendKind kind) {
+    var dev_r = gpu.open_with(kind);
+    if (dev_r.is_err()) return;
+    mut gpu.Device dev = dev_r.unwrap();
+    defer dev.destroy();
+
+    // Each texel is distinct, so a flipped or shifted blit is visible.
+    mut u8[16] px;
+    for (i in 0..px.len) px[i] = (i * 10) as u8;
+    mut gpu.Texture src = dev.create_texture(TextureDesc { width: 4, height: 4, format: TextureFormat.R8_UNorm }).unwrap();
+    defer src.destroy();
+    src.write(px).unwrap();
+    mut gpu.Texture big = dev.create_texture(TextureDesc { width: 8, height: 8, format: TextureFormat.R8_UNorm }).unwrap();
+    defer big.destroy();
+    mut u8[64] zeros;
+    big.write(zeros).unwrap();
+    mut gpu.CommandList c = dev.begin_commands();
+    // The bottom-right 2 x 2 quarter of the source, doubled, into the middle of the target.
+    c.blit_texture(src.handle(), TextureRegion { x: 2, y: 2, width: 2, height: 2 }, big.handle(),
+        TextureRegion { x: 2, y: 2, width: 4, height: 4 }, Filter.Nearest);
+    _ = dev.submit_and_wait(&mut c).unwrap();
+    mut u8[64] out;
+    big.read_into(&mut out).unwrap();
+    assert_eq(out[2 * 8 + 2], px[10]);
+    assert_eq(out[2 * 8 + 5], px[11]);
+    assert_eq(out[5 * 8 + 2], px[14]);
+    assert_eq(out[5 * 8 + 5], px[15]);
+    assert_eq(out[0], 0 as u8);
+    assert_eq(out[6 * 8 + 6], 0 as u8);
+
+    // Mips of every array layer average that layer only.
+    mut gpu.Texture arr = dev.create_texture(TextureDesc {
+        width: 2, height: 2, depth_or_layers: 2, mip_levels: 2, dimension: TextureDimension.D2Array,
+        format: TextureFormat.R8_UNorm,
+    }).unwrap();
+    defer arr.destroy();
+    u8[4] layer0 = [10, 30, 50, 70];
+    u8[4] layer1 = [100, 120, 140, 160];
+    arr.write_mip(0, 0, layer0).unwrap();
+    arr.write_mip(0, 1, layer1).unwrap();
+    // A volume halves in depth too: the single mip 1 voxel averages all eight.
+    mut gpu.Texture vol = dev.create_texture(TextureDesc {
+        width: 2, height: 2, depth_or_layers: 2, mip_levels: 2, dimension: TextureDimension.D3,
+        format: TextureFormat.R8_UNorm,
+    }).unwrap();
+    defer vol.destroy();
+    u8[8] voxels = [10, 30, 50, 70, 90, 110, 130, 150];
+    vol.write(voxels).unwrap();
+    mut gpu.CommandList m = dev.begin_commands();
+    m.generate_mipmaps(&arr);
+    m.generate_mipmaps(&vol);
+    _ = dev.submit_and_wait(&mut m).unwrap();
+    mut u8[1] tip;
+    arr.read_mip(1, 0, &mut tip).unwrap();
+    assert(tip[0] >= 39 && tip[0] <= 41, "layer 0 average");
+    arr.read_mip(1, 1, &mut tip).unwrap();
+    assert(tip[0] >= 129 && tip[0] <= 131, "layer 1 average");
+    vol.read_mip(1, 0, &mut tip).unwrap();
+    assert(tip[0] >= 79 && tip[0] <= 81, "volume average");
+
+    // A blit between a compute bind and its dispatch leaves the compute state intact.
+    f32[4] input = [1.0, 2.0, 3.0, 4.0];
+    mut gpu.Buffer<f32> in_buf = dev.create_buffer_from<f32>(input, USAGE_STORAGE, MemoryLocation.CpuToGpu).unwrap();
+    defer in_buf.destroy();
+    mut gpu.Buffer<f32> out_buf = dev.create_buffer<f32>(4, USAGE_STORAGE, MemoryLocation.GpuToCpu).unwrap();
+    defer out_buf.destroy();
+    mut gpu.Pipeline comp = dev.create_compute_pipeline(gpu.shader("test_shaders", "cs_scale")).unwrap();
+    defer comp.destroy();
+    test_shaders.ComputeParams p = test_shaders.ComputeParams { input_buf: in_buf.handle(), output_buf: out_buf.handle(), count: 4, scale: 5.0 };
+    mut gpu.CommandList mix = dev.begin_commands();
+    mix.bind_compute_pipeline(&comp);
+    mix.push_constants(&p);
+    mix.blit_texture(src.handle(), TextureRegion {}, big.handle(), TextureRegion {}, Filter.Linear);
+    mix.dispatch(1, 1, 1);
+    _ = dev.submit_and_wait(&mut mix).unwrap();
+    mut f32[4] scaled;
+    out_buf.read_into(&mut scaled).unwrap();
+    assert_eq(scaled[3], 20.0 as f32);
+}
+
+void check_lists(BackendKind kind) {
+    var dev_r = gpu.open_with(kind);
+    if (dev_r.is_err()) return;
+    mut gpu.Device dev = dev_r.unwrap();
+    defer dev.destroy();
+
+    u32[4] input = [1, 2, 3, 4];
+    mut gpu.Buffer<u32> a = dev.create_buffer_from<u32>(input, USAGE_TRANSFER_SRC, MemoryLocation.CpuToGpu).unwrap();
+    defer a.destroy();
+    mut gpu.Buffer<u32> b = dev.create_buffer<u32>(4, USAGE_TRANSFER_DST, MemoryLocation.GpuToCpu).unwrap();
+    defer b.destroy();
+
+    // Far more submissions than command lists exist: finished lists are recycled.
+    mut gpu.Fence last = gpu.Fence {};
+    for (i in 0..300) {
+        mut gpu.CommandList c = dev.begin_commands();
+        c.copy_buffer(a.handle(), 0, b.handle(), 0, 16);
+        gpu.Fence f = dev.submit(&mut c).unwrap();
+        assert_eq(f.value, (i + 1) as u64);
+        last = f;
+    }
+    dev.wait(last).unwrap();
+    u64 done_value = dev.completed().value;
+    assert_eq(done_value, 300 as u64);
+
+    // Waiting for a value that was never submitted is an error, not a hang.
+    var future = dev.wait_timeout(gpu.Fence { value: 10000 }, 1000);
+    assert(future.is_err(), "unsubmitted fence values are rejected");
+    dev.wait_timeout(last, 0).unwrap();
+
+    // Several lists open at once, discarded and submitted in either order.
+    mut gpu.CommandList first = dev.begin_commands();
+    mut gpu.CommandList dropped = dev.begin_commands();
+    mut gpu.CommandList second = dev.begin_commands();
+    first.copy_buffer(a.handle(), 0, b.handle(), 0, 4);
+    second.copy_buffer(a.handle(), 4, b.handle(), 4, 4);
+    dropped.discard();
+    _ = dev.submit(&mut second).unwrap();
+    _ = dev.submit_and_wait(&mut first).unwrap();
+    var again = dev.submit(&mut first);
+    assert(again.is_err(), "a submitted list cannot be submitted again");
+    mut u32[4] words;
+    b.read_into(&mut words).unwrap();
+    assert_eq(words[0], 1 as u32);
+    assert_eq(words[1], 2 as u32);
+
+    // Open render passes and debug groups are closed by submit.
+    mut gpu.Texture t = dev.create_texture(TextureDesc { width: 4, height: 4, format: TextureFormat.RGBA8_UNorm, usage: TEX_COLOR_ATTACHMENT }).unwrap();
+    defer t.destroy();
+    mut gpu.CommandList open = dev.begin_commands();
+    open.push_debug_group("left open \xc3\xa9");
+    open.insert_debug_marker("marker");
+    open.begin_render_pass(RenderPassDesc {
+        color_attachments: [ColorAttachment { texture: t.handle(), clear_color: vec4(1.0, 0.0, 1.0, 1.0) }],
+    });
+    _ = dev.submit_and_wait(&mut open).unwrap();
+    mut gpu.CommandList after = dev.begin_commands();
+    after.pop_debug_group();
+    _ = dev.submit_and_wait(&mut after).unwrap();
+    mut u8[64] px;
+    t.read_into(&mut px).unwrap();
+    assert(px[0] > 250 && px[1] < 5 && px[2] > 250, "clear reached the texture");
+
+    // Queries report `Timeout` until a submitted list writes them.
+    assert(dev.capabilities().timestamp_queries, "Direct3D has timestamps");
+    mut gpu.QuerySet qs = dev.create_query_set(QueryKind.Timestamp, 4).unwrap();
+    defer qs.destroy();
+    mut u64[1] ts;
+    var unwritten = qs.read_results(0, &mut ts);
+    assert(unwritten.is_err(), "unwritten queries are unavailable");
+    mut gpu.CommandList q = dev.begin_commands();
+    q.reset_queries(&qs, 0, 4);
+    q.write_timestamp(&qs, 3);
+    _ = dev.submit(&mut q).unwrap();
+    qs.read_results(3, &mut ts).unwrap();
+    assert(ts[0] > 0, "timestamp written");
+    var still_unwritten = qs.read_results(0, &mut ts);
+    assert(still_unwritten.is_err(), "reset queries stay unavailable");
+}
+
+test_shaders.VertexIn[3] covering_tri(f32 z) {
+    return [
+        test_shaders.VertexIn { pos: vec3(-1.0, -1.0, z), color: vec3(1.0, 1.0, 1.0) },
+        test_shaders.VertexIn { pos: vec3( 3.0, -1.0, z), color: vec3(1.0, 1.0, 1.0) },
+        test_shaders.VertexIn { pos: vec3(-1.0,  3.0, z), color: vec3(1.0, 1.0, 1.0) },
+    ];
+}
+
+test_shaders.FrameUniforms flat_color(f32 r, f32 g, f32 b) {
+    // time = pi/2 makes the shader's pulse factor 1.0
+    return test_shaders.FrameUniforms { mvp: mat.identity(), tint: vec4(r, g, b, 1.0), time: 1.5707963 };
+}
+
+void check_draws(BackendKind kind) {
+    var dev_r = gpu.open_with(kind);
+    if (dev_r.is_err()) return;
+    mut gpu.Device dev = dev_r.unwrap();
+    defer dev.destroy();
+    Capabilities caps = dev.capabilities();
+    usize center = (8 * 16 + 8) * 4;
+
+    mut gpu.Texture target = dev.create_texture(TextureDesc {
+        width: 16, height: 16, format: TextureFormat.RGBA8_UNorm, usage: TEX_SAMPLED | TEX_COLOR_ATTACHMENT,
+    }).unwrap();
+    defer target.destroy();
+    mut gpu.Pipeline add = dev.create_raster_pipeline(RasterPipelineDesc {
+        vertex: gpu.shader("test_shaders", "vs_main"),
+        fragment: gpu.shader("test_shaders", "fs_main"),
+        color_formats: [TextureFormat.RGBA8_UNorm],
+        blend: BlendState { mode: BlendMode.Additive },
+    }).unwrap();
+    defer add.destroy();
+    mut gpu.Buffer<test_shaders.VertexIn> vbuf = dev.create_buffer_from<test_shaders.VertexIn>(covering_tri(0.0), USAGE_VERTEX, MemoryLocation.CpuToGpu).unwrap();
+    defer vbuf.destroy();
+    u32[3] indices = [0, 1, 2];
+    mut gpu.Buffer<u32> ibuf = dev.create_buffer_from<u32>(indices, USAGE_INDEX, MemoryLocation.CpuToGpu).unwrap();
+    defer ibuf.destroy();
+    mut u8[1024] pixels;
+
+    // 600 draws with their own push constants in one list; each adds 1/255 or 0 red. Every
+    // tenth adds, so the result counts how many draws saw their own constants.
+    mut gpu.CommandList many = dev.begin_commands();
+    many.begin_render_pass(RenderPassDesc {
+        color_attachments: [ColorAttachment { texture: target.handle(), clear_color: vec4(0.0, 0.0, 0.0, 1.0) }],
+    });
+    many.bind_raster_pipeline(&add);
+    many.bind_vertex_buffer(vbuf.handle());
+    for (i in 0..600) {
+        mut f32 r = 0.0;
+        if (i % 10 == 0) r = 1.0 / 255.0;
+        test_shaders.FrameUniforms u = flat_color(r, 0.0, 0.0);
+        many.push_constants(&u);
+        many.draw(3, 1, 0, 0);
+    }
+    many.end_render_pass();
+    _ = dev.submit_and_wait(&mut many).unwrap();
+    target.read_into(&mut pixels).unwrap();
+    assert_eq(pixels[center], 60 as u8);
+
+    // Multi-draw indexed indirect with a padded stride: three of the draws add 20 red each.
+    u32[24] records = [
+        3, 1, 0, 0, 0, 0, 0, 0,
+        3, 1, 0, 0, 0, 0, 0, 0,
+        3, 1, 0, 0, 0, 0, 0, 0,
+    ];
+    mut gpu.Buffer<u32> args = dev.create_buffer_from<u32>(records, USAGE_INDIRECT, MemoryLocation.CpuToGpu).unwrap();
+    defer args.destroy();
+    u32[1] two = [2];
+    mut gpu.Buffer<u32> count = dev.create_buffer_from<u32>(two, USAGE_INDIRECT, MemoryLocation.CpuToGpu).unwrap();
+    defer count.destroy();
+    test_shaders.FrameUniforms step = flat_color(20.0 / 255.0, 0.0, 0.0);
+    mut gpu.CommandList md = dev.begin_commands();
+    md.begin_render_pass(RenderPassDesc {
+        color_attachments: [ColorAttachment { texture: target.handle(), clear_color: vec4(0.0, 0.0, 0.0, 1.0) }],
+    });
+    md.bind_raster_pipeline(&add);
+    md.bind_vertex_buffer(vbuf.handle());
+    md.bind_index_buffer(ibuf.handle());
+    md.push_constants(&step);
+    md.draw_indexed_indirect(args.handle(), 0, 3, 32);
+    if (caps.indirect_count) md.draw_indexed_indirect_count(args.handle(), 0, count.handle(), 0, 3, 32);
+    md.end_render_pass();
+    _ = dev.submit_and_wait(&mut md).unwrap();
+    target.read_into(&mut pixels).unwrap();
+    mut u8 expected = 60;
+    if (caps.indirect_count) expected = 100;
+    assert_eq(pixels[center], expected);
+
+    // The scissor rectangle clips draws: only the left half turns green.
+    test_shaders.FrameUniforms green = flat_color(0.0, 1.0, 0.0);
+    mut gpu.CommandList sc = dev.begin_commands();
+    sc.begin_render_pass(RenderPassDesc {
+        color_attachments: [ColorAttachment { texture: target.handle(), clear_color: vec4(0.0, 0.0, 0.0, 1.0) }],
+    });
+    sc.bind_raster_pipeline(&add);
+    sc.bind_vertex_buffer(vbuf.handle());
+    sc.set_scissor(0, 0, 8, 16);
+    sc.push_constants(&green);
+    sc.draw(3, 1, 0, 0);
+    sc.end_render_pass();
+    _ = dev.submit_and_wait(&mut sc).unwrap();
+    target.read_into(&mut pixels).unwrap();
+    assert(pixels[(8 * 16 + 2) * 4 + 1] > 250, "inside the scissor");
+    assert(pixels[(8 * 16 + 13) * 4 + 1] < 5, "outside the scissor");
+
+    // MSAA color + depth resolved at the end of the pass, with a depth test between two draws.
+    u32 samples = caps.max_sample_count;
+    assert(samples >= 4, "Direct3D 11 class hardware has 4x MSAA");
+    mut gpu.Texture ms_color = dev.create_texture(TextureDesc {
+        width: 16, height: 16, format: TextureFormat.RGBA8_UNorm, sample_count: 4, usage: TEX_COLOR_ATTACHMENT,
+    }).unwrap();
+    defer ms_color.destroy();
+    mut gpu.Texture ms_depth = dev.create_texture(TextureDesc {
+        width: 16, height: 16, format: TextureFormat.Depth32_Float, sample_count: 4, usage: TEX_DEPTH_ATTACHMENT,
+    }).unwrap();
+    defer ms_depth.destroy();
+    mut gpu.Pipeline depth_pipe = dev.create_raster_pipeline(RasterPipelineDesc {
+        vertex: gpu.shader("test_shaders", "vs_main"),
+        fragment: gpu.shader("test_shaders", "fs_main"),
+        color_formats: [TextureFormat.RGBA8_UNorm],
+        depth_format: some(TextureFormat.Depth32_Float),
+        depth: DepthState { test_enabled: true, write_enabled: true },
+        sample_count: 4,
+    }).unwrap();
+    defer depth_pipe.destroy();
+    mut gpu.Buffer<test_shaders.VertexIn> near_v = dev.create_buffer_from<test_shaders.VertexIn>(covering_tri(0.2), USAGE_VERTEX, MemoryLocation.CpuToGpu).unwrap();
+    defer near_v.destroy();
+    mut gpu.Buffer<test_shaders.VertexIn> far_v = dev.create_buffer_from<test_shaders.VertexIn>(covering_tri(0.8), USAGE_VERTEX, MemoryLocation.CpuToGpu).unwrap();
+    defer far_v.destroy();
+    test_shaders.FrameUniforms blue = flat_color(0.0, 0.0, 1.0);
+    test_shaders.FrameUniforms red = flat_color(1.0, 0.0, 0.0);
+    mut gpu.CommandList ms = dev.begin_commands();
+    ms.begin_render_pass(RenderPassDesc {
+        color_attachments: [ColorAttachment { texture: ms_color.handle(), clear_color: vec4(0.0, 0.0, 0.0, 1.0), resolve_target: target.handle() }],
+        depth_attachment: some(DepthAttachment { texture: ms_depth.handle(), clear_depth: 1.0 }),
+    });
+    ms.bind_raster_pipeline(&depth_pipe);
+    ms.bind_vertex_buffer(near_v.handle());
+    ms.push_constants(&blue);
+    ms.draw(3, 1, 0, 0);
+    ms.bind_vertex_buffer(far_v.handle());
+    ms.push_constants(&red);
+    ms.draw(3, 1, 0, 0);
+    ms.end_render_pass();
+    _ = dev.submit_and_wait(&mut ms).unwrap();
+    target.read_into(&mut pixels).unwrap();
+    assert(pixels[center + 2] > 250 && pixels[center] < 5, "the farther draw fails the depth test");
+
+    // Render depth, then sample the depth texture in a later pass.
+    mut gpu.Texture shadow = dev.create_texture(TextureDesc {
+        width: 16, height: 16, format: TextureFormat.Depth32_Float, usage: TEX_SAMPLED | TEX_DEPTH_ATTACHMENT,
+    }).unwrap();
+    defer shadow.destroy();
+    mut gpu.Sampler smp = dev.create_sampler(SamplerDesc { mag_filter: Filter.Nearest, min_filter: Filter.Nearest }).unwrap();
+    defer smp.destroy();
+    mut gpu.Pipeline textured = dev.create_raster_pipeline(RasterPipelineDesc {
+        vertex: gpu.shader("test_shaders", "vs_main"),
+        fragment: gpu.shader("test_shaders", "fs_textured"),
+        color_formats: [TextureFormat.RGBA8_UNorm],
+    }).unwrap();
+    defer textured.destroy();
+    test_shaders.FrameUniforms sample_u = test_shaders.FrameUniforms {
+        mvp: mat.identity(), tint: vec4(1.0, 1.0, 1.0, 1.0), albedo: shadow.handle(), smp: smp.handle(),
+    };
+    mut gpu.CommandList sd = dev.begin_commands();
+    sd.begin_render_pass(RenderPassDesc {
+        depth_attachment: some(DepthAttachment { texture: shadow.handle(), clear_depth: 0.5 }),
+    });
+    sd.end_render_pass();
+    sd.texture_barrier(shadow.handle(), ResourceState.DepthWrite, ResourceState.ShaderRead);
+    sd.begin_render_pass(RenderPassDesc {
+        color_attachments: [ColorAttachment { texture: target.handle(), clear_color: vec4(0.0, 0.0, 0.0, 1.0) }],
+    });
+    sd.bind_raster_pipeline(&textured);
+    sd.bind_vertex_buffer(vbuf.handle());
+    sd.push_constants(&sample_u);
+    sd.draw(3, 1, 0, 0);
+    sd.end_render_pass();
+    _ = dev.submit_and_wait(&mut sd).unwrap();
+    target.read_into(&mut pixels).unwrap();
+    assert(pixels[center] >= 126 && pixels[center] <= 129, "sampled depth value");
+}
+
+
+test "directx vertex buffers may be bound before their pipeline" {
+    check_bind_order(BackendKind.DirectX12);
+    check_bind_order(BackendKind.DirectX11);
+}
+
+void check_bind_order(BackendKind kind) {
+    var dev_r = gpu.open_with(kind);
+    if (dev_r.is_err()) return;
+    mut gpu.Device dev = dev_r.unwrap();
+    defer dev.destroy();
+
+    mut gpu.Texture target = dev.create_texture(TextureDesc { width: 16, height: 16, format: TextureFormat.RGBA8_UNorm, usage: TEX_COLOR_ATTACHMENT }).unwrap();
+    defer target.destroy();
+    mut gpu.Pipeline pipe = dev.create_raster_pipeline(RasterPipelineDesc {
+        vertex: gpu.shader("test_shaders", "vs_main"),
+        fragment: gpu.shader("test_shaders", "fs_main"),
+        color_formats: [TextureFormat.RGBA8_UNorm],
+    }).unwrap();
+    defer pipe.destroy();
+    mut gpu.Buffer<test_shaders.VertexIn> vbuf = dev.create_buffer_from<test_shaders.VertexIn>(covering_tri(0.0), USAGE_VERTEX, MemoryLocation.CpuToGpu).unwrap();
+    defer vbuf.destroy();
+
+    // The very first thing this device records: the buffer, then the pipeline that sets its stride.
+    test_shaders.FrameUniforms green = flat_color(0.0, 1.0, 0.0);
+    mut gpu.CommandList c = dev.begin_commands();
+    c.begin_render_pass(RenderPassDesc {
+        color_attachments: [ColorAttachment { texture: target.handle(), clear_color: vec4(0.0, 0.0, 0.0, 1.0) }],
+    });
+    c.bind_vertex_buffer(vbuf.handle());
+    c.bind_raster_pipeline(&pipe);
+    c.push_constants(&green);
+    c.draw(3, 1, 0, 0);
+    c.end_render_pass();
+    _ = dev.submit_and_wait(&mut c).unwrap();
+    mut u8[1024] pixels;
+    target.read_into(&mut pixels).unwrap();
+    assert(pixels[(8 * 16 + 8) * 4 + 1] > 250, "the triangle covers the target");
+}

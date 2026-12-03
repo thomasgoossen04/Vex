@@ -1,0 +1,65 @@
+module path_test;
+
+import std.mem.heap_allocator.HeapAllocator;
+import std.path;
+import std.string.builder;
+import std.string.builder.StringBuilder;
+
+test "file_name, stem, extension, parent, is_absolute, and components" {
+    assert_eq(path.file_name("assets/sprites/hero.png"), "hero.png");
+    assert_eq(path.stem("assets/sprites/hero.png"), "hero");
+    assert_eq(path.extension("assets/sprites/hero.png"), "png");
+    assert_eq(path.parent("assets/sprites/hero.png").unwrap(), "assets/sprites");
+    var p_none1 = path.parent("assets");
+    assert(p_none1.is_none());
+    assert_eq(path.parent("/usr").unwrap(), "/");
+    var p_none2 = path.parent("/");
+    assert(p_none2.is_none());
+
+    assert_eq(path.file_name(".gitignore"), ".gitignore");
+    assert_eq(path.stem(".gitignore"), ".gitignore");
+    assert_eq(path.extension(".gitignore"), "");
+
+    assert(path.is_absolute("/etc/hosts"));
+    assert(!path.is_absolute("relative/path"));
+
+    mut var it = path.components("/a//b/c/");
+    string c0 = it.next().unwrap();
+    string c1 = it.next().unwrap();
+    string c2 = it.next().unwrap();
+    assert_eq(c0, "a");
+    assert_eq(c1, "b");
+    assert_eq(c2, "c");
+    var done = it.next();
+    assert(done.is_none());
+}
+
+test "join and normalize" {
+    mut HeapAllocator heap = HeapAllocator {};
+    mut StringBuilder sb = builder.create(&mut heap);
+    defer sb.destroy();
+
+    string j1 = path.join(&mut sb, "a/b", "c.vx").unwrap();
+    @if (target.os == "windows") {
+        assert_eq(j1, "a/b\\c.vx");
+    } @else {
+        assert_eq(j1, "a/b/c.vx");
+    }
+
+    string j2 = path.join(&mut sb, "a/b", "/abs/c.vx").unwrap();
+    assert_eq(j2, "/abs/c.vx");
+
+    string n1 = path.normalize(&mut sb, "a/./b/../c//d/").unwrap();
+    @if (target.os == "windows") {
+        assert_eq(n1, "a\\c\\d");
+    } @else {
+        assert_eq(n1, "a/c/d");
+    }
+
+    string n2 = path.normalize(&mut sb, "/a/b/../../").unwrap();
+    @if (target.os == "windows") {
+        assert_eq(n2, "\\");
+    } @else {
+        assert_eq(n2, "/");
+    }
+}

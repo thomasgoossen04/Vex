@@ -1,0 +1,313 @@
+/// Logging: levelled messages routed through the context.
+///
+/// Messages below `ctx.level` are dropped; everything else goes to `ctx.log_sink`, which defaults
+/// to a colourful stderr `ConsoleSink` (colour only when stderr is a terminal and `NO_COLOR` is
+/// unset). Override any of it for a scope with `with`:
+///
+/// ```vex
+/// import std.log;
+/// import std.log.Level;
+///
+/// with ctx.level = Level.Debug;
+/// with ctx.tag = "net";
+/// log.info("connected");      // [INFO] net: connected
+/// ```
+///
+/// Sinks: `ConsoleSink` (stdout/stderr, optional colour), `FileSink` (a `std.fs.File` on disk),
+/// `BufferSink` (a caller-provided byte buffer), `TeeSink` (two sinks), `FilterSink` (per-sink
+/// minimum level) and `CallbackSink` (a function pointer). Sinks are not synchronized: a sink with
+/// state (`BufferSink`, `FileSink`) must not be shared by jobs running in parallel.
+module std.log;
+
+import std.core;
+import std.fs;
+import std.fs.File;
+import std.fs.Mode;
+import std.io;
+import std.io.BufferWriter;
+import std.io.CFile;
+import std.io.IoError;
+import std.io.Writer;
+import std.string;
+
+@c_import("stdlib.h") as stdlib;
+@c_import("vx_sys.h") as sys;
+
+mut ConsoleSink default_console = ConsoleSink { stream: Stream.Stderr, color: ColorMode.Auto };
+
+pub context {
+    /// Minimum level that gets written. `Level.Off` silences everything.
+    Level level = Level.Info;
+    /// Where messages go; defaults to a colourful stderr `ConsoleSink`.
+    mut Sink log_sink = &mut default_console;
+    /// Optional prefix identifying the subsystem; empty means no prefix.
+    string tag = "";
+}
+
+/// Severity of a message, from least to most severe.
+pub enum Level {
+    Debug = 0,
+    Info = 1,
+    Warning = 2,
+    Error = 3,
+    /// Not a message level: as `ctx.level` or `FilterSink.min` it silences everything.
+    Off = 4,
+}
+
+pub void debug(string msg) { write_at(Level.Debug, msg); }
+pub void info(string msg) { write_at(Level.Info, msg); }
+pub void warn(string msg) { write_at(Level.Warning, msg); }
+pub void err(string msg) { write_at(Level.Error, msg); }
+
+/// Upper-case display name of a level (`"DEBUG"`, `"INFO"`, `"WARN"`, `"ERROR"`, `"OFF"`).
+pub string level_name(Level l) {
+    match (l) {
+        Level.Debug => return "DEBUG";
+        Level.Info => return "INFO";
+        Level.Warning => return "WARN";
+        Level.Error => return "ERROR";
+        Level.Off => return "OFF";
+    }
+}
+
+/// True when a message at `l` passes a filter whose minimum is `min`.
+bool passes(Level l, Level min) {
+    return l != Level.Off && min != Level.Off && (l as int) >= (min as int);
+}
+
+/// True when a message at `l` would currently be written. Use it to skip costly formatting.
+pub bool level_enabled(Level l) {
+    return passes(l, ctx.level);
+}
+
+/// Writes `msg` at level `l` to `ctx.log_sink`, if `l` is enabled.
+pub void write_at(Level l, string msg) {
+    if (!level_enabled(l)) return;
+    ctx.log_sink.write(l, ctx.tag, msg);
+}
+
+/// Destination for log messages. `write` is only called for messages that passed `ctx.level`.
+pub interface Sink {
+    void write(mut self, Level level, string tag, string msg);
+}
+
+// ----- line formatting -----
+
+string RESET = "\x1b[0m";
+string DIM = "\x1b[2m";
+
+/// ANSI colour escape used for a level's `[NAME]` prefix.
+string level_color(Level l) {
+    match (l) {
+        Level.Debug => return "\x1b[90m";
+        Level.Info => return "\x1b[32m";
+        Level.Warning => return "\x1b[33m";
+        Level.Error => return "\x1b[1;31m";
+        Level.Off => return "";
+    }
+}
+
+/// Formats one line: `[LEVEL] tag: msg\n` (`[LEVEL] msg\n` without a tag). With `color`, the level
+/// prefix is coloured and the tag dimmed using ANSI escapes.
+void format_line(mut Writer w, Level level, string tag, string msg, bool color) {
+    if (color) _ = io.write_str(w, level_color(level));
+    _ = io.write_str(w, "[");
+    _ = io.write_str(w, level_name(level));
+    _ = io.write_str(w, "]");
+    if (color) _ = io.write_str(w, RESET);
+    _ = io.write_str(w, " ");
+    if (tag.len > 0) {
+        if (color) _ = io.write_str(w, DIM);
+        _ = io.write_str(w, tag);
+        _ = io.write_str(w, ":");
+        if (color) _ = io.write_str(w, RESET);
+        _ = io.write_str(w, " ");
+    }
+    _ = io.write_str(w, msg);
+    _ = io.write_str(w, "\n");
+}
+
+/// Writes one formatted line to `target`. Lines up to 1 KiB go out in a single `write` call, so lines
+/// from different threads do not interleave mid-line; longer ones are written piece by piece.
+void write_writer(mut Writer target, Level level, string tag, string msg, bool color) {
+    mut u8[1024] storage = [];
+    mut BufferWriter line = BufferWriter { buf: &mut storage };
+    format_line(&mut line, level, tag, msg, color);
+    if (!line.truncated) {
+        _ = io.write_all(target, line.written());
+        return;
+    }
+    format_line(target, level, tag, msg, color);
+}
+
+// ----- ConsoleSink -----
+
+/// Standard output stream of a `ConsoleSink`.
+pub enum Stream {
+    Stdout,
+    Stderr,
+}
+
+/// When a `ConsoleSink` uses ANSI colours.
+pub enum ColorMode {
+    /// Colour when the stream is a terminal and the `NO_COLOR` environment variable is unset.
+    Auto,
+    Always,
+    Never,
+}
+
+/// Sink writing to stdout or stderr, coloured according to `color`.
+///
+/// ```vex
+/// mut ConsoleSink out = ConsoleSink { stream: Stream.Stdout, color: ColorMode.Never };
+/// ```
+pub struct ConsoleSink : Sink {
+    pub Stream stream;
+    pub ColorMode color;
+}
+
+/// Resolves `mode` for `stream`: `Always` / `Never` as given, `Auto` checks the terminal and
+/// `NO_COLOR` (https://no-color.org).
+pub bool use_color(ColorMode mode, Stream stream) {
+    match (mode) {
+        ColorMode.Always => return true;
+        ColorMode.Never => return false;
+        ColorMode.Auto => {
+            if (stdlib.getenv("NO_COLOR") != null) return false;
+            mut int fd = 2;
+            if (stream == Stream.Stdout) fd = 1;
+            return sys.vx_isatty(fd);
+        };
+    }
+}
+
+/// Writes one line to the sink's stream.
+pub void write(mut ConsoleSink* self, Level level, string tag, string msg) {
+    bool color = use_color(self.color, self.stream);
+    mut CFile stream = io.stderr();
+    if (self.stream == Stream.Stdout) stream = io.stdout();
+    write_writer(&mut stream, level, tag, msg, color);
+}
+
+// ----- FileSink -----
+
+/// Sink writing plain lines to a `std.fs.File`. Create it with `open_file`, release it with `close`.
+/// Every line is flushed, so the log survives a crash.
+///
+/// ```vex
+/// mut FileSink file = log.open_file("game.log", true).expect("open log");
+/// defer file.close();
+/// ```
+pub struct FileSink : Sink {
+    pub File file;
+    /// Write ANSI colours too (off by default; useful for `tail -f` in a terminal).
+    pub bool color;
+}
+
+/// Opens `path` for logging, appending to an existing file when `append` is true and truncating
+/// it otherwise.
+pub core.Result<FileSink, IoError> open_file(string path, bool append) {
+    mut Mode mode = Mode.Write;
+    if (append) mode = Mode.Append;
+    var fres = fs.open(path, mode);
+    match (fres) {
+        core.Result.Ok { value } => return core.ok(FileSink { file: value });
+        core.Result.Err { error } => return core.err(error);
+    }
+}
+
+/// True while the sink holds an open file.
+pub bool is_open(FileSink* self) {
+    return self.file.is_open();
+}
+
+/// Closes the file. Later writes are ignored; closing twice is fine.
+pub void close(mut FileSink* self) {
+    self.file.close();
+}
+
+/// Writes and flushes one line. Does nothing once the sink is closed.
+pub void write(mut FileSink* self, Level level, string tag, string msg) {
+    if (self.file.is_open()) {
+        write_writer(&mut self.file, level, tag, msg, self.color);
+        _ = self.file.flush();
+    }
+}
+
+// ----- BufferSink -----
+
+/// Sink appending formatted lines to a caller-provided buffer, e.g. for tests or an in-game
+/// console. When the buffer is full the rest is dropped and `truncated` is set.
+///
+/// ```vex
+/// mut u8[4096] storage = [];
+/// mut BufferSink buf = BufferSink { buf: &mut storage };
+/// with ctx.log_sink = &mut buf; // restored automatically when the block exits
+/// ```
+pub struct BufferSink : Sink {
+    pub mut u8[] buf;
+    /// Number of bytes written so far.
+    pub usize len;
+    /// Set when a line did not (fully) fit.
+    pub bool truncated;
+    /// Write ANSI colours too.
+    pub bool color;
+}
+
+/// Everything written so far. Borrows the buffer: valid until the next write or `clear`.
+pub string text(BufferSink* self) {
+    return string.from_bytes(self.buf[0..self.len]);
+}
+
+/// Forgets the contents (and the truncation flag) so the buffer can be reused.
+pub void clear(mut BufferSink* self) {
+    self.len = 0;
+    self.truncated = false;
+}
+
+/// Appends one line, keeping whatever fits.
+pub void write(mut BufferSink* self, Level level, string tag, string msg) {
+    if (self.len >= self.buf.len) {
+        self.truncated = true;
+        return;
+    }
+    mut u8[] rem = @slice(&mut self.buf[self.len], self.buf.len - self.len);
+    mut BufferWriter w = BufferWriter { buf: rem };
+    format_line(&mut w, level, tag, msg, self.color);
+    self.len += w.len;
+    if (w.truncated) self.truncated = true;
+}
+
+// ----- combinators -----
+
+/// Sink forwarding every message to two sinks, e.g. the console and a file. Nest `TeeSink`s for
+/// more.
+pub struct TeeSink : Sink {
+    pub mut Sink first;
+    pub mut Sink second;
+}
+
+pub void write(mut TeeSink* self, Level level, string tag, string msg) {
+    self.first.write(level, tag, msg);
+    self.second.write(level, tag, msg);
+}
+
+/// Sink forwarding only messages at `min` or above to `inner`. Combined with `TeeSink` it gives
+/// each destination its own level (`ctx.level` still applies first).
+pub struct FilterSink : Sink {
+    pub Level min;
+    pub mut Sink inner;
+}
+
+pub void write(mut FilterSink* self, Level level, string tag, string msg) {
+    if (passes(level, self.min)) self.inner.write(level, tag, msg);
+}
+
+/// Sink calling a plain function for every message.
+pub struct CallbackSink : Sink {
+    pub fn(Level, string, string) callback;
+}
+
+pub void write(mut CallbackSink* self, Level level, string tag, string msg) {
+    self.callback(level, tag, msg);
+}

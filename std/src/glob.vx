@@ -1,0 +1,352 @@
+/// Path and string globbing: `*`, `**`, `?`, `[abc]` / `[a-z]` / `[!a-z]` character classes, and
+/// iterative filesystem expansion (`expand`).
+///
+/// Pattern matching is non-recursive and linear-time in the common case (bounded backtracking over
+/// star anchors, never exponential).
+///
+/// ```vex
+/// import std.glob;
+///
+/// assert(glob.match_pattern("src/**/*.vx", "src/a/b/main.vx"));
+/// assert(glob.match_pattern("src/**/*.vx", "src/main.vx"));
+/// assert(!glob.match_pattern("src/*.vx", "src/a/main.vx"));
+/// assert(glob.match_str("test_[0-9]?.vx", "test_4a.vx"));
+/// ```
+module std.glob;
+
+import std.collections.list;
+import std.collections.list.List;
+import std.core.*;
+import std.fs;
+import std.io.IoError;
+import std.mem;
+import std.mem.Allocator;
+import std.path;
+import std.sort;
+import std.string;
+import std.string.builder;
+import std.string.builder.StringBuilder;
+
+/// Error returned by `validate` or `expand`.
+pub enum GlobError {
+    /// A `[` character class has no matching `]`.
+    UnclosedClass,
+    /// A pattern ends with a lone `\` escape character.
+    TrailingEscape,
+    /// Underlying filesystem error during `expand`.
+    Io,
+    /// Memory allocation failed.
+    OutOfMemory,
+}
+
+bool is_path_sep(u8 b) {
+    return b == '/' || b == '\\';
+}
+
+/// Validates glob syntax (`[...]` classes and `\` escapes).
+pub Status<GlobError> validate(string pattern) {
+    mut usize i = 0;
+    while (i < pattern.len) {
+        u8 ch = pattern[i];
+        if (ch == '\\') {
+            if (i + 1 >= pattern.len) return Status.Err { error: GlobError.TrailingEscape };
+            i += 2;
+        } else if (ch == '[') {
+            i += 1;
+            if (i < pattern.len && (pattern[i] == '!' || pattern[i] == '^')) i += 1;
+            if (i < pattern.len && pattern[i] == ']') i += 1;
+            mut bool closed = false;
+            while (i < pattern.len) {
+                if (pattern[i] == ']') {
+                    closed = true;
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            if (!closed) return Status.Err { error: GlobError.UnclosedClass };
+        } else {
+            i += 1;
+        }
+    }
+    return Status.Ok;
+}
+
+struct ClassMatch {
+    bool matched;
+    usize next_pi;
+}
+
+ClassMatch match_char_class(string pat, usize open_idx, u8 ch) {
+    mut usize i = open_idx + 1;
+    mut bool negate = false;
+    if (i < pat.len && (pat[i] == '!' || pat[i] == '^')) {
+        negate = true;
+        i += 1;
+    }
+    mut bool found = false;
+    mut bool first = true;
+    while (i < pat.len) {
+        if (pat[i] == ']' && !first) {
+            bool res = if_xor(found, negate);
+            return ClassMatch { matched: res, next_pi: i + 1 };
+        }
+        first = false;
+        u8 lo = pat[i];
+        if (i + 2 < pat.len && pat[i + 1] == '-' && pat[i + 2] != ']') {
+            u8 hi = pat[i + 2];
+            if (ch >= lo && ch <= hi) found = true;
+            i += 3;
+        } else {
+            if (ch == lo) found = true;
+            i += 1;
+        }
+    }
+    // Unclosed '[': match literally.
+    return ClassMatch { matched: ch == '[', next_pi: open_idx + 1 };
+}
+
+bool if_xor(bool a, bool b) {
+    return (a && !b) || (!a && b);
+}
+
+/// Matches a single path segment (no `/` or `\`) or a flat string against `pat`.
+bool match_segment(string pat, string text, bool path_aware) {
+    mut usize pi = 0;
+    mut usize ti = 0;
+    mut usize star_pi = pat.len + 1;
+    mut usize star_ti = 0;
+
+    usize limit = (pat.len + 1) * (text.len + 2) + 16;
+    for (_ in 0..limit) {
+        if (pi < pat.len && pat[pi] == '*') {
+            star_pi = pi;
+            star_ti = ti;
+            pi += 1;
+            continue;
+        }
+        if (pi < pat.len && ti < text.len) {
+            u8 pc = pat[pi];
+            u8 tc = text[ti];
+            if (pc == '?') {
+                if (!path_aware || !is_path_sep(tc)) {
+                    pi += 1;
+                    ti += 1;
+                    continue;
+                }
+            } else if (pc == '[') {
+                if (!path_aware || !is_path_sep(tc)) {
+                    ClassMatch cm = match_char_class(pat, pi, tc);
+                    if (cm.matched) {
+                        pi = cm.next_pi;
+                        ti += 1;
+                        continue;
+                    }
+                }
+            } else if (pc == '\\' && pi + 1 < pat.len) {
+                if (pat[pi + 1] == tc) {
+                    pi += 2;
+                    ti += 1;
+                    continue;
+                }
+            } else if (pc == tc || (path_aware && is_path_sep(pc) && is_path_sep(tc))) {
+                pi += 1;
+                ti += 1;
+                continue;
+            }
+        }
+        if (pi == pat.len && ti == text.len) return true;
+        if (star_pi <= pat.len && ti < text.len) {
+            if (path_aware && is_path_sep(text[star_ti])) return false;
+            star_ti += 1;
+            ti = star_ti;
+            pi = star_pi + 1;
+            continue;
+        }
+        return false;
+    }
+    return false;
+}
+
+/// Flat string glob match where `*` matches any sequence of bytes (including `/`).
+pub bool match_str(string pattern, string text) {
+    return match_segment(pattern, text, false);
+}
+
+struct SegSlice {
+    string[128] items;
+    usize len;
+}
+
+SegSlice split_segments(string s) {
+    mut SegSlice out;
+    mut usize start = 0;
+    for (i in 0..s.len) {
+        if (is_path_sep(s[i])) {
+            if (i > start && out.len < out.items.len) {
+                out.items[out.len] = string.slice(s, start, i);
+                out.len += 1;
+            }
+            start = i + 1;
+        }
+    }
+    if (start < s.len && out.len < out.items.len) {
+        out.items[out.len] = string.slice(s, start, s.len);
+        out.len += 1;
+    }
+    return out;
+}
+
+/// Path-aware glob match: `*` and `?` match within a single path segment; `**` matches zero or
+/// more whole path segments.
+pub bool match_pattern(string pattern, string text) {
+    if (pattern.len == 0) return text.len == 0;
+    bool pat_abs = is_path_sep(pattern[0]);
+    bool txt_abs = text.len > 0 && is_path_sep(text[0]);
+    if (pat_abs != txt_abs) return false;
+
+    SegSlice psegs = split_segments(pattern);
+    SegSlice tsegs = split_segments(text);
+
+    mut usize pi = 0;
+    mut usize ti = 0;
+    mut usize dstar_pi = psegs.len + 1;
+    mut usize dstar_ti = 0;
+
+    usize limit = (psegs.len + 1) * (tsegs.len + 2) + 16;
+    for (_ in 0..limit) {
+        if (pi < psegs.len && psegs.items[pi] == "**") {
+            dstar_pi = pi;
+            dstar_ti = ti;
+            pi += 1;
+            continue;
+        }
+        if (pi < psegs.len && ti < tsegs.len) {
+            if (match_segment(psegs.items[pi], tsegs.items[ti], true)) {
+                pi += 1;
+                ti += 1;
+                continue;
+            }
+        }
+        if (pi == psegs.len && ti == tsegs.len) return true;
+        if (dstar_pi <= psegs.len && dstar_ti < tsegs.len) {
+            dstar_ti += 1;
+            ti = dstar_ti;
+            pi = dstar_pi + 1;
+            continue;
+        }
+        return false;
+    }
+    return false;
+}
+
+bool has_glob_meta(string s) {
+    for (b in s) {
+        if (b == '*' || b == '?' || b == '[') return true;
+    }
+    return false;
+}
+
+/// Finds the longest directory prefix of `pattern` that contains no glob metacharacters.
+string base_dir_of(string pattern) {
+    mut usize last_sep = 0;
+    mut bool saw_sep = false;
+    for (i, b in pattern) {
+        if (b == '*' || b == '?' || b == '[') break;
+        if (is_path_sep(b)) {
+            last_sep = i;
+            saw_sep = true;
+        }
+    }
+    if (!saw_sep) return ".";
+    if (last_sep == 0) return "/";
+    return string.slice(pattern, 0, last_sep);
+}
+
+/// Expands a filesystem glob pattern, returning sorted matching paths allocated from `alloc`.
+/// Free the returned list and strings with `free_matches(alloc, &mut list)`.
+pub Result<List<string>, GlobError> expand(mut Allocator alloc, string pattern) {
+    try validate(pattern);
+
+    mut List<string> results = list.create<string>(alloc);
+    errdefer free_matches(alloc, &mut results);
+    if (!has_glob_meta(pattern)) {
+        if (fs.exists(pattern)) {
+            mut u8[] buf = mem.alloc_slice<u8>(alloc, pattern.len) catch return err(GlobError.OutOfMemory);
+            for (i, b in pattern) { buf[i] = b; }
+            results.push(string.from_bytes(buf)) catch {
+                mem.free_slice(alloc, buf);
+                return err(GlobError.OutOfMemory);
+            }
+        }
+        return ok(results);
+    }
+
+    string root = base_dir_of(pattern);
+    bool strip_dot_prefix = root == "." && !string.starts_with(pattern, "./");
+
+    mut List<string> stack = list.create<string>(alloc);
+    mut List<mut u8[]> owned_dirs = list.create<mut u8[]>(alloc);
+    defer {
+        mut u8[][] bs = owned_dirs.items();
+        for (b in bs) { mem.free_slice(alloc, b); }
+        owned_dirs.destroy();
+        stack.destroy();
+    }
+
+    stack.push(root) catch return err(GlobError.OutOfMemory);
+
+    for (_ in 0..1_000_000) {
+        string dir = stack.pop() catch break;
+
+        mut fs.DirIter it = fs.open_dir(dir) catch continue;
+        defer it.close();
+
+        for (_ in 0..1_000_000) {
+            Option<fs.DirEntry> ent_opt = it.next() catch break;
+            fs.DirEntry ent = ent_opt catch break;
+            string name = ent.name;
+            if (name == "." || name == "..") continue;
+
+            mut StringBuilder sb = builder.create(alloc);
+            errdefer sb.destroy();
+            if (dir == "." && strip_dot_prefix) {
+                sb.append(name) catch return err(GlobError.OutOfMemory);
+            } else {
+                _ = path.join(&mut sb, dir, name) catch return err(GlobError.OutOfMemory);
+            }
+            string full = sb.finish();
+            mut u8[] full_buf = @slice(full.ptr as mut u8*, full.len);
+
+            if (match_pattern(pattern, full)) {
+                results.push(full) catch {
+                    mem.free_slice(alloc, full_buf);
+                    return err(GlobError.OutOfMemory);
+                }
+                if (fs.is_dir(full)) {
+                    stack.push(full) catch return err(GlobError.OutOfMemory);
+                }
+            } else if (fs.is_dir(full)) {
+                owned_dirs.push(full_buf) catch {
+                    mem.free_slice(alloc, full_buf);
+                    return err(GlobError.OutOfMemory);
+                }
+                stack.push(full) catch return err(GlobError.OutOfMemory);
+            } else {
+                mem.free_slice(alloc, full_buf);
+            }
+        }
+    }
+
+    sort.sort_by(results.items_mut(), sort.less_string);
+    return ok(results);
+}
+
+/// Frees every string in `matches` and destroys the list.
+pub void free_matches(mut Allocator alloc, mut List<string>* matches) {
+    string[] xs = matches.items();
+    for (s in xs) {
+        if (s.len > 0) mem.free_slice(alloc, @slice(s.ptr as mut u8*, s.len));
+    }
+    matches.destroy();
+}

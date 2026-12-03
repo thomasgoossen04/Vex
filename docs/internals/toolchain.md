@@ -1,0 +1,18 @@
+# C toolchain & cross-compilation (src/toolchain.rs)
+
+Decided 2026-11-20: Vex builds generated C with `zig cc` by default instead of requiring system clang, for a dependency-free install and cross-compilation. Embedding libclang/LLVM (huge, still needs libc/linker per target) and TCC (weak C23, no AST dump) were rejected.
+
+- `Toolchain { kind: Zig|Clang|Gcc, program, target: Option<triple> }`. `Toolchain::select(cc, target, install)`: explicit `--cc`/`VEX_CC`, else managed zig (`~/.vex/toolchain/zig-0.17.1/`, `VEX_HOME` overrides) → zig bundled next to the binary (`<bin>/zig/zig`, `<bin>/../lib/vex/zig/zig`) → zig on PATH → clang → gcc → download zig (CLI only; the LSP uses `detect_default()` and never downloads).
+- Zig download is pinned (`ZIG_VERSION` + per-host sha256 in `ZIG_RELEASES`); bumping zig means updating both from https://ziglang.org/download/index.json.
+- Targets: presets in `PRESETS` (`linux` = host-arch glibc 2.28 dynamic, `linux-static` = musl, windows, macos, arm64 variants) or any zig triple. Cross targets require zig. `CompileConfig.toolchain` / `ResolvedProject.toolchain` carry it; header import uses the same `-target`; caches (header cache key, vmm build fingerprint, `target/<triple>/` dirs) include it.
+- `long` width: `CHeader.long_32` is set for Windows targets so C `long` maps to i32/u32.
+
+Gotchas:
+- `zig cc -fsyntax-only` always exits 1 with `failed to rename ... .o` (it tries to cache a nonexistent object). `dump_ast` ignores that line; tests compile with `-c -o x.o` instead of `-fsyntax-only`.
+- zig cc enables trapping UBSan in debug builds; `compile` passes `-fno-sanitize=undefined` so debug behaviour matches clang/gcc. (Possible future: opt-in `--sanitize`.)
+- zig 0.17.1 bundles clang 22 (system clang may be newer); emitted C must stay clean under both.
+- gcc cannot import headers (no JSON AST dump).
+- Native libs (`-l`, `[c] libs`, pkg-config) are host libraries; for cross targets the user must supply target libs via `-L`. Future work: vmm building C deps from source per target with zig cc, and a `[build] target` key in vmm.toml.
+- `Toolchain::build_incremental` compiles split C per unit (`-c -MMD`, parallel, content-hashed objects) and links; `base_flags` holds the flags shared with `compile`. `target_parts` / `pointer_width` give `@if(target.*)` its values. zig cc supports `-MMD -MF`.
+
+- Gotcha: for Mach-O targets (`--target macos`) `zig cc -fsyntax-only` still creates an empty output file, `a.out` in the cwd by default. `Toolchain::dump_ast` therefore passes `-o <temp file>` for zig and deletes it afterwards.

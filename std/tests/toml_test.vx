@@ -1,0 +1,108 @@
+module std.tests.toml_test;
+
+import std.core.*;
+import std.mem.arena_allocator.ArenaAllocator;
+import std.mem.heap_allocator.HeapAllocator;
+import std.pack;
+import std.toml;
+import std.toml.Error;
+import std.toml.ErrorKind;
+import std.toml.Value;
+
+test "toml scalars tables arrays and dotted keys" {
+    mut HeapAllocator heap = HeapAllocator {};
+    mut ArenaAllocator arena = ArenaAllocator { child: &mut heap };
+    defer arena.destroy();
+
+    string src = "# Sample config\ntitle = \"Vex Compiler\"\nenabled = true\ncount = 1_000\nhex = 0xDEAD_BEEF\noct = 0o755\nbin = 0b1010_0101\npi = 3.14159\ncreated = 2026-11-23T15:00:00Z\na.b.c = 42\n\n[server]\nhost = '127.0.0.1'\nports = [80, 443, 8080,]\nmeta = { env = \"prod\", retries = 3 }\n\n[[workers]]\nname = \"alpha\"\n[[workers]]\nname = \"beta\"\n";
+
+    Value doc = toml.parse(&mut arena, src).unwrap();
+    assert_eq(doc.get("title").as_str().expect("title"), "Vex Compiler");
+    assert_eq(doc.get("enabled").as_bool().expect("enabled"), true);
+    assert_eq(doc.get("count").as_i64().expect("count"), 1000 as i64);
+    assert_eq(doc.get("hex").as_i64().expect("hex"), 0xDEADBEEF as i64);
+    assert_eq(doc.get("oct").as_i64().expect("oct"), 493 as i64);
+    assert_eq(doc.get("bin").as_i64().expect("bin"), 165 as i64);
+    assert(doc.get("pi").as_f64().expect("pi") > 3.14);
+    assert_eq(doc.get("created").as_datetime().expect("created"), "2026-11-23T15:00:00Z");
+    assert_eq(doc.get("a").get("b").get("c").as_i64().expect("a.b.c"), 42 as i64);
+
+    assert_eq(doc.get("server").get("host").as_str().expect("host"), "127.0.0.1");
+    assert_eq(doc.get("server").get("ports").len(), 3 as usize);
+    assert_eq(doc.get("server").get("ports").at(2).as_i64().expect("ports[2]"), 8080 as i64);
+    assert_eq(doc.get("server").get("meta").get("env").as_str().expect("meta.env"), "prod");
+    assert_eq(doc.get("server").get("meta").get("retries").as_i64().expect("meta.retries"), 3 as i64);
+
+    assert_eq(doc.get("workers").len(), 2 as usize);
+    assert_eq(doc.get("workers").at(0).get("name").as_str().expect("workers[0]"), "alpha");
+    assert_eq(doc.get("workers").at(1).get("name").as_str().expect("workers[1]"), "beta");
+    assert(doc.get("missing").at(9).is_null());
+}
+
+test "toml multiline strings and escapes" {
+    mut HeapAllocator heap = HeapAllocator {};
+    mut ArenaAllocator arena = ArenaAllocator { child: &mut heap };
+    defer arena.destroy();
+
+    string src = "esc = \"a\\tb\\n\\u0041\"\nml = \"\"\"\nline1\nline2\"\"\"\nlit = '''\nraw\\nvalue'''\n";
+
+    Value doc = toml.parse(&mut arena, src).unwrap();
+    assert_eq(doc.get("esc").as_str().unwrap(), "a\tb\nA");
+    assert_eq(doc.get("ml").as_str().unwrap(), "line1\nline2");
+    assert_eq(doc.get("lit").as_str().unwrap(), "raw\\nvalue");
+}
+
+test "toml errors and position" {
+    mut HeapAllocator heap = HeapAllocator {};
+    mut ArenaAllocator arena = ArenaAllocator { child: &mut heap };
+    defer arena.destroy();
+
+    Result<Value, Error> dup = toml.parse(&mut arena, "x = 1\nx = 2\n");
+    assert_eq(dup.unwrap_err().kind, ErrorKind.DuplicateKey);
+
+    Result<Value, Error> bad = toml.parse(&mut arena, "a = 1\nb = \"unterminated");
+    Error e = bad.unwrap_err();
+    assert_eq(e.kind, ErrorKind.UnexpectedEof);
+    toml.Position pos = toml.position_of("a = 1\nb = \"unterminated", e.offset);
+    assert_eq(pos.line, 2 as usize);
+}
+
+enum Quality { Low, High }
+enum Backend { Auto, Named { string name } }
+struct Window { u32 width; u32 height; }
+struct Config {
+    string title;
+    Window window;
+    Window[] extra;
+    Quality quality;
+    Backend backend;
+    @pack.Was("vol") f32 volume;
+    Option<i64> seed;
+    string when;
+}
+
+test "typed decode via @schema" {
+    mut HeapAllocator heap = HeapAllocator {};
+    mut ArenaAllocator arena = ArenaAllocator { child: &mut heap };
+    defer arena.destroy();
+    string text = "title = \"x\"\nquality = \"High\"\nvol = 0.5\nseed = 42\nwhen = 1979-05-27T07:32:00Z\nbackend = { Named = { name = \"vk\" } }\n[window]\nwidth = 3\n[[extra]]\nwidth = 1\n[[extra]]\nheight = 2\n";
+    Value v = toml.parse(&mut arena, text).unwrap();
+    mut Config c = Config { window: Window { height: 9 } };
+    toml.decode(&v, &mut c, &mut arena).unwrap();
+    assert_eq(c.title, "x");
+    assert_eq(c.window.width, 3 as u32);
+    assert_eq(c.window.height, 9 as u32);
+    assert_eq(c.extra.len, 2 as usize);
+    assert_eq(c.extra[1].height, 2 as u32);
+    assert(c.quality == Quality.High);
+    assert_eq(c.volume, 0.5 as f32);
+    assert_eq(c.seed.unwrap(), 42 as i64);
+    assert_eq(c.when, "1979-05-27T07:32:00Z");
+    match (c.backend) {
+        Backend.Named { name } => assert_eq(name, "vk");
+        else => panic("wrong backend");
+    }
+    Value bad = toml.parse(&mut arena, "title = 3\n").unwrap();
+    var r = toml.decode(&bad, &mut c, &mut arena);
+    assert(r.unwrap_err().kind == ErrorKind.TypeMismatch);
+}

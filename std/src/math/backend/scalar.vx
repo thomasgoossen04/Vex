@@ -1,0 +1,257 @@
+/// Scalar reference backend for `std.math` vector, matrix, and quaternion hot operations.
+///
+/// Users do not import this module directly; `std.math.vec`, `std.math.mat`, and `std.math.quat`
+/// dispatch through it so SIMD backends (`sse`, `neon`, or built-in vector types) can be swapped
+/// in without changing the public API or struct layouts.
+module std.math.backend.scalar;
+
+import std.core.*;
+import std.math;
+
+/// Flat 4-float tuple used inside backend kernels to avoid import cycles with `vec`/`mat`/`quat`.
+pub struct F4 {
+    pub f32 x;
+    pub f32 y;
+    pub f32 z;
+    pub f32 w;
+}
+
+/// Column-major 4x4 matrix buffer (`m[col * 4 + row]`).
+pub struct M4 {
+    pub f32[16] m;
+}
+
+// ----- Vec4 kernels -----
+
+pub F4 vec4_add(F4 a, F4 b) {
+    return F4 { x: a.x + b.x, y: a.y + b.y, z: a.z + b.z, w: a.w + b.w };
+}
+
+pub F4 vec4_sub(F4 a, F4 b) {
+    return F4 { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z, w: a.w - b.w };
+}
+
+pub F4 vec4_mul(F4 a, F4 b) {
+    return F4 { x: a.x * b.x, y: a.y * b.y, z: a.z * b.z, w: a.w * b.w };
+}
+
+pub F4 vec4_scale(F4 a, f32 s) {
+    return F4 { x: a.x * s, y: a.y * s, z: a.z * s, w: a.w * s };
+}
+
+pub f32 vec4_dot(F4 a, F4 b) {
+    return a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w;
+}
+
+pub F4 vec4_min(F4 a, F4 b) {
+    return F4 {
+        x: math.min_f(a.x, b.x),
+        y: math.min_f(a.y, b.y),
+        z: math.min_f(a.z, b.z),
+        w: math.min_f(a.w, b.w),
+    };
+}
+
+pub F4 vec4_max(F4 a, F4 b) {
+    return F4 {
+        x: math.max_f(a.x, b.x),
+        y: math.max_f(a.y, b.y),
+        z: math.max_f(a.z, b.z),
+        w: math.max_f(a.w, b.w),
+    };
+}
+
+// ----- Bulk slice kernels (raw f32 pointers / counts) -----
+
+/// Element-wise `out[i] = a[i] + b[i]` for `count` floats.
+pub void add_f32_slices(f32[] a, f32[] b, mut f32[] out) {
+    assert(a.len == b.len && a.len == out.len, "add_f32_slices length mismatch");
+    mut usize i = 0;
+    while (i < a.len) {
+        out[i] = a[i] + b[i];
+        i += 1;
+    }
+}
+
+/// Element-wise `out[i] = a[i] * scale` for `count` floats.
+pub void scale_f32_slice(f32[] a, f32 scale, mut f32[] out) {
+    assert(a.len == out.len, "scale_f32_slice length mismatch");
+    mut usize i = 0;
+    while (i < a.len) {
+        out[i] = a[i] * scale;
+        i += 1;
+    }
+}
+
+// ----- Mat4 kernels (column-major: col * 4 + row) -----
+
+pub M4 mat4_mul(M4* a, M4* b) {
+    mut M4 res = M4 {};
+    mut usize col = 0;
+    while (col < 4) {
+        f32 bx = b.m[col * 4 + 0];
+        f32 by = b.m[col * 4 + 1];
+        f32 bz = b.m[col * 4 + 2];
+        f32 bw = b.m[col * 4 + 3];
+        mut usize row = 0;
+        while (row < 4) {
+            res.m[col * 4 + row] =
+                a.m[0 * 4 + row] * bx +
+                a.m[1 * 4 + row] * by +
+                a.m[2 * 4 + row] * bz +
+                a.m[3 * 4 + row] * bw;
+            row += 1;
+        }
+        col += 1;
+    }
+    return res;
+}
+
+pub F4 mat4_mul_vec4(M4* m, F4 v) {
+    return F4 {
+        x: m.m[0] * v.x + m.m[4] * v.y + m.m[8] * v.z + m.m[12] * v.w,
+        y: m.m[1] * v.x + m.m[5] * v.y + m.m[9] * v.z + m.m[13] * v.w,
+        z: m.m[2] * v.x + m.m[6] * v.y + m.m[10] * v.z + m.m[14] * v.w,
+        w: m.m[3] * v.x + m.m[7] * v.y + m.m[11] * v.z + m.m[15] * v.w,
+    };
+}
+
+/// Computes the inverse of column-major 4x4 matrix `m`, or `Option.None` if singular.
+pub Option<M4> mat4_inverse(M4* a) {
+    mut f32[16] inv = [];
+
+    inv[0] = a.m[5]  * a.m[10] * a.m[15] -
+             a.m[5]  * a.m[11] * a.m[14] -
+             a.m[9]  * a.m[6]  * a.m[15] +
+             a.m[9]  * a.m[7]  * a.m[14] +
+             a.m[13] * a.m[6]  * a.m[11] -
+             a.m[13] * a.m[7]  * a.m[10];
+
+    inv[4] = -a.m[4]  * a.m[10] * a.m[15] +
+              a.m[4]  * a.m[11] * a.m[14] +
+              a.m[8]  * a.m[6]  * a.m[15] -
+              a.m[8]  * a.m[7]  * a.m[14] -
+              a.m[12] * a.m[6]  * a.m[11] +
+              a.m[12] * a.m[7]  * a.m[10];
+
+    inv[8] = a.m[4]  * a.m[9] * a.m[15] -
+             a.m[4]  * a.m[11] * a.m[13] -
+             a.m[8]  * a.m[5] * a.m[15] +
+             a.m[8]  * a.m[7] * a.m[13] +
+             a.m[12] * a.m[5] * a.m[11] -
+             a.m[12] * a.m[7] * a.m[9];
+
+    inv[12] = -a.m[4]  * a.m[9] * a.m[14] +
+               a.m[4]  * a.m[10] * a.m[13] +
+               a.m[8]  * a.m[5] * a.m[14] -
+               a.m[8]  * a.m[6] * a.m[13] -
+               a.m[12] * a.m[5] * a.m[10] +
+               a.m[12] * a.m[6] * a.m[9];
+
+    inv[1] = -a.m[1]  * a.m[10] * a.m[15] +
+              a.m[1]  * a.m[11] * a.m[14] +
+              a.m[9]  * a.m[2] * a.m[15] -
+              a.m[9]  * a.m[3] * a.m[14] -
+              a.m[13] * a.m[2] * a.m[11] +
+              a.m[13] * a.m[3] * a.m[10];
+
+    inv[5] = a.m[0]  * a.m[10] * a.m[15] -
+             a.m[0]  * a.m[11] * a.m[14] -
+             a.m[8]  * a.m[2] * a.m[15] +
+             a.m[8]  * a.m[3] * a.m[14] +
+             a.m[12] * a.m[2] * a.m[11] -
+             a.m[12] * a.m[3] * a.m[10];
+
+    inv[9] = -a.m[0]  * a.m[9] * a.m[15] +
+              a.m[0]  * a.m[11] * a.m[13] +
+              a.m[8]  * a.m[1] * a.m[15] -
+              a.m[8]  * a.m[3] * a.m[13] -
+              a.m[12] * a.m[1] * a.m[11] +
+              a.m[12] * a.m[3] * a.m[9];
+
+    inv[13] = a.m[0]  * a.m[9] * a.m[14] -
+              a.m[0]  * a.m[10] * a.m[13] -
+              a.m[8]  * a.m[1] * a.m[14] +
+              a.m[8]  * a.m[2] * a.m[13] +
+              a.m[12] * a.m[1] * a.m[10] -
+              a.m[12] * a.m[2] * a.m[9];
+
+    inv[2] = a.m[1]  * a.m[6] * a.m[15] -
+             a.m[1]  * a.m[7] * a.m[14] -
+             a.m[5]  * a.m[2] * a.m[15] +
+             a.m[5]  * a.m[3] * a.m[14] +
+             a.m[13] * a.m[2] * a.m[7] -
+             a.m[13] * a.m[3] * a.m[6];
+
+    inv[6] = -a.m[0]  * a.m[6] * a.m[15] +
+              a.m[0]  * a.m[7] * a.m[14] +
+              a.m[4]  * a.m[2] * a.m[15] -
+              a.m[4]  * a.m[3] * a.m[14] -
+              a.m[12] * a.m[2] * a.m[7] +
+              a.m[12] * a.m[3] * a.m[6];
+
+    inv[10] = a.m[0]  * a.m[5] * a.m[15] -
+              a.m[0]  * a.m[7] * a.m[13] -
+              a.m[4]  * a.m[1] * a.m[15] +
+              a.m[4]  * a.m[3] * a.m[13] +
+              a.m[12] * a.m[1] * a.m[7] -
+              a.m[12] * a.m[3] * a.m[5];
+
+    inv[14] = -a.m[0]  * a.m[5] * a.m[14] +
+               a.m[0]  * a.m[6] * a.m[13] +
+               a.m[4]  * a.m[1] * a.m[14] -
+               a.m[4]  * a.m[2] * a.m[13] -
+               a.m[12] * a.m[1] * a.m[6] +
+               a.m[12] * a.m[2] * a.m[5];
+
+    inv[3] = -a.m[1] * a.m[6] * a.m[11] +
+              a.m[1] * a.m[7] * a.m[10] +
+              a.m[5] * a.m[2] * a.m[11] -
+              a.m[5] * a.m[3] * a.m[10] -
+              a.m[9] * a.m[2] * a.m[7] +
+              a.m[9] * a.m[3] * a.m[6];
+
+    inv[7] = a.m[0] * a.m[6] * a.m[11] -
+             a.m[0] * a.m[7] * a.m[10] -
+             a.m[4] * a.m[2] * a.m[11] +
+             a.m[4] * a.m[3] * a.m[10] +
+             a.m[8] * a.m[2] * a.m[7] -
+             a.m[8] * a.m[3] * a.m[6];
+
+    inv[11] = -a.m[0] * a.m[5] * a.m[11] +
+               a.m[0] * a.m[7] * a.m[9] +
+               a.m[4] * a.m[1] * a.m[11] -
+               a.m[4] * a.m[3] * a.m[9] -
+               a.m[8] * a.m[1] * a.m[7] +
+               a.m[8] * a.m[3] * a.m[5];
+
+    inv[15] = a.m[0] * a.m[5] * a.m[10] -
+              a.m[0] * a.m[6] * a.m[9] -
+              a.m[4] * a.m[1] * a.m[10] +
+              a.m[4] * a.m[2] * a.m[9] +
+              a.m[8] * a.m[1] * a.m[6] -
+              a.m[8] * a.m[2] * a.m[5];
+
+    f32 det = a.m[0] * inv[0] + a.m[1] * inv[4] + a.m[2] * inv[8] + a.m[3] * inv[12];
+    if (math.abs_f(det) < 1.0e-8) return none();
+    f32 inv_det = 1.0 / det;
+
+    mut M4 out = M4 {};
+    mut usize i = 0;
+    while (i < 16) {
+        out.m[i] = inv[i] * inv_det;
+        i += 1;
+    }
+    return some(out);
+}
+
+// ----- Quat kernels -----
+
+pub F4 quat_mul(F4 a, F4 b) {
+    return F4 {
+        x: a.w * b.x + a.x * b.w + a.y * b.z - a.z * b.y,
+        y: a.w * b.y - a.x * b.z + a.y * b.w + a.z * b.x,
+        z: a.w * b.z + a.x * b.y - a.y * b.x + a.z * b.w,
+        w: a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z,
+    };
+}

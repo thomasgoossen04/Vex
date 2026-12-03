@@ -1,0 +1,1309 @@
+/// JSON (RFC 8259): an iterative (non-recursive) parser producing an arena-friendly `Value` tree, a
+/// streaming `Writer` (compact or indented), and `@fields`-driven struct encoding / decoding.
+///
+/// **Memory.** `parse` allocates the tree (slices of `Value` / `Member` and unescaped strings) from
+/// the allocator you pass; pass an arena (`ArenaAllocator`) and release everything at once. Strings
+/// without escapes are **views of the input text**, so keep the input alive as long as the tree.
+///
+/// **Limits.** Nesting deeper than `MAX_DEPTH` is rejected (`ErrorKind.TooDeep`), the input must be
+/// valid UTF-8, and numbers are integers (`Value.Int`, when they fit `i64`) or `f64` (`Value.Float`).
+///
+/// ```vex
+/// import std.json;
+/// import std.json.Value;
+/// import std.mem.arena_allocator.ArenaAllocator;
+/// import std.mem.heap_allocator.HeapAllocator;
+///
+/// mut HeapAllocator heap = HeapAllocator {};
+/// mut ArenaAllocator arena = ArenaAllocator { child: &mut heap };
+/// defer arena.destroy();
+/// Value doc = json.parse(&mut arena, "{\"name\": \"vex\", \"tags\": [1, 2.5, true]}").unwrap();
+/// assert_eq(doc.get("name").as_str().unwrap(), "vex");
+/// assert_eq(doc.get("tags").len(), 3 as usize);
+/// assert_eq(doc.get("tags").at(1).as_f64().unwrap(), 2.5);
+/// assert(doc.get("missing").at(7).is_null());
+/// ```
+module std.json;
+
+import std.collections.list;
+import std.collections.list.List;
+import std.core.*;
+import std.io;
+import std.io.IoError;
+import std.mem;
+import std.mem.Allocator;
+import std.pack;
+import std.string;
+
+@c_import("vx_sys.h") as sys;
+
+/// Maximum nesting depth of arrays and objects accepted by `parse` and `Writer`.
+pub usize MAX_DEPTH = 256;
+
+// ----- Value tree -----
+
+/// One `"key": value` pair of an object. Keys keep their order and may repeat.
+pub struct Member {
+    pub string key;
+    pub Value value;
+}
+
+/// A JSON value. Arrays and objects own slices allocated by `parse` (or built by you).
+pub enum Value {
+    Null,
+    Bool { bool value },
+    /// A number without fraction or exponent that fits in `i64`.
+    Int { i64 value },
+    /// Any other number.
+    Float { f64 value },
+    String { string value },
+    Array { Value[] items },
+    Object { Member[] members },
+}
+
+/// Returns `true` for `Value.Null`.
+pub bool is_null(Value* self) {
+    match (self) {
+        Value.Null => return true;
+        else => return false;
+    }
+}
+
+/// Returns the boolean, or `none` if `self` is not a `Bool`.
+pub Option<bool> as_bool(Value* self) {
+    match (self) {
+        Value.Bool { value } => return some(*value);
+        else => return none();
+    }
+}
+
+/// Returns the integer, or `none` if `self` is not an `Int` (or a `Float` with an exact `i64` value).
+pub Option<i64> as_i64(Value* self) {
+    match (self) {
+        Value.Int { value } => return some(*value);
+        Value.Float { value } => {
+            f64 f = *value;
+            if (f >= -9223372036854775808.0 && f < 9223372036854775808.0 && (f as i64) as f64 == f) {
+                return some(f as i64);
+            }
+            return none();
+        };
+        else => return none();
+    }
+}
+
+/// Returns the number as `f64` (`Int` is converted), or `none` if `self` is not a number.
+pub Option<f64> as_f64(Value* self) {
+    match (self) {
+        Value.Int { value } => return some(*value as f64);
+        Value.Float { value } => return some(*value);
+        else => return none();
+    }
+}
+
+/// Returns the string, or `none` if `self` is not a `String`.
+pub Option<string> as_str(Value* self) {
+    match (self) {
+        Value.String { value } => return some(*value);
+        else => return none();
+    }
+}
+
+/// Returns the elements of an array (empty for any other value).
+pub Value[] items(Value* self) {
+    match (self) {
+        Value.Array { items } => return *items;
+        else => {
+            mut Value[] empty;
+            return empty;
+        };
+    }
+}
+
+/// Returns the members of an object (empty for any other value).
+pub Member[] members(Value* self) {
+    match (self) {
+        Value.Object { members } => return *members;
+        else => {
+            mut Member[] empty;
+            return empty;
+        };
+    }
+}
+
+/// Returns the number of array elements or object members (0 for scalars).
+pub usize len(Value* self) {
+    match (self) {
+        Value.Array { items } => return items.len;
+        Value.Object { members } => return members.len;
+        else => return 0;
+    }
+}
+
+/// The shared `null` that `get` / `at` return for a missing member or element.
+Value MISSING = Value.Null;
+
+/// Returns the value of the first member named `key`, or `null` if `self` is not an object or has
+/// no such member. Use `get` to chain lookups.
+pub Value? find(Value* self, string key) {
+    match (self) {
+        Value.Object { members } => {
+            for (i in 0..members.len) {
+                if (members[i].key == key) return &members[i].value;
+            }
+            return null;
+        };
+        else => return null;
+    }
+}
+
+/// Returns the value of the first member named `key`; a JSON `null` when `self` is not an object or
+/// has no such member, so lookups chain: `doc.get("a").at(0).get("b").as_i64()`.
+pub Value* get(Value* self, string key) {
+    if (Value* v = self.find(key)) return v;
+    return &MISSING;
+}
+
+/// Returns array element `i`; a JSON `null` when `self` is not an array or `i` is out of range.
+pub Value* at(Value* self, usize i) {
+    match (self) {
+        Value.Array { items } => {
+            if (i < items.len) return &items[i];
+            return &MISSING;
+        };
+        else => return &MISSING;
+    }
+}
+
+// ----- Errors -----
+
+/// What went wrong while parsing or decoding.
+pub enum ErrorKind {
+    /// The input ended inside a value.
+    UnexpectedEnd,
+    /// A byte that cannot start or continue a value here.
+    UnexpectedChar,
+    /// A malformed number literal (or one too long to convert).
+    InvalidNumber,
+    /// A bad escape sequence, unpaired surrogate or raw control character in a string.
+    InvalidString,
+    /// The input is not valid UTF-8.
+    InvalidUtf8,
+    /// Nesting deeper than `MAX_DEPTH`.
+    TooDeep,
+    /// Non-whitespace after the top-level value.
+    TrailingData,
+    /// The allocator failed.
+    OutOfMemory,
+    /// `decode_struct`: a member has the wrong JSON type or does not fit the field.
+    TypeMismatch,
+    /// `decode_struct`: the struct has a field type that JSON decoding does not support.
+    UnsupportedField,
+}
+
+/// A parse or decode failure: what happened and the byte offset in the input (0 for decode errors).
+pub struct Error {
+    pub ErrorKind kind;
+    pub usize offset;
+}
+
+/// Human-readable name for an `ErrorKind`.
+pub string error_name(ErrorKind k) {
+    match (k) {
+        ErrorKind.UnexpectedEnd => return "UnexpectedEnd";
+        ErrorKind.UnexpectedChar => return "UnexpectedChar";
+        ErrorKind.InvalidNumber => return "InvalidNumber";
+        ErrorKind.InvalidString => return "InvalidString";
+        ErrorKind.InvalidUtf8 => return "InvalidUtf8";
+        ErrorKind.TooDeep => return "TooDeep";
+        ErrorKind.TrailingData => return "TrailingData";
+        ErrorKind.OutOfMemory => return "OutOfMemory";
+        ErrorKind.TypeMismatch => return "TypeMismatch";
+        ErrorKind.UnsupportedField => return "UnsupportedField";
+    }
+}
+
+/// A 1-based line and column (in bytes) of an input offset.
+pub struct Position {
+    pub usize line;
+    pub usize column;
+}
+
+/// Converts a byte `offset` in `text` (e.g. `Error.offset`) into a line and column for messages.
+pub Position position_of(string text, usize offset) {
+    mut Position p = Position { line: 1, column: 1 };
+    usize end = min(offset, text.len);
+    for (i in 0..end) {
+        if (text[i] == '\n') {
+            p.line += 1;
+            p.column = 1;
+        } else {
+            p.column += 1;
+        }
+    }
+    return p;
+}
+
+// ----- Parser -----
+
+/// An open array or object while parsing.
+struct Frame {
+    bool is_object;
+    /// Index in `values` of the frame's first element.
+    usize start;
+    /// Index in `keys` of the frame's first key (objects).
+    usize key_start;
+}
+
+struct Parser {
+    string src;
+    usize pos;
+    mut Allocator alloc;
+    List<Value> values;
+    List<string> keys;
+    List<Frame> frames;
+}
+
+/// Parses the JSON document `text` into a `Value` tree allocated from `alloc` (see the module notes
+/// on memory). Fails with an `Error` naming the problem and its byte offset.
+pub Result<Value, Error> parse(mut Allocator alloc, string text) {
+    if (!string.utf8_valid(text)) return err(Error { kind: ErrorKind.InvalidUtf8, offset: 0 });
+    mut Parser p = Parser {
+        src: text,
+        alloc: alloc,
+        values: list.create<Value>(alloc),
+        keys: list.create<string>(alloc),
+        frames: list.create<Frame>(alloc),
+    };
+    defer p.values.destroy();
+    defer p.keys.destroy();
+    defer p.frames.destroy();
+    Value val = try p.run();
+    p.skip_ws();
+    if (p.pos < p.src.len) return err(p.fail(ErrorKind.TrailingData));
+    return ok(val);
+}
+
+/// Builds an error at the current position.
+Error fail(Parser* self, ErrorKind k) {
+    return Error { kind: k, offset: self.pos };
+}
+
+/// Skips JSON whitespace.
+void skip_ws(mut Parser* self) {
+    while (self.pos < self.src.len) {
+        u8 c = self.src[self.pos];
+        if (c != ' ' && c != '\t' && c != '\n' && c != '\r') return;
+        self.pos += 1;
+    }
+}
+
+/// The main loop: alternates between reading a value and handling what follows it, using the
+/// explicit `frames` stack instead of recursion. Every iteration consumes input or closes a frame.
+Result<Value, Error> run(mut Parser* self) {
+    mut bool want_value = true;
+    usize max_iters = 2 * self.src.len + 4;
+    for (_ in 0..max_iters) {
+        if (want_value) {
+            want_value = try self.read_value();
+        } else {
+            if (self.frames.len == 0) {
+                assert(self.values.len == 1, "a finished document has one value");
+                return ok(self.values.items()[0]);
+            }
+            want_value = try self.after_value();
+        }
+    }
+    panic("json.parse: iteration bound exceeded");
+}
+
+/// Reads the start of a value: a scalar is pushed whole, `[` / `{` open a frame. Returns whether
+/// another value is expected next (an opened, non-empty container).
+Result<bool, Error> read_value(mut Parser* self) {
+    self.skip_ws();
+    if (self.pos >= self.src.len) return err(self.fail(ErrorKind.UnexpectedEnd));
+    u8 c = self.src[self.pos];
+    if (c == '[' || c == '{') return self.open_frame(c == '{');
+    Value val = try self.read_scalar();
+    try self.push_value(val);
+    return ok(false);
+}
+
+/// Pushes `v` on the value stack.
+Status<Error> push_value(mut Parser* self, Value v) {
+    self.values.push(v) catch return Status.Err { error: self.fail(ErrorKind.OutOfMemory) };
+    return Status.Ok;
+}
+
+/// Opens an array or object at `[` / `{`. Closes it right away when empty; for an object, reads
+/// the first key. Returns whether a value is expected next.
+Result<bool, Error> open_frame(mut Parser* self, bool is_object) {
+    if (self.frames.len >= MAX_DEPTH) return err(self.fail(ErrorKind.TooDeep));
+    Frame f = Frame { is_object: is_object, start: self.values.len, key_start: self.keys.len };
+    self.frames.push(f) catch return err(self.fail(ErrorKind.OutOfMemory));
+    self.pos += 1;
+    self.skip_ws();
+    u8 close = if_byte(is_object, '}', ']');
+    if (self.pos < self.src.len && self.src[self.pos] == close) {
+        self.pos += 1;
+        try self.close_frame();
+        return ok(false);
+    }
+    if (is_object) {
+        try self.read_key();
+    }
+    return ok(true);
+}
+
+/// Returns `a` when `c` holds, else `b`.
+u8 if_byte(bool c, u8 a, u8 b) {
+    if (c) return a;
+    return b;
+}
+
+/// Handles what follows a value inside a container: `,` (then the next key / value) or the
+/// closing bracket. Returns whether a value is expected next.
+Result<bool, Error> after_value(mut Parser* self) {
+    self.skip_ws();
+    if (self.pos >= self.src.len) return err(self.fail(ErrorKind.UnexpectedEnd));
+    assert(self.frames.len > 0, "after_value inside a container");
+    Frame top = self.frames.items()[self.frames.len - 1];
+    u8 c = self.src[self.pos];
+    if (c == ',') {
+        self.pos += 1;
+        if (top.is_object) {
+            try self.read_key();
+        }
+        return ok(true);
+    }
+    if (c == if_byte(top.is_object, '}', ']')) {
+        self.pos += 1;
+        try self.close_frame();
+        return ok(false);
+    }
+    return err(self.fail(ErrorKind.UnexpectedChar));
+}
+
+/// Reads `"key" :` inside an object and pushes the key.
+Status<Error> read_key(mut Parser* self) {
+    self.skip_ws();
+    if (self.pos >= self.src.len) return Status.Err { error: self.fail(ErrorKind.UnexpectedEnd) };
+    if (self.src[self.pos] != '"') return Status.Err { error: self.fail(ErrorKind.UnexpectedChar) };
+    string k = try self.read_string();
+    self.keys.push(k) catch return Status.Err { error: self.fail(ErrorKind.OutOfMemory) };
+    self.skip_ws();
+    if (self.pos >= self.src.len) return Status.Err { error: self.fail(ErrorKind.UnexpectedEnd) };
+    if (self.src[self.pos] != ':') return Status.Err { error: self.fail(ErrorKind.UnexpectedChar) };
+    self.pos += 1;
+    return Status.Ok;
+}
+
+/// Pops the top frame, moves its elements into a slice of exactly the right size, and pushes the
+/// finished array / object as one value.
+Status<Error> close_frame(mut Parser* self) {
+    Frame f = self.frames.pop().unwrap();
+    usize n = self.values.len - f.start;
+    mut Value v = Value.Null;
+    if (f.is_object) {
+        assert(self.keys.len - f.key_start == n, "one key per object value");
+        mut Member[] ms;
+        if (n > 0) {
+            ms = mem.alloc_slice<Member>(self.alloc, n) catch return Status.Err { error: self.fail(ErrorKind.OutOfMemory) };
+            Value[] vs = self.values.items();
+            string[] ks = self.keys.items();
+            for (i in 0..n) { ms[i] = Member { key: ks[f.key_start + i], value: vs[f.start + i] }; }
+        }
+        self.keys.truncate(f.key_start);
+        v = Value.Object { members: ms };
+    } else {
+        mut Value[] items;
+        if (n > 0) {
+            items = mem.alloc_slice<Value>(self.alloc, n) catch return Status.Err { error: self.fail(ErrorKind.OutOfMemory) };
+            Value[] vs = self.values.items();
+            for (i in 0..n) { items[i] = vs[f.start + i]; }
+        }
+        v = Value.Array { items: items };
+    }
+    self.values.truncate(f.start);
+    return self.push_value(v);
+}
+
+/// Reads a string, number, `true`, `false` or `null`.
+Result<Value, Error> read_scalar(mut Parser* self) {
+    u8 c = self.src[self.pos];
+    if (c == '"') {
+        string s = try self.read_string();
+        return ok(Value.String { value: s });
+    }
+    if (c == '-' || (c >= '0' && c <= '9')) return self.read_number();
+    if (self.eat_word("true")) return ok(Value.Bool { value: true });
+    if (self.eat_word("false")) return ok(Value.Bool { value: false });
+    if (self.eat_word("null")) return ok(Value.Null);
+    return err(self.fail(ErrorKind.UnexpectedChar));
+}
+
+/// Consumes `word` if the input continues with it.
+bool eat_word(mut Parser* self, string word) {
+    string rest = string.slice(self.src, self.pos, self.src.len);
+    if (!string.starts_with(rest, word)) return false;
+    self.pos += word.len;
+    return true;
+}
+
+/// Advances over ASCII digits and returns how many there were.
+usize skip_digits(mut Parser* self) {
+    usize start = self.pos;
+    while (self.pos < self.src.len && self.src[self.pos] >= '0' && self.src[self.pos] <= '9') {
+        self.pos += 1;
+    }
+    return self.pos - start;
+}
+
+/// Reads a number per the RFC 8259 grammar: `-? (0 | [1-9][0-9]*) (. [0-9]+)? ([eE] [+-]? [0-9]+)?`.
+Result<Value, Error> read_number(mut Parser* self) {
+    usize start = self.pos;
+    if (self.src[self.pos] == '-') self.pos += 1;
+    if (self.pos >= self.src.len) return err(self.fail(ErrorKind.InvalidNumber));
+    if (self.src[self.pos] == '0') {
+        self.pos += 1;
+    } else if (self.skip_digits() == 0) {
+        return err(self.fail(ErrorKind.InvalidNumber));
+    }
+    mut bool integral = true;
+    if (self.pos < self.src.len && self.src[self.pos] == '.') {
+        self.pos += 1;
+        integral = false;
+        if (self.skip_digits() == 0) return err(self.fail(ErrorKind.InvalidNumber));
+    }
+    if (self.pos < self.src.len && (self.src[self.pos] == 'e' || self.src[self.pos] == 'E')) {
+        self.pos += 1;
+        integral = false;
+        if (self.pos < self.src.len && (self.src[self.pos] == '+' || self.src[self.pos] == '-')) self.pos += 1;
+        if (self.skip_digits() == 0) return err(self.fail(ErrorKind.InvalidNumber));
+    }
+    string text = string.slice(self.src, start, self.pos);
+    if (integral) {
+        var i = string.parse_i64(text, 10);
+        if (i.is_ok()) return ok(Value.Int { value: i.unwrap() });
+    }
+    f64 f = string.parse_f64(text) catch return err(Error { kind: ErrorKind.InvalidNumber, offset: start });
+    return ok(Value.Float { value: f });
+}
+
+/// Reads a string literal at `"`. Returns a view of the input when it has no escapes, otherwise
+/// an unescaped copy allocated from the parser's allocator.
+Result<string, Error> read_string(mut Parser* self) {
+    assert(self.src[self.pos] == '"', "read_string starts at a quote");
+    self.pos += 1;
+    usize start = self.pos;
+    mut bool escaped = false;
+    while (self.pos < self.src.len) {
+        u8 c = self.src[self.pos];
+        if (c == '"') {
+            string raw = string.slice(self.src, start, self.pos);
+            self.pos += 1;
+            if (!escaped) return ok(raw);
+            return self.unescape(raw, start);
+        }
+        if (c < 0x20) return err(self.fail(ErrorKind.InvalidString));
+        if (c == '\\') {
+            escaped = true;
+            self.pos += 1;
+        }
+        self.pos += 1;
+    }
+    return err(self.fail(ErrorKind.UnexpectedEnd));
+}
+
+/// Reads four hex digits at `raw[i]` as a code unit, or returns `none`.
+Option<u32> hex4(string raw, usize i) {
+    if (i + 4 > raw.len) return none();
+    mut u32 v = 0;
+    for (k in 0..4 as usize) {
+        u8 c = raw[i + k];
+        mut u32 d = 0;
+        if (c >= '0' && c <= '9') d = (c - '0') as u32;
+        else if (c >= 'a' && c <= 'f') d = (c - 'a' + 10) as u32;
+        else if (c >= 'A' && c <= 'F') d = (c - 'A' + 10) as u32;
+        else return none();
+        v = (v << 4) | d;
+    }
+    return some(v);
+}
+
+/// Decodes the escapes of `raw` (the body of a string starting at input offset `base`) into a new
+/// buffer. The result is never longer than `raw`.
+Result<string, Error> unescape(mut Parser* self, string raw, usize base) {
+    mut u8[] out = mem.alloc_slice<u8>(self.alloc, raw.len) catch return err(self.fail(ErrorKind.OutOfMemory));
+    mut usize o = 0;
+    mut usize i = 0;
+    while (i < raw.len) {
+        u8 c = raw[i];
+        if (c != '\\') {
+            out[o] = c;
+            o += 1;
+            i += 1;
+            continue;
+        }
+        Error bad = Error { kind: ErrorKind.InvalidString, offset: base + i };
+        if (i + 1 >= raw.len) return err(bad);
+        u8 e = raw[i + 1];
+        i += 2;
+        mut u8 simple = 0;
+        if (e == '"' || e == '\\' || e == '/') simple = e;
+        else if (e == 'b') simple = 0x08;
+        else if (e == 'f') simple = 0x0c;
+        else if (e == 'n') simple = '\n';
+        else if (e == 'r') simple = '\r';
+        else if (e == 't') simple = '\t';
+        if (simple != 0) {
+            out[o] = simple;
+            o += 1;
+            continue;
+        }
+        if (e != 'u') return err(bad);
+        u32 cp = decode_u_escape(raw, &mut i) catch return err(bad);
+        o += string.encode_utf8(cp, @slice(&mut out[o], out.len - o));
+    }
+    return ok(string.from_bytes(out[0..o]));
+}
+
+/// Decodes the hex part of a `\uXXXX` escape at `raw[*i]` (plus a following low surrogate escape
+/// for a high surrogate), advancing `*i`. Returns the code point, or `none` when malformed.
+Option<u32> decode_u_escape(string raw, mut usize* i) {
+    u32 h = try hex4(raw, *i);
+    *i += 4;
+    if (h >= 0xDC00 && h <= 0xDFFF) return none();
+    if (h < 0xD800 || h > 0xDBFF) return some(h);
+    if (*i + 6 > raw.len || raw[*i] != '\\' || raw[*i + 1] != 'u') return none();
+    u32 l = try hex4(raw, *i + 2);
+    if (l < 0xDC00 || l > 0xDFFF) return none();
+    *i += 6;
+    return some(0x10000 + ((h - 0xD800) << 10) + (l - 0xDC00));
+}
+
+// ----- Writer -----
+
+/// A streaming JSON writer over any `io.Writer`. Commas, colons and (with `indent > 0`) newlines and
+/// indentation are inserted for you. The first I/O error is kept and every later call is ignored;
+/// check `status()` at the end. Misuse (a value where a key is required, unbalanced `end_*`) panics.
+///
+/// ```vex
+/// import std.io;
+/// import std.json;
+///
+/// mut u8[128] buf = [];
+/// mut io.BufferWriter out = io.BufferWriter { buf: &mut buf };
+/// mut json.Writer w = json.writer(&mut out, 0);
+/// w.begin_object();
+/// w.key("id");
+/// w.write_int(7);
+/// w.key("tags");
+/// w.begin_array();
+/// w.write_string("a\"b");
+/// w.write_null();
+/// w.end_array();
+/// w.end_object();
+/// w.status().unwrap();
+/// assert_eq(out.text(), "{\"id\":7,\"tags\":[\"a\\\"b\",null]}");
+/// ```
+pub struct Writer {
+    mut io.Writer out;
+    u32 indent;
+    usize depth;
+    bool[256] is_object;
+    bool[256] has_items;
+    bool after_key;
+    bool done;
+    bool failed;
+    IoError error;
+}
+
+/// Creates a `Writer` emitting to `out`; `indent` spaces per level (0 = compact, one line).
+pub Writer writer(mut io.Writer out, u32 indent) {
+    return Writer { out: out, indent: indent };
+}
+
+/// Returns `Status.Ok`, or the first I/O error any call ran into.
+pub Status<IoError> status(Writer* self) {
+    if (self.failed) return Status.Err { error: self.error };
+    return Status.Ok;
+}
+
+/// Writes raw bytes, recording the first error.
+void raw(mut Writer* self, string s) {
+    if (self.failed) return;
+    var st = io.write_str(self.out, s);
+    if (st.is_err()) {
+        self.failed = true;
+        self.error = st.unwrap_err();
+    }
+}
+
+/// Writes a newline plus indentation for the current depth (indented mode only).
+void newline(mut Writer* self) {
+    if (self.indent == 0) return;
+    self.raw("\n");
+    for (_ in 0..(self.depth * (self.indent as usize))) { self.raw(" "); }
+}
+
+/// Emits the separator before a value or key and checks that a value is allowed here.
+void before_value(mut Writer* self, bool is_key) {
+    assert(!self.done, "json.Writer: the top-level value is already complete");
+    if (self.depth == 0) return;
+    usize d = self.depth - 1;
+    if (self.is_object[d] && !is_key) {
+        assert(self.after_key, "json.Writer: object members need key() before the value");
+        self.after_key = false;
+        return;
+    }
+    assert(!self.is_object[d] || !self.after_key, "json.Writer: key() twice without a value");
+    assert(self.is_object[d] || !is_key, "json.Writer: key() outside an object");
+    if (self.has_items[d]) self.raw(",");
+    self.has_items[d] = true;
+    self.newline();
+}
+
+/// Marks the top-level value complete when not nested.
+void after_scalar(mut Writer* self) {
+    if (self.depth == 0) self.done = true;
+}
+
+/// Starts a container (`{` or `[`).
+void open(mut Writer* self, bool obj) {
+    self.before_value(false);
+    assert(self.depth < MAX_DEPTH, "json.Writer: nesting deeper than MAX_DEPTH");
+    self.raw(if_str(obj, "{", "["));
+    self.is_object[self.depth] = obj;
+    self.has_items[self.depth] = false;
+    self.depth += 1;
+}
+
+/// Ends the innermost container, which must be an object when `obj` and an array otherwise.
+void close(mut Writer* self, bool obj) {
+    assert(self.depth > 0, "json.Writer: end without begin");
+    assert(self.is_object[self.depth - 1] == obj, "json.Writer: mismatched end_object / end_array");
+    assert(!self.after_key, "json.Writer: key() without a value");
+    bool had = self.has_items[self.depth - 1];
+    self.depth -= 1;
+    if (had) self.newline();
+    self.raw(if_str(obj, "}", "]"));
+    self.after_scalar();
+}
+
+/// Returns `a` when `c` holds, else `b`.
+string if_str(bool c, string a, string b) {
+    if (c) return a;
+    return b;
+}
+
+/// Starts an object; follow with `key` / value pairs and `end_object`.
+pub void begin_object(mut Writer* self) { self.open(true); }
+/// Ends the current object.
+pub void end_object(mut Writer* self) { self.close(true); }
+/// Starts an array; follow with values and `end_array`.
+pub void begin_array(mut Writer* self) { self.open(false); }
+/// Ends the current array.
+pub void end_array(mut Writer* self) { self.close(false); }
+
+/// Writes a member name inside an object; the next call must write its value.
+pub void key(mut Writer* self, string name) {
+    assert(self.depth > 0 && self.is_object[self.depth - 1], "json.Writer: key() outside an object");
+    self.before_value(true);
+    self.write_quoted(name);
+    self.raw(":");
+    if (self.indent > 0) self.raw(" ");
+    self.after_key = true;
+}
+
+/// Writes `s` as a quoted, escaped JSON string (no separator handling).
+void write_quoted(mut Writer* self, string s) {
+    self.raw("\"");
+    string digits = "0123456789abcdef";
+    mut usize run = 0;
+    for (i, c in s) {
+        mut string esc = "";
+        if (c == '"') esc = "\\\"";
+        else if (c == '\\') esc = "\\\\";
+        else if (c == '\n') esc = "\\n";
+        else if (c == '\r') esc = "\\r";
+        else if (c == '\t') esc = "\\t";
+        else if (c >= 0x20) continue;
+        self.raw(string.slice(s, run, i));
+        run = i + 1;
+        if (esc.len > 0) {
+            self.raw(esc);
+        } else {
+            u8[6] u = ['\\', 'u', '0', '0', digits[(c >> 4) as usize], digits[(c & 15) as usize]];
+            self.raw(string.from_bytes(u));
+        }
+    }
+    self.raw(string.slice(s, run, s.len));
+    self.raw("\"");
+}
+
+/// Writes a string value.
+pub void write_string(mut Writer* self, string s) {
+    self.before_value(false);
+    self.write_quoted(s);
+    self.after_scalar();
+}
+
+/// Writes a signed integer value.
+pub void write_int(mut Writer* self, i64 v) {
+    self.before_value(false);
+    mut u8[24] buf = [];
+    mut usize n = 0;
+    mut u64 mag = v as u64;
+    if (v < 0) mag = 0 - mag;
+    for (_ in 0..20) {
+        buf[buf.len - 1 - n] = '0' + (mag % 10) as u8;
+        n += 1;
+        mag /= 10;
+        if (mag == 0) break;
+    }
+    if (v < 0) {
+        buf[buf.len - 1 - n] = '-';
+        n += 1;
+    }
+    self.raw(string.from_bytes(buf[(buf.len - n)..buf.len]));
+    self.after_scalar();
+}
+
+/// Writes an unsigned integer value.
+pub void write_uint(mut Writer* self, u64 v) {
+    self.before_value(false);
+    mut u8[24] buf = [];
+    mut usize n = 0;
+    mut u64 mag = v;
+    for (_ in 0..20) {
+        buf[buf.len - 1 - n] = '0' + (mag % 10) as u8;
+        n += 1;
+        mag /= 10;
+        if (mag == 0) break;
+    }
+    self.raw(string.from_bytes(buf[(buf.len - n)..buf.len]));
+    self.after_scalar();
+}
+
+/// Writes a floating-point value with the fewest digits that read back to the same `f64`.
+///
+/// # Panics
+///
+/// Panics on NaN or infinity, which JSON cannot represent.
+pub void write_float(mut Writer* self, f64 v) {
+    assert(sys.vx_isfinite_f64(v), "json.Writer: NaN and infinity are not valid JSON");
+    self.before_value(false);
+    mut u8[40] buf = [];
+    mut usize n = 0;
+    for (prec in 15..18) {
+        int r = sys.vx_fmt_f64(&mut buf[0] as mut char*, buf.len, v, 'g' as int, prec as int, false);
+        assert(r > 0 && (r as usize) < buf.len, "float formatting fits the buffer");
+        n = r as usize;
+        var back = string.parse_f64(string.from_bytes(buf[0..n]));
+        if (back.is_ok() && back.unwrap() == v) break;
+    }
+    self.raw(string.from_bytes(buf[0..n]));
+    self.after_scalar();
+}
+
+/// Writes `true` or `false`.
+pub void write_bool(mut Writer* self, bool v) {
+    self.before_value(false);
+    self.raw(if_str(v, "true", "false"));
+    self.after_scalar();
+}
+
+/// Writes `null`.
+pub void write_null(mut Writer* self) {
+    self.before_value(false);
+    self.raw("null");
+    self.after_scalar();
+}
+
+/// Writes a scalar `Value` (not an array or object).
+void write_scalar(mut Writer* self, Value* v) {
+    match (v) {
+        Value.Null => self.write_null();
+        Value.Bool { value } => self.write_bool(*value);
+        Value.Int { value } => self.write_int(*value);
+        Value.Float { value } => self.write_float(*value);
+        Value.String { value } => self.write_string(*value);
+        else => panic("write_scalar on a container");
+    }
+}
+
+/// One container being written by `write_value`.
+struct WriteFrame {
+    Value* v;
+    usize next;
+}
+
+/// Writes a whole `Value` tree, iteratively (an explicit stack bounded by `MAX_DEPTH`).
+pub void write_value(mut Writer* self, Value* root) {
+    if (!is_container(root)) {
+        self.write_scalar(root);
+        return;
+    }
+    mut WriteFrame[256] stack = [];
+    mut usize top = 0;
+    self.open_container(root);
+    stack[0] = WriteFrame { v: root, next: 0 };
+    top = 1;
+    while (top > 0) {
+        mut WriteFrame* f = &mut stack[top - 1];
+        if (f.next >= f.v.len()) {
+            self.close(is_object_value(f.v));
+            top -= 1;
+            continue;
+        }
+        usize i = f.next;
+        f.next += 1;
+        Value* child = child_at(f.v, i, self);
+        if (is_container(child)) {
+            assert(top < stack.len, "json.Writer: nesting deeper than MAX_DEPTH");
+            self.open_container(child);
+            stack[top] = WriteFrame { v: child, next: 0 };
+            top += 1;
+        } else {
+            self.write_scalar(child);
+        }
+    }
+}
+
+/// Opens `[` or `{` for container `v`.
+void open_container(mut Writer* self, Value* v) {
+    self.open(is_object_value(v));
+}
+
+/// Returns element / member value `i` of container `v`, writing the member's key first.
+Value* child_at(Value* v, usize i, mut Writer* w) {
+    match (v) {
+        Value.Object { members } => {
+            w.key(members[i].key);
+            return &members[i].value;
+        };
+        Value.Array { items } => return &items[i];
+        else => panic("child_at on a scalar");
+    }
+}
+
+/// Returns `true` for arrays and objects.
+bool is_container(Value* v) {
+    match (v) {
+        Value.Array => return true;
+        Value.Object => return true;
+        else => return false;
+    }
+}
+
+/// Returns `true` for objects.
+bool is_object_value(Value* v) {
+    match (v) {
+        Value.Object => return true;
+        else => return false;
+    }
+}
+
+// ----- Struct encoding / decoding via @fields -----
+
+/// Writes the struct at `base` as a JSON object, one member per field in `fields` (pass
+/// `@fields(T)`). Supported field types: `bool`, all integer types, `f32`, `f64`, `string`.
+///
+/// ```vex
+/// import std.io;
+/// import std.json;
+///
+/// struct Player { string name; int hp; bool alive; }
+///
+/// Player p = Player { name: "ada", hp: 30, alive: true };
+/// mut u8[128] buf = [];
+/// mut io.BufferWriter out = io.BufferWriter { buf: &mut buf };
+/// mut json.Writer w = json.writer(&mut out, 0);
+/// w.write_struct(&p, @fields(Player));
+/// assert_eq(out.text(), "{\"name\":\"ada\",\"hp\":30,\"alive\":true}");
+/// ```
+///
+/// # Panics
+///
+/// Panics on a field of an unsupported type.
+pub void write_struct(mut Writer* self, void* base, FieldInfo[] fields) {
+    self.begin_object();
+    for (f in fields) {
+        u8[] bytes = @slice(base as u8*, f.offset + f.size);
+        u8* p = &bytes[f.offset];
+        self.key(f.name);
+        self.write_field(p, f.type_name);
+    }
+    self.end_object();
+}
+
+/// Writes one field value of type `ty` stored at `p`.
+void write_field(mut Writer* self, u8* p, string ty) {
+    if (ty == "bool") self.write_bool(*(p as bool*));
+    else if (ty == "i8") self.write_int(*(p as i8*) as i64);
+    else if (ty == "i16") self.write_int(*(p as i16*) as i64);
+    else if (ty == "int") self.write_int(*(p as int*) as i64);
+    else if (ty == "i64") self.write_int(*(p as i64*));
+    else if (ty == "isize") self.write_int(*(p as isize*) as i64);
+    else if (ty == "u8") self.write_uint(*p as u64);
+    else if (ty == "u16") self.write_uint(*(p as u16*) as u64);
+    else if (ty == "u32") self.write_uint(*(p as u32*) as u64);
+    else if (ty == "u64") self.write_uint(*(p as u64*));
+    else if (ty == "usize") self.write_uint(*(p as usize*) as u64);
+    else if (ty == "f32") self.write_float(*(p as f32*) as f64);
+    else if (ty == "f64") self.write_float(*(p as f64*));
+    else if (ty == "string") self.write_string(*(p as string*));
+    else panic("json.write_struct: unsupported field type");
+}
+
+/// Fills the struct at `base` from the object `obj`, field by field (pass `@fields(T)`). Members
+/// that are missing leave the field unchanged; unknown members are ignored. Decoded strings point
+/// into the `Value` tree. Fails with `TypeMismatch` when `obj` is not an object or a member has the
+/// wrong type or does not fit the field, `UnsupportedField` on a field type it cannot fill.
+///
+/// ```vex
+/// import std.json;
+/// import std.mem.arena_allocator.ArenaAllocator;
+/// import std.mem.heap_allocator.HeapAllocator;
+///
+/// struct Player { string name; int hp; }
+///
+/// mut HeapAllocator heap = HeapAllocator {};
+/// mut ArenaAllocator arena = ArenaAllocator { child: &mut heap };
+/// defer arena.destroy();
+/// json.Value v = json.parse(&mut arena, "{\"hp\": 12, \"name\": \"bo\"}").unwrap();
+/// mut Player p = Player {};
+/// json.decode_struct(&v, &mut p, @fields(Player)).unwrap();
+/// assert_eq(p.hp, 12);
+/// assert_eq(p.name, "bo");
+/// ```
+pub Status<Error> decode_struct(Value* obj, mut void* base, FieldInfo[] fields) {
+    if (!is_object_value(obj)) return Status.Err { error: Error { kind: ErrorKind.TypeMismatch } };
+    for (f in fields) {
+        if (Value* v = obj.find(f.name)) {
+            mut u8[] bytes = @slice(base as mut u8*, f.offset + f.size);
+            mut u8* p = &mut bytes[f.offset];
+            decode_field(v, p, f.type_name) catch (e) return Status.Err { error: Error { kind: e } };
+        }
+    }
+    return Status.Ok;
+}
+
+/// Stores `v` into the field of type `ty` at `p`, or returns why it cannot.
+Status<ErrorKind> decode_field(Value* v, mut u8* p, string ty) {
+    if (ty == "bool") {
+        bool b = v.as_bool() catch return Status.Err { error: ErrorKind.TypeMismatch };
+        *(p as mut bool*) = b;
+        return Status.Ok;
+    }
+    if (ty == "string") {
+        string s = v.as_str() catch return Status.Err { error: ErrorKind.TypeMismatch };
+        *(p as mut string*) = s;
+        return Status.Ok;
+    }
+    if (ty == "f32" || ty == "f64") {
+        f64 f = v.as_f64() catch return Status.Err { error: ErrorKind.TypeMismatch };
+        if (ty == "f32") *(p as mut f32*) = f as f32;
+        else *(p as mut f64*) = f;
+        return Status.Ok;
+    }
+    return decode_int_field(v, p, ty);
+}
+
+/// Stores an integer member into a field of integer type `ty`, checking its range.
+Status<ErrorKind> decode_int_field(Value* v, mut u8* p, string ty) {
+    var iv = v.as_i64();
+    if (iv.is_none()) {
+        if (is_int_type(ty)) return Status.Err { error: ErrorKind.TypeMismatch };
+        return Status.Err { error: ErrorKind.UnsupportedField };
+    }
+    i64 x = iv.unwrap();
+    bool neg = x < 0;
+    if (ty == "i8" && x >= -128 && x <= 127) *(p as mut i8*) = x as i8;
+    else if (ty == "i16" && x >= -32768 && x <= 32767) *(p as mut i16*) = x as i16;
+    else if (ty == "int" && x >= -2147483648 && x <= 2147483647) *(p as mut int*) = x as int;
+    else if (ty == "i64") *(p as mut i64*) = x;
+    else if (ty == "isize") *(p as mut isize*) = x as isize;
+    else if (ty == "u8" && !neg && x <= 255) *p = x as u8;
+    else if (ty == "u16" && !neg && x <= 65535) *(p as mut u16*) = x as u16;
+    else if (ty == "u32" && !neg && x <= 4294967295) *(p as mut u32*) = x as u32;
+    else if (ty == "u64" && !neg) *(p as mut u64*) = x as u64;
+    else if (ty == "usize" && !neg) *(p as mut usize*) = x as usize;
+    else if (is_int_type(ty)) return Status.Err { error: ErrorKind.TypeMismatch };
+    else return Status.Err { error: ErrorKind.UnsupportedField };
+    return Status.Ok;
+}
+
+/// Returns `true` for the integer type names `@fields` reports.
+bool is_int_type(string ty) {
+    return ty == "i8" || ty == "i16" || ty == "int" || ty == "i64" || ty == "isize"
+        || ty == "u8" || ty == "u16" || ty == "u32" || ty == "u64" || ty == "usize";
+}
+
+// ----- Typed encoding / decoding via @schema -----
+
+/// Writes `value` as JSON, following its type ([schemas](spec:attributes/schemas)): structs become
+/// objects (without `@Skip` fields), arrays and slices arrays, simple enums their variant name,
+/// `Option<T>` `null` or the value, other tagged unions `"Variant"` or `{"Variant": {fields}}`.
+/// Non-finite floats are written as `null`. Nested types are supported.
+///
+/// ```vex
+/// import std.io;
+/// import std.json;
+///
+/// struct Pos { int x; int y; }
+/// struct Unit { string name; Pos at; u8[] tags; }
+///
+/// u8[2] tags = [1, 2];
+/// Unit u = Unit { name: "ada", at: Pos { x: 3, y: 4 }, tags: tags };
+/// mut u8[128] buf = [];
+/// mut io.BufferWriter out = io.BufferWriter { buf: &mut buf };
+/// mut json.Writer w = json.writer(&mut out, 0);
+/// w.encode(&u);
+/// assert_eq(out.text(), "{\"name\":\"ada\",\"at\":{\"x\":3,\"y\":4},\"tags\":[1,2]}");
+/// ```
+///
+/// # Panics
+///
+/// Panics on a pointer, interface or other value that is not data (mark the field `@pack.Skip`).
+pub void encode<T>(mut Writer* self, T* value) {
+    Schema s = pack.schema_of<T>();
+    self.encode_value(&s, @slice(value as u8*, @sizeof(T)));
+}
+
+/// `encode` for the value whose bytes are `value` (of schema `s`, root type 0).
+pub void encode_value(mut Writer* self, Schema* s, u8[] value) {
+    self.encode_typed(s, 0, value);
+}
+
+void encode_typed(mut Writer* self, Schema* s, u32 t, u8[] v) {
+    SchemaType* ty = &s.types[t];
+    u8 k = ty.kind;
+    if (k == pack.KIND_BOOL) {
+        self.write_bool(v[0] != 0);
+    } else if (pack.is_signed(k)) {
+        self.write_int(pack.as_i64(pack.load(k, v)));
+    } else if (pack.is_int(k)) {
+        self.write_uint(pack.as_u64(pack.load(k, v)));
+    } else if (k == pack.KIND_F32 || k == pack.KIND_F64) {
+        f64 f = pack.as_f64(pack.load(k, v));
+        if (sys.vx_isfinite_f64(f)) self.write_float(f); else self.write_null();
+    } else if (k == pack.KIND_STRING) {
+        self.write_string(*(v.ptr as string*));
+    } else if (k == pack.KIND_ENUM) {
+        i64 d = pack.as_i64(pack.load(k, v));
+        for (vi in ty.first..ty.first + ty.count) {
+            if (s.variants[vi].discr == d) {
+                self.write_string(s.variants[vi].name);
+                return;
+            }
+        }
+        self.write_int(d);
+    } else if (k == pack.KIND_ARRAY || k == pack.KIND_SLICE) {
+        usize es = s.types[ty.elem].size;
+        mut usize n = ty.len;
+        u8[] mut data = v;
+        if (k == pack.KIND_SLICE) {
+            n = pack.slice_len(v);
+            data = pack.slice_data(v, es);
+        }
+        self.begin_array();
+        for (i in 0..n) {
+            self.encode_typed(s, ty.elem, pack.sub(data, i * es, es));
+        }
+        self.end_array();
+    } else if (k == pack.KIND_STRUCT) {
+        self.begin_object();
+        self.encode_fields(s, ty.first, ty.count, v);
+        self.end_object();
+    } else if (k == pack.KIND_UNION) {
+        u32 tag = *(v.ptr as u32*);
+        assert(tag < ty.count, "json.encode: invalid union tag");
+        SchemaVariant* vr = &s.variants[ty.first + tag];
+        if (pack.is_option(s, t)) {
+            if (vr.count == 0) {
+                self.write_null();
+            } else {
+                SchemaField* f = &s.fields[vr.first];
+                self.encode_typed(s, f.type, pack.sub(v, f.offset, s.types[f.type].size));
+            }
+        } else if (vr.count == 0) {
+            self.write_string(vr.name);
+        } else {
+            self.begin_object();
+            self.key(vr.name);
+            self.begin_object();
+            self.encode_fields(s, vr.first, vr.count, v);
+            self.end_object();
+            self.end_object();
+        }
+    } else {
+        panic("json.encode: unsupported field type");
+    }
+}
+
+void encode_fields(mut Writer* self, Schema* s, u32 first, u32 count, u8[] v) {
+    for (i in first..first + count) {
+        SchemaField* f = &s.fields[i];
+        if (pack.is_skipped(f)) continue;
+        self.key(f.name);
+        self.encode_typed(s, f.type, pack.sub(v, f.offset, s.types[f.type].size));
+    }
+}
+
+/// Fills `out` from `v` following its type (the inverse of `Writer.encode`). Object members are matched
+/// by field name or `@pack.Was` name; missing members and `@pack.Skip` fields keep their value; unknown
+/// members are ignored. Slices are allocated from `alloc`; strings are views of the `Value` tree.
+///
+/// ```vex
+/// import std.core.*;
+/// import std.json;
+/// import std.mem.arena_allocator.ArenaAllocator;
+/// import std.mem.heap_allocator.HeapAllocator;
+///
+/// struct Pos { int x; int y; }
+/// struct Unit { string name; Pos at; Option<int> hp; f32[] path; }
+///
+/// mut HeapAllocator heap = HeapAllocator {};
+/// mut ArenaAllocator arena = ArenaAllocator { child: &mut heap };
+/// defer arena.destroy();
+/// json.Value v = json.parse(&mut arena, "{\"name\":\"bo\",\"at\":{\"y\":2},\"hp\":null,\"path\":[1,2.5]}").unwrap();
+/// mut Unit u = Unit { at: Pos { x: 9 } };
+/// json.decode(&v, &mut u, &mut arena).unwrap();
+/// assert_eq(u.name, "bo");
+/// assert_eq(u.at.x, 9);
+/// assert_eq(u.at.y, 2);
+/// assert(u.hp.is_none());
+/// assert_eq(u.path[1], 2.5 as f32);
+/// ```
+pub Status<Error> decode<T>(Value* v, mut T* out, mut Allocator alloc) {
+    Schema s = pack.schema_of<T>();
+    return decode_value(v, &s, @slice(out as mut u8*, @sizeof(T)), alloc);
+}
+
+/// `decode` into the value whose bytes are `out` (of schema `s`, root type 0).
+pub Status<Error> decode_value(Value* v, Schema* s, mut u8[] out, mut Allocator alloc) {
+    decode_typed(v, s, 0, out, alloc, 0) catch (e) return Status.Err { error: Error { kind: e } };
+    return Status.Ok;
+}
+
+Status<ErrorKind> decode_typed(Value* v, Schema* s, u32 t, mut u8[] out, mut Allocator alloc, u32 depth) {
+    if (depth > MAX_DEPTH as u32) return Status.Err { error: ErrorKind.TooDeep };
+    SchemaType* ty = &s.types[t];
+    u8 k = ty.kind;
+    bool is_null = v.is_null();
+    if (pack.is_option(s, t)) {
+        pack.zero(pack.sub_mut(out, 4, ty.size - 4));
+        if (is_null) {
+            *(out.ptr as mut u32*) = pack.variant_tag(s, t, "None");
+            return Status.Ok;
+        }
+        *(out.ptr as mut u32*) = pack.variant_tag(s, t, "Some");
+        SchemaField* f = &s.fields[pack.option_value_field(s, t)];
+        return decode_typed(v, s, f.type, pack.sub_mut(out, f.offset, s.types[f.type].size), alloc, depth + 1);
+    }
+    if (k == pack.KIND_BOOL) {
+        bool b = v.as_bool() catch return Status.Err { error: ErrorKind.TypeMismatch };
+        *(out.ptr as mut bool*) = b;
+        return Status.Ok;
+    }
+    if (pack.is_int(k)) {
+        i64 x = v.as_i64() catch return Status.Err { error: ErrorKind.TypeMismatch };
+        pack.Scalar sx = pack.Scalar.Int { value: x };
+        if (!pack.fits(k, sx)) return Status.Err { error: ErrorKind.TypeMismatch };
+        pack.store(k, out, sx);
+        return Status.Ok;
+    }
+    if (k == pack.KIND_F32 || k == pack.KIND_F64) {
+        f64 f = v.as_f64() catch return Status.Err { error: ErrorKind.TypeMismatch };
+        pack.store(k, out, pack.Scalar.Float { value: f });
+        return Status.Ok;
+    }
+    if (k == pack.KIND_STRING) {
+        string str = v.as_str() catch return Status.Err { error: ErrorKind.TypeMismatch };
+        *(out.ptr as mut string*) = str;
+        return Status.Ok;
+    }
+    if (k == pack.KIND_ENUM) {
+        var name = v.as_str();
+        if (name.is_some()) {
+            u32 vi = pack.find_variant(s, t, name.unwrap());
+            if (vi == pack.NO_TYPE) return Status.Err { error: ErrorKind.TypeMismatch };
+            pack.store(k, out, pack.Scalar.Int { value: s.variants[vi].discr });
+            return Status.Ok;
+        }
+        i64 d = v.as_i64() catch return Status.Err { error: ErrorKind.TypeMismatch };
+        pack.store(k, out, pack.Scalar.Int { value: d });
+        return Status.Ok;
+    }
+    if (k == pack.KIND_ARRAY || k == pack.KIND_SLICE) {
+        if (!is_array_value(v)) return Status.Err { error: ErrorKind.TypeMismatch };
+        Value[] items = v.items();
+        SchemaType* el = &s.types[ty.elem];
+        mut u8[] dst = out;
+        if (k == pack.KIND_ARRAY) {
+            if (items.len > ty.len) return Status.Err { error: ErrorKind.TypeMismatch };
+        } else if (items.len > 0) {
+            dst = pack.alloc_zeroed(alloc, items.len, el.size, el.align) catch return Status.Err { error: ErrorKind.OutOfMemory };
+        }
+        for (i, item in items) {
+            try decode_typed(&item, s, ty.elem, pack.sub_mut(dst, i * el.size, el.size), alloc, depth + 1);
+        }
+        if (k == pack.KIND_SLICE) pack.set_slice(out, dst, items.len);
+        return Status.Ok;
+    }
+    if (k == pack.KIND_STRUCT) {
+        if (!is_object_value(v)) return Status.Err { error: ErrorKind.TypeMismatch };
+        for (i in ty.first..ty.first + ty.count) {
+            SchemaField* f = &s.fields[i];
+            if (pack.is_skipped(f)) continue;
+            Value? mut m = v.find(f.name);
+            if (m == null) {
+                var was = pack.old_name(f);
+                if (was.is_some()) m = v.find(was.unwrap());
+            }
+            if (Value* mv = m) {
+                try decode_typed(mv, s, f.type, pack.sub_mut(out, f.offset, s.types[f.type].size), alloc, depth + 1);
+            }
+        }
+        return Status.Ok;
+    }
+    if (k == pack.KIND_UNION) {
+        // `"Variant"` or `{"Variant": {fields}}`.
+        mut string name = "";
+        Value? mut body = null;
+        var as_name = v.as_str();
+        if (as_name.is_some()) {
+            name = as_name.unwrap();
+        } else if (is_object_value(v) && v.len() == 1) {
+            name = v.members()[0].key;
+            body = &v.members()[0].value;
+        } else {
+            return Status.Err { error: ErrorKind.TypeMismatch };
+        }
+        u32 vi = pack.find_variant(s, t, name);
+        if (vi == pack.NO_TYPE) return Status.Err { error: ErrorKind.TypeMismatch };
+        SchemaVariant* vr = &s.variants[vi];
+        pack.zero(pack.sub_mut(out, 4, ty.size - 4));
+        *(out.ptr as mut u32*) = vi - ty.first;
+        if (Value* b = body) {
+            if (!is_object_value(b)) return Status.Err { error: ErrorKind.TypeMismatch };
+            for (i in vr.first..vr.first + vr.count) {
+                SchemaField* f = &s.fields[i];
+                if (Value* mv = b.find(f.name)) {
+                    try decode_typed(mv, s, f.type, pack.sub_mut(out, f.offset, s.types[f.type].size), alloc, depth + 1);
+                }
+            }
+        }
+        return Status.Ok;
+    }
+    return Status.Err { error: ErrorKind.UnsupportedField };
+}
+
+bool is_array_value(Value* v) {
+    match (v) {
+        Value.Array => return true,
+        else => return false,
+    }
+}

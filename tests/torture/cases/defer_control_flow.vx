@@ -1,0 +1,87 @@
+// torture: run
+// torture: expect_stdout: defer_control_flow ok
+
+module defer_control_flow;
+
+import std.io;
+
+struct Log {
+    pub int[64] events;
+    pub usize len;
+}
+
+void push(mut Log* self, int v) {
+    self.events[self.len] = v;
+    self.len += 1;
+}
+
+int nested_loops_and_defers(mut Log* log) {
+    defer log.push(999);
+    defer log.push(998);
+
+    mut int acc = 0;
+    for (i in 0..4) {
+        defer log.push(100 + i);
+        if (i == 1) {
+            defer log.push(111);
+            continue;
+        }
+        mut int j = 0;
+        while (j < 3) {
+            defer log.push(200 + i * 10 + j);
+            j += 1;
+            if (i == 2 && j == 2) {
+                defer log.push(222);
+                break;
+            }
+            acc += 1;
+        }
+        if (i == 3) {
+            defer log.push(333);
+            return acc;
+        }
+    }
+    return -1;
+}
+
+int shadow_and_early_return(int x) {
+    mut int v = 10;
+    {
+        int v = 20;
+        {
+            int v = 30;
+            if (x == 1) {
+                return v;
+            }
+        }
+        if (x == 2) {
+            return v;
+        }
+    }
+    v += 5;
+    return v;
+}
+
+int main() {
+    mut Log log = Log {};
+    int res = nested_loops_and_defers(&mut log);
+    // i=0: j=0,1,2 -> acc=3
+    // i=1: continue -> acc=3
+    // i=2: j=0 (acc=4), j=1 -> break (acc=4)
+    // i=3: j=0,1,2 -> acc=7, then early return 7
+    assert_eq(res, 7);
+
+    // Verify last defers ran in LIFO order: 333, 103, 998, 999
+    assert(log.len >= 4, "expected at least 4 defer events");
+    assert_eq(log.events[log.len - 4], 333);
+    assert_eq(log.events[log.len - 3], 103);
+    assert_eq(log.events[log.len - 2], 998);
+    assert_eq(log.events[log.len - 1], 999);
+
+    assert_eq(shadow_and_early_return(1), 30);
+    assert_eq(shadow_and_early_return(2), 20);
+    assert_eq(shadow_and_early_return(3), 15);
+
+    io.println("defer_control_flow ok");
+    return 0;
+}

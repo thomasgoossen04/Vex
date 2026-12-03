@@ -1,0 +1,14 @@
+// torture: expect_fail
+// torture: expect_error: E0595
+// A List.items() view (@view) used after List.destroy() freed the buffer.
+
+module memsafety_list_destroy_use;
+import std.collections.list;
+import std.collections.list.List;
+int main() {
+    mut List<int> xs = list.create<int>(ctx.allocator);
+    _ = xs.push(1);
+    int[] view = xs.items();
+    xs.destroy();
+    return view[0];
+}

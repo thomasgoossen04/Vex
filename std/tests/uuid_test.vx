@@ -1,0 +1,93 @@
+module std.tests.uuid_test;
+
+import std.core.*;
+import std.fmt;
+import std.rand;
+import std.uuid;
+import std.uuid.ParseError;
+import std.uuid.Uuid;
+
+test "uuid nil and max" {
+    Uuid n = uuid.nil();
+    Uuid m = uuid.max();
+    assert(n.is_nil());
+    assert(!m.is_nil());
+    assert(!n.eq(m));
+    assert_eq(n.cmp(m), Ordering.Less);
+    assert_eq(m.cmp(n), Ordering.Greater);
+    assert_eq(n.cmp(n), Ordering.Equal);
+
+    mut u8[36] buf = [];
+    string ns = n.to_string(&mut buf);
+    assert_eq(ns, "00000000-0000-0000-0000-000000000000");
+    string ms = m.to_string(&mut buf);
+    assert_eq(ms, "ffffffff-ffff-ffff-ffff-ffffffffffff");
+    string mu = m.to_string_upper(&mut buf);
+    assert_eq(mu, "FFFFFFFF-FFFF-FFFF-FFFF-FFFFFFFFFFFF");
+}
+
+test "uuid v4 random and deterministic" {
+    Uuid a = uuid.v4().unwrap();
+    Uuid b = uuid.v4().unwrap();
+    assert_eq(a.version(), 4 as u8);
+    assert_eq(a.variant(), 2 as u8);
+    assert_eq(b.version(), 4 as u8);
+    assert_eq(b.variant(), 2 as u8);
+    assert(!a.eq(b));
+    assert(a.timestamp_ms().is_none());
+
+    mut rand.Xoshiro256pp r1 = rand.seeded(42);
+    mut rand.Xoshiro256pp r2 = rand.seeded(42);
+    Uuid d1 = uuid.v4_with_rng(&mut r1);
+    Uuid d2 = uuid.v4_with_rng(&mut r2);
+    assert(d1.eq(d2));
+    assert_eq(d1.version(), 4 as u8);
+    assert_eq(d1.variant(), 2 as u8);
+}
+
+test "uuid v7 time-ordered" {
+    Uuid u = uuid.v7().unwrap();
+    assert_eq(u.version(), 7 as u8);
+    assert_eq(u.variant(), 2 as u8);
+    u64 ts = u.timestamp_ms().unwrap();
+    assert(ts > 1_700_000_000_000 as u64);
+
+    mut rand.Xoshiro256pp rng = rand.seeded(99);
+    Uuid earlier = uuid.v7_at(1_700_000_000_000 as u64, &mut rng);
+    Uuid later = uuid.v7_at(1_700_000_000_500 as u64, &mut rng);
+    assert_eq(earlier.timestamp_ms().unwrap(), 1_700_000_000_000 as u64);
+    assert_eq(later.timestamp_ms().unwrap(), 1_700_000_000_500 as u64);
+    assert_eq(earlier.cmp(later), Ordering.Less);
+}
+
+test "uuid parse variants and format" {
+    string canon = "550e8400-e29b-41d4-a716-446655440000";
+    Uuid a = uuid.parse(canon).unwrap();
+    assert_eq(a.version(), 4 as u8);
+    assert_eq(a.variant(), 2 as u8);
+
+    Uuid b = uuid.parse("550E8400E29B41D4A716446655440000").unwrap();
+    Uuid c = uuid.parse("{550e8400-e29b-41d4-a716-446655440000}").unwrap();
+    Uuid d = uuid.parse("urn:uuid:550e8400-e29b-41d4-a716-446655440000").unwrap();
+    assert(a.eq(b));
+    assert(a.eq(c));
+    assert(a.eq(d));
+
+    mut u8[64] out = [];
+    string lower = fmt.bufprint(&mut out, "{}", [fmt.any(&a)]);
+    assert_eq(lower, canon);
+    string upper = fmt.bufprint(&mut out, "{:X}", [fmt.any(&a)]);
+    assert_eq(upper, "550E8400-E29B-41D4-A716-446655440000");
+
+    assert_eq(uuid.parse("too-short").unwrap_err(), ParseError.InvalidLength);
+    assert_eq(uuid.parse("550e8400xe29b-41d4-a716-446655440000").unwrap_err(), ParseError.InvalidFormat);
+    assert_eq(uuid.parse("550e8400-e29b-41d4-a716-44665544000z").unwrap_err(), ParseError.InvalidChar);
+    assert_eq(uuid.parse("550e8400e29b41d4a71644665544000z").unwrap_err(), ParseError.InvalidChar);
+}
+
+test "uuid from_slice" {
+    u8[16] raw = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
+    Uuid u = uuid.from_slice(raw).unwrap();
+    assert(u.eq(uuid.from_bytes(raw)));
+    assert(uuid.from_slice(raw[0..15]).is_none());
+}

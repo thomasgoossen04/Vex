@@ -1,0 +1,27 @@
+// torture: expect_fail
+// torture: expect_error: E0595
+// A view of `self.names` used after `self.names.push()`: the owner is tracked through field paths.
+
+module memsafety_view_field_owner_mutated;
+
+import std.collections.list;
+import std.collections.list.List;
+
+struct Table {
+    List<int> names;
+}
+
+int first_after_push(mut Table* self) {
+    int[] v = self.names.items();
+    for (i in 0..1000) {
+        _ = self.names.push(i);
+    }
+    return v[0];
+}
+
+int main() {
+    mut Table t = Table { names: list.create<int>(ctx.allocator) };
+    defer t.names.destroy();
+    _ = t.names.push(1);
+    return first_after_push(&mut t);
+}

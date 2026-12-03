@@ -1,0 +1,74 @@
+module std.tests.testing_test;
+
+import std.core.*;
+import std.fs;
+import std.string;
+import std.testing;
+import std.testing.TempDir;
+
+struct AddCase {
+    int a;
+    int b;
+    int sum;
+}
+
+void check_add(usize idx, AddCase* c) {
+    _ = idx;
+    testing.expect_eq(c.a + c.b, c.sum, "addition mismatch");
+}
+
+test "testing temp_dir fixture and recursive cleanup" {
+    mut TempDir td = testing.temp_dir(ctx.allocator, "vex_td").unwrap();
+    string root = td.path();
+    assert(fs.is_dir(root));
+
+    td.write_file("a.txt", string.as_bytes("hello")).unwrap();
+    td.write_file("nested/deep/b.txt", string.as_bytes("world")).unwrap();
+
+    string a = td.read_string(ctx.allocator, "a.txt").unwrap();
+    defer td.free_str(ctx.allocator, a);
+    testing.expect_eq(a, "hello", "a.txt");
+
+    string b = td.read_string(ctx.allocator, "nested/deep/b.txt").unwrap();
+    defer td.free_str(ctx.allocator, b);
+    testing.expect_eq(b, "world", "b.txt");
+
+    // Copy path so we can check removal after cleanup
+    mut u8[256] saved_buf = [];
+    for (i, ch in root) { saved_buf[i] = ch; }
+    string saved = string.from_bytes(saved_buf[0..root.len]);
+
+    td.cleanup();
+    assert(!fs.exists(saved));
+}
+
+test "testing assertions and table-driven cases" {
+    testing.expect(true, "ok");
+    testing.expect_eq(10, 10, "eq");
+    testing.expect_ne(10, 11, "ne");
+    testing.expect_approx_f32(1.0, 1.0001, 0.001);
+    testing.expect_approx_f64(3.14159, 3.1416, 0.001);
+    testing.expect_contains("hello vex", "vex");
+    testing.expect_starts_with("hello vex", "hello");
+    testing.expect_ends_with("hello vex", "vex");
+
+    int[3] xs = [1, 2, 3];
+    int[3] ys = [1, 2, 3];
+    testing.expect_slice_eq(xs, ys);
+
+    assert_eq(testing.expect_ok(ok<int, int>(7), "ok"), 7);
+    assert_eq(testing.expect_err(err<int, int>(9), "err"), 9);
+    assert_eq(testing.expect_some(some(5), "some"), 5);
+    testing.expect_none(none<int>(), "none");
+
+    AddCase[3] cases = [
+        AddCase { a: 1, b: 2, sum: 3 },
+        AddCase { a: -5, b: 5, sum: 0 },
+        AddCase { a: 100, b: 23, sum: 123 },
+    ];
+    testing.run_cases(cases, check_add);
+}
+
+test "testing expect_eq panics on mismatch" should_panic("boom") {
+    testing.expect_eq(1, 2, "boom");
+}

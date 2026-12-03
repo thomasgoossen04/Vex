@@ -1,0 +1,160 @@
+/// SHA-1 (FIPS 180-4): one-shot `hash` and the streaming `Sha1` hasher.
+///
+/// SHA-1 is broken for collision resistance. Use it only where a legacy format demands it
+/// (WebSocket handshakes, Git object ids); use `std.crypto.sha256` for anything new.
+///
+/// ```vex
+/// import std.crypto.sha1;
+/// import std.encoding.hex;
+/// import std.string;
+///
+/// sha1.Digest d = sha1.hash(string.as_bytes("abc"));
+/// mut u8[40] text = [];
+/// string h = hex.encode(d.bytes, &mut text);
+/// assert_eq(h, "a9993e364706816aba3e25717850c26c9cd0d89d");
+/// ```
+module std.crypto.sha1;
+
+import std.string;
+
+/// Digest size in bytes.
+pub usize DIGEST_LEN = 20;
+/// Internal block size in bytes.
+pub usize BLOCK_LEN = 64;
+
+/// A 20-byte SHA-1 digest.
+pub struct Digest {
+    pub u8[20] bytes;
+}
+
+/// Returns `true` if both digests are identical. The comparison takes the same time wherever the
+/// digests differ, so it is safe for checking authentication tags.
+pub bool eq(Digest self, Digest other) {
+    mut u8 diff = 0;
+    for (i in 0..20 as usize) { diff |= self.bytes[i] ^ other.bytes[i]; }
+    return diff == 0;
+}
+
+/// Streaming SHA-1 state: `create()`, any number of `update(bytes)`, then `finish()`.
+pub struct Sha1 {
+    u32[5] h;
+    u8[64] block;
+    usize block_len;
+    u64 total_len;
+}
+
+/// Creates a hasher in the initial state.
+pub Sha1 create() {
+    return Sha1 { h: [0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476, 0xc3d2e1f0] };
+}
+
+/// Rotates `x` left by `n` bits (`0 < n < 32`).
+u32 rotl(u32 x, u32 n) {
+    return (x << n) | (x >> (32 - n));
+}
+
+/// Mixes one 64-byte block into the state `h`.
+void compress(mut u32[] h, u8[] block) {
+    assert(h.len == 5 && block.len == 64, "sha1 compress takes 5 words and a 64-byte block");
+    mut u32[80] w = [];
+    for (t in 0..16 as usize) {
+        usize o = t * 4;
+        w[t] = ((block[o] as u32) << 24) | ((block[o + 1] as u32) << 16) | ((block[o + 2] as u32) << 8) | (block[o + 3] as u32);
+    }
+    for (t in 16..80) { w[t] = rotl(w[t - 3] ^ w[t - 8] ^ w[t - 14] ^ w[t - 16], 1); }
+    mut u32 a = h[0];
+    mut u32 b = h[1];
+    mut u32 c = h[2];
+    mut u32 d = h[3];
+    mut u32 e = h[4];
+    for (t in 0..80) {
+        mut u32 f = 0;
+        mut u32 k = 0;
+        if (t < 20) {
+            f = (b & c) | (~b & d);
+            k = 0x5a827999;
+        } else if (t < 40) {
+            f = b ^ c ^ d;
+            k = 0x6ed9eba1;
+        } else if (t < 60) {
+            f = (b & c) | (b & d) | (c & d);
+            k = 0x8f1bbcdc;
+        } else {
+            f = b ^ c ^ d;
+            k = 0xca62c1d6;
+        }
+        u32 tmp = rotl(a, 5) + f + e + k + w[t];
+        e = d;
+        d = c;
+        c = rotl(b, 30);
+        b = a;
+        a = tmp;
+    }
+    h[0] += a;
+    h[1] += b;
+    h[2] += c;
+    h[3] += d;
+    h[4] += e;
+}
+
+/// Feeds `data` into the hash.
+pub void update(mut Sha1* self, u8[] data) {
+    mut usize i = 0;
+    self.total_len += data.len as u64;
+    if (self.block_len > 0) {
+        while (i < data.len && self.block_len < 64) {
+            self.block[self.block_len] = data[i];
+            self.block_len += 1;
+            i += 1;
+        }
+        if (self.block_len < 64) return;
+        compress(&mut self.h, self.block);
+        self.block_len = 0;
+    }
+    while (data.len - i >= 64) {
+        compress(&mut self.h, data[i..(i + 64)]);
+        i += 64;
+    }
+    while (i < data.len) {
+        self.block[self.block_len] = data[i];
+        self.block_len += 1;
+        i += 1;
+    }
+    assert(self.block_len < 64, "sha1 buffered tail is shorter than a block");
+}
+
+/// Feeds the bytes of `s` into the hash.
+pub void update_str(mut Sha1* self, string s) {
+    self.update(string.as_bytes(s));
+}
+
+/// Returns the digest of everything fed so far. `self` is not changed.
+pub Digest finish(Sha1* self) {
+    mut Sha1 s = *self;
+    u64 bit_len = s.total_len * 8;
+    s.block[s.block_len] = 0x80;
+    s.block_len += 1;
+    if (s.block_len > 56) {
+        while (s.block_len < 64) { s.block[s.block_len] = 0; s.block_len += 1; }
+        compress(&mut s.h, s.block);
+        s.block_len = 0;
+    }
+    while (s.block_len < 56) { s.block[s.block_len] = 0; s.block_len += 1; }
+    for (i in 0..8) { s.block[56 + i] = (bit_len >> ((56 - 8 * i) as u64)) as u8; }
+    compress(&mut s.h, s.block);
+    mut Digest d = Digest {};
+    for (i in 0..5) {
+        d.bytes[4 * i] = (s.h[i] >> 24) as u8;
+        d.bytes[4 * i + 1] = (s.h[i] >> 16) as u8;
+        d.bytes[4 * i + 2] = (s.h[i] >> 8) as u8;
+        d.bytes[4 * i + 3] = s.h[i] as u8;
+    }
+    return d;
+}
+
+/// Returns the SHA-1 digest of `data`.
+pub Digest hash(u8[] data) {
+    mut Sha1 s = create();
+    s.update(data);
+    return s.finish();
+}

@@ -1,0 +1,301 @@
+/// Shaders for `shader_exec_test.vx`: each result slot checks one language construct or intrinsic.
+gpu module exec_shaders;
+
+import std.math;
+import std.math.vec.*;
+import std.math.mat;
+import std.math.mat.Mat4;
+
+u32 SCALE = 6;
+
+pub enum Mode { Off, Low, High }
+
+pub struct Pair {
+    pub u32 a;
+    pub u32 b;
+}
+
+/// 20 bytes with the C layout (`vec3` is not padded to 16).
+pub struct Particle {
+    pub Vec3 pos;
+    pub f32 life;
+    pub u32 id;
+}
+
+pub struct Table {
+    pub u32[3] values;
+    pub i32 bias;
+}
+
+u32 sum(Pair self) { return self.a + self.b; }
+u32 add3(u32 v) { return v + 3; }
+u32 twice_plus3(u32 v) { return add3(v) * 2; }
+
+u32 magnitude(i32 v) {
+    if (v < 0) {
+        return (-v) as u32;
+    } else {
+        return v as u32;
+    }
+}
+
+Table make_table(u32 first) {
+    mut Table t = Table { bias: -2 };
+    t.values[0] = first;
+    t.values[2] = first * 3;
+    return t;
+}
+
+/// A helper that takes a bindless handle (SPIR-V only: OpenGL needs push fields).
+u32 level_value(Mode m) {
+    match (m) {
+        Mode.Off => return 1,
+        Mode.Low => return 20,
+        Mode.High => return 300,
+    }
+    return 0;
+}
+
+@gpu.push
+pub struct LanguageParams {
+    pub gpu.BufferHandle results;
+    pub gpu.BufferHandle scratch;
+    pub gpu.BufferHandle atoms;
+    pub gpu.BufferHandle particles_in;
+    pub gpu.BufferHandle particles_out;
+    pub gpu.BufferHandle positions;
+    pub u32 one;
+    pub i32 minus_seventeen;
+}
+
+@gpu.compute(local_x: 1, local_y: 1, local_z: 1)
+pub void cs_language(LanguageParams* u) {
+    if (gpu.global_id(0) != 0) return;
+
+    mut u32 total = 0;
+    for (i in 0 as u32..10) {
+        if (i == 3) continue;
+        if (i == 8) break;
+        total += i;
+    }
+    gpu.buffer_store<u32>(u.results, 0, total);
+
+    mut u32 x = u.one;
+    while (x < 100) x *= 3;
+    gpu.buffer_store<u32>(u.results, 1, x);
+
+    mut i32 countdown = 0;
+    for (mut i32 i = 10; i > 0; i -= 3) countdown += i;
+    gpu.buffer_store<u32>(u.results, 2, countdown as u32);
+
+    gpu.buffer_store<u32>(u.results, 3, twice_plus3(u.one * 4));
+
+    mut Pair p = Pair { a: 3, b: 4 };
+    p.a += 2;
+    gpu.buffer_store<u32>(u.results, 4, p.sum());
+
+    mut u32[4] arr = [1, 2, 3, 4];
+    arr[1] += 5;
+    gpu.buffer_store<u32>(u.results, 5, arr[u.one as usize]);
+
+    mut u32 bits = (0xF0 | 0x0F) ^ 0x3C;
+    bits &= 0xFE;
+    bits <<= 4;
+    bits >>= 2;
+    gpu.buffer_store<u32>(u.results, 6, bits);
+    u32 all = ~(u.one - 1);
+    gpu.buffer_store<u32>(u.results, 7, all >> 28);
+
+    i32 n = u.minus_seventeen;
+    gpu.buffer_store<i32>(u.results, 8, (n / 5) * 100 + n % 5);
+    gpu.buffer_store<i32>(u.results, 9, (n + 1) >> 2);
+
+    // The right side of `&&` / `||` must only run when it decides the result.
+    if (u.one == 0 && gpu.atomic_add_u32(u.scratch, 0, 1) == 0) gpu.buffer_store<u32>(u.scratch, 1, 1);
+    if (u.one == 1 || gpu.atomic_add_u32(u.scratch, 0, 1) == 0) gpu.buffer_store<u32>(u.scratch, 1, 2);
+    if (u.one == 1 && gpu.atomic_add_u32(u.scratch, 0, 1) == 0) gpu.buffer_store<u32>(u.scratch, 1, 3);
+    gpu.buffer_store<u32>(u.results, 10, gpu.buffer_load<u32>(u.scratch, 0) * 10 + gpu.buffer_load<u32>(u.scratch, 1));
+
+    mut u32 matched = 0;
+    for (i in 0 as u32..6) {
+        if (i == 3) break;
+        match (i) {
+            1 => matched += 10,
+            else => matched += 1,
+        }
+    }
+    gpu.buffer_store<u32>(u.results, 11, matched);
+
+    mut Mode mode = Mode.Low;
+    u32 low = level_value(mode);
+    mode = Mode.High;
+    gpu.buffer_store<u32>(u.results, 12, low + level_value(mode));
+
+    gpu.buffer_store<u32>(u.results, 13, SCALE * 7);
+
+    f32 f = 3.9 * (u.one as f32);
+    bool yes = u.one == 1;
+    i32 neg = (-2.5 * (u.one as f32)) as i32;
+    gpu.buffer_store<u32>(u.results, 14, (f as u32) + (yes as u32) + ((neg + 10) as u32) * 100);
+
+    f32 m = math.sqrt(16.0) + math.floor(2.7) + math.clamp_f(5.0, 0.0, 1.0) + math.abs_f(-3.0);
+    gpu.buffer_store<u32>(u.results, 15, m as u32);
+
+    mut Vec3 v = vec3(1.0, 2.0, 3.0);
+    v.x = 4.0;
+    v.y += 1.0;
+    f32 d = v.dot(vec3(1.0, 1.0, 1.0)) + vec2(3.0, 4.0).length();
+    gpu.buffer_store<u32>(u.results, 16, d as u32);
+
+    Mat4 id = mat.identity();
+    Vec4 moved = id.mul_vec4(vec4(1.0, 2.0, 3.0, 1.0));
+    Vec3 tp = id.transform_point(vec3(1.0, 2.0, 3.0));
+    gpu.buffer_store<u32>(u.results, 17, (moved.x + moved.y + moved.z + moved.w + tp.x + tp.y + tp.z) as u32);
+
+    gpu.buffer_store<u32>(u.results, 18, magnitude(-5) + magnitude(7) * 10);
+
+    bool logic = !(u.one == 0) && (u.one != 2);
+    gpu.buffer_store<u32>(u.results, 19, logic as u32);
+
+    mut u32 acc = 0;
+    for (k in 0 as u32..3) {
+        mut u32 fresh;
+        fresh += 1;
+        acc += fresh + k * 0;
+    }
+    gpu.buffer_store<u32>(u.results, 20, acc);
+
+    Particle part = gpu.buffer_load<Particle>(u.particles_in, 1);
+    mut Particle changed = part;
+    changed.pos = part.pos.scale(2.0);
+    changed.life += 0.5;
+    changed.id = part.id + 1;
+    gpu.buffer_store<Particle>(u.particles_out, 0, changed);
+    gpu.buffer_store<u32>(u.results, 21, part.id);
+
+    Vec3 second = gpu.buffer_load<Vec3>(u.positions, 1);
+    gpu.buffer_store<u32>(u.results, 22, (second.x * 100.0 + second.y * 10.0 + second.z) as u32);
+
+    usize particle_count = gpu.buffer_len<Particle>(u.particles_in);
+    usize result_count = gpu.buffer_len<u32>(u.results);
+    gpu.buffer_store<u32>(u.results, 23, (particle_count * 1000 + result_count) as u32);
+
+    // atoms starts as [5, 20, 20, 7, 7, 9, 100 (i32)]
+    u32 old_add = gpu.atomic_add_u32(u.atoms, 0, 3);
+    u32 old_min = gpu.atomic_min_u32(u.atoms, 1, 11);
+    u32 old_max = gpu.atomic_max_u32(u.atoms, 2, 31);
+    u32 cas_hit = gpu.atomic_cas_u32(u.atoms, 3, 7, 70);
+    u32 cas_miss = gpu.atomic_cas_u32(u.atoms, 4, 8, 80);
+    u32 old_exch = gpu.atomic_exch_u32(u.atoms, 5, 90);
+    i32 old_iadd = gpu.atomic_add_i32(u.atoms, 6, -1);
+    _ = gpu.atomic_add_u32(u.atoms, 0, 1);
+    gpu.buffer_store<u32>(u.results, 24, old_add + old_min * 100 + old_max * 10000);
+    gpu.buffer_store<u32>(u.results, 25, cas_hit + cas_miss * 100 + old_exch * 10000);
+    gpu.buffer_store<i32>(u.results, 26, old_iadd);
+
+    f32 rem = math.fmod(-7.5 * (u.one as f32), 2.0);
+    gpu.buffer_store<i32>(u.results, 27, (rem * 10.0) as i32);
+
+    Table t = make_table(u.one + 1);
+    gpu.buffer_store<i32>(u.results, 28, (t.values[0] + t.values[1] + t.values[2]) as i32 + t.bias);
+
+    gpu.buffer_store<u32>(u.results, 29, (u.results.is_valid() as u32) + u.results.index() * 0);
+}
+
+@gpu.push
+pub struct ImageParams {
+    pub gpu.TextureHandle source;
+    pub gpu.TextureHandle target;
+    pub gpu.TextureHandle sampled;
+    pub gpu.TextureHandle cube;
+    pub gpu.SamplerHandle smp;
+    pub gpu.BufferHandle results;
+}
+
+u32 byte_of(f32 v) { return (v * 255.0 + 0.5) as u32; }
+
+@gpu.compute(local_x: 4, local_y: 4, local_z: 1)
+pub void cs_images(ImageParams* u) {
+    i32 x = gpu.global_id(0) as i32;
+    i32 y = gpu.global_id(1) as i32;
+    // Invert the source image into the target.
+    Vec4 c = gpu.image_load(u.source, x, y);
+    gpu.image_store(u.target, x, y, vec4(1.0 - c.x, 1.0 - c.y, 1.0 - c.z, c.w));
+    if (x == 0 && y == 0) {
+        Vec4 texel = gpu.texel_fetch(u.sampled, 2, 1, 0);
+        gpu.buffer_store<u32>(u.results, 0, byte_of(texel.x));
+        Vec4 centre = gpu.sample_lod(u.sampled, u.smp, vec2(0.625, 0.375), 0.0);
+        gpu.buffer_store<u32>(u.results, 1, byte_of(centre.x));
+        Vec3[6] directions = [
+            vec3(1.0, 0.0, 0.0), vec3(-1.0, 0.0, 0.0), vec3(0.0, 1.0, 0.0),
+            vec3(0.0, -1.0, 0.0), vec3(0.0, 0.0, 1.0), vec3(0.0, 0.0, -1.0)
+        ];
+        for (face in 0 as usize..6) {
+            Vec4 s = gpu.sample_cube(u.cube, u.smp, directions[face]);
+            gpu.buffer_store<u32>(u.results, 2 + face, byte_of(s.x));
+        }
+    }
+}
+
+pub struct QuadOut {
+    @gpu.builtin("position") pub Vec4 pos;
+    @gpu.location(0) pub Vec2 uv;
+    @gpu.location(1) pub u32 tag;
+}
+
+@gpu.vertex
+pub QuadOut vs_quad() {
+    // One triangle covering the target; `uv` runs from 0 to 1 across it.
+    u32 i = gpu.vertex_index();
+    mut f32 x = -1.0;
+    mut f32 y = -1.0;
+    if (i == 1) x = 3.0;
+    if (i == 2) y = 3.0;
+    return QuadOut {
+        pos: vec4(x, y, 0.0, 1.0),
+        uv: vec2((x + 1.0) * 0.5, (y + 1.0) * 0.5),
+        tag: 51,
+    };
+}
+
+/// Red and green are the screen-space derivatives of `uv` scaled by 8, blue a flat integer.
+@gpu.fragment
+pub Vec4 fs_derivatives(QuadOut inp) {
+    f32 dx = gpu.ddx(inp.uv.x) * 8.0;
+    Vec2 dy = gpu.ddy_vec2(inp.uv);
+    return vec4(dx, math.abs_f(dy.y) * 4.0, (inp.tag as f32) / 255.0, 1.0);
+}
+
+/// Writes the fragment's row (top = 0) into red, for orientation checks.
+@gpu.fragment
+pub Vec4 fs_orientation(QuadOut inp) {
+    return vec4(inp.pos.y / 255.0, inp.uv.y, 0.0, 1.0);
+}
+
+pub struct ColorOut {
+    @gpu.builtin("position") pub Vec4 pos;
+}
+
+/// A counter-clockwise (as seen on screen, +Y up) triangle in the upper left quadrant.
+@gpu.vertex
+pub ColorOut vs_corner() {
+    u32 i = gpu.vertex_index();
+    mut f32 x = -1.0;
+    mut f32 y = 0.0;
+    if (i == 1) x = 0.0;
+    if (i == 2) y = 1.0;
+    return ColorOut { pos: vec4(x, y, 0.0, 1.0) };
+}
+
+@gpu.fragment
+pub Vec4 fs_white(ColorOut inp) {
+    _ = inp;
+    return vec4(1.0, 1.0, 1.0, 1.0);
+}
+
+/// Premultiplied 50% translucent: 0.2 red at alpha 0.5.
+@gpu.fragment
+pub Vec4 fs_translucent(QuadOut inp) {
+    _ = inp;
+    return vec4(0.2, 0.2, 0.2, 0.5);
+}

@@ -1,0 +1,80 @@
+module fmt_test;
+
+import std.core.*;
+import std.fmt;
+import std.fmt.Formattable;
+import std.fmt.Spec;
+import std.io.IoError;
+import std.io.Writer;
+import std.mem;
+import std.mem.heap_allocator.HeapAllocator;
+import std.string;
+import std.string.builder;
+import std.string.builder.StringBuilder;
+
+struct Point : Formattable {
+    int x;
+    int y;
+}
+
+Status<IoError> format(Point* self, mut Writer w, Spec spec) {
+    _ = spec;
+    return fmt.write(w, "({}, {})", [fmt.i(self.x), fmt.i(self.y)]);
+}
+
+test "StringBuilder append, codepoint, view, to_owned" {
+    mut HeapAllocator heap = HeapAllocator {};
+    mut StringBuilder sb = builder.with_capacity(&mut heap, 8).expect("sb");
+    defer sb.destroy();
+
+    sb.append("vex").unwrap();
+    sb.append_byte(' ').unwrap();
+    sb.append_codepoint(0x1F980).unwrap();
+    assert_eq(sb.len(), 8 as usize);
+    assert_eq(sb.view(), "vex 🦀");
+
+    string owned = sb.to_owned().expect("owned");
+    defer mem.free_slice<u8>(&mut heap, @slice(owned.ptr as mut u8*, owned.len));
+    assert_eq(owned, "vex 🦀");
+
+    sb.clear();
+    assert(sb.is_empty());
+}
+
+test "fmt integers, hex, binary, octal, padding, and signs" {
+    mut u8[128] buf = [];
+    string s1 = fmt.bufprint(&mut buf, "{} {} {}", [fmt.i(-42), fmt.u(0), fmt.i(I64_MIN)]);
+    assert_eq(s1, "-42 0 -9223372036854775808");
+    string s2 = fmt.bufprint(&mut buf, "{:x} {:X} {:b} {:o}", [fmt.u(255), fmt.u(255), fmt.u(10), fmt.u(8)]);
+    assert_eq(s2, "ff FF 1010 10");
+    string s3 = fmt.bufprint(&mut buf, "{:08x} {:+05} {:+} {:+}", [fmt.u(0x2a), fmt.i(7), fmt.i(7), fmt.i(-7)]);
+    assert_eq(s3, "0000002a +0007 +7 -7");
+    string s4 = fmt.bufprint(&mut buf, "[{:>6}] [{:<6}] [{:^6}] [{:*^5}]", [fmt.i(42), fmt.i(42), fmt.s("hi"), fmt.s("x")]);
+    assert_eq(s4, "[    42] [42    ] [  hi  ] [**x**]");
+}
+
+test "fmt floats, strings, bools, chars, pointers, positional, and custom Formattable" {
+    mut HeapAllocator heap = HeapAllocator {};
+    mut u8[128] buf = [];
+    string s1 = fmt.bufprint(&mut buf, "{:.2} {:+.1f} {:.3}", [fmt.f(3.14159), fmt.f(2.5), fmt.s("abcdef")]);
+    assert_eq(s1, "3.14 +2.5 abc");
+    string s2 = fmt.bufprint(&mut buf, "{1} before {0} {{escaped}}", [fmt.s("second"), fmt.s("first")]);
+    assert_eq(s2, "first before second {escaped}");
+    string s3 = fmt.bufprint(&mut buf, "{} {} {}", [fmt.b(true), fmt.c('A'), fmt.p(0x1234)]);
+    assert_eq(s3, "true A 0x1234");
+
+    Point pt = Point { x: 10, y: -20 };
+    string s = fmt.format(&mut heap, "pt={}", [fmt.any(&pt)]).expect("format");
+    defer mem.free_slice<u8>(&mut heap, @slice(s.ptr as mut u8*, s.len));
+    assert_eq(s, "pt=(10, -20)");
+}
+
+test "fmt missing argument panics" should_panic("more arguments") {
+    mut u8[32] buf = [];
+    _ = fmt.bufprint(&mut buf, "{} {}", [fmt.i(1)]);
+}
+
+test "fmt invalid spec panics" should_panic("unknown format type") {
+    mut u8[32] buf = [];
+    _ = fmt.bufprint(&mut buf, "{:z}", [fmt.i(1)]);
+}

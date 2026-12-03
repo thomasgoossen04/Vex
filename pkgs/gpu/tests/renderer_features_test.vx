@@ -1,0 +1,625 @@
+module renderer_features_test;
+
+import std.core.*;
+import std.math.vec.vec3;
+import std.math.vec.vec4;
+import std.math.mat;
+import std.string;
+import gpu;
+import gpu.bundle;
+import gpu.backend.*;
+import gpu.backends.headless as null_backend;
+import test_shaders;
+
+// ----- Null backend: every renderer feature, deterministic -----
+
+test "null backend fences, command lists, barriers, indirect, queries and debug groups" {
+    mut null_backend.NullBackend nb = null_backend.create();
+    defer nb.destroy();
+    mut gpu.Device dev = gpu.create_device_with_backend(&mut nb);
+
+    bool zero_done = dev.is_complete(gpu.Fence {});
+    assert(zero_done, "the zero fence is always complete");
+
+    // Two lists open at once, submitted as one batch.
+    mut gpu.CommandList a = dev.begin_commands();
+    mut gpu.CommandList b = dev.begin_commands();
+    a.push_debug_group("shadow pass");
+    a.insert_debug_marker("cascade 0");
+    a.pop_debug_group();
+    b.dispatch(1, 1, 1);
+    mut gpu.CommandList[2] lists = [a, b];
+    gpu.Fence f1 = dev.submit_all(&mut lists).unwrap();
+    assert_eq(f1.value, 1 as u64);
+    bool f1_done = dev.is_complete(f1);
+    assert(f1_done, "null submissions complete at once");
+    dev.wait(f1).unwrap();
+    u64 done_value = dev.completed().value;
+    assert_eq(done_value, 1 as u64);
+    assert_eq(nb.stats.open_debug_groups, 0 as i64);
+    assert_eq(nb.stats.debug_markers, 1 as u64);
+
+    // Indirect draws: the GPU count (2) caps the 8 requested draws.
+    DrawIndirectArgs[2] draws = [
+        DrawIndirectArgs { vertex_count: 3, instance_count: 1 },
+        DrawIndirectArgs { vertex_count: 6, instance_count: 2 },
+    ];
+    mut gpu.Buffer<DrawIndirectArgs> args = dev.create_buffer_from<DrawIndirectArgs>(draws, USAGE_INDIRECT, MemoryLocation.CpuToGpu).unwrap();
+    defer args.destroy();
+    u32[1] count_val = [2];
+    mut gpu.Buffer<u32> count = dev.create_buffer_from<u32>(count_val, USAGE_INDIRECT, MemoryLocation.CpuToGpu).unwrap();
+    defer count.destroy();
+
+    mut gpu.CommandList c = dev.begin_commands();
+    c.buffer_barrier(args.handle(), ResourceState.ShaderWrite, ResourceState.IndirectArgument);
+    c.draw_indirect(args.handle(), 0, 2, 0);
+    c.draw_indirect_count(args.handle(), 0, count.handle(), 0, 8, 0);
+    c.dispatch_indirect(args.handle(), 0);
+    gpu.Fence f2 = dev.submit(&mut c).unwrap();
+    assert_eq(f2.value, 2 as u64);
+    assert_eq(nb.stats.indirect_draws, 4 as u64);
+    assert_eq(nb.stats.resource_barriers, 1 as u64);
+
+    // Timestamps are strictly increasing.
+    mut gpu.QuerySet qs = dev.create_query_set(QueryKind.Timestamp, 2).unwrap();
+    defer qs.destroy();
+    mut gpu.CommandList t = dev.begin_commands();
+    t.reset_queries(&qs, 0, 2);
+    t.write_timestamp(&qs, 0);
+    t.dispatch(1, 1, 1);
+    t.write_timestamp(&qs, 1);
+    _ = dev.submit_and_wait(&mut t).unwrap();
+    mut u64[2] ts;
+    qs.read_results(0, &mut ts).unwrap();
+    assert(ts[1] > ts[0], "timestamps should increase");
+
+    // Discarding an unsubmitted list.
+    mut gpu.CommandList d = dev.begin_commands();
+    d.discard();
+    assert_eq(nb.stats.discarded_lists, 1 as u64);
+}
+
+test "null backend texture mips, layers, copies and blits" {
+    mut null_backend.NullBackend nb = null_backend.create();
+    defer nb.destroy();
+    mut gpu.Device dev = gpu.create_device_with_backend(&mut nb);
+
+    // 4x4 RGBA8 with a full mip chain: mip 0 all 200 -> generated mips stay 200.
+    mut gpu.Texture tex = dev.create_texture(TextureDesc {
+        width: 4, height: 4, mip_levels: 3, format: TextureFormat.RGBA8_UNorm,
+    }).unwrap();
+    defer tex.destroy();
+    assert_eq(tex.mip_levels, 3 as u32);
+    assert_eq(tex.mip_width(2), 1 as u32);
+    mut u8[64] base;
+    for (i in 0..base.len) base[i] = 200;
+    tex.write(base).unwrap();
+    mut gpu.CommandList m = dev.begin_commands();
+    m.generate_mipmaps(&tex);
+    _ = dev.submit(&mut m).unwrap();
+    mut u8[4] tip;
+    tex.read_mip(2, 0, &mut tip).unwrap();
+    assert_eq(tip[0], 200 as u8);
+    assert_eq(nb.stats.mip_generations, 1 as u64);
+
+    // Array layers are separate subresources.
+    mut gpu.Texture arr = dev.create_texture(TextureDesc {
+        width: 2, height: 2, depth_or_layers: 3, dimension: TextureDimension.D2Array, format: TextureFormat.R8_UNorm,
+    }).unwrap();
+    defer arr.destroy();
+    u8[4] layer1 = [1, 2, 3, 4];
+    arr.write_mip(0, 1, layer1).unwrap();
+    mut u8[4] back;
+    arr.read_mip(0, 1, &mut back).unwrap();
+    assert_eq(back[3], 4 as u8);
+    arr.read_mip(0, 0, &mut back).unwrap();
+    assert_eq(back[3], 0 as u8);
+
+    // Buffer -> texture region -> buffer, with row pitch.
+    u8[8] rows = [9, 9, 9, 9, 7, 7, 7, 7];
+    mut gpu.Buffer<u8> staging = dev.create_buffer_from<u8>(rows, USAGE_TRANSFER_SRC, MemoryLocation.CpuToGpu).unwrap();
+    defer staging.destroy();
+    mut gpu.Texture small = dev.create_texture(TextureDesc { width: 4, height: 4, format: TextureFormat.R8_UNorm }).unwrap();
+    defer small.destroy();
+    mut gpu.Buffer<u8> readback = dev.create_buffer<u8>(16, USAGE_TRANSFER_DST, MemoryLocation.GpuToCpu).unwrap();
+    defer readback.destroy();
+    mut gpu.CommandList cp = dev.begin_commands();
+    cp.copy_buffer_to_texture(
+        BufferTextureLayout { buffer: staging.handle(), bytes_per_row: 4 },
+        small.handle(),
+        TextureRegion { y: 1, width: 4, height: 2 }
+    );
+    cp.copy_texture_to_buffer(small.handle(), TextureRegion {}, BufferTextureLayout { buffer: readback.handle() });
+    _ = dev.submit(&mut cp).unwrap();
+    mut u8[16] got;
+    readback.read_into(&mut got).unwrap();
+    assert_eq(got[0], 0 as u8);
+    assert_eq(got[4], 9 as u8);
+    assert_eq(got[8], 7 as u8);
+    assert_eq(got[12], 0 as u8);
+
+    // Texture -> texture copy and a 2x downscaling blit.
+    mut gpu.Texture copy = dev.create_texture(TextureDesc { width: 4, height: 4, format: TextureFormat.R8_UNorm }).unwrap();
+    defer copy.destroy();
+    mut gpu.Texture half = dev.create_texture(TextureDesc { width: 2, height: 2, format: TextureFormat.R8_UNorm }).unwrap();
+    defer half.destroy();
+    mut gpu.CommandList bl = dev.begin_commands();
+    bl.copy_texture(small.handle(), TextureRegion {}, copy.handle(), TextureRegion {});
+    bl.blit_texture(small.handle(), TextureRegion {}, half.handle(), TextureRegion {}, Filter.Nearest);
+    _ = dev.submit(&mut bl).unwrap();
+    copy.read_into(&mut got).unwrap();
+    assert_eq(got[8], 7 as u8);
+    mut u8[4] h4;
+    half.read_into(&mut h4).unwrap();
+    assert_eq(h4[0], 0 as u8);
+    assert_eq(h4[2], 7 as u8);
+}
+
+test "texture format info and data sizes" {
+    FormatInfo bc1 = format_info(TextureFormat.BC1_UNorm);
+    assert(bc1.compressed, "BC1 is block compressed");
+    assert_eq(bc1.block_bytes, 8 as u32);
+    assert_eq(texture_data_size(TextureFormat.BC1_UNorm, 16, 16, 1), 128 as usize);
+    assert_eq(texture_data_size(TextureFormat.BC7_sRGB, 5, 5, 1), 64 as usize);
+    assert_eq(texture_data_size(TextureFormat.R11G11B10_Float, 4, 4, 1), 64 as usize);
+    assert(format_info(TextureFormat.Depth32_Float_Stencil8).stencil, "D32S8 has stencil");
+    assert_eq(full_mip_count(256, 64), 9 as u32);
+    assert_eq(mip_extent(5, 2), 1 as u32);
+    assert_eq(format_code(TextureFormat.ASTC4x4_sRGB), 29 as u32);
+}
+
+// ----- Real backends (Vulkan, OpenGL, Direct3D); each test skips without a driver -----
+
+test "directx 12 renderer features" {
+    run_renderer_features(BackendKind.DirectX12);
+}
+
+test "directx 11 renderer features" {
+    run_renderer_features(BackendKind.DirectX11);
+}
+
+test "vulkan renderer features" {
+    run_renderer_features(BackendKind.Vulkan);
+}
+
+test "opengl renderer features" {
+    run_renderer_features(BackendKind.OpenGL);
+}
+
+test "vulkan parallel command list recording" {
+    var dev_r = gpu.create_device(DeviceDesc { backend: BackendKind.Vulkan });
+    if (dev_r.is_err()) return;
+    mut gpu.Device dev = dev_r.unwrap();
+    defer dev.destroy();
+    assert(dev.capabilities().parallel_recording, "Vulkan records lists in parallel");
+
+    f32[4] input_data = [1.0, 2.0, 3.0, 4.0];
+    mut gpu.Buffer<f32> in_buf = dev.create_buffer_from<f32>(input_data, USAGE_STORAGE, MemoryLocation.CpuToGpu).unwrap();
+    defer in_buf.destroy();
+    mut gpu.Buffer<f32> out_a = dev.create_buffer<f32>(4, USAGE_STORAGE, MemoryLocation.GpuToCpu).unwrap();
+    defer out_a.destroy();
+    mut gpu.Buffer<f32> out_b = dev.create_buffer<f32>(4, USAGE_STORAGE, MemoryLocation.GpuToCpu).unwrap();
+    defer out_b.destroy();
+    mut gpu.Pipeline comp = dev.create_compute_pipeline(gpu.shader("test_shaders", "cs_scale")).unwrap();
+    defer comp.destroy();
+
+    mut gpu.CommandList la = dev.begin_commands();
+    mut gpu.CommandList lb = dev.begin_commands();
+    test_shaders.ComputeParams pa = test_shaders.ComputeParams { input_buf: in_buf.handle(), output_buf: out_a.handle(), count: 4, scale: 2.0 };
+    test_shaders.ComputeParams pb = test_shaders.ComputeParams { input_buf: in_buf.handle(), output_buf: out_b.handle(), count: 4, scale: 10.0 };
+    scope {
+        spawn record_scale(&mut la, &comp, pa);
+        spawn record_scale(&mut lb, &comp, pb);
+    }
+    mut gpu.CommandList[2] lists = [la, lb];
+    gpu.Fence f = dev.submit_all(&mut lists).unwrap();
+    dev.wait(f).unwrap();
+    bool f_done = dev.is_complete(f);
+    assert(f_done, "fence complete after wait");
+
+    mut f32[4] ra;
+    out_a.read_into(&mut ra).unwrap();
+    mut f32[4] rb;
+    out_b.read_into(&mut rb).unwrap();
+    assert_eq(ra[3], 8.0 as f32);
+    assert_eq(rb[3], 40.0 as f32);
+}
+
+void record_scale(mut gpu.CommandList* cmd, gpu.Pipeline* pipe, test_shaders.ComputeParams params) {
+    cmd.push_debug_group("parallel scale");
+    cmd.bind_compute_pipeline(pipe);
+    cmd.push_constants(&params);
+    cmd.dispatch(1, 1, 1);
+    cmd.pop_debug_group();
+}
+
+test "opengl device moves between threads" {
+    var dev_r = gpu.open_with(BackendKind.OpenGL);
+    if (dev_r.is_err()) return;
+    mut gpu.Device dev = dev_r.unwrap();
+    defer dev.destroy();
+
+    f32[4] input_data = [1.0, 2.0, 3.0, 4.0];
+    mut gpu.Buffer<f32> in_buf = dev.create_buffer_from<f32>(input_data, USAGE_STORAGE, MemoryLocation.CpuToGpu).unwrap();
+    defer in_buf.destroy();
+    mut gpu.Buffer<f32> out_buf = dev.create_buffer<f32>(4, USAGE_STORAGE, MemoryLocation.GpuToCpu).unwrap();
+    defer out_buf.destroy();
+    if (!dev.capabilities().compute) return;
+    mut gpu.Pipeline comp = dev.create_compute_pipeline(gpu.shader("test_shaders", "cs_scale")).unwrap();
+    defer comp.destroy();
+    test_shaders.ComputeParams p = test_shaders.ComputeParams { input_buf: in_buf.handle(), output_buf: out_buf.handle(), count: 4, scale: 5.0 };
+
+    // Hand the device to another thread and back.
+    dev.release_thread();
+    scope {
+        spawn dispatch_on_worker(&mut dev, &comp, p);
+    }
+    mut f32[4] r;
+    out_buf.read_into(&mut r).unwrap();
+    assert_eq(r[2], 15.0 as f32);
+}
+
+void dispatch_on_worker(mut gpu.Device* dev, gpu.Pipeline* pipe, test_shaders.ComputeParams params) {
+    mut gpu.CommandList cmd = dev.begin_commands();
+    cmd.bind_compute_pipeline(pipe);
+    cmd.push_constants(&params);
+    cmd.dispatch(1, 1, 1);
+    _ = dev.submit_and_wait(&mut cmd).unwrap();
+    dev.release_thread();
+}
+
+/// White full-screen triangle (the fragment color is the vertex color times `tint`).
+test_shaders.VertexIn[3] fullscreen_tri() {
+    return [
+        test_shaders.VertexIn { pos: vec3(-1.0, -1.0, 0.0), color: vec3(1.0, 1.0, 1.0) },
+        test_shaders.VertexIn { pos: vec3( 3.0, -1.0, 0.0), color: vec3(1.0, 1.0, 1.0) },
+        test_shaders.VertexIn { pos: vec3(-1.0,  3.0, 0.0), color: vec3(1.0, 1.0, 1.0) },
+    ];
+}
+
+test_shaders.FrameUniforms tint(f32 r, f32 g, f32 b) {
+    // time = pi/2 makes the shader's pulse factor 1.0
+    return test_shaders.FrameUniforms { mvp: mat.identity(), tint: vec4(r, g, b, 1.0), time: 1.5707963 };
+}
+
+void run_renderer_features(BackendKind kind) {
+    var dev_r = gpu.open_with(kind);
+    if (dev_r.is_err()) return;
+    mut gpu.Device dev = dev_r.unwrap();
+    defer dev.destroy();
+    Capabilities caps = dev.capabilities();
+    usize center = (8 * 16 + 8) * 4;
+
+    // 1. Frames in flight: several submissions without waiting, then fences.
+    f32[4] input_data = [1.0, 2.0, 3.0, 4.0];
+    mut gpu.Buffer<f32> in_buf = dev.create_buffer_from<f32>(input_data, USAGE_STORAGE, MemoryLocation.CpuToGpu).unwrap();
+    defer in_buf.destroy();
+    mut gpu.Buffer<f32> out_buf = dev.create_buffer<f32>(4, USAGE_STORAGE, MemoryLocation.GpuToCpu).unwrap();
+    defer out_buf.destroy();
+    // Each in-flight frame writes its own region of a ring buffer.
+    mut gpu.Buffer<f32> ring = dev.create_buffer<f32>(4 * 5, USAGE_STORAGE, MemoryLocation.GpuToCpu).unwrap();
+    defer ring.destroy();
+    mut gpu.Fence last = gpu.Fence {};
+    for (frame in 0..5) {
+        mut gpu.CommandList cmd = dev.begin_commands();
+        cmd.push_debug_group("frame");
+        cmd.copy_buffer(in_buf.handle(), 0, ring.handle(), (frame as usize) * 16, 16);
+        cmd.pop_debug_group();
+        gpu.Fence f = dev.submit(&mut cmd).unwrap();
+        assert(f.value > last.value, "fence values increase");
+        last = f;
+    }
+    dev.wait(last).unwrap();
+    bool last_done = dev.is_complete(last);
+    assert(last_done, "last frame complete after wait");
+    u64 completed_value = dev.completed().value;
+    assert(completed_value >= last.value, "completed() catches up");
+
+    // 2. Mips: upload mip 0, generate the chain, read the 1x1 tip; write/read mip 1 directly.
+    mut gpu.Texture mipped = dev.create_texture(TextureDesc {
+        width: 4, height: 4, mip_levels: 3, format: TextureFormat.RGBA8_UNorm,
+        usage: TEX_SAMPLED | TEX_TRANSFER_DST | TEX_TRANSFER_SRC,
+    }).unwrap();
+    defer mipped.destroy();
+    mut u8[64] base;
+    for (i in 0..base.len) base[i] = 200;
+    mipped.write(base).unwrap();
+    mut gpu.CommandList mc = dev.begin_commands();
+    mc.generate_mipmaps(&mipped);
+    _ = dev.submit_and_wait(&mut mc).unwrap();
+    mut u8[4] tip;
+    mipped.read_mip(2, 0, &mut tip).unwrap();
+    assert(tip[0] >= 198 && tip[0] <= 202, "generated mip keeps the color");
+    mut u8[16] m1;
+    for (i in 0..m1.len) m1[i] = 50;
+    mipped.write_mip(1, 0, m1).unwrap();
+    mut u8[16] m1_back;
+    mipped.read_mip(1, 0, &mut m1_back).unwrap();
+    assert_eq(m1_back[5], 50 as u8);
+
+    // 3. Array layers.
+    mut gpu.Texture arr = dev.create_texture(TextureDesc {
+        width: 2, height: 2, depth_or_layers: 2, dimension: TextureDimension.D2Array, format: TextureFormat.RGBA8_UNorm,
+    }).unwrap();
+    defer arr.destroy();
+    mut u8[16] layer1;
+    for (i in 0..layer1.len) layer1[i] = 33;
+    arr.write_mip(0, 1, layer1).unwrap();
+    mut u8[16] layer_back;
+    arr.read_mip(0, 1, &mut layer_back).unwrap();
+    assert_eq(layer_back[0], 33 as u8);
+
+    // 4. Buffer -> texture -> buffer, texture -> texture, blit.
+    mut u8[64] px;
+    for (i in 0..px.len) px[i] = 77;
+    mut gpu.Buffer<u8> staging = dev.create_buffer_from<u8>(px, USAGE_TRANSFER_SRC, MemoryLocation.CpuToGpu).unwrap();
+    defer staging.destroy();
+    mut gpu.Buffer<u8> readback = dev.create_buffer<u8>(64, USAGE_TRANSFER_DST, MemoryLocation.GpuToCpu).unwrap();
+    defer readback.destroy();
+    mut gpu.Texture t4 = dev.create_texture(TextureDesc {
+        width: 4, height: 4, format: TextureFormat.RGBA8_UNorm,
+        usage: TEX_SAMPLED | TEX_COLOR_ATTACHMENT | TEX_TRANSFER_DST | TEX_TRANSFER_SRC,
+    }).unwrap();
+    defer t4.destroy();
+    mut gpu.Texture t4b = dev.create_texture(TextureDesc {
+        width: 4, height: 4, format: TextureFormat.RGBA8_UNorm,
+        usage: TEX_SAMPLED | TEX_COLOR_ATTACHMENT | TEX_TRANSFER_DST | TEX_TRANSFER_SRC,
+    }).unwrap();
+    defer t4b.destroy();
+    mut gpu.Texture t2 = dev.create_texture(TextureDesc {
+        width: 2, height: 2, format: TextureFormat.RGBA8_UNorm,
+        usage: TEX_SAMPLED | TEX_COLOR_ATTACHMENT | TEX_TRANSFER_DST | TEX_TRANSFER_SRC,
+    }).unwrap();
+    defer t2.destroy();
+    mut gpu.CommandList xc = dev.begin_commands();
+    xc.copy_buffer_to_texture(BufferTextureLayout { buffer: staging.handle() }, t4.handle(), TextureRegion {});
+    xc.copy_texture(t4.handle(), TextureRegion {}, t4b.handle(), TextureRegion {});
+    xc.blit_texture(t4.handle(), TextureRegion {}, t2.handle(), TextureRegion {}, Filter.Linear);
+    xc.copy_texture_to_buffer(t4b.handle(), TextureRegion {}, BufferTextureLayout { buffer: readback.handle() });
+    _ = dev.submit_and_wait(&mut xc).unwrap();
+    mut u8[64] rb;
+    readback.read_into(&mut rb).unwrap();
+    assert_eq(rb[0], 77 as u8);
+    assert_eq(rb[63], 77 as u8);
+    mut u8[16] small;
+    t2.read_into(&mut small).unwrap();
+    assert_eq(small[0], 77 as u8);
+
+    // 5. Indirect draw into a render target, with an explicit attachment -> sampled transition.
+    mut gpu.Texture target = dev.create_texture(TextureDesc {
+        width: 16, height: 16, format: TextureFormat.RGBA8_UNorm,
+        usage: TEX_SAMPLED | TEX_COLOR_ATTACHMENT | TEX_TRANSFER_SRC,
+    }).unwrap();
+    defer target.destroy();
+    mut gpu.Pipeline raster = dev.create_raster_pipeline(RasterPipelineDesc {
+        vertex: gpu.shader("test_shaders", "vs_main"),
+        fragment: gpu.shader("test_shaders", "fs_main"),
+        color_formats: [TextureFormat.RGBA8_UNorm],
+        depth_format: none(),
+    }).unwrap();
+    defer raster.destroy();
+    mut gpu.Buffer<test_shaders.VertexIn> vbuf = dev.create_buffer_from<test_shaders.VertexIn>(
+        fullscreen_tri(), USAGE_VERTEX, MemoryLocation.CpuToGpu
+    ).unwrap();
+    defer vbuf.destroy();
+    DrawIndirectArgs[1] dargs = [DrawIndirectArgs { vertex_count: 3, instance_count: 1 }];
+    mut gpu.Buffer<DrawIndirectArgs> args = dev.create_buffer_from<DrawIndirectArgs>(dargs, USAGE_INDIRECT, MemoryLocation.CpuToGpu).unwrap();
+    defer args.destroy();
+    test_shaders.FrameUniforms red = tint(1.0, 0.0, 0.0);
+    mut gpu.CommandList ic = dev.begin_commands();
+    ic.buffer_barrier(args.handle(), ResourceState.TransferDst, ResourceState.IndirectArgument);
+    ic.begin_render_pass(RenderPassDesc {
+        color_attachments: [ColorAttachment { texture: target.handle(), clear_color: vec4(0.0, 0.0, 0.0, 1.0) }],
+    });
+    ic.bind_raster_pipeline(&raster);
+    ic.push_constants(&red);
+    ic.bind_vertex_buffer(vbuf.handle());
+    ic.draw_indirect(args.handle(), 0, 1, 0);
+    ic.end_render_pass();
+    ic.texture_barrier(target.handle(), ResourceState.ColorAttachment, ResourceState.ShaderRead);
+    _ = dev.submit_and_wait(&mut ic).unwrap();
+    mut u8[1024] pixels;
+    target.read_into(&mut pixels).unwrap();
+    assert(pixels[center] > 200, "indirect draw renders red");
+    assert(pixels[center + 1] < 20, "indirect draw leaves green dark");
+
+    // 6. Indirect dispatch.
+    if (caps.compute) {
+        mut gpu.Pipeline comp = dev.create_compute_pipeline(gpu.shader("test_shaders", "cs_scale")).unwrap();
+        defer comp.destroy();
+        DispatchIndirectArgs[1] groups = [DispatchIndirectArgs { x: 1, y: 1, z: 1 }];
+        mut gpu.Buffer<DispatchIndirectArgs> gbuf = dev.create_buffer_from<DispatchIndirectArgs>(groups, USAGE_INDIRECT, MemoryLocation.CpuToGpu).unwrap();
+        defer gbuf.destroy();
+        test_shaders.ComputeParams cp = test_shaders.ComputeParams { input_buf: in_buf.handle(), output_buf: out_buf.handle(), count: 4, scale: 3.0 };
+        mut gpu.CommandList dc = dev.begin_commands();
+        dc.bind_compute_pipeline(&comp);
+        dc.push_constants(&cp);
+        dc.dispatch_indirect(gbuf.handle(), 0);
+        dc.buffer_barrier(out_buf.handle(), ResourceState.ShaderWrite, ResourceState.TransferSrc);
+        _ = dev.submit_and_wait(&mut dc).unwrap();
+        mut f32[4] result;
+        out_buf.read_into(&mut result).unwrap();
+        assert_eq(result[3], 12.0 as f32);
+    }
+
+    // 7. MSAA render + resolve.
+    if (caps.max_sample_count >= 4) {
+        mut gpu.Texture msaa = dev.create_texture(TextureDesc {
+            width: 16, height: 16, format: TextureFormat.RGBA8_UNorm, sample_count: 4, usage: TEX_COLOR_ATTACHMENT,
+        }).unwrap();
+        defer msaa.destroy();
+        mut gpu.Pipeline ms_pipe = dev.create_raster_pipeline(RasterPipelineDesc {
+            vertex: gpu.shader("test_shaders", "vs_main"),
+            fragment: gpu.shader("test_shaders", "fs_main"),
+            color_formats: [TextureFormat.RGBA8_UNorm],
+            depth_format: none(),
+            sample_count: 4,
+        }).unwrap();
+        defer ms_pipe.destroy();
+        test_shaders.FrameUniforms blue = tint(0.0, 0.0, 1.0);
+        mut gpu.CommandList msc = dev.begin_commands();
+        msc.begin_render_pass(RenderPassDesc {
+            color_attachments: [ColorAttachment {
+                texture: msaa.handle(), clear_color: vec4(0.0, 0.0, 0.0, 1.0),
+                store: StoreOp.DontCare, resolve_target: target.handle(),
+            }],
+        });
+        msc.bind_raster_pipeline(&ms_pipe);
+        msc.push_constants(&blue);
+        msc.bind_vertex_buffer(vbuf.handle());
+        msc.draw(3, 1, 0, 0);
+        msc.end_render_pass();
+        _ = dev.submit_and_wait(&mut msc).unwrap();
+        target.read_into(&mut pixels).unwrap();
+        assert(pixels[center + 2] > 200, "resolved MSAA pass renders blue");
+        assert(pixels[center] < 20, "resolved MSAA pass replaced the red");
+    }
+
+    // 8. Stencil: write 1 everywhere, then only an Equal(1) test passes.
+    // Not every GPU has D24S8 (AMD): fall back to D32S8 on Unsupported.
+    mut TextureFormat ds_fmt = TextureFormat.Depth24_Stencil8;
+    mut Result<gpu.Texture, GpuError> ds_r = dev.create_texture(TextureDesc { width: 16, height: 16, format: ds_fmt, usage: TEX_DEPTH_ATTACHMENT });
+    if (ds_r.is_err()) {
+        ds_fmt = TextureFormat.Depth32_Float_Stencil8;
+        ds_r = dev.create_texture(TextureDesc { width: 16, height: 16, format: ds_fmt, usage: TEX_DEPTH_ATTACHMENT });
+    }
+    mut gpu.Texture ds = ds_r.unwrap();
+    defer ds.destroy();
+    StencilFace write_face = StencilFace { fail: StencilOp.Keep, depth_fail: StencilOp.Keep, pass: StencilOp.Replace, compare: CompareOp.Always };
+    StencilFace test_face = StencilFace { fail: StencilOp.Keep, depth_fail: StencilOp.Keep, pass: StencilOp.Keep, compare: CompareOp.Equal };
+    mut gpu.Pipeline st_write = dev.create_raster_pipeline(RasterPipelineDesc {
+        vertex: gpu.shader("test_shaders", "vs_main"),
+        fragment: gpu.shader("test_shaders", "fs_main"),
+        color_formats: [TextureFormat.RGBA8_UNorm],
+        depth_format: some(ds_fmt),
+        stencil: StencilState { enabled: true, front: write_face, back: write_face },
+    }).unwrap();
+    defer st_write.destroy();
+    mut gpu.Pipeline st_test = dev.create_raster_pipeline(RasterPipelineDesc {
+        vertex: gpu.shader("test_shaders", "vs_main"),
+        fragment: gpu.shader("test_shaders", "fs_main"),
+        color_formats: [TextureFormat.RGBA8_UNorm],
+        depth_format: some(ds_fmt),
+        stencil: StencilState { enabled: true, front: test_face, back: test_face },
+    }).unwrap();
+    defer st_test.destroy();
+    test_shaders.FrameUniforms green = tint(0.0, 1.0, 0.0);
+    test_shaders.FrameUniforms white = tint(1.0, 1.0, 1.0);
+    mut gpu.CommandList sc = dev.begin_commands();
+    sc.begin_render_pass(RenderPassDesc {
+        color_attachments: [ColorAttachment { texture: target.handle(), clear_color: vec4(0.0, 0.0, 0.0, 1.0) }],
+        depth_attachment: some(DepthAttachment { texture: ds.handle(), clear_depth: 1.0, clear_stencil: 0 }),
+    });
+    sc.bind_vertex_buffer(vbuf.handle());
+    sc.bind_raster_pipeline(&st_write);
+    sc.set_stencil_reference(1);
+    sc.push_constants(&green);
+    sc.draw(3, 1, 0, 0);
+    sc.bind_raster_pipeline(&st_test);
+    sc.set_stencil_reference(0);   // stencil is 1 everywhere: nothing passes
+    sc.push_constants(&white);
+    sc.draw(3, 1, 0, 0);
+    sc.end_render_pass();
+    _ = dev.submit_and_wait(&mut sc).unwrap();
+    target.read_into(&mut pixels).unwrap();
+    assert(pixels[center] < 20 && pixels[center + 1] > 200, "Equal(0) against stencil 1 is rejected");
+
+    mut gpu.CommandList sc2 = dev.begin_commands();
+    sc2.begin_render_pass(RenderPassDesc {
+        color_attachments: [ColorAttachment { texture: target.handle(), load: LoadOp.Load }],
+        depth_attachment: some(DepthAttachment { texture: ds.handle(), load: LoadOp.Load, stencil_load: LoadOp.Load }),
+    });
+    sc2.bind_vertex_buffer(vbuf.handle());
+    sc2.bind_raster_pipeline(&st_test);
+    sc2.set_stencil_reference(1);
+    sc2.push_constants(&white);
+    sc2.draw(3, 1, 0, 0);
+    sc2.end_render_pass();
+    _ = dev.submit_and_wait(&mut sc2).unwrap();
+    target.read_into(&mut pixels).unwrap();
+    assert(pixels[center] > 200 && pixels[center + 1] > 200, "Equal(1) against stencil 1 passes");
+
+    // 9. GPU timestamps.
+    if (caps.timestamp_queries) {
+        mut gpu.QuerySet qs = dev.create_query_set(QueryKind.Timestamp, 2).unwrap();
+        defer qs.destroy();
+        mut gpu.CommandList tq = dev.begin_commands();
+        tq.reset_queries(&qs, 0, 2);
+        tq.write_timestamp(&qs, 0);
+        tq.copy_buffer(in_buf.handle(), 0, out_buf.handle(), 0, 16);
+        tq.write_timestamp(&qs, 1);
+        gpu.Fence tf = dev.submit(&mut tq).unwrap();
+        dev.wait(tf).unwrap();
+        mut u64[2] ts;
+        qs.read_results(0, &mut ts).unwrap();
+        assert(ts[1] >= ts[0], "GPU timestamps are ordered");
+        assert(ts[0] > 0, "GPU timestamp is non-zero");
+    }
+
+    // 10. Several lists in one batch.
+    mut gpu.CommandList l1 = dev.begin_commands();
+    mut gpu.CommandList l2 = dev.begin_commands();
+    l1.copy_buffer(in_buf.handle(), 0, out_buf.handle(), 0, 8);
+    l2.copy_buffer(in_buf.handle(), 8, out_buf.handle(), 8, 8);
+    mut gpu.CommandList[2] batch = [l1, l2];
+    gpu.Fence bf = dev.submit_all(&mut batch).unwrap();
+    dev.wait_timeout(bf, 5000000000).unwrap();
+    mut f32[4] copied;
+    out_buf.read_into(&mut copied).unwrap();
+    assert_eq(copied[0], 1.0 as f32);
+    assert_eq(copied[3], 4.0 as f32);
+}
+
+// ----- Shader bundles (hot reload) -----
+
+test "shader bundle written by the gpu emitter loads and creates pipelines" {
+    // The build writes `test_shaders.vxshaders` next to the test executable.
+    var br = bundle.load_shader_bundle_file(bundle_path());
+    if (br.is_err()) panic(error_name(br.unwrap_err()));
+    mut bundle.ShaderBundle b = br.unwrap();
+    defer b.destroy();
+    ShaderEntry cs = b.shader("cs_scale").unwrap();
+    ShaderEntry reg_cs = gpu.shader("test_shaders", "cs_scale");
+    assert_eq(cs.stage, ShaderStage.Compute);
+    assert_eq(cs.local_x, 64 as u32);
+    assert_eq(cs.spirv.len, reg_cs.spirv.len);
+    assert_eq(cs.spirv[cs.spirv.len - 1], reg_cs.spirv[reg_cs.spirv.len - 1]);
+    assert(cs.glsl == reg_cs.glsl, "bundle GLSL matches the compiled-in shader");
+    assert(cs.msl == reg_cs.msl, "bundle MSL matches the compiled-in shader");
+    assert(b.shader("no_such_entry").is_none(), "unknown entries are none");
+    ShaderEntry vs = b.shader("vs_main").unwrap();
+    assert_eq(vs.vertex_stride, reg_shader_stride());
+
+    var bad = bundle.load_shader_bundle(string.as_bytes("vxshaders 1\nentry 3:abc"));
+    assert(bad.is_err(), "truncated bundles are rejected");
+
+    // A pipeline built from the bundle runs like one from the registry.
+    var dev_r = gpu.open_with(BackendKind.Vulkan);
+    if (dev_r.is_err()) return;
+    mut gpu.Device dev = dev_r.unwrap();
+    defer dev.destroy();
+    f32[4] input_data = [1.0, 2.0, 3.0, 4.0];
+    mut gpu.Buffer<f32> in_buf = dev.create_buffer_from<f32>(input_data, USAGE_STORAGE, MemoryLocation.CpuToGpu).unwrap();
+    defer in_buf.destroy();
+    mut gpu.Buffer<f32> out_buf = dev.create_buffer<f32>(4, USAGE_STORAGE, MemoryLocation.GpuToCpu).unwrap();
+    defer out_buf.destroy();
+    mut gpu.Pipeline comp = dev.create_compute_pipeline(cs).unwrap();
+    defer comp.destroy();
+    test_shaders.ComputeParams p = test_shaders.ComputeParams { input_buf: in_buf.handle(), output_buf: out_buf.handle(), count: 4, scale: 7.0 };
+    mut gpu.CommandList cmd = dev.begin_commands();
+    cmd.bind_compute_pipeline(&comp);
+    cmd.push_constants(&p);
+    cmd.dispatch(1, 1, 1);
+    _ = dev.submit_and_wait(&mut cmd).unwrap();
+    mut f32[4] r;
+    out_buf.read_into(&mut r).unwrap();
+    assert_eq(r[1], 14.0 as f32);
+}
+
+u32 reg_shader_stride() {
+    return gpu.shader("test_shaders", "vs_main").vertex_stride;
+}
+
+string bundle_path() {
+    return "target/debug/test_shaders.vxshaders";
+}

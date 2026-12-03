@@ -1,0 +1,79 @@
+module sort_test;
+
+import std.mem.heap_allocator.HeapAllocator;
+import std.sort;
+
+struct Pair {
+    int key;
+    int order;
+}
+
+bool less_pair_key(Pair* a, Pair* b) {
+    return a.key < b.key;
+}
+
+bool less_with_dir(void* ctx_ptr, int* a, int* b) {
+    bool* desc = ctx_ptr as bool*;
+    if (*desc) return *a > *b;
+    return *a < *b;
+}
+
+test "sort, binary_search, lower_bound, upper_bound, reverse, rotate" {
+    mut int[20] xs = [19, 3, 7, 1, 14, 7, 0, -5, 12, 8, 4, 2, 18, 11, 6, 15, 9, 5, 10, 13];
+    assert(!sort.is_sorted(xs));
+    sort.sort(&mut xs);
+    assert(sort.is_sorted(xs));
+    assert_eq(xs[0], -5);
+    assert_eq(xs[1], 0);
+    assert_eq(xs[19], 19);
+
+    assert_eq(sort.binary_search(xs, 7).unwrap(), 8 as usize);
+    assert_eq(sort.lower_bound(xs, 7), 8 as usize);
+    assert_eq(sort.upper_bound(xs, 7), 10 as usize);
+    var missing = sort.binary_search(xs, 100);
+    assert(missing.is_none());
+
+    mut int[5] r = [1, 2, 3, 4, 5];
+    sort.reverse(&mut r);
+    assert_eq(r[0], 5);
+    assert_eq(r[4], 1);
+    sort.rotate(&mut r, 2);
+    assert_eq(r[0], 3);
+    assert_eq(r[3], 5);
+    assert_eq(r[4], 4);
+}
+
+test "sort_by, sort_by_ctx, and stable_sort_by" {
+    mut string[4] words = ["delta", "alpha", "charlie", "bravo"];
+    sort.sort_by(&mut words, sort.less_string);
+    assert_eq(words[0], "alpha");
+    assert_eq(words[1], "bravo");
+    assert_eq(words[2], "charlie");
+    assert_eq(words[3], "delta");
+    assert_eq(sort.binary_search_by(words, "charlie", sort.less_string).unwrap(), 2 as usize);
+
+    mut int[5] nums = [3, 1, 4, 1, 5];
+    mut bool desc = true;
+    sort.sort_by_ctx(&mut nums, &mut desc, less_with_dir);
+    assert_eq(nums[0], 5);
+    assert_eq(nums[4], 1);
+
+    mut HeapAllocator heap = HeapAllocator {};
+    mut Pair[6] pairs = [
+        Pair { key: 2, order: 1 },
+        Pair { key: 1, order: 1 },
+        Pair { key: 2, order: 2 },
+        Pair { key: 1, order: 2 },
+        Pair { key: 2, order: 3 },
+        Pair { key: 1, order: 3 },
+    ];
+    sort.stable_sort_by(&mut pairs, less_pair_key, &mut heap).unwrap();
+    assert_eq(pairs[0].key, 1);
+    assert_eq(pairs[0].order, 1);
+    assert_eq(pairs[1].order, 2);
+    assert_eq(pairs[2].order, 3);
+    assert_eq(pairs[3].key, 2);
+    assert_eq(pairs[3].order, 1);
+    assert_eq(pairs[4].order, 2);
+    assert_eq(pairs[5].order, 3);
+}

@@ -1,0 +1,106 @@
+/// Fixed-capacity circular buffer (`RingBuffer<T>`) over caller-provided storage (no dynamic allocation).
+///
+/// Supports either rejecting pushes when full (`overwrite: false` → `CapacityError.Full`)
+/// or overwriting the oldest element (`overwrite: true`, useful for frame/telemetry history).
+///
+/// ```vex
+/// import std.collections.ring.RingBuffer;
+///
+/// mut int[4] storage = [];
+/// mut RingBuffer<int> rb = RingBuffer<int> { storage: &mut storage, overwrite: true };
+/// _ = rb.push(1);
+/// ```
+module std.collections.ring;
+
+import std.collections.fixed_list.CapacityError;
+import std.core.*;
+
+/// A fixed-capacity FIFO ring buffer backed by caller-provided `storage`.
+pub struct RingBuffer<T> {
+    pub mut T[] storage;
+    pub usize head;
+    pub usize len;
+    /// When `true`, `push` on a full ring overwrites the oldest element instead of returning `CapacityError.Full`.
+    pub bool overwrite;
+}
+
+/// Returns the number of elements currently in `self`.
+pub usize len<T>(RingBuffer<T>* self) {
+    return self.len;
+}
+
+/// Returns `true` if `self` is empty.
+pub bool is_empty<T>(RingBuffer<T>* self) {
+    return self.len == 0;
+}
+
+/// Returns `true` if `self.len == self.storage.len`.
+pub bool is_full<T>(RingBuffer<T>* self) {
+    return self.len >= self.storage.len;
+}
+
+/// Returns the maximum capacity of `self`.
+pub usize capacity<T>(RingBuffer<T>* self) {
+    return self.storage.len;
+}
+
+/// Resets `self` to empty.
+pub void clear<T>(mut RingBuffer<T>* self) {
+    self.head = 0;
+    self.len = 0;
+}
+
+/// Pushes `value` to the back of `self`.
+/// If `self` is full: overwrites the oldest element when `self.overwrite` is `true`,
+/// or returns `CapacityError.Full` when `self.overwrite` is `false`.
+pub Status<CapacityError> push<T>(mut RingBuffer<T>* self, T value) {
+    assert(self.storage.len > 0, "RingBuffer.storage must be non-empty");
+    assert(self.len <= self.storage.len, "RingBuffer invariant: len <= storage.len");
+    usize cap = self.storage.len;
+    if (self.len < cap) {
+        usize idx = (self.head + self.len) % cap;
+        self.storage[idx] = value;
+        self.len += 1;
+        return Status.Ok;
+    }
+    if (!self.overwrite) {
+        return Status.Err { error: CapacityError.Full };
+    }
+    self.storage[self.head] = value;
+    self.head = (self.head + 1) % cap;
+    return Status.Ok;
+}
+
+/// Removes and returns the oldest (front) element, or `Option.None` if empty.
+pub Option<T> pop<T>(mut RingBuffer<T>* self) {
+    if (self.len == 0) return none();
+    usize cap = self.storage.len;
+    T val = self.storage[self.head];
+    self.head = (self.head + 1) % cap;
+    self.len -= 1;
+    if (self.len == 0) self.head = 0;
+    return some(val);
+}
+
+/// Returns a pointer to the oldest (front) element, or `null` if empty.
+@borrow
+pub T? front<T>(RingBuffer<T>* self) {
+    if (self.len == 0) return null;
+    return &self.storage[self.head];
+}
+
+/// Returns a pointer to the newest (back) element, or `null` if empty.
+@borrow
+pub T? back<T>(RingBuffer<T>* self) {
+    if (self.len == 0) return null;
+    usize cap = self.storage.len;
+    return &self.storage[(self.head + self.len - 1) % cap];
+}
+
+/// Returns a pointer to logical element `index` (`0` = oldest), or `null` if `index >= self.len`.
+@borrow
+pub T? get<T>(RingBuffer<T>* self, usize index) {
+    if (index >= self.len) return null;
+    usize cap = self.storage.len;
+    return &self.storage[(self.head + index) % cap];
+}

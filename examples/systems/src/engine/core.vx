@@ -1,0 +1,31 @@
+module engine.core;
+
+// An interface: any struct that declares `: Drawable` and has a matching `draw` method.
+pub interface Drawable {
+    int draw(self, int depth);
+}
+
+// A generic container; `Box<int>`, `Box<Sprite*>`, ... are separate monomorphized C structs.
+pub struct Box<T> { pub T value; }
+
+pub T get<T>(Box<T>* self) { return self.value; }
+pub void set<T>(mut Box<T>* self, T v) { self.value = v; }
+
+// A generic tagged union.
+pub enum Maybe<T> { Just { T v }, Nothing }
+
+pub T or_else<T>(Maybe<T> m, T fallback) {
+    match (m) {
+        Maybe.Just { v } => return v,
+        Maybe.Nothing => return fallback,
+    }
+}
+
+// Bounded generics: `T` may only be used through the methods of `Drawable`.
+pub int render<T: Drawable>(T* x, int depth) { return x.draw(depth) + shadow(x, depth); }
+int shadow<U: Drawable>(U* y, int depth) { return y.draw(depth) * 2; }
+
+// A collectable attribute: every function tagged `@Cmd(...)` must be a `fn(int) -> int`.
+pub attribute Cmd for fn(int) -> int { pub string name; }
+
+pub int apply(fn(int) -> int f, int x) { return f(x); }

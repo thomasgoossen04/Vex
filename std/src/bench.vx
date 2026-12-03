@@ -1,0 +1,253 @@
+/// Micro-benchmarking: automatic iteration calibration, warmup, multi-sample statistics
+/// (min / median / mean / max ns/op, ops/sec, optional MB/sec), `black_box` compiler barrier,
+/// and formatted tabular reporting.
+///
+/// ```vex
+/// import std.bench;
+/// import std.bench.Bench;
+/// import std.bench.BenchResult;
+/// import std.time;
+///
+/// void work(mut Bench* b) {
+///     mut u64 acc = 0;
+///     while (b.iter()) {
+///         acc += 1;
+///     }
+///     _ = bench.black_box(acc);
+/// }
+///
+/// mut bench.Options opts = bench.default_options();
+/// opts.samples = 3;
+/// opts.min_sample_time = time.from_ms(1);
+/// BenchResult r = bench.run_with("inc", opts, work);
+/// assert(r.iters_per_sample > 0);
+/// assert(r.ops_per_sec > 0.0);
+/// ```
+module std.bench;
+
+import std.core.*;
+import std.fmt;
+import std.io;
+import std.io.IoError;
+import std.sort;
+import std.time;
+
+@c_import("vx_sys.h") as sys;
+
+/// Maximum number of timed samples collected by `run_with`.
+pub usize MAX_SAMPLES = 64;
+
+/// Configuration for `run_with`.
+pub struct Options {
+    /// Number of warmup iterations run before timing starts.
+    pub u64 warmup_iters;
+    /// Number of timed samples to collect (`1..=MAX_SAMPLES`).
+    pub usize samples;
+    /// Minimum wall time per sample used to calibrate `iters_per_sample`.
+    pub time.Duration min_sample_time;
+}
+
+/// Returns default benchmark options (100 warmup iters, 10 samples, 20 ms target per sample).
+pub Options default_options() {
+    return Options {
+        warmup_iters: 100,
+        samples: 10,
+        min_sample_time: time.from_ms(20),
+    };
+}
+
+/// Benchmark loop controller passed to the benchmarked function.
+pub struct Bench {
+    u64 target_iters;
+    u64 done_iters;
+    time.Instant start;
+    i64 elapsed_ns;
+    bool running;
+    bool paused;
+    u64 bytes_per_iter;
+}
+
+/// Advances the benchmark loop. Call in `while (b.iter()) { ... }`.
+pub bool iter(mut Bench* self) {
+    if (!self.running) {
+        self.running = true;
+        self.done_iters = 0;
+        self.elapsed_ns = 0;
+        self.paused = false;
+        self.start = time.now();
+    }
+    if (self.done_iters >= self.target_iters) {
+        if (!self.paused) {
+            self.elapsed_ns += self.start.elapsed().as_ns();
+            self.paused = true;
+        }
+        return false;
+    }
+    self.done_iters += 1;
+    return true;
+}
+
+/// Pauses timing (e.g. during per-iteration setup). Pair with `resume_timer()`.
+pub void pause_timer(mut Bench* self) {
+    if (self.running && !self.paused) {
+        self.elapsed_ns += self.start.elapsed().as_ns();
+        self.paused = true;
+    }
+}
+
+/// Resumes timing after `pause_timer()`.
+pub void resume_timer(mut Bench* self) {
+    if (self.running && self.paused) {
+        self.start = time.now();
+        self.paused = false;
+    }
+}
+
+/// Records the number of bytes processed per iteration so `BenchResult.mb_per_sec` is computed.
+pub void set_bytes(mut Bench* self, u64 bytes) {
+    self.bytes_per_iter = bytes;
+}
+
+/// Summary statistics of a completed benchmark run. Implements `fmt.Formattable`.
+pub struct BenchResult : fmt.Formattable {
+    pub string name;
+    pub u64 iters_per_sample;
+    pub usize samples;
+    pub f64 min_ns;
+    pub f64 median_ns;
+    pub f64 mean_ns;
+    pub f64 max_ns;
+    pub f64 ops_per_sec;
+    pub f64 mb_per_sec;
+}
+
+/// Formats a single-line summary of the benchmark result.
+pub Status<IoError> format(BenchResult* self, mut io.Writer w, fmt.Spec spec) {
+    _ = spec;
+    if (self.mb_per_sec > 0.0) {
+        return fmt.write(
+            w,
+            "{:<24} {:>10.2} ns/op  (min {:>8.2}, max {:>8.2})  {:>10.1} MB/s",
+            [fmt.s(self.name), fmt.f(self.median_ns), fmt.f(self.min_ns), fmt.f(self.max_ns), fmt.f(self.mb_per_sec)]
+        );
+    }
+    return fmt.write(
+        w,
+        "{:<24} {:>10.2} ns/op  (min {:>8.2}, max {:>8.2})  {:>12.0} ops/s",
+        [fmt.s(self.name), fmt.f(self.median_ns), fmt.f(self.min_ns), fmt.f(self.max_ns), fmt.f(self.ops_per_sec)]
+    );
+}
+
+/// Compiler optimization barrier: returns `val` unchanged while preventing the optimizer from
+/// constant-folding or eliminating the computation that produced it.
+pub T black_box<T>(T val) {
+    T local = val;
+    sys.vx_black_box_ptr(&local as void*);
+    return local;
+}
+
+Bench run_once(u64 iters, fn(mut Bench*) -> void func) {
+    mut Bench b = Bench {
+        target_iters: iters,
+        done_iters: 0,
+        start: time.now(),
+        elapsed_ns: 0,
+        running: false,
+        paused: false,
+        bytes_per_iter: 0,
+    };
+    func(&mut b);
+    if (b.running && !b.paused) {
+        b.elapsed_ns += b.start.elapsed().as_ns();
+    }
+    return b;
+}
+
+/// Runs `func` with custom `Options` and returns its `BenchResult`.
+pub BenchResult run_with(string name, Options opts, fn(mut Bench*) -> void func) {
+    assert(opts.samples >= 1 && opts.samples <= MAX_SAMPLES, "bench.run_with: samples must be in 1..=MAX_SAMPLES");
+
+    // Warmup
+    if (opts.warmup_iters > 0) {
+        _ = run_once(opts.warmup_iters, func);
+    }
+
+    // Calibrate iterations per sample to reach at least `min_sample_time`.
+    i64 target_ns = max(opts.min_sample_time.as_ns(), 100_000 as i64);
+    mut u64 iters = 1;
+    mut u64 bytes_per_iter = 0;
+    for (_ in 0..32) {
+        Bench probe = run_once(iters, func);
+        bytes_per_iter = probe.bytes_per_iter;
+        if (probe.elapsed_ns >= target_ns || iters >= 1_000_000_000) break;
+        if (probe.elapsed_ns <= 0) {
+            iters *= 10;
+        } else {
+            u64 scaled = ((iters as f64) * ((target_ns as f64) / (probe.elapsed_ns as f64))) as u64;
+            if (scaled <= iters) iters *= 2;
+            else iters = min(scaled, iters * 10);
+        }
+    }
+
+    mut f64[64] ns_per_op = [];
+    mut f64 sum = 0.0;
+    for (s in 0..opts.samples) {
+        Bench run_b = run_once(iters, func);
+        bytes_per_iter = run_b.bytes_per_iter;
+        f64 per_op = (run_b.elapsed_ns as f64) / (iters as f64);
+        ns_per_op[s] = per_op;
+        sum += per_op;
+    }
+
+    sort.sort_by(@slice(&mut ns_per_op[0], opts.samples), sort.less_f64);
+    f64 min_ns = ns_per_op[0];
+    f64 max_ns = ns_per_op[opts.samples - 1];
+    f64 mean_ns = sum / (opts.samples as f64);
+    mut f64 median_ns = ns_per_op[opts.samples / 2];
+    if ((opts.samples % 2) == 0 && opts.samples >= 2) {
+        median_ns = (ns_per_op[opts.samples / 2 - 1] + ns_per_op[opts.samples / 2]) * 0.5;
+    }
+
+    f64 denom = if_pos(median_ns, 0.001);
+    f64 ops_per_sec = 1_000_000_000.0 / denom;
+    mut f64 mb_per_sec = 0.0;
+    if (bytes_per_iter > 0) {
+        mb_per_sec = ((bytes_per_iter as f64) * ops_per_sec) / (1024.0 * 1024.0);
+    }
+
+    return BenchResult {
+        name: name,
+        iters_per_sample: iters,
+        samples: opts.samples,
+        min_ns: min_ns,
+        median_ns: median_ns,
+        mean_ns: mean_ns,
+        max_ns: max_ns,
+        ops_per_sec: ops_per_sec,
+        mb_per_sec: mb_per_sec,
+    };
+}
+
+f64 if_pos(f64 v, f64 fallback) {
+    if (v > 0.0) return v;
+    return fallback;
+}
+
+/// Runs `func` with `default_options()` and returns its `BenchResult`.
+pub BenchResult run(string name, fn(mut Bench*) -> void func) {
+    return run_with(name, default_options(), func);
+}
+
+/// Writes a formatted benchmark table for `results` to `w`.
+pub Status<IoError> report(mut io.Writer w, BenchResult[] results) {
+    for (r in results) {
+        try fmt.write(w, "{}\n", [fmt.any(&r)]);
+    }
+    return Status.Ok;
+}
+
+/// Prints a formatted benchmark table for `results` to stdout.
+pub void print_report(BenchResult[] results) {
+    mut io.CFile out = io.stdout();
+    _ = report(&mut out, results);
+}

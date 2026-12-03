@@ -1,0 +1,659 @@
+module kv_test;
+
+import std.core.*;
+import std.kv;
+import std.kv.Cursor;
+import std.kv.Db;
+import std.kv.KvError;
+import std.kv.ReadTxn;
+import std.kv.Table;
+import std.kv.TableDef;
+import std.kv.WriteTxn;
+import std.bytes;
+import std.fs;
+import std.thread;
+import std.thread.Thread;
+import std.mem;
+import std.string;
+
+TableDef<u64, string> names() {
+    return kv.define("names", kv.u64_codec(), kv.string_codec());
+}
+
+test "put, get, overwrite, delete, commit and abort" {
+    mut Db db = kv.open_memory(ctx.allocator, kv.default_options()).unwrap();
+    defer db.close();
+    mut WriteTxn tx = db.begin_write().unwrap();
+    var t = tx.open_table(names()).unwrap();
+    tx.put(t, 1, "one").unwrap();
+    tx.put(t, 2, "two").unwrap();
+    tx.put(t, 1, "uno").unwrap();
+    var h1 = tx.get(t, 1).unwrap().unwrap();
+    assert_eq(h1, "uno");
+    assert_eq(tx.count(t), 2 as u64);
+    var h2 = tx.delete(t, 2).unwrap();
+    assert(h2);
+    var h3 = tx.delete(t, 2).unwrap();
+    assert(!h3);
+    tx.commit().unwrap();
+
+    mut WriteTxn tx2 = db.begin_write().unwrap();
+    var t2 = tx2.table(names()).unwrap();
+    tx2.put(t2, 9, "nine").unwrap();
+    tx2.abort();
+
+    mut ReadTxn r = db.begin_read().unwrap();
+    defer r.end();
+    var rt = r.table(names()).unwrap();
+    assert_eq(r.count(rt), 1 as u64);
+    var h4 = r.get(rt, 1).unwrap().unwrap();
+    assert_eq(h4, "uno");
+    var h5 = r.get(rt, 2).unwrap().is_none();
+    assert(h5);
+    var h6 = r.get(rt, 9).unwrap().is_none();
+    assert(h6);
+    var h7 = r.contains(rt, 9).unwrap();
+    assert(!h7);
+}
+
+test "snapshot isolation: readers keep their snapshot" {
+    mut Db db = kv.open_memory(ctx.allocator, kv.default_options()).unwrap();
+    defer db.close();
+    mut WriteTxn tx = db.begin_write().unwrap();
+    var t = tx.open_table(names()).unwrap();
+    tx.put(t, 1, "old").unwrap();
+    tx.commit().unwrap();
+
+    mut ReadTxn before = db.begin_read().unwrap();
+    defer before.end();
+    var bt = before.table(names()).unwrap();
+
+    mut WriteTxn tx2 = db.begin_write().unwrap();
+    var t2 = tx2.table(names()).unwrap();
+    tx2.put(t2, 1, "new").unwrap();
+    tx2.put(t2, 2, "added").unwrap();
+    tx2.commit().unwrap();
+
+    var h8 = before.get(bt, 1).unwrap().unwrap();
+    assert_eq(h8, "old");
+    var h9 = before.get(bt, 2).unwrap().is_none();
+    assert(h9);
+    mut ReadTxn after = db.begin_read().unwrap();
+    defer after.end();
+    var at = after.table(names()).unwrap();
+    var h10 = after.get(at, 1).unwrap().unwrap();
+    assert_eq(h10, "new");
+    assert_eq(after.count(at), 2 as u64);
+}
+
+TableDef<u64, u64> squares() {
+    return kv.define("squares", kv.u64_codec(), kv.u64_codec());
+}
+
+/// Inserts keys 0..n (in a scrambled order) with value key*key.
+void fill_squares(mut Db* db, u64 n) {
+    mut WriteTxn tx = db.begin_write().unwrap();
+    var t = tx.open_table(squares()).unwrap();
+    for (i in 0..n) {
+        u64 k = (i * 7919) % n;
+        tx.put(t, k, k * k).unwrap();
+    }
+    tx.commit().unwrap();
+}
+
+test "thousands of keys: order, ranges, seek, prefix, backwards" {
+    mut Db db = kv.open_memory(ctx.allocator, kv.default_options()).unwrap();
+    defer db.close();
+    fill_squares(&mut db, 5000);
+    mut ReadTxn r = db.begin_read().unwrap();
+    defer r.end();
+    var t = r.table(squares()).unwrap();
+    assert_eq(r.count(t), 5000 as u64);
+    var h11 = r.get(t, 4321).unwrap().unwrap();
+    assert_eq(h11, (4321 * 4321) as u64);
+
+    mut Cursor<u64, u64> all = r.scan(t);
+    mut u64 expect = 0;
+    mut bool ordered = true;
+    while (all.next()) {
+        if (all.key() != expect || all.value().unwrap() != expect * expect) ordered = false;
+        expect += 1;
+    }
+    all.status().unwrap();
+    assert(ordered);
+    assert_eq(expect, 5000 as u64);
+
+    mut Cursor<u64, u64> back = r.scan(t);
+    mut u64 seen = 0;
+    mut u64 want = 4999;
+    mut bool rev_ok = true;
+    while (back.prev()) {
+        if (back.key() != want) rev_ok = false;
+        if (want > 0) want -= 1;
+        seen += 1;
+    }
+    assert(rev_ok);
+    assert_eq(seen, 5000 as u64);
+
+    mut Cursor<u64, u64> mid = r.range(t, kv.included<u64>(100), kv.excluded<u64>(200));
+    mut u64 n = 0;
+    mut u64 first = 0;
+    while (mid.next()) {
+        if (n == 0) first = mid.key();
+        n += 1;
+    }
+    assert_eq(first, 100 as u64);
+    assert_eq(n, 100 as u64);
+
+    mut Cursor<u64, u64> tail = r.range(t, kv.excluded<u64>(4990), kv.unbounded<u64>());
+    mut u64 tn = 0;
+    while (tail.next()) { tn += 1; }
+    assert_eq(tn, 9 as u64);
+
+    mut Cursor<u64, u64> down = r.range(t, kv.included<u64>(10), kv.included<u64>(20));
+    var h12 = down.prev();
+    assert(h12);
+    assert_eq(down.key(), 20 as u64);
+    var h13 = down.prev();
+    assert(h13);
+    assert_eq(down.key(), 19 as u64);
+
+    mut Cursor<u64, u64> sk = r.scan(t);
+    var h14 = sk.seek(2500);
+    assert(h14);
+    assert_eq(sk.key(), 2500 as u64);
+    var h15 = sk.next();
+    assert(h15);
+    assert_eq(sk.key(), 2501 as u64);
+    var h16 = sk.prev();
+    assert(h16);
+    assert_eq(sk.key(), 2500 as u64);
+    var h17 = sk.seek(999999);
+    assert(!h17);
+}
+
+test "string keys: prefix scans" {
+    mut Db db = kv.open_memory(ctx.allocator, kv.default_options()).unwrap();
+    defer db.close();
+    TableDef<string, u64> d = kv.define("ents", kv.string_codec(), kv.u64_codec());
+    mut WriteTxn tx = db.begin_write().unwrap();
+    var t = tx.open_table(d).unwrap();
+    tx.put(t, "npc:ada", 1).unwrap();
+    tx.put(t, "npc:bob", 2).unwrap();
+    tx.put(t, "npc", 3).unwrap();
+    tx.put(t, "npd:x", 4).unwrap();
+    tx.put(t, "item:sword", 5).unwrap();
+    tx.commit().unwrap();
+    mut ReadTxn r = db.begin_read().unwrap();
+    defer r.end();
+    var rt = r.table(d).unwrap();
+    mut Cursor<string, u64> p = r.prefix(rt, "npc:");
+    var h18 = p.next();
+    assert(h18);
+    assert_eq(p.key(), "npc:ada");
+    var h19 = p.next();
+    assert(h19);
+    assert_eq(p.key(), "npc:bob");
+    var h20 = p.next();
+    assert(!h20);
+    mut Cursor<string, u64> q = r.prefix(rt, "npc");
+    mut u64 n = 0;
+    while (q.next()) { n += 1; }
+    assert_eq(n, 3 as u64);
+}
+
+test "deleting most keys merges pages and keeps the tree valid" {
+    mut Db db = kv.open_memory(ctx.allocator, kv.default_options()).unwrap();
+    defer db.close();
+    fill_squares(&mut db, 4000);
+    mut WriteTxn tx = db.begin_write().unwrap();
+    var t = tx.table(squares()).unwrap();
+    for (i in 0..4000 as u64) {
+        if (i % 10 != 3) {
+            bool gone = tx.delete(t, i).unwrap();
+            assert(gone);
+        }
+    }
+    assert_eq(tx.count(t), 400 as u64);
+    tx.commit().unwrap();
+    kv.CheckReport rep = db.check().unwrap();
+    assert_eq(rep.tables, 1 as u64);
+    assert_eq(rep.entries, 400 as u64);
+    mut ReadTxn r = db.begin_read().unwrap();
+    defer r.end();
+    var rt = r.table(squares()).unwrap();
+    mut Cursor<u64, u64> c = r.scan(rt);
+    mut u64 k = 3;
+    mut bool ok_keys = true;
+    while (c.next()) {
+        if (c.key() != k) ok_keys = false;
+        k += 10;
+    }
+    assert(ok_keys);
+}
+
+test "delete_range and deleting while iterating in a write transaction" {
+    mut Db db = kv.open_memory(ctx.allocator, kv.default_options()).unwrap();
+    defer db.close();
+    fill_squares(&mut db, 1000);
+    mut WriteTxn tx = db.begin_write().unwrap();
+    var t = tx.table(squares()).unwrap();
+    u64 removed = tx.delete_range(t, kv.included<u64>(100), kv.excluded<u64>(900)).unwrap();
+    assert_eq(removed, 800 as u64);
+    mut Cursor<u64, u64> c = tx.scan(t);
+    mut u64 visited = 0;
+    while (c.next()) {
+        u64 key = c.key();
+        if (key % 2 == 0) {
+            bool gone = tx.delete(t, key).unwrap();
+            assert(gone);
+        }
+        visited += 1;
+    }
+    c.status().unwrap();
+    assert_eq(visited, 200 as u64);
+    assert_eq(tx.count(t), 100 as u64);
+    tx.commit().unwrap();
+    _ = db.check().unwrap();
+}
+
+TableDef<string, u8[]> blobs() {
+    return kv.define("blobs", kv.string_codec(), kv.bytes_codec());
+}
+
+/// A deterministic blob of `n` bytes.
+mut u8[] make_blob(usize n, u8 seed) {
+    mut u8[] b = mem.alloc_slice<u8>(ctx.allocator, n).unwrap();
+    for (i, mut x* in b) { *x = ((i * 131) as u8) ^ seed; }
+    return b;
+}
+
+/// Returns `true` when `b` is `make_blob(b.len, seed)`.
+bool blob_ok(u8[] b, u8 seed) {
+    for (i, x in b) {
+        if (x != (((i * 131) as u8) ^ seed)) return false;
+    }
+    return true;
+}
+
+test "large values use overflow chains; replacing and deleting frees them" {
+    mut Db db = kv.open_memory(ctx.allocator, kv.default_options()).unwrap();
+    defer db.close();
+    mut u8[] big = make_blob(100000, 7);
+    defer mem.free_slice<u8>(ctx.allocator, big);
+    mut u8[] mid = make_blob(1500, 9);
+    defer mem.free_slice<u8>(ctx.allocator, mid);
+    mut WriteTxn tx = db.begin_write().unwrap();
+    var t = tx.open_table(blobs()).unwrap();
+    tx.put(t, "big", big).unwrap();
+    tx.put(t, "mid", mid).unwrap();
+    tx.put(t, "empty", mid[0..0]).unwrap();
+    tx.commit().unwrap();
+    mut ReadTxn r = db.begin_read().unwrap();
+    var rt = r.table(blobs()).unwrap();
+    u8[] got = r.get(rt, "big").unwrap().unwrap();
+    assert_eq(got.len, 100000 as usize);
+    assert(blob_ok(got, 7));
+    u8[] gm = r.get(rt, "mid").unwrap().unwrap();
+    assert(blob_ok(gm, 9));
+    var h21 = r.get(rt, "empty").unwrap().unwrap().len;
+    assert_eq(h21, 0 as usize);
+    r.end();
+    _ = db.check().unwrap();
+
+    // Replace and delete over several commits: freed overflow pages are reused, the file stops growing.
+    mut u64 high = 0;
+    for (round in 0..12) {
+        mut WriteTxn w = db.begin_write().unwrap();
+        var wt = w.table(blobs()).unwrap();
+        w.put(wt, "big", big).unwrap();
+        if (round % 2 == 0) {
+            bool gone = w.delete(wt, "mid").unwrap();
+        } else {
+            w.put(wt, "mid", mid).unwrap();
+        }
+        w.commit().unwrap();
+        if (round == 4) high = db.stats().page_count;
+    }
+    var h22 = db.stats().page_count <= high + 2;
+    assert(h22);
+    kv.CheckReport rep = db.check().unwrap();
+    assert_eq(rep.entries, 3 as u64);
+}
+
+test "file database persists across close and reopen" {
+    string path = "vx_kv_test_persist.db";
+    _ = fs.remove(path);
+    defer _ = fs.remove(path);
+    {
+        mut Db db = kv.open(ctx.allocator, path, kv.default_options()).unwrap();
+        fill_squares(&mut db, 3000);
+        mut WriteTxn tx = db.begin_write().unwrap();
+        var t = tx.open_table(names()).unwrap();
+        tx.put(t, 5, "five").unwrap();
+        tx.commit().unwrap();
+        db.close();
+    }
+    mut Db db = kv.open(ctx.allocator, path, kv.default_options()).unwrap();
+    defer db.close();
+    mut ReadTxn r = db.begin_read().unwrap();
+    defer r.end();
+    var t = r.table(squares()).unwrap();
+    assert_eq(r.count(t), 3000 as u64);
+    var h23 = r.get(t, 2999).unwrap().unwrap();
+    assert_eq(h23, (2999 * 2999) as u64);
+    var nt = r.table(names()).unwrap();
+    var h24 = r.get(nt, 5).unwrap().unwrap();
+    assert_eq(h24, "five");
+    kv.CheckReport rep = db.check().unwrap();
+    assert_eq(rep.tables, 2 as u64);
+    assert_eq(rep.entries, 3001 as u64);
+}
+
+test "repeated small commits reuse pages instead of growing the file" {
+    string path = "vx_kv_test_reuse.db";
+    _ = fs.remove(path);
+    defer _ = fs.remove(path);
+    mut Db db = kv.open(ctx.allocator, path, kv.default_options()).unwrap();
+    defer db.close();
+    fill_squares(&mut db, 2000);
+    mut u64 after_warmup = 0;
+    for (i in 0..300 as u64) {
+        mut WriteTxn tx = db.begin_write().unwrap();
+        var t = tx.table(squares()).unwrap();
+        tx.put(t, i % 2000, i).unwrap();
+        tx.commit().unwrap();
+        if (i == 20) after_warmup = db.stats().page_count;
+    }
+    var h25 = db.stats().page_count <= after_warmup + 8;
+    assert(h25);
+    _ = db.check().unwrap();
+}
+
+test "codecs: signed order, i32, u32, bytes; errors" {
+    mut Db db = kv.open_memory(ctx.allocator, kv.default_options()).unwrap();
+    defer db.close();
+    TableDef<i64, int> d = kv.define("signed", kv.i64_codec(), kv.i32_codec());
+    mut WriteTxn tx = db.begin_write().unwrap();
+    var t = tx.open_table(d).unwrap();
+    i64[6] keys = [5, -1, 0, -9223372036854775807 - 1, 9223372036854775807, -300];
+    for (k in keys) { tx.put(t, k, (k % 1000) as int).unwrap(); }
+    mut Cursor<i64, int> c = tx.scan(t);
+    mut i64 prev = -9223372036854775807 - 1;
+    mut bool first = true;
+    mut bool sorted = true;
+    while (c.next()) {
+        i64 k = c.key();
+        if (!first && k <= prev) sorted = false;
+        if (c.value().unwrap() != (k % 1000) as int) sorted = false;
+        prev = k;
+        first = false;
+    }
+    assert(sorted);
+
+    // A key longer than the limit.
+    var raw = tx.open_table(kv.bytes_table("raw")).unwrap();
+    mut u8[] long_key = make_blob(kv.max_key_len(4096) + 1, 1);
+    defer mem.free_slice<u8>(ctx.allocator, long_key);
+    var e = tx.put(raw, long_key, long_key[0..1]);
+    assert_eq(kv.error_name(e.unwrap_err()), "KeyTooLarge");
+    tx.put(raw, long_key[0..kv.max_key_len(4096)], long_key[0..3]).unwrap();
+
+    // Reading a table with the wrong value codec.
+    TableDef<u32, u32> wrong = kv.define("u32s", kv.u32_codec(), kv.u32_codec());
+    var w = tx.open_table(wrong).unwrap();
+    tx.put(w, 1, 2).unwrap();
+    TableDef<u32, u64> as64 = kv.define("u32s", kv.u32_codec(), kv.u64_codec());
+    var w64 = tx.table(as64).unwrap();
+    var bad = tx.get(w64, 1);
+    assert_eq(kv.error_name(bad.unwrap_err()), "BadValue");
+    tx.commit().unwrap();
+
+    mut ReadTxn r = db.begin_read().unwrap();
+    defer r.end();
+    var missing = r.table(kv.bytes_table("nope"));
+    assert_eq(kv.error_name(missing.unwrap_err()), "TableNotFound");
+}
+
+test "delete_table, get_copy, writer exclusion" {
+    mut Db db = kv.open_memory(ctx.allocator, kv.default_options()).unwrap();
+    defer db.close();
+    fill_squares(&mut db, 500);
+    mut WriteTxn tx = db.begin_write().unwrap();
+    var t = tx.open_table(names()).unwrap();
+    tx.put(t, 1, "kept after the transaction").unwrap();
+    var second = db.try_begin_write();
+    assert_eq(kv.error_name(second.unwrap_err()), "Locked");
+    var h26 = tx.delete_table("squares").unwrap();
+    assert(h26);
+    var h27 = tx.delete_table("squares").unwrap();
+    assert(!h27);
+    tx.commit().unwrap();
+
+    mut ReadTxn r = db.begin_read().unwrap();
+    var gone = r.table(squares());
+    assert_eq(kv.error_name(gone.unwrap_err()), "TableNotFound");
+    var rt = r.table(names()).unwrap();
+    string copy = r.get_copy(rt, 1, ctx.allocator).unwrap().unwrap();
+    r.end();
+    assert_eq(copy, "kept after the transaction");
+    mem.free_slice<u8>(ctx.allocator, @slice(copy.ptr as mut u8*, copy.len));
+    kv.CheckReport rep = db.check().unwrap();
+    assert_eq(rep.tables, 1 as u64);
+    assert_eq(rep.entries, 1 as u64);
+}
+
+test "a file can be opened once at a time" {
+    string path = "vx_kv_test_lock.db";
+    _ = fs.remove(path);
+    defer _ = fs.remove(path);
+    mut Db a = kv.open(ctx.allocator, path, kv.default_options()).unwrap();
+    var b = kv.open(ctx.allocator, path, kv.default_options());
+    assert_eq(kv.error_name(b.unwrap_err()), "Locked");
+    a.close();
+    mut Db c = kv.open(ctx.allocator, path, kv.default_options()).unwrap();
+    c.close();
+}
+
+test "using a transaction after commit panics" should_panic("after commit() or abort()") {
+    mut Db db = kv.open_memory(ctx.allocator, kv.default_options()).unwrap();
+    mut WriteTxn tx = db.begin_write().unwrap();
+    var t = tx.open_table(names()).unwrap();
+    tx.commit().unwrap();
+    tx.put(t, 1, "x").unwrap();
+}
+
+// ----- integrity: damage the file on disk -----
+
+TableDef<string, string> notes(string name) {
+    return kv.define(name, kv.string_codec(), kv.string_codec());
+}
+
+/// Writes `value` under `key` in table `table` as one commit.
+void put_note(mut Db* db, string table, string key, string value) {
+    mut WriteTxn tx = db.begin_write().unwrap();
+    var t = tx.open_table(notes(table)).unwrap();
+    tx.put(t, key, value).unwrap();
+    tx.commit().unwrap();
+}
+
+/// Flips a byte in every leaf page of `path` that was written by transaction `txn` and contains
+/// `marker`. Returns how many pages were damaged.
+usize damage(string path, string marker, u64 txn) {
+    mut u8[] file = fs.read_all(path, ctx.allocator).unwrap();
+    defer mem.free_slice<u8>(ctx.allocator, file);
+    mut usize hit = 0;
+    usize pages = file.len / 4096;
+    for (p in 2..pages) {
+        usize off = p * 4096;
+        u8[] pg = file[off..(off + 4096)];
+        if (pg[0] != 1 || bytes.get_u64_le(pg[8..16]) != txn) continue;
+        if (bytes.index_of_slice(pg, string.as_bytes(marker)).is_none()) continue;
+        file[off + 4000] ^= 0x5a;
+        hit += 1;
+    }
+    fs.write_file(path, file).unwrap();
+    return hit;
+}
+
+/// Reads `key` from table `table`: the value, `"<missing>"`, or the error name.
+string read_note(mut Db* db, string table, string key, mut u8[] out) {
+    mut ReadTxn r = db.begin_read().unwrap();
+    defer r.end();
+    var t = r.table(notes(table));
+    if (t.is_err()) return kv.error_name(t.unwrap_err());
+    var v = r.get(t.unwrap(), key);
+    if (v.is_err()) return kv.error_name(v.unwrap_err());
+    if (v.unwrap().is_none()) return "<missing>";
+    usize n = bytes.copy(out, string.as_bytes(v.unwrap().unwrap()));
+    return string.from_bytes(out[0..n]);
+}
+
+test "bit rot in an older page is reported, not returned" {
+    string path = "vx_kv_test_rot.db";
+    _ = fs.remove(path);
+    defer _ = fs.remove(path);
+    {
+        mut Db db = kv.open(ctx.allocator, path, kv.default_options()).unwrap();
+        put_note(&mut db, "x", "k", "MARK-X-value");
+        put_note(&mut db, "y", "k", "MARK-Y-value");
+        db.close();
+    }
+    var h28 = damage(path, "MARK-X", 1);
+    assert_eq(h28, 1 as usize);
+    mut u8[64] buf = [];
+    mut Db db = kv.open(ctx.allocator, path, kv.default_options()).unwrap();
+    var h29 = read_note(&mut db, "y", "k", &mut buf);
+    assert_eq(h29, "MARK-Y-value");
+    var h30 = read_note(&mut db, "x", "k", &mut buf);
+    assert_eq(h30, "Corrupted");
+    var chk = db.check();
+    assert(kv.corrupted_page(chk.unwrap_err()).is_some());
+    db.close();
+    // Every retained commit uses the damaged page, so there is nothing to roll back to.
+    var rb = kv.open_rollback(ctx.allocator, path, kv.default_options());
+    assert_eq(kv.error_name(rb.unwrap_err()), "Corrupted");
+}
+
+test "a torn last commit is rolled back on open" {
+    string path = "vx_kv_test_torn.db";
+    _ = fs.remove(path);
+    defer _ = fs.remove(path);
+    {
+        mut Db db = kv.open(ctx.allocator, path, kv.default_options()).unwrap();
+        put_note(&mut db, "t", "a", "MARK-A");
+        put_note(&mut db, "t", "b", "MARK-B");
+        db.close();
+    }
+    // Damage the leaf commit 2 wrote (it holds both keys); commit 1's leaf is intact.
+    var h31 = damage(path, "MARK-B", 2);
+    assert_eq(h31, 1 as usize);
+    mut u8[64] buf = [];
+    mut Db db = kv.open(ctx.allocator, path, kv.default_options()).unwrap();
+    defer db.close();
+    var h32 = db.stats().txn;
+    assert_eq(h32, 1 as u64);
+    var h33 = read_note(&mut db, "t", "a", &mut buf);
+    assert_eq(h33, "MARK-A");
+    var h34 = read_note(&mut db, "t", "b", &mut buf);
+    assert_eq(h34, "<missing>");
+    put_note(&mut db, "t", "c", "MARK-C");
+    kv.CheckReport rep = db.check().unwrap();
+    assert_eq(rep.entries, 2 as u64);
+}
+
+test "open_rollback restores an older retained commit" {
+    string path = "vx_kv_test_rollback.db";
+    _ = fs.remove(path);
+    defer _ = fs.remove(path);
+    mut kv.Options opts = kv.default_options();
+    opts.keep_commits = 3;
+    {
+        mut Db db = kv.open(ctx.allocator, path, opts).unwrap();
+        put_note(&mut db, "t", "k", "MARK-v1");
+        put_note(&mut db, "t", "k", "MARK-v2");
+        put_note(&mut db, "t", "k", "MARK-v3");
+        db.close();
+    }
+    var h35 = damage(path, "MARK-v3", 3);
+    assert_eq(h35, 1 as usize);
+    var h36 = damage(path, "MARK-v2", 2);
+    assert_eq(h36, 1 as usize);
+    var plain = kv.open(ctx.allocator, path, opts);
+    assert_eq(kv.error_name(plain.unwrap_err()), "Corrupted");
+    kv.Rollback rb = kv.open_rollback(ctx.allocator, path, opts).unwrap();
+    mut Db db = rb.db;
+    defer db.close();
+    assert_eq(rb.txn, 1 as u64);
+    assert_eq(rb.skipped, 2 as u32);
+    mut u8[64] buf = [];
+    var h37 = read_note(&mut db, "t", "k", &mut buf);
+    assert_eq(h37, "MARK-v1");
+    put_note(&mut db, "t", "k", "MARK-v4");
+    var h38 = read_note(&mut db, "t", "k", &mut buf);
+    assert_eq(h38, "MARK-v4");
+    _ = db.check().unwrap();
+}
+
+// ----- concurrency -----
+
+struct Shared {
+    Db* db;
+    atomic<u64> bad;
+    atomic<u64> reads;
+}
+
+/// Writes keys "a" and "b" to the same counter in each of many commits.
+void writer(mut void* arg) {
+    Shared* s = arg as Shared*;
+    for (i in 1..201 as u64) {
+        mut WriteTxn tx = s.db.begin_write().unwrap();
+        var t = tx.open_table(squares()).unwrap();
+        tx.put(t, 1, i).unwrap();
+        tx.put(t, 2, i).unwrap();
+        tx.commit().unwrap();
+    }
+}
+
+/// Repeatedly reads both keys from one snapshot; they must always be equal.
+void reader(mut void* arg) {
+    Shared* s = arg as Shared*;
+    for (_ in 0..300) {
+        mut ReadTxn r = s.db.begin_read().unwrap();
+        var t = r.table(squares());
+        if (t.is_ok()) {
+            Option<u64> a = r.get(t.unwrap(), 1).unwrap();
+            Option<u64> b = r.get(t.unwrap(), 2).unwrap();
+            if (a.unwrap_or(0) != b.unwrap_or(0)) _ = s.bad.add(1);
+            _ = s.reads.add(1);
+        }
+        r.end();
+    }
+}
+
+test "readers see consistent snapshots while a writer commits" {
+    string path = "vx_kv_test_threads.db";
+    _ = fs.remove(path);
+    defer _ = fs.remove(path);
+    mut kv.Options opts = kv.default_options();
+    opts.durability = kv.Durability.Eventual;
+    mut Db db = kv.open(ctx.allocator, path, opts).unwrap();
+    defer db.close();
+    {   // the table exists (with a == b) before the readers start
+        mut WriteTxn tx = db.begin_write().unwrap();
+        var t = tx.open_table(squares()).unwrap();
+        tx.put(t, 1, 0).unwrap();
+        tx.put(t, 2, 0).unwrap();
+        tx.commit().unwrap();
+    }
+    mut Shared s = Shared { db: &db };
+    mut Thread w = thread.spawn(ctx.allocator, writer, &mut s).unwrap();
+    mut Thread r1 = thread.spawn(ctx.allocator, reader, &mut s).unwrap();
+    mut Thread r2 = thread.spawn(ctx.allocator, reader, &mut s).unwrap();
+    w.join();
+    r1.join();
+    r2.join();
+    assert_eq(s.bad.load(), 0 as u64);
+    assert(s.reads.load() > 0);
+    _ = db.check().unwrap();
+}

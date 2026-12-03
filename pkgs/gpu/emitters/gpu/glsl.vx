@@ -1,0 +1,1571 @@
+/// Direct `ModuleIR` -> GLSL 450 / 330 source emitter for OpenGL 4.5 and 3.3 fallback.
+///
+/// Lowers Vex `gpu module` functions, `std.math` vectors/matrices, and `@gpu.push` bindless
+/// handles into clean GLSL with automatic sampler/SSBO binding slots matching `reflect.vx`.
+module glsl;
+
+import std.core.*;
+import std.emit.*;
+import std.string;
+import std.string.builder;
+import std.string.builder.StringBuilder;
+import std.collections.list;
+import std.collections.list.List;
+import reflect;
+import reflect.BindingInfo;
+import reflect.VertexAttrInfo;
+
+pub struct GlslOutput {
+    pub string source;
+    pub BindingInfo[] bindings;
+    pub VertexAttrInfo[] vattrs;
+    pub u32 vertex_stride;
+    pub u32 push_size;
+    pub u32 local_x;
+    pub u32 local_y;
+    pub u32 local_z;
+    /// Why this entry has no GLSL (empty when it has, or when it uses ray tracing).
+    pub string unsupported;
+    pub Span unsupported_span;
+    /// Uses ray tracing, which OpenGL does not have.
+    pub bool rt_only;
+}
+
+struct Accessor {
+    string field;
+    u32 tid;
+    bool is_store;
+}
+
+struct GlslGen {
+    ModuleIR* m;
+    StringBuilder out;
+    usize indent;
+    u32 stage;
+    string push_param;
+    string vin_param;
+    i64 push_struct_idx;
+    i64 vin_struct_idx;
+    i64 vout_struct_idx;
+    BindingInfo[] bindings;
+    /// Word-wise buffer load/store functions the code calls.
+    List<Accessor> accessors;
+    /// Why this entry cannot be expressed in GLSL (empty when it can).
+    string unsupported;
+    Span unsupported_span;
+    /// Uses ray tracing, which OpenGL does not have at all.
+    bool rt_only;
+    u32 temp;
+    u32 depth;
+}
+
+void pad(mut GlslGen* g) {
+    for (i in 0 as usize..g.indent) {
+        _ = g.out.append("    ");
+    }
+}
+
+string concat3(string a, string b, string c) {
+    mut StringBuilder s = builder.create(ctx.allocator);
+    _ = s.append(a);
+    _ = s.append(b);
+    _ = s.append(c);
+    return s.finish();
+}
+
+void unsupported(mut GlslGen* g, Span span, string what) {
+    if (g.unsupported.len == 0) {
+        g.unsupported = what;
+        g.unsupported_span = span;
+    }
+}
+
+void put(mut GlslGen* g, string text) {
+    _ = g.out.append(text);
+}
+
+void put_u(mut GlslGen* g, u64 v) {
+    reflect.append_u64(&mut g.out, v);
+}
+
+/// Names that are keywords or built-ins in GLSL but ordinary identifiers in Vex.
+bool is_reserved(string n) {
+    string[] words = [
+        "active", "asm", "attribute", "atomic_uint", "buffer", "cast", "centroid", "class", "coherent",
+        "common", "default", "discard", "do", "double", "dvec2", "dvec3", "dvec4", "extern", "external",
+        "filter", "fixed", "flat", "fvec2", "fvec3", "fvec4", "goto", "half", "highp", "hvec2", "hvec3",
+        "hvec4", "image2D", "in", "inline", "inout", "input", "interface", "invariant", "layout", "long",
+        "lowp", "main", "mediump", "namespace", "noinline", "noperspective", "out", "output", "partition",
+        "patch", "precision", "public", "readonly", "resource", "restrict", "sample", "sampler",
+        "sampler2D", "shared", "short", "sizeof", "smooth", "static", "subroutine", "superp", "switch",
+        "template", "texture", "this", "typedef", "uniform", "union", "unsigned", "using", "varying",
+        "vec2", "vec3", "vec4", "mat3", "mat4", "uint", "int", "float", "bool", "void", "volatile",
+        "writeonly", "dot", "cross", "length", "normalize", "distance", "reflect", "mix", "min", "max",
+        "clamp", "abs", "floor", "ceil", "round", "trunc", "sin", "cos", "tan", "exp", "log", "pow", "sqrt",
+        "mod", "sign", "step", "smoothstep", "radians", "degrees", "barrier"
+    ];
+    for (w in words) {
+        if (w == n) return true;
+    }
+    return false;
+}
+
+void put_ident(mut GlslGen* g, string name) {
+    put(g, name);
+    if (is_reserved(name)) put(g, "_vx");
+}
+
+string glsl_prim(string name) {
+    if (name == "void") return "void";
+    if (name == "bool") return "bool";
+    if (name == "i32" || name == "isize") return "int";
+    if (name == "u32" || name == "usize") return "uint";
+    if (name == "f32") return "float";
+    return "";
+}
+
+void emit_glsl_type(mut GlslGen* g, u32 tid) {
+    TypeIR* ty = g.m.type_at(tid);
+    if (ty.kind == TypeKind.Prim) {
+        string p = glsl_prim(ty.name);
+        if (p.len == 0) {
+            unsupported(g, Span {}, concat3("type `", ty.name, "` is not supported"));
+            put(g, "uint");
+        } else {
+            put(g, p);
+        }
+        return;
+    }
+    if (ty.kind == TypeKind.Enum) {
+        put(g, "int");
+        return;
+    }
+    if (ty.kind == TypeKind.Array || ty.kind == TypeKind.Distinct) {
+        emit_glsl_type(g, ty.elem);
+        return;
+    }
+    if (ty.kind == TypeKind.Struct) {
+        u32 vl = reflect.vec_lanes(ty);
+        if (vl == 2) { put(g, "vec2"); return; }
+        if (vl == 3) { put(g, "vec3"); return; }
+        if (vl == 4) { put(g, "vec4"); return; }
+        u32 md = reflect.mat_dim(ty);
+        if (md == 3) { put(g, "mat3"); return; }
+        if (md == 4) { put(g, "mat4"); return; }
+        mut u32 hk = 0;
+        if (reflect.is_handle_type(ty, &mut hk) || (ty.owner == "gpu.shader" && ty.name == "BlasHandle")) {
+            put(g, "uint");
+            return;
+        }
+        if (ty.owner == "std.math.geom" && ty.name == "Ray") { put(g, "_vx_Ray"); return; }
+        if (ty.owner == "gpu.shader" && ty.name == "RayHit") { g.rt_only = true; put(g, "uint"); return; }
+        if (ty.local >= 0) {
+            put_ident(g, ty.name);
+            return;
+        }
+    }
+    unsupported(g, Span {}, concat3("type `", ty.name, "` is not supported"));
+    put(g, "uint");
+}
+
+void emit_array_suffix(mut GlslGen* g, u32 tid) {
+    TypeIR* ty = g.m.type_at(tid);
+    if (ty.kind != TypeKind.Array) return;
+    put(g, "[");
+    put_u(g, ty.len);
+    put(g, "]");
+    emit_array_suffix(g, ty.elem);
+}
+
+/// The full type as written in an expression: `uint`, `vec3`, `float[4]`.
+void emit_value_type(mut GlslGen* g, u32 tid) {
+    emit_glsl_type(g, tid);
+    emit_array_suffix(g, tid);
+}
+
+void emit_zero(mut GlslGen* g, u32 tid) {
+    TypeIR* ty = g.m.type_at(tid);
+    if (ty.kind == TypeKind.Distinct) {
+        emit_zero(g, ty.elem);
+        return;
+    }
+    if (ty.kind == TypeKind.Array) {
+        emit_value_type(g, tid);
+        put(g, "(");
+        for (i in 0 as u64..ty.len) {
+            if (i > 0) put(g, ", ");
+            emit_zero(g, ty.elem);
+        }
+        put(g, ")");
+        return;
+    }
+    if (ty.kind == TypeKind.Struct) {
+        if (ty.owner == "std.math.geom" && ty.name == "Ray") { put(g, "_vx_Ray(vec3(0.0), vec3(0.0))"); return; }
+        if (ty.local >= 0) {
+            put_ident(g, ty.name);
+            put(g, "(");
+            for (fi, fl in g.m.structs[ty.local as usize].fields) {
+                if (fi > 0) put(g, ", ");
+                emit_zero(g, fl.ty);
+            }
+            put(g, ")");
+            return;
+        }
+    }
+    emit_glsl_type(g, tid);
+    put(g, "(0)");
+}
+
+/// Checks if an expression is `u.field` where `u` is the push param, and returns `field` name.
+Option<string> push_field_name(GlslGen* g, u32 eid) {
+    ExprIR* e = g.m.expr_at(eid);
+    if (e.kind == ExprKindIR.Field) {
+        ExprIR* base = g.m.expr_at(e.lhs);
+        if (base.kind == ExprKindIR.Local && base.text == g.push_param) {
+            return some(e.text);
+        }
+    }
+    return none();
+}
+
+/// The push field a resource argument names. OpenGL has no bindless handles, so a handle has to be
+/// written as `u.field` where it is used.
+string resource_field(mut GlslGen* g, ExprIR* call, usize i) {
+    if (i < call.args.len) {
+        var f = push_field_name(g, call.args[i]);
+        if (f.is_some()) return f.unwrap();
+    }
+    unsupported(g, call.span, "OpenGL needs resource handles written as push fields (`u.texture`) where they are used");
+    return "_vx_none";
+}
+
+void emit_arg(mut GlslGen* g, ExprIR* e, usize i) {
+    if (i < e.args.len) emit_expr(g, e.args[i]);
+}
+
+void emit_list(mut GlslGen* g, u32[] args) {
+    for (i, a in args) {
+        if (i > 0) put(g, ", ");
+        emit_expr(g, a);
+    }
+}
+
+/// `name(args...)`.
+void emit_fn(mut GlslGen* g, string name, u32[] args) {
+    put(g, name);
+    put(g, "(");
+    emit_list(g, args);
+    put(g, ")");
+}
+
+/// `name(receiver, args...)`.
+void emit_recv_fn(mut GlslGen* g, string name, ExprIR* e) {
+    put(g, name);
+    put(g, "(");
+    emit_expr(g, e.lhs);
+    for (a in e.args) {
+        put(g, ", ");
+        emit_expr(g, a);
+    }
+    put(g, ")");
+}
+
+/// `(receiver op arg0)`.
+void emit_recv_op(mut GlslGen* g, string op, ExprIR* e) {
+    put(g, "(");
+    emit_expr(g, e.lhs);
+    put(g, op);
+    emit_arg(g, e, 0);
+    put(g, ")");
+}
+
+void emit_expr(mut GlslGen* g, u32 eid) {
+    ExprIR* e = g.m.expr_at(eid);
+    match (e.kind) {
+        ExprKindIR.Int => {
+            TypeIR* ty = g.m.type_at(e.ty);
+            put_u(g, e.uval);
+            if (ty.kind == TypeKind.Prim) {
+                if (ty.name == "u32" || ty.name == "usize") put(g, "u");
+                else if (ty.name == "f32") put(g, ".0");
+            }
+        },
+        ExprKindIR.Float => {
+            put(g, e.text);
+        },
+        ExprKindIR.Bool => {
+            if (e.flag) put(g, "true");
+            else put(g, "false");
+        },
+        ExprKindIR.Local => {
+            if (e.text == g.push_param) {
+                put(g, "_vx_u");
+            } else if (e.text == g.vin_param) {
+                put(g, "_vx_vin");
+            } else {
+                put_ident(g, e.text);
+            }
+        },
+        ExprKindIR.Global => {
+            // Module constants are inlined.
+            mut bool found = false;
+            for (gl in g.m.globals) {
+                if (gl.name == e.text && !gl.mutable && gl.init >= 0 && g.depth <= 16) {
+                    g.depth += 1;
+                    put(g, "(");
+                    emit_expr(g, gl.init as u32);
+                    put(g, ")");
+                    g.depth -= 1;
+                    found = true;
+                    break;
+                }
+            }
+            if (!found) unsupported(g, e.span, "this global cannot be used in a shader");
+        },
+        ExprKindIR.EnumVariant => {
+            reflect.append_i64(&mut g.out, e.ival);
+        },
+        ExprKindIR.Unary => {
+            if (e.text == "*") {
+                emit_expr(g, e.lhs);
+                return;
+            }
+            put(g, "(");
+            put(g, e.text);
+            emit_expr(g, e.lhs);
+            put(g, ")");
+        },
+        ExprKindIR.Binary => {
+            TypeIR* lt = g.m.type_at(g.m.expr_at(e.lhs).ty);
+            if (e.text == "%" && lt.kind == TypeKind.Prim && (lt.name == "i32" || lt.name == "isize" || lt.name == "f32")) {
+                // `%` keeps the sign of the dividend; GLSL leaves negative `%` undefined.
+                put(g, "_vx_rem(");
+                emit_expr(g, e.lhs);
+                put(g, ", ");
+                emit_expr(g, e.rhs);
+                put(g, ")");
+                return;
+            }
+            put(g, "(");
+            emit_expr(g, e.lhs);
+            put(g, " ");
+            put(g, e.text);
+            put(g, " ");
+            emit_expr(g, e.rhs);
+            put(g, ")");
+        },
+        ExprKindIR.Assign => {
+            // `e.text` is the compound operator without `=` (empty for a plain assignment).
+            emit_expr(g, e.lhs);
+            put(g, " ");
+            if (e.text != "=") put(g, e.text);
+            put(g, "= ");
+            emit_expr(g, e.rhs);
+        },
+        ExprKindIR.Cast => {
+            emit_glsl_type(g, e.ty);
+            put(g, "(");
+            emit_expr(g, e.lhs);
+            put(g, ")");
+        },
+        ExprKindIR.Field => {
+            emit_expr(g, e.lhs);
+            put(g, ".");
+            put_ident(g, e.text);
+        },
+        ExprKindIR.Index => {
+            emit_expr(g, e.lhs);
+            put(g, "[");
+            emit_expr(g, e.rhs);
+            put(g, "]");
+        },
+        ExprKindIR.ArrayLit => {
+            emit_value_type(g, e.ty);
+            put(g, "(");
+            emit_list(g, e.args);
+            put(g, ")");
+        },
+        ExprKindIR.StructLit => {
+            emit_struct_lit(g, e);
+        },
+        ExprKindIR.Call => {
+            emit_call(g, e);
+        },
+        else => {
+            unsupported(g, e.span, "this expression is not supported");
+            put(g, "0");
+        },
+    }
+}
+
+void emit_struct_lit(mut GlslGen* g, ExprIR* e) {
+    TypeIR* ty = g.m.type_at(e.ty);
+    if (ty.owner == "gpu.shader" && ty.name == "RayHit") {
+        g.rt_only = true;
+        put(g, "0");
+        return;
+    }
+    emit_glsl_type(g, e.ty);
+    put(g, "(");
+    u32 vl = reflect.vec_lanes(ty);
+    bool is_ray = ty.owner == "std.math.geom" && ty.name == "Ray";
+    if (vl > 0 || is_ray) {
+        string[4] mut comps = ["x", "y", "z", "w"];
+        mut usize n = vl as usize;
+        if (is_ray) {
+            comps = ["origin", "dir", "", ""];
+            n = 2;
+        }
+        for (ci in 0 as usize..n) {
+            if (ci > 0) put(g, ", ");
+            mut bool found = false;
+            for (ni, fname in e.field_names) {
+                if (fname == comps[ci]) {
+                    emit_expr(g, e.args[ni]);
+                    found = true;
+                    break;
+                }
+            }
+            if (!found) {
+                if (is_ray) put(g, "vec3(0.0)");
+                else put(g, "0.0");
+            }
+        }
+    } else if (ty.local >= 0) {
+        StructIR* s = &g.m.structs[ty.local as usize];
+        for (fi, fl in s.fields) {
+            if (fi > 0) put(g, ", ");
+            mut bool found = false;
+            for (ni, fname in e.field_names) {
+                if (fname == fl.name) {
+                    emit_expr(g, e.args[ni]);
+                    found = true;
+                    break;
+                }
+            }
+            if (!found) emit_zero(g, fl.ty);
+        }
+    } else {
+        unsupported(g, e.span, "this struct literal is not supported");
+    }
+    put(g, ")");
+}
+
+void emit_vec_method(mut GlslGen* g, ExprIR* e) {
+    string n = e.text;
+    if (n == "add") { emit_recv_op(g, " + ", e); return; }
+    if (n == "sub") { emit_recv_op(g, " - ", e); return; }
+    if (n == "mul" || n == "scale") { emit_recv_op(g, " * ", e); return; }
+    if (n == "neg") { put(g, "(-"); emit_expr(g, e.lhs); put(g, ")"); return; }
+    if (n == "length_sq") { put(g, "_vx_len_sq("); emit_expr(g, e.lhs); put(g, ")"); return; }
+    if (n == "xyz") { put(g, "("); emit_expr(g, e.lhs); put(g, ").xyz"); return; }
+    if (n == "cross") {
+        TypeIR* rt = g.m.type_at(e.ty);
+        if (rt.kind == TypeKind.Prim) emit_recv_fn(g, "_vx_cross2", e);
+        else emit_recv_fn(g, "cross", e);
+        return;
+    }
+    if (n == "distance_sq") { emit_recv_fn(g, "_vx_dist_sq", e); return; }
+    if (n == "project") { emit_recv_fn(g, "_vx_project", e); return; }
+    if (n == "lerp") { emit_recv_fn(g, "mix", e); return; }
+    if (n == "dot" || n == "length" || n == "normalize" || n == "distance" || n == "min" || n == "max" ||
+        n == "abs" || n == "reflect") {
+        emit_recv_fn(g, n, e);
+        return;
+    }
+    unsupported(g, e.span, concat3("vector method `", n, "` is not supported"));
+}
+
+void emit_mat_method(mut GlslGen* g, ExprIR* e) {
+    string n = e.text;
+    if (n == "mul" || n == "mul_vec4" || n == "mul_vec3") { emit_recv_op(g, " * ", e); return; }
+    if (n == "transform_point" || n == "transform_vector") {
+        put(g, "(");
+        emit_expr(g, e.lhs);
+        put(g, " * vec4(");
+        emit_arg(g, e, 0);
+        if (n == "transform_point") put(g, ", 1.0)).xyz");
+        else put(g, ", 0.0)).xyz");
+        return;
+    }
+    if (n == "transpose" || n == "determinant") { emit_recv_fn(g, n, e); return; }
+    unsupported(g, e.span, concat3("matrix method `", n, "` is not supported"));
+}
+
+void emit_math_call(mut GlslGen* g, ExprIR* e, string name) {
+    mut string fn_name = "";
+    if (name == "sqrt" || name == "sin" || name == "cos" || name == "tan" || name == "asin" || name == "acos" ||
+        name == "atan" || name == "exp" || name == "log" || name == "log2" || name == "pow" || name == "floor" ||
+        name == "ceil" || name == "round" || name == "trunc" || name == "smoothstep") fn_name = name;
+    else if (name == "abs_f") fn_name = "abs";
+    else if (name == "min_f") fn_name = "min";
+    else if (name == "max_f") fn_name = "max";
+    else if (name == "clamp_f") fn_name = "clamp";
+    else if (name == "sign_f") fn_name = "sign";
+    else if (name == "lerp") fn_name = "mix";
+    else if (name == "fmod") fn_name = "_vx_rem";
+    else if (name == "atan2") fn_name = "atan";
+    else if (name == "log10") fn_name = "_vx_log10";
+    else if (name == "deg_to_rad") fn_name = "radians";
+    else if (name == "rad_to_deg") fn_name = "degrees";
+    else unsupported(g, e.span, concat3("`std.math.", name, "` is not supported"));
+    emit_fn(g, fn_name, e.args);
+}
+
+void emit_vec_constructor(mut GlslGen* g, ExprIR* e, string name) {
+    if (name == "vec2" || name == "vec3" || name == "vec4") { emit_fn(g, name, e.args); return; }
+    mut string ty = "vec4";
+    if (string.starts_with(name, "vec2")) ty = "vec2";
+    else if (string.starts_with(name, "vec3")) ty = "vec3";
+    if (string.ends_with(name, "_zero")) { put(g, ty); put(g, "(0.0)"); return; }
+    if (string.ends_with(name, "_one")) { put(g, ty); put(g, "(1.0)"); return; }
+    if (string.ends_with(name, "_splat")) { emit_fn(g, ty, e.args); return; }
+    if (name == "from_vec3") { emit_fn(g, "vec4", e.args); return; }
+    unsupported(g, e.span, concat3("`std.math.vec.", name, "` is not supported"));
+}
+
+void emit_call(mut GlslGen* g, ExprIR* e) {
+    // Method call (`e.text` is method name, `e.owner` is owning module, `e.lhs` is receiver)
+    if (e.text.len > 0) {
+        if (e.owner == "std.math.vec") { emit_vec_method(g, e); return; }
+        if (e.owner == "std.math.mat") { emit_mat_method(g, e); return; }
+        if (e.owner == "gpu.shader") {
+            if (e.text == "is_valid") { put(g, "("); emit_expr(g, e.lhs); put(g, " != 0u)"); return; }
+            if (e.text == "index") { put(g, "("); emit_expr(g, e.lhs); put(g, " & 0x00FFFFFFu)"); return; }
+            if (e.text == "generation") { put(g, "(("); emit_expr(g, e.lhs); put(g, " >> 24) & 255u)"); return; }
+        }
+        if (e.owner == "std.math.geom" && e.text == "at") {
+            put(g, "_vx_ray_at(");
+            emit_expr(g, e.lhs);
+            put(g, ", ");
+            emit_arg(g, e, 0);
+            put(g, ")");
+            return;
+        }
+        if (e.owner != g.m.path) unsupported(g, e.span, concat3("method `", e.text, "` is not supported"));
+        put_ident(g, e.text);
+        put(g, "(");
+        emit_expr(g, e.lhs);
+        for (a in e.args) {
+            put(g, ", ");
+            emit_expr(g, a);
+        }
+        put(g, ")");
+        return;
+    }
+
+    // Free function call
+    ExprIR* callee = g.m.expr_at(e.lhs);
+    if (callee.kind == ExprKindIR.Func) {
+        if (callee.owner == "std.math.vec") { emit_vec_constructor(g, e, callee.text); return; }
+        if (callee.owner == "std.math") { emit_math_call(g, e, callee.text); return; }
+        if (callee.owner == "std.math.mat") {
+            if (callee.text == "identity") put(g, "mat4(1.0)");
+            else if (callee.text == "mat3_identity") put(g, "mat3(1.0)");
+            else unsupported(g, e.span, concat3("`std.math.mat.", callee.text, "` is not supported"));
+            return;
+        }
+        if (callee.owner == "gpu.shader") { emit_gpu_intrinsic(g, callee.text, e, callee); return; }
+        if (callee.owner != g.m.path) unsupported(g, e.span, concat3("function `", callee.text, "` is not supported"));
+        put_ident(g, callee.text);
+        put(g, "(");
+        emit_list(g, e.args);
+        put(g, ")");
+        return;
+    }
+    unsupported(g, e.span, "only direct function calls are supported");
+    put(g, "0");
+}
+
+// ----- Storage buffers: one `uint data[]` view per push field, assembled with the C23 layout -----
+
+void put_word_ref(mut GlslGen* g, string field, string base, u32 offset) {
+    put(g, "_vx_buf_");
+    put(g, field);
+    put(g, ".data[");
+    put(g, base);
+    if (offset > 0) {
+        put(g, " + ");
+        put_u(g, offset as u64);
+        put(g, "u");
+    }
+    put(g, "]");
+}
+
+/// True for types stored as one buffer word.
+bool is_single_word(ModuleIR* m, u32 tid) {
+    TypeIR* ty = m.type_at(tid);
+    if (ty.kind == TypeKind.Prim || ty.kind == TypeKind.Enum) return true;
+    if (ty.kind == TypeKind.Distinct) return is_single_word(m, ty.elem);
+    mut u32 hk = 0;
+    return reflect.is_handle_type(ty, &mut hk);
+}
+
+/// Opens the conversion from a `uint` word to the word type `tid`; returns the closing text.
+string open_from_word(mut GlslGen* g, u32 tid) {
+    TypeIR* ty = g.m.type_at(tid);
+    if (ty.kind == TypeKind.Distinct) return open_from_word(g, ty.elem);
+    if (ty.kind == TypeKind.Prim && ty.name == "f32") { put(g, "uintBitsToFloat("); return ")"; }
+    if ((ty.kind == TypeKind.Prim && (ty.name == "i32" || ty.name == "isize")) || ty.kind == TypeKind.Enum) {
+        put(g, "int(");
+        return ")";
+    }
+    return "";
+}
+
+string open_to_word(mut GlslGen* g, u32 tid) {
+    TypeIR* ty = g.m.type_at(tid);
+    if (ty.kind == TypeKind.Distinct) return open_to_word(g, ty.elem);
+    if (ty.kind == TypeKind.Prim && ty.name == "f32") { put(g, "floatBitsToUint("); return ")"; }
+    if ((ty.kind == TypeKind.Prim && (ty.name == "i32" || ty.name == "isize")) || ty.kind == TypeKind.Enum) {
+        put(g, "uint(");
+        return ")";
+    }
+    return "";
+}
+
+void emit_float_words(mut GlslGen* g, string field, u32 offset, u32 n) {
+    for (i in 0 as u32..n) {
+        if (i > 0) put(g, ", ");
+        put(g, "uintBitsToFloat(");
+        put_word_ref(g, field, "_vx_w", offset + i);
+        put(g, ")");
+    }
+}
+
+/// An expression building a value of type `tid` from the words at `_vx_w + offset`.
+void emit_load_value(mut GlslGen* g, string field, u32 tid, u32 offset) {
+    TypeIR* ty = g.m.type_at(tid);
+    if (is_single_word(g.m, tid)) {
+        string close = open_from_word(g, tid);
+        put_word_ref(g, field, "_vx_w", offset);
+        put(g, close);
+        return;
+    }
+    if (ty.kind == TypeKind.Distinct) { emit_load_value(g, field, ty.elem, offset); return; }
+    if (ty.kind == TypeKind.Array) {
+        reflect.LayoutInfo el = reflect.c_layout(g.m, ty.elem);
+        emit_value_type(g, tid);
+        put(g, "(");
+        for (i in 0 as u64..ty.len) {
+            if (i > 0) put(g, ", ");
+            emit_load_value(g, field, ty.elem, offset + (i as u32) * (el.size / 4));
+        }
+        put(g, ")");
+        return;
+    }
+    u32 vl = reflect.vec_lanes(ty);
+    u32 md = reflect.mat_dim(ty);
+    if (vl > 0 || md > 0) {
+        mut u32 n = vl;
+        if (md > 0) n = md * md;
+        emit_glsl_type(g, tid);
+        put(g, "(");
+        emit_float_words(g, field, offset, n);
+        put(g, ")");
+        return;
+    }
+    if (ty.owner == "std.math.geom" && ty.name == "Ray") {
+        put(g, "_vx_Ray(vec3(");
+        emit_float_words(g, field, offset, 3);
+        put(g, "), vec3(");
+        emit_float_words(g, field, offset + 3, 3);
+        put(g, "))");
+        return;
+    }
+    if (ty.local >= 0) {
+        emit_glsl_type(g, tid);
+        put(g, "(");
+        mut u32 off = 0;
+        for (fi, fl in g.m.structs[ty.local as usize].fields) {
+            if (fi > 0) put(g, ", ");
+            reflect.LayoutInfo l = reflect.c_layout(g.m, fl.ty);
+            off = reflect.align_up(off, l.align);
+            emit_load_value(g, field, fl.ty, offset + off / 4);
+            off += l.size;
+        }
+        put(g, ")");
+        return;
+    }
+    unsupported(g, Span {}, "this buffer element type is not supported");
+}
+
+/// `data[...] = words of `path``, one statement per word.
+void emit_store_value(mut GlslGen* g, string field, u32 tid, u32 offset, string path) {
+    TypeIR* ty = g.m.type_at(tid);
+    if (is_single_word(g.m, tid)) {
+        put(g, "    ");
+        put_word_ref(g, field, "_vx_w", offset);
+        put(g, " = ");
+        string close = open_to_word(g, tid);
+        put(g, path);
+        put(g, close);
+        put(g, ";\n");
+        return;
+    }
+    if (ty.kind == TypeKind.Distinct) { emit_store_value(g, field, ty.elem, offset, path); return; }
+    if (ty.kind == TypeKind.Array) {
+        reflect.LayoutInfo el = reflect.c_layout(g.m, ty.elem);
+        for (i in 0 as u64..ty.len) {
+            emit_store_value(g, field, ty.elem, offset + (i as u32) * (el.size / 4), index_path(path, i as u32));
+        }
+        return;
+    }
+    u32 vl = reflect.vec_lanes(ty);
+    u32 md = reflect.mat_dim(ty);
+    if (vl > 0 || md > 0) {
+        mut u32 n = vl;
+        if (md > 0) n = md * md;
+        for (i in 0 as u32..n) {
+            put(g, "    ");
+            put_word_ref(g, field, "_vx_w", offset + i);
+            put(g, " = floatBitsToUint(");
+            if (md > 0) put(g, index_path(index_path(path, i / md), i % md));
+            else put(g, index_path(path, i));
+            put(g, ");\n");
+        }
+        return;
+    }
+    if (ty.owner == "std.math.geom" && ty.name == "Ray") {
+        for (i in 0 as u32..6) {
+            put(g, "    ");
+            put_word_ref(g, field, "_vx_w", offset + i);
+            put(g, " = floatBitsToUint(");
+            put(g, path);
+            if (i < 3) put(g, ".origin");
+            else put(g, ".dir");
+            put(g, index_path("", i % 3));
+            put(g, ");\n");
+        }
+        return;
+    }
+    if (ty.local >= 0) {
+        mut u32 off = 0;
+        for (fl in g.m.structs[ty.local as usize].fields) {
+            reflect.LayoutInfo l = reflect.c_layout(g.m, fl.ty);
+            off = reflect.align_up(off, l.align);
+            mut string suffix = fl.name;
+            if (is_reserved(suffix)) suffix = concat3(suffix, "_vx", "");
+            emit_store_value(g, field, fl.ty, offset + off / 4, concat3(path, ".", suffix));
+            off += l.size;
+        }
+        return;
+    }
+    unsupported(g, Span {}, "this buffer element type is not supported");
+}
+
+string index_path(string path, u32 i) {
+    mut StringBuilder s = builder.create(ctx.allocator);
+    _ = s.append(path);
+    _ = s.append("[");
+    reflect.append_u64(&mut s, i as u64);
+    _ = s.append("]");
+    return s.finish();
+}
+
+usize accessor_index(mut GlslGen* g, string field, u32 tid, bool is_store) {
+    for (i, a in g.accessors.items()) {
+        if (a.field == field && a.tid == tid && a.is_store == is_store) return i;
+    }
+    _ = g.accessors.push(Accessor { field: field, tid: tid, is_store: is_store });
+    return g.accessors.len() - 1;
+}
+
+void put_accessor_name(mut GlslGen* g, usize index) {
+    put(g, "_vx_buffer_access");
+    put_u(g, index as u64);
+}
+
+void emit_accessor(mut GlslGen* g, usize index, Accessor a) {
+    reflect.LayoutInfo l = reflect.c_layout(g.m, a.tid);
+    if (a.is_store) {
+        put(g, "void ");
+        put_accessor_name(g, index);
+        put(g, "(uint _vx_i, ");
+        emit_glsl_type(g, a.tid);
+        put(g, " _vx_v");
+        emit_array_suffix(g, a.tid);
+        put(g, ") {\n    uint _vx_w = _vx_i * ");
+        put_u(g, (l.size / 4) as u64);
+        put(g, "u;\n");
+        emit_store_value(g, a.field, a.tid, 0, "_vx_v");
+        put(g, "}\n");
+    } else {
+        emit_value_type(g, a.tid);
+        put(g, " ");
+        put_accessor_name(g, index);
+        put(g, "(uint _vx_i) {\n    uint _vx_w = _vx_i * ");
+        put_u(g, (l.size / 4) as u64);
+        put(g, "u;\n    return ");
+        emit_load_value(g, a.field, a.tid, 0);
+        put(g, ";\n}\n");
+    }
+}
+
+/// `uint(index)`, the word index of a one-word element.
+void emit_index(mut GlslGen* g, ExprIR* e, usize i) {
+    put(g, "uint(");
+    emit_arg(g, e, i);
+    put(g, ")");
+}
+
+void emit_buffer_load(mut GlslGen* g, ExprIR* e) {
+    string field = resource_field(g, e, 0);
+    if (is_single_word(g.m, e.ty)) {
+        string close = open_from_word(g, e.ty);
+        put(g, "_vx_buf_");
+        put(g, field);
+        put(g, ".data[");
+        emit_index(g, e, 1);
+        put(g, "]");
+        put(g, close);
+        return;
+    }
+    put_accessor_name(g, accessor_index(g, field, e.ty, false));
+    put(g, "(");
+    emit_index(g, e, 1);
+    put(g, ")");
+}
+
+void emit_buffer_store(mut GlslGen* g, ExprIR* e) {
+    string field = resource_field(g, e, 0);
+    if (e.args.len < 3) return;
+    u32 tid = g.m.expr_at(e.args[2]).ty;
+    if (is_single_word(g.m, tid)) {
+        put(g, "_vx_buf_");
+        put(g, field);
+        put(g, ".data[");
+        emit_index(g, e, 1);
+        put(g, "] = ");
+        string close = open_to_word(g, tid);
+        emit_arg(g, e, 2);
+        put(g, close);
+        return;
+    }
+    put_accessor_name(g, accessor_index(g, field, tid, true));
+    put(g, "(");
+    emit_index(g, e, 1);
+    put(g, ", ");
+    emit_arg(g, e, 2);
+    put(g, ")");
+}
+
+void emit_atomic(mut GlslGen* g, ExprIR* e, string name) {
+    string field = resource_field(g, e, 0);
+    bool signed_result = name == "atomic_add_i32";
+    if (signed_result) put(g, "int(");
+    if (name == "atomic_add_u32" || name == "atomic_add_i32") put(g, "atomicAdd(");
+    else if (name == "atomic_min_u32") put(g, "atomicMin(");
+    else if (name == "atomic_max_u32") put(g, "atomicMax(");
+    else if (name == "atomic_exch_u32") put(g, "atomicExchange(");
+    else if (name == "atomic_cas_u32") put(g, "atomicCompSwap(");
+    else unsupported(g, e.span, concat3("`gpu.", name, "` is not supported"));
+    put(g, "_vx_buf_");
+    put(g, field);
+    put(g, ".data[");
+    emit_index(g, e, 1);
+    put(g, "]");
+    for (i in 2 as usize..e.args.len) {
+        put(g, ", uint(");
+        emit_arg(g, e, i);
+        put(g, ")");
+    }
+    put(g, ")");
+    if (signed_result) put(g, ")");
+}
+
+void emit_texel_coord(mut GlslGen* g, ExprIR* e) {
+    put(g, "ivec2(");
+    emit_arg(g, e, 1);
+    put(g, ", ");
+    emit_arg(g, e, 2);
+    put(g, ")");
+}
+
+void emit_gpu_intrinsic(mut GlslGen* g, string name, ExprIR* e, ExprIR* callee) {
+    if (name == "global_id" || name == "local_id" || name == "group_id" || name == "num_groups") {
+        mut string gl_var = "gl_GlobalInvocationID";
+        if (name == "local_id") gl_var = "gl_LocalInvocationID";
+        else if (name == "group_id") gl_var = "gl_WorkGroupID";
+        else if (name == "num_groups") gl_var = "gl_NumWorkGroups";
+        put(g, gl_var);
+        ExprIR* dim = g.m.expr_at(e.args[0]);
+        if (dim.kind == ExprKindIR.Int && dim.uval < 3) {
+            if (dim.uval == 0) put(g, ".x");
+            else if (dim.uval == 1) put(g, ".y");
+            else put(g, ".z");
+        } else {
+            put(g, "[");
+            emit_arg(g, e, 0);
+            put(g, "]");
+        }
+        return;
+    }
+    if (name == "vertex_index") { put(g, "uint(gl_VertexID)"); return; }
+    if (name == "instance_index") { put(g, "uint(gl_InstanceID)"); return; }
+    if (name == "barrier") { put(g, "memoryBarrierBuffer(); barrier()"); return; }
+    if (name == "discard") { put(g, "discard"); return; }
+    if (string.starts_with(name, "ddx")) { emit_fn(g, "dFdx", e.args); return; }
+    if (string.starts_with(name, "ddy")) { emit_fn(g, "dFdy", e.args); return; }
+    if (name == "sample" || name == "sample_lod" || name == "sample_cube") {
+        string field = resource_field(g, e, 0);
+        if (name == "sample_lod") put(g, "textureLod(_vx_tex_");
+        else put(g, "texture(_vx_tex_");
+        put(g, field);
+        put(g, ", ");
+        emit_arg(g, e, 2);
+        if (name == "sample_lod") {
+            put(g, ", ");
+            emit_arg(g, e, 3);
+        }
+        put(g, ")");
+        return;
+    }
+    if (name == "texel_fetch") {
+        string field = resource_field(g, e, 0);
+        put(g, "texelFetch(_vx_tex_");
+        put(g, field);
+        put(g, ", ");
+        emit_texel_coord(g, e);
+        put(g, ", ");
+        emit_arg(g, e, 3);
+        put(g, ")");
+        return;
+    }
+    if (name == "image_load" || name == "image_store") {
+        string field = resource_field(g, e, 0);
+        if (name == "image_load") put(g, "imageLoad(_vx_img_");
+        else put(g, "imageStore(_vx_img_");
+        put(g, field);
+        put(g, ", ");
+        emit_texel_coord(g, e);
+        if (name == "image_store") {
+            put(g, ", ");
+            emit_arg(g, e, 3);
+        }
+        put(g, ")");
+        return;
+    }
+    if (string.starts_with(name, "buffer_load")) { emit_buffer_load(g, e); return; }
+    if (string.starts_with(name, "buffer_store")) { emit_buffer_store(g, e); return; }
+    if (string.starts_with(name, "buffer_len")) {
+        string field = resource_field(g, e, 0);
+        i64 elem = reflect.buffer_len_elem(g.m, e);
+        mut u32 words = 1;
+        if (elem >= 0) {
+            reflect.LayoutInfo l = reflect.c_layout(g.m, elem as u32);
+            words = l.size / 4;
+        }
+        put(g, "(uint(_vx_buf_");
+        put(g, field);
+        put(g, ".data.length()) / ");
+        put_u(g, words as u64);
+        put(g, "u)");
+        return;
+    }
+    if (string.starts_with(name, "atomic_")) { emit_atomic(g, e, name); return; }
+    if (name == "pack_handle") { emit_fn(g, "_vx_pack_handle", e.args); return; }
+    _ = callee;
+    // Everything else is ray tracing, which `Capabilities` reports as missing on OpenGL.
+    if (string.starts_with(name, "trace_ray") || string.starts_with(name, "launch_") ||
+        string.starts_with(name, "world_ray_") || string.starts_with(name, "ray_t_") ||
+        name == "instance_id" || name == "instance_custom_index" || name == "primitive_id" ||
+        name == "hit_kind" || name == "ignore_intersection" || name == "terminate_ray") {
+        g.rt_only = true;
+        put(g, "0");
+        return;
+    }
+    unsupported(g, e.span, concat3("`gpu.", name, "` is not supported"));
+    put(g, "0");
+}
+
+/// `_ = x;` on a plain name has no effect (and GLSL cannot name the push block on its own).
+bool is_effect_free(GlslGen* g, i64 eid) {
+    return eid >= 0 && g.m.expr_at(eid as u32).kind == ExprKindIR.Local;
+}
+
+void emit_stmt(mut GlslGen* g, u32 sid, bool is_entry) {
+    StmtIR* s = g.m.stmt_at(sid);
+    match (s.kind) {
+        StmtKindIR.Block => {
+            pad(g);
+            put(g, "{\n");
+            g.indent += 1;
+            for (sub in s.stmts) {
+                emit_stmt(g, sub, is_entry);
+            }
+            g.indent -= 1;
+            pad(g);
+            put(g, "}\n");
+        },
+        StmtKindIR.Var => {
+            pad(g);
+            emit_glsl_type(g, s.var_ty);
+            put(g, " ");
+            put_ident(g, s.name);
+            emit_array_suffix(g, s.var_ty);
+            put(g, " = ");
+            if (s.expr >= 0) emit_expr(g, s.expr as u32);
+            else emit_zero(g, s.var_ty);
+            put(g, ";\n");
+        },
+        StmtKindIR.Expr => {
+            pad(g);
+            emit_expr(g, s.expr as u32);
+            put(g, ";\n");
+        },
+        StmtKindIR.Discard => {
+            if (!is_effect_free(g, s.expr)) {
+                pad(g);
+                emit_expr(g, s.expr as u32);
+                put(g, ";\n");
+            }
+        },
+        StmtKindIR.Return => {
+            emit_return(g, s, is_entry);
+        },
+        StmtKindIR.If => {
+            pad(g);
+            put(g, "if (");
+            emit_expr(g, s.expr as u32);
+            put(g, ") {\n");
+            emit_nested(g, s.body, is_entry);
+            pad(g);
+            put(g, "}\n");
+            if (s.other_stmt >= 0) {
+                pad(g);
+                put(g, "else {\n");
+                emit_nested(g, s.other_stmt, is_entry);
+                pad(g);
+                put(g, "}\n");
+            }
+        },
+        StmtKindIR.While => {
+            pad(g);
+            put(g, "while (");
+            emit_expr(g, s.expr as u32);
+            put(g, ") {\n");
+            emit_nested(g, s.body, is_entry);
+            pad(g);
+            put(g, "}\n");
+        },
+        StmtKindIR.ForRange => {
+            // The end is evaluated once, as on the CPU.
+            g.temp += 1;
+            u32 id = g.temp;
+            pad(g);
+            put(g, "{\n");
+            g.indent += 1;
+            pad(g);
+            emit_glsl_type(g, s.var_ty);
+            put(g, " _vx_end");
+            put_u(g, id as u64);
+            put(g, " = ");
+            emit_expr(g, s.expr2 as u32);
+            put(g, ";\n");
+            pad(g);
+            put(g, "for (");
+            emit_glsl_type(g, s.var_ty);
+            put(g, " ");
+            put_ident(g, s.name);
+            put(g, " = ");
+            emit_expr(g, s.expr as u32);
+            put(g, "; ");
+            put_ident(g, s.name);
+            put(g, " < _vx_end");
+            put_u(g, id as u64);
+            put(g, "; ");
+            put_ident(g, s.name);
+            put(g, " += ");
+            emit_glsl_type(g, s.var_ty);
+            put(g, "(1)) {\n");
+            emit_nested(g, s.body, is_entry);
+            pad(g);
+            put(g, "}\n");
+            g.indent -= 1;
+            pad(g);
+            put(g, "}\n");
+        },
+        StmtKindIR.ForC => {
+            pad(g);
+            put(g, "{\n");
+            g.indent += 1;
+            if (s.other_stmt >= 0) emit_stmt(g, s.other_stmt as u32, is_entry);
+            pad(g);
+            put(g, "for (; ");
+            if (s.expr >= 0) emit_expr(g, s.expr as u32);
+            put(g, "; ");
+            if (s.expr2 >= 0) emit_expr(g, s.expr2 as u32);
+            put(g, ") {\n");
+            emit_nested(g, s.body, is_entry);
+            pad(g);
+            put(g, "}\n");
+            g.indent -= 1;
+            pad(g);
+            put(g, "}\n");
+        },
+        StmtKindIR.Match => {
+            emit_match(g, s, is_entry);
+        },
+        StmtKindIR.Break => { pad(g); put(g, "break;\n"); },
+        StmtKindIR.Continue => { pad(g); put(g, "continue;\n"); },
+        else => {
+            unsupported(g, s.span, "this statement is not supported");
+        },
+    }
+}
+
+void emit_nested(mut GlslGen* g, i64 sid, bool is_entry) {
+    if (sid < 0) return;
+    g.indent += 1;
+    emit_stmt(g, sid as u32, is_entry);
+    g.indent -= 1;
+}
+
+/// An `if` chain, not a `switch`: `break` inside an arm must leave the enclosing loop.
+void emit_match(mut GlslGen* g, StmtIR* s, bool is_entry) {
+    g.temp += 1;
+    u32 id = g.temp;
+    pad(g);
+    put(g, "{\n");
+    g.indent += 1;
+    pad(g);
+    emit_glsl_type(g, g.m.expr_at(s.expr as u32).ty);
+    put(g, " _vx_match");
+    put_u(g, id as u64);
+    put(g, " = ");
+    emit_expr(g, s.expr as u32);
+    put(g, ";\n");
+    mut bool first = true;
+    for (a in s.arms) {
+        pad(g);
+        if (!first) put(g, "else ");
+        if (a.pat_kind != 0) {
+            put(g, "if (_vx_match");
+            put_u(g, id as u64);
+            put(g, " == ");
+            if (a.pat_kind == 1) reflect.append_i64(&mut g.out, a.pat_val);
+            else emit_expr(g, a.pat_val as u32);
+            put(g, ") ");
+        }
+        put(g, "{\n");
+        emit_nested(g, a.body as i64, is_entry);
+        pad(g);
+        put(g, "}\n");
+        if (a.pat_kind == 0) break;
+        first = false;
+    }
+    g.indent -= 1;
+    pad(g);
+    put(g, "}\n");
+}
+
+void emit_return(mut GlslGen* g, StmtIR* s, bool is_entry) {
+    if (!is_entry) {
+        pad(g);
+        if (s.expr >= 0) {
+            put(g, "return ");
+            emit_expr(g, s.expr as u32);
+            put(g, ";\n");
+        } else {
+            put(g, "return;\n");
+        }
+        return;
+    }
+    if (g.stage == reflect.STAGE_VERTEX && s.expr >= 0 && g.vout_struct_idx >= 0) {
+        StructIR* vout = &g.m.structs[g.vout_struct_idx as usize];
+        pad(g);
+        put(g, "{\n");
+        pad(g);
+        put_ident(g, vout.name);
+        put(g, " _vx_ret = ");
+        emit_expr(g, s.expr as u32);
+        put(g, ";\n");
+        for (fl in vout.fields) {
+            var bi = reflect.get_attr_arg(fl.attrs, "builtin", "name");
+            if (bi.is_some() && bi.unwrap() == "position") {
+                pad(g);
+                put(g, "gl_Position = _vx_ret.");
+                put_ident(g, fl.name);
+                put(g, ";\n");
+                // `gpu` clip depth is [0, 1] and render targets are stored top row first on every
+                // backend. The OpenGL backend defines VX_GL_CLIP_CONTROL when glClipControl gives
+                // that natively; otherwise remap [0, 1] to GL's [-1, 1] and mirror Y here.
+                put(g, "#ifndef VX_GL_CLIP_CONTROL\n");
+                pad(g);
+                put(g, "gl_Position.z = 2.0 * gl_Position.z - gl_Position.w;\n");
+                pad(g);
+                put(g, "gl_Position.y = -gl_Position.y;\n");
+                put(g, "#endif\n");
+            } else if (bi.is_none()) {
+                pad(g);
+                put(g, "_vx_out_");
+                put(g, fl.name);
+                put(g, " = _vx_ret.");
+                put_ident(g, fl.name);
+                put(g, ";\n");
+            }
+        }
+        pad(g);
+        put(g, "return;\n");
+        pad(g);
+        put(g, "}\n");
+    } else if (g.stage == reflect.STAGE_FRAGMENT && s.expr >= 0) {
+        pad(g);
+        put(g, "{ _vx_frag_color = ");
+        emit_expr(g, s.expr as u32);
+        put(g, "; return; }\n");
+    } else {
+        pad(g);
+        put(g, "return;\n");
+    }
+}
+
+/// The helpers shaders may need that GLSL has no built-in for.
+void emit_preamble(mut GlslGen* g) {
+    put(g, "struct _vx_Ray { vec3 origin; vec3 dir; };\n");
+    put(g, "int _vx_rem(int a, int b) { return a - b * (a / b); }\n");
+    put(g, "float _vx_rem(float a, float b) { return a - b * trunc(a / b); }\n");
+    put(g, "float _vx_log10(float a) { return log2(a) * 0.30102999566; }\n");
+    put(g, "vec3 _vx_ray_at(_vx_Ray r, float t) { return r.origin + r.dir * t; }\n");
+    put(g, "float _vx_cross2(vec2 a, vec2 b) { return a.x * b.y - a.y * b.x; }\n");
+    put(g, "uint _vx_pack_handle(uint i, uint gen) { return ((gen & 255u) << 24) | (i & 0x00FFFFFFu); }\n");
+    string[] types = ["vec2", "vec3", "vec4"];
+    for (t in types) {
+        put(g, "float _vx_len_sq("); put(g, t); put(g, " a) { return dot(a, a); }\n");
+        put(g, "float _vx_dist_sq("); put(g, t); put(g, " a, "); put(g, t);
+        put(g, " b) { return dot(a - b, a - b); }\n");
+        put(g, t); put(g, " _vx_project("); put(g, t); put(g, " a, "); put(g, t);
+        put(g, " b) { return b * (dot(a, b) / dot(b, b)); }\n");
+    }
+    put(g, "\n");
+}
+
+/// True when some `gpu.<name>(u.field, ..)` call in the module names push field `field`.
+bool field_used_by(ModuleIR* m, string push_param, string field, string intrinsic) {
+    for (e in m.exprs) {
+        if (e.kind != ExprKindIR.Call || e.text.len != 0 || e.args.len == 0) continue;
+        ExprIR* callee = m.expr_at(e.lhs);
+        if (callee.kind != ExprKindIR.Func || callee.owner != "gpu.shader" || callee.text != intrinsic) continue;
+        ExprIR* a = m.expr_at(e.args[0]);
+        if (a.kind != ExprKindIR.Field || a.text != field) continue;
+        ExprIR* base = m.expr_at(a.lhs);
+        if (base.kind == ExprKindIR.Local && base.text == push_param) return true;
+    }
+    return false;
+}
+
+void emit_signature(mut GlslGen* g, FuncIR* hf) {
+    emit_value_type(g, hf.ret);
+    put(g, " ");
+    put_ident(g, hf.name);
+    put(g, "(");
+    for (pi, p in hf.params) {
+        if (pi > 0) put(g, ", ");
+        if (g.m.type_at(p.ty).kind == TypeKind.Ptr) {
+            unsupported(g, hf.span, "shader helper functions take values, not pointers");
+            put(g, "uint");
+        } else {
+            emit_glsl_type(g, p.ty);
+        }
+        put(g, " ");
+        put_ident(g, p.name);
+        emit_array_suffix(g, p.ty);
+    }
+    put(g, ")");
+}
+
+/// Emits complete GLSL source + reflection metadata for one shader entry point `f`.
+pub GlslOutput emit_entry(ModuleIR* m, FuncIR* f, u32 stage) {
+    mut u32 local_x = 1;
+    mut u32 local_y = 1;
+    mut u32 local_z = 1;
+    if (stage == reflect.STAGE_COMPUTE) {
+        var lx = reflect.get_attr_arg(f.attrs, "compute", "local_x");
+        var ly = reflect.get_attr_arg(f.attrs, "compute", "local_y");
+        var lz = reflect.get_attr_arg(f.attrs, "compute", "local_z");
+        if (lx.is_some()) local_x = reflect.parse_u32_or(lx.unwrap(), 64);
+        else local_x = 64;
+        if (ly.is_some()) local_y = reflect.parse_u32_or(ly.unwrap(), 1);
+        if (lz.is_some()) local_z = reflect.parse_u32_or(lz.unwrap(), 1);
+        if (local_x == 0) local_x = 64;
+        if (local_y == 0) local_y = 1;
+        if (local_z == 0) local_z = 1;
+    }
+
+    // Identify push-constant param and vertex/fragment input struct param
+    mut string push_param = "";
+    mut i64 push_struct_idx = -1;
+    mut string vin_param = "";
+    mut i64 vin_struct_idx = -1;
+    for (p in f.params) {
+        TypeIR* pt = m.type_at(p.ty);
+        if (pt.kind == TypeKind.Ptr) {
+            TypeIR* elem = m.type_at(pt.elem);
+            if (elem.kind == TypeKind.Struct && elem.local >= 0) {
+                StructIR* ps = &m.structs[elem.local as usize];
+                if (reflect.has_attr(ps.attrs, "push")) {
+                    push_param = p.name;
+                    push_struct_idx = elem.local;
+                }
+            }
+        } else if (pt.kind == TypeKind.Struct && pt.local >= 0) {
+            StructIR* ps = &m.structs[pt.local as usize];
+            if (reflect.has_attr(ps.attrs, "push")) {
+                push_param = p.name;
+                push_struct_idx = pt.local;
+            } else {
+                vin_param = p.name;
+                vin_struct_idx = pt.local;
+            }
+        }
+    }
+
+    mut i64 vout_struct_idx = -1;
+    TypeIR* ret_ty = m.type_at(f.ret);
+    if (ret_ty.kind == TypeKind.Struct && ret_ty.local >= 0) {
+        vout_struct_idx = ret_ty.local;
+    }
+
+    mut u32 push_size = 0;
+    mut GlslOutput res = GlslOutput {
+        local_x: local_x,
+        local_y: local_y,
+        local_z: local_z,
+    };
+    if (push_struct_idx >= 0) {
+        res.bindings = reflect.collect_push_bindings(m, &m.structs[push_struct_idx as usize], &mut push_size);
+    }
+    mut u32 vertex_stride = 0;
+    if (stage == reflect.STAGE_VERTEX && vin_struct_idx >= 0) {
+        res.vattrs = reflect.collect_vertex_attrs(m, &m.structs[vin_struct_idx as usize], &mut vertex_stride);
+    }
+    res.push_size = push_size;
+    res.vertex_stride = vertex_stride;
+    BindingInfo[] bindings = res.bindings;
+
+    mut GlslGen g = GlslGen {
+        m: m,
+        out: builder.create(ctx.allocator),
+        stage: stage,
+        push_param: push_param,
+        vin_param: vin_param,
+        push_struct_idx: push_struct_idx,
+        vin_struct_idx: vin_struct_idx,
+        vout_struct_idx: vout_struct_idx,
+        bindings: bindings,
+        accessors: list.create<Accessor>(ctx.allocator),
+    };
+
+    // OpenGL has no ray tracing stages.
+    if (stage != reflect.STAGE_VERTEX && stage != reflect.STAGE_FRAGMENT && stage != reflect.STAGE_COMPUTE) {
+        res.rt_only = true;
+        return res;
+    }
+
+    // The code is generated first: it decides which buffer accessors the header must declare.
+    mut List<usize> helpers = list.create<usize>(ctx.allocator);
+    reflect.collect_helpers(m, f.body, &mut helpers);
+    for (hi in helpers.items()) {
+        emit_signature(&mut g, &m.funcs[hi]);
+        put(&mut g, ";\n");
+    }
+    for (hi in helpers.items()) {
+        FuncIR* hf = &m.funcs[hi];
+        emit_signature(&mut g, hf);
+        put(&mut g, " {\n");
+        emit_nested(&mut g, hf.body, false);
+        put(&mut g, "}\n\n");
+    }
+    helpers.destroy();
+
+    // Entry point `void main()`
+    put(&mut g, "void main() {\n");
+    g.indent = 1;
+    if (vin_struct_idx >= 0) {
+        StructIR* vin = &m.structs[vin_struct_idx as usize];
+        pad(&mut g);
+        put_ident(&mut g, vin.name);
+        put(&mut g, " _vx_vin;\n");
+        for (fl in vin.fields) {
+            var bi = reflect.get_attr_arg(fl.attrs, "builtin", "name");
+            if (bi.is_some()) {
+                if (bi.unwrap() == "position" && stage == reflect.STAGE_FRAGMENT) {
+                    pad(&mut g);
+                    put(&mut g, "_vx_vin.");
+                    put_ident(&mut g, fl.name);
+                    put(&mut g, " = gl_FragCoord;\n");
+                }
+            } else {
+                pad(&mut g);
+                put(&mut g, "_vx_vin.");
+                put_ident(&mut g, fl.name);
+                if (stage == reflect.STAGE_VERTEX) put(&mut g, " = _vx_in_");
+                else put(&mut g, " = _vx_out_");
+                put(&mut g, fl.name);
+                put(&mut g, ";\n");
+            }
+        }
+    }
+    if (f.body >= 0) {
+        StmtIR* body = m.stmt_at(f.body as u32);
+        if (body.kind == StmtKindIR.Block) {
+            for (sub in body.stmts) {
+                emit_stmt(&mut g, sub, true);
+            }
+        } else {
+            emit_stmt(&mut g, f.body as u32, true);
+        }
+    }
+    put(&mut g, "}\n");
+    string code = g.out.finish();
+    g.out = builder.create(ctx.allocator);
+    g.indent = 0;
+
+    // ----- Header -----
+    put(&mut g, "#version 450 core\n");
+    bool has_push = push_struct_idx >= 0;
+    mut bool formatted_loads = false;
+    for (b in bindings) {
+        if (b.kind == reflect.BIND_TEXTURE && field_used_by(m, push_param, b.field_name, "image_load")) formatted_loads = true;
+    }
+    if (formatted_loads) put(&mut g, "#extension GL_EXT_shader_image_load_formatted : require\n");
+    put(&mut g, "// Generated by Vex `gpu` module kind from `");
+    put(&mut g, m.path);
+    put(&mut g, ".");
+    put(&mut g, f.name);
+    put(&mut g, "`\n\n");
+
+    if (stage == reflect.STAGE_COMPUTE) {
+        put(&mut g, "layout(local_size_x = ");
+        put_u(&mut g, local_x as u64);
+        put(&mut g, ", local_size_y = ");
+        put_u(&mut g, local_y as u64);
+        put(&mut g, ", local_size_z = ");
+        put_u(&mut g, local_z as u64);
+        put(&mut g, ") in;\n\n");
+    }
+    emit_preamble(&mut g);
+
+    // Local non-push structs. Ray tracing records never reach OpenGL.
+    for (si, st in m.structs) {
+        if (si as i64 == push_struct_idx) continue;
+        if (reflect.has_attr(st.attrs, "push") || reflect.has_attr(st.attrs, "payload") ||
+            reflect.has_attr(st.attrs, "hit_attrib")) continue;
+        put(&mut g, "struct ");
+        put_ident(&mut g, st.name);
+        put(&mut g, " {\n");
+        for (fl in st.fields) {
+            put(&mut g, "    ");
+            emit_glsl_type(&mut g, fl.ty);
+            put(&mut g, " ");
+            put_ident(&mut g, fl.name);
+            emit_array_suffix(&mut g, fl.ty);
+            put(&mut g, ";\n");
+        }
+        put(&mut g, "};\n\n");
+    }
+
+    // The push uniform block + emulated bindless samplers/images/SSBOs
+    if (has_push) {
+        StructIR* ps = &m.structs[push_struct_idx as usize];
+        put(&mut g, "layout(std140, binding = 0) uniform _vx_push_block {\n");
+        for (fl in ps.fields) {
+            put(&mut g, "    ");
+            emit_glsl_type(&mut g, fl.ty);
+            put(&mut g, " ");
+            put_ident(&mut g, fl.name);
+            emit_array_suffix(&mut g, fl.ty);
+            put(&mut g, ";\n");
+        }
+        put(&mut g, "} _vx_u;\n\n");
+
+        for (b in bindings) {
+            if (b.kind == reflect.BIND_TEXTURE) {
+                bool cube = field_used_by(m, push_param, b.field_name, "sample_cube");
+                bool loads = field_used_by(m, push_param, b.field_name, "image_load");
+                bool stores = field_used_by(m, push_param, b.field_name, "image_store");
+                bool sampled = cube || field_used_by(m, push_param, b.field_name, "sample") ||
+                    field_used_by(m, push_param, b.field_name, "sample_lod") ||
+                    field_used_by(m, push_param, b.field_name, "texel_fetch");
+                if (sampled || !(loads || stores)) {
+                    put(&mut g, "layout(binding = ");
+                    put_u(&mut g, b.slot as u64);
+                    if (cube) put(&mut g, ") uniform samplerCube _vx_tex_");
+                    else put(&mut g, ") uniform sampler2D _vx_tex_");
+                    put(&mut g, b.field_name);
+                    put(&mut g, ";\n");
+                }
+                if (loads || stores) {
+                    // Without a format qualifier, loads need the extension and stores `writeonly`.
+                    put(&mut g, "layout(binding = ");
+                    put_u(&mut g, b.slot as u64);
+                    put(&mut g, ") uniform ");
+                    if (!loads) put(&mut g, "writeonly ");
+                    put(&mut g, "image2D _vx_img_");
+                    put(&mut g, b.field_name);
+                    put(&mut g, ";\n");
+                }
+            } else if (b.kind == reflect.BIND_BUFFER) {
+                put(&mut g, "layout(std430, binding = ");
+                put_u(&mut g, b.slot as u64);
+                put(&mut g, ") buffer _vx_ssbo_");
+                put(&mut g, b.field_name);
+                put(&mut g, " { uint data[]; } _vx_buf_");
+                put(&mut g, b.field_name);
+                put(&mut g, ";\n");
+            }
+        }
+        if (bindings.len > 0) put(&mut g, "\n");
+    }
+
+    // Stage inputs & outputs
+    if (stage == reflect.STAGE_VERTEX) {
+        if (vin_struct_idx >= 0) emit_interface(&mut g, &m.structs[vin_struct_idx as usize], "in", "_vx_in_", false);
+        if (vout_struct_idx >= 0) emit_interface(&mut g, &m.structs[vout_struct_idx as usize], "out", "_vx_out_", true);
+        put(&mut g, "\n");
+    } else if (stage == reflect.STAGE_FRAGMENT) {
+        if (vin_struct_idx >= 0) emit_interface(&mut g, &m.structs[vin_struct_idx as usize], "in", "_vx_out_", true);
+        put(&mut g, "layout(location = 0) out vec4 _vx_frag_color;\n\n");
+    }
+
+    // Accessors may not add further accessors, so one pass is enough.
+    for (i, a in g.accessors.items()) {
+        emit_accessor(&mut g, i, a);
+    }
+    put(&mut g, code);
+    g.accessors.destroy();
+
+    res.unsupported = g.unsupported;
+    res.unsupported_span = g.unsupported_span;
+    res.rt_only = g.rt_only;
+    res.source = g.out.finish();
+    if (res.rt_only || res.unsupported.len > 0) res.source = "";
+    return res;
+}
+
+/// `layout(location = n) <dir> <type> <prefix><field>;` for every non-builtin field. Integer
+/// varyings between stages are `flat`.
+void emit_interface(mut GlslGen* g, StructIR* s, string dir, string prefix, bool varying) {
+    mut u32 next_loc = 0;
+    for (fl in s.fields) {
+        var bi = reflect.get_attr_arg(fl.attrs, "builtin", "name");
+        if (bi.is_some()) continue;
+        var la = reflect.get_attr_arg(fl.attrs, "location", "slot");
+        mut u32 loc = next_loc;
+        if (la.is_some()) loc = reflect.parse_u32_or(la.unwrap(), next_loc);
+        next_loc = loc + 1;
+        put(g, "layout(location = ");
+        put_u(g, loc as u64);
+        put(g, ") ");
+        TypeIR* ft = g.m.type_at(fl.ty);
+        if (varying && reflect.vec_lanes(ft) == 0 && !(ft.kind == TypeKind.Prim && ft.name == "f32")) put(g, "flat ");
+        put(g, dir);
+        put(g, " ");
+        emit_glsl_type(g, fl.ty);
+        put(g, " ");
+        put(g, prefix);
+        put(g, fl.name);
+        put(g, ";\n");
+    }
+}

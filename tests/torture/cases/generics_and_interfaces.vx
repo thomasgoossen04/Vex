@@ -1,0 +1,93 @@
+// torture: run
+// torture: expect_stdout: generics_and_interfaces ok
+
+module generics_and_interfaces;
+
+import std.io;
+
+interface Measurable {
+    int measure(self);
+    void bump(mut self, int delta);
+}
+
+struct Boxed : Measurable {
+    pub int value;
+}
+
+int measure(Boxed* self) {
+    return self.value;
+}
+
+void bump(mut Boxed* self, int delta) {
+    self.value += delta;
+}
+
+struct Empty : Measurable;
+
+int measure(Empty* self) {
+    return 42;
+}
+
+void bump(mut Empty* self, int delta) {
+    _ = delta;
+}
+
+struct Pair<A, B> {
+    pub A first;
+    pub B second;
+}
+
+struct Triple<A, B, C> {
+    pub Pair<A, B> ab;
+    pub C c;
+}
+
+Pair<B, A> swap_pair<A, B>(Pair<A, B> p) {
+    return Pair<B, A> { first: p.second, second: p.first };
+}
+
+T clamp_val<T: ord>(T v, T lo, T hi) {
+    if (v < lo) { return lo; }
+    if (v > hi) { return hi; }
+    return v;
+}
+
+T sum_two<T: num>(T a, T b) {
+    return a + b;
+}
+
+int measure_twice(mut Measurable m, int d) {
+    int before = m.measure();
+    m.bump(d);
+    return before + m.measure();
+}
+
+int main() {
+    Pair<int, f64> p = Pair<int, f64> { first: 10, second: 2.5 };
+    Pair<f64, int> q = swap_pair(p);
+    assert_eq(q.second, 10);
+
+    Triple<int, bool, Pair<u8, i64>> t = Triple<int, bool, Pair<u8, i64>> {
+        ab: Pair<int, bool> { first: 7, second: true },
+        c: Pair<u8, i64> { first: 3, second: 99 },
+    };
+    assert_eq(t.ab.first, 7);
+    assert(t.ab.second, "bool field");
+    assert_eq(t.c.second, 99);
+
+    assert_eq(clamp_val(50, 0, 10), 10);
+    assert_eq(clamp_val(-5, 0, 10), 0);
+    assert_eq(sum_two<i64>(100, 200), 300);
+
+    mut Boxed b = Boxed { value: 5 };
+    int b_res = measure_twice(&mut b, 7);
+    assert_eq(b_res, 5 + 12);
+    assert_eq(b.value, 12);
+
+    mut Empty e = Empty {};
+    int e_res = measure_twice(&mut e, 99);
+    assert_eq(e_res, 84);
+
+    io.println("generics_and_interfaces ok");
+    return 0;
+}

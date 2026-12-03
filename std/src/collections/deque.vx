@@ -1,0 +1,204 @@
+/// Growable double-ended queue (`Deque<T>`) implemented as a power-of-two circular buffer.
+///
+/// ```vex
+/// import std.collections.deque;
+/// import std.collections.deque.Deque;
+///
+/// mut Deque<int> q = deque.create<int>(ctx.allocator);
+/// defer q.destroy();
+/// q.push_back(2).unwrap();
+/// q.push_front(1).unwrap();
+/// ```
+module std.collections.deque;
+
+import std.core.*;
+import std.math;
+import std.mem;
+import std.mem.Allocator;
+import std.mem.AllocError;
+
+/// Two contiguous slices representing the logical contents of a `Deque<T>` in order (`first` then `second`).
+pub struct DequeSlices<T> {
+    pub T[] first;
+    pub T[] second;
+}
+
+/// A growable double-ended queue backed by a power-of-two ring buffer.
+pub struct Deque<T> {
+    pub mut Allocator alloc;
+    pub mut T[] buf;
+    pub usize head;
+    pub usize len;
+}
+
+/// Creates an empty `Deque<T>` backed by `alloc`. Release it with `destroy`.
+pub Deque<T> create<T>(mut Allocator alloc) {
+    return Deque<T> {
+        alloc: alloc,
+        head: 0,
+        len: 0,
+    };
+}
+
+/// Creates a `Deque<T>` with pre-allocated capacity for at least `initial_cap` elements.
+pub Result<Deque<T>, AllocError> with_capacity<T>(mut Allocator alloc, usize initial_cap) {
+    mut Deque<T> d = create<T>(alloc);
+    if (initial_cap > 0) {
+        try d.reserve(initial_cap);
+    }
+    return ok(d);
+}
+
+/// Frees the backing buffer of `self` to its allocator.
+pub void destroy<T>(mut Deque<T>* self) {
+    if (self.buf.len > 0) {
+        mem.free_slice<T>(self.alloc, self.buf);
+    }
+    self.buf = @slice(self.buf.ptr, 0);
+    self.head = 0;
+    self.len = 0;
+}
+
+/// Returns the number of elements in `self`.
+pub usize len<T>(Deque<T>* self) {
+    return self.len;
+}
+
+/// Returns `true` if `self` is empty.
+pub bool is_empty<T>(Deque<T>* self) {
+    return self.len == 0;
+}
+
+/// Returns the current allocated capacity.
+pub usize capacity<T>(Deque<T>* self) {
+    return self.buf.len;
+}
+
+/// Removes all elements from `self` without freeing the buffer.
+pub void clear<T>(mut Deque<T>* self) {
+    self.head = 0;
+    self.len = 0;
+}
+
+/// Ensures `self` has capacity for at least `additional` more elements.
+pub Status<AllocError> reserve<T>(mut Deque<T>* self, usize additional) {
+    usize needed = math.checked_add(self.len, additional) catch return Status.Err { error: AllocError.Overflow };
+    if (needed <= self.buf.len) return Status.Ok;
+
+    mut usize new_cap = max(self.buf.len, 8 as usize);
+    while (new_cap < needed) {
+        new_cap = math.checked_mul(new_cap, 2) catch return Status.Err { error: AllocError.Overflow };
+    }
+    assert(math.is_power_of_two(new_cap), "Deque capacity is power of 2");
+
+    mut T[] new_buf = try mem.alloc_slice<T>(self.alloc, new_cap);
+    if (self.len > 0) {
+        usize mask = self.buf.len - 1;
+        mut usize i = 0;
+        while (i < self.len) {
+            new_buf[i] = self.buf[(self.head + i) & mask];
+            i += 1;
+        }
+    }
+    if (self.buf.len > 0) {
+        mem.free_slice<T>(self.alloc, self.buf);
+    }
+    self.buf = new_buf;
+    self.head = 0;
+    return Status.Ok;
+}
+
+/// Appends `value` to the back of `self`.
+pub Status<AllocError> push_back<T>(mut Deque<T>* self, T value) {
+    try self.reserve(1);
+    usize mask = self.buf.len - 1;
+    usize idx = (self.head + self.len) & mask;
+    self.buf[idx] = value;
+    self.len += 1;
+    return Status.Ok;
+}
+
+/// Prepends `value` to the front of `self`.
+pub Status<AllocError> push_front<T>(mut Deque<T>* self, T value) {
+    try self.reserve(1);
+    usize mask = self.buf.len - 1;
+    self.head = (self.head + self.buf.len - 1) & mask;
+    self.buf[self.head] = value;
+    self.len += 1;
+    return Status.Ok;
+}
+
+/// Removes and returns the element at the front of `self`, or `Option.None` if empty.
+pub Option<T> pop_front<T>(mut Deque<T>* self) {
+    if (self.len == 0) return none();
+    usize mask = self.buf.len - 1;
+    T val = self.buf[self.head];
+    self.head = (self.head + 1) & mask;
+    self.len -= 1;
+    if (self.len == 0) self.head = 0;
+    return some(val);
+}
+
+/// Removes and returns the element at the back of `self`, or `Option.None` if empty.
+pub Option<T> pop_back<T>(mut Deque<T>* self) {
+    if (self.len == 0) return none();
+    usize mask = self.buf.len - 1;
+    self.len -= 1;
+    usize idx = (self.head + self.len) & mask;
+    T val = self.buf[idx];
+    if (self.len == 0) self.head = 0;
+    return some(val);
+}
+
+/// Returns a pointer to the front element, or `null` if empty.
+@borrow
+pub T? front<T>(Deque<T>* self) {
+    if (self.len == 0) return null;
+    return &self.buf[self.head];
+}
+
+/// Returns a pointer to the back element, or `null` if empty.
+@borrow
+pub T? back<T>(Deque<T>* self) {
+    if (self.len == 0) return null;
+    usize mask = self.buf.len - 1;
+    return &self.buf[(self.head + self.len - 1) & mask];
+}
+
+/// Returns a read-only pointer to logical element `index` (`0` = front), or `null` if `index >= self.len`.
+@borrow
+pub T? get<T>(Deque<T>* self, usize index) {
+    if (index >= self.len) return null;
+    usize mask = self.buf.len - 1;
+    return &self.buf[(self.head + index) & mask];
+}
+
+/// Returns a mutable pointer to logical element `index` (`0` = front), or `null` if `index >= self.len`.
+@borrow
+pub mut T? get_mut<T>(mut Deque<T>* self, usize index) {
+    if (index >= self.len) return null;
+    usize mask = self.buf.len - 1;
+    return &mut self.buf[(self.head + index) & mask];
+}
+
+/// Returns two contiguous slices `(first, second)` covering all elements of `self` in logical order.
+pub DequeSlices<T> as_slices<T>(Deque<T>* self) {
+    if (self.len == 0) {
+        return DequeSlices<T> {
+            first: self.buf[0..0],
+            second: self.buf[0..0],
+        };
+    }
+    usize avail_to_end = self.buf.len - self.head;
+    if (self.len <= avail_to_end) {
+        return DequeSlices<T> {
+            first: self.buf[self.head..(self.head + self.len)],
+            second: self.buf[0..0],
+        };
+    }
+    usize second_len = self.len - avail_to_end;
+    return DequeSlices<T> {
+        first: self.buf[self.head..self.buf.len],
+        second: self.buf[0..second_len],
+    };
+}

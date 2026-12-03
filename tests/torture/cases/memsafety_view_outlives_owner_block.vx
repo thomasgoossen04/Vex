@@ -1,0 +1,20 @@
+// torture: expect_fail
+// torture: expect_error: E0595
+// A @view may not be assigned to a variable that outlives the owner's block.
+
+module memsafety_view_outlives_owner_block;
+
+import std.collections.list;
+import std.collections.list.List;
+
+int main() {
+    int[1] none = [0];
+    int[] mut v = none;
+    {
+        mut List<int> xs = list.create<int>(ctx.allocator);
+        defer xs.destroy();
+        _ = xs.push(1);
+        v = xs.items();
+    }
+    return v[0];
+}

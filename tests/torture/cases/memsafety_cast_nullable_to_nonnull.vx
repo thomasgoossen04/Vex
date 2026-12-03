@@ -1,0 +1,9 @@
+// torture: known_unsound
+// Casting T? to T* skips the null check: null dereference segfaults.
+
+module memsafety_cast_nullable_to_nonnull;
+int main() {
+    int? p = null;
+    int* q = p as int*;
+    return *q;
+}

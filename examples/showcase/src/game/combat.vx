@@ -1,0 +1,66 @@
+module game.combat;
+
+import game.math.Vec2;
+
+pub enum Faction {
+    Hero = 1,
+    Monster = 2,
+    Neutral = 3,
+}
+
+pub enum Action {
+    Idle,
+    Move { Vec2 delta },
+    Attack { int power, bool critical },
+    Heal { int amount },
+}
+
+pub string faction_label(Faction f) {
+    match (f) {
+        Faction.Hero => return "Hero",
+        Faction.Monster => return "Monster",
+        Faction.Neutral => return "Neutral",
+    }
+}
+
+pub int effective_damage(Action a) {
+    match (a) {
+        Action.Attack { power, critical } => {
+            if (critical) {
+                return power * 2;
+            }
+            return power;
+        }
+        else => return 0,
+    }
+}
+
+pub void buff_action(mut Action* a, int bonus) {
+    match (a) {
+        Action.Attack { power, critical } => {
+            *power += bonus;
+            if (*power >= 25) {
+                *critical = true;
+            }
+        }
+        Action.Heal { amount } => {
+            *amount += bonus;
+        }
+        else => {}
+    }
+}
+
+test "tagged union pattern matching and pointer mutation" {
+    assert_eq(faction_label(Faction.Hero), "Hero");
+    assert_eq(Faction.Monster as int, 2);
+
+    mut Action act = Action.Attack { power: 15, critical: false };
+    assert_eq(effective_damage(act), 15);
+
+    // Mutate payload in-place via pointer match
+    buff_action(&mut act, 10);
+    assert_eq(effective_damage(act), 50);
+
+    Action idle = Action.Idle;
+    assert_eq(effective_damage(idle), 0);
+}

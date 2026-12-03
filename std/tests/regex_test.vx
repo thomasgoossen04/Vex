@@ -1,0 +1,68 @@
+module std.tests.regex_test;
+
+import std.collections.list.List;
+import std.core.*;
+import std.mem;
+import std.regex;
+import std.regex.Captures;
+import std.regex.Match;
+import std.regex.Regex;
+import std.regex.RegexError;
+
+test "regex literals anchors alternation and classes" {
+    mut Regex r1 = regex.compile(ctx.allocator, "^(foo|bar)[0-9]+$").unwrap();
+    defer r1.destroy();
+    assert(r1.is_match("foo123"));
+    assert(r1.is_match("bar0"));
+    assert(!r1.is_match("baz123"));
+    assert(!r1.is_match("foo123x"));
+
+    mut Regex r2 = regex.compile(ctx.allocator, "\\w+\\s*=\\s*\\d{2,4}").unwrap();
+    defer r2.destroy();
+    Match m = r2.find("prefix port = 8080 suffix").unwrap();
+    assert_eq(m.text, "port = 8080");
+    assert_eq(m.start, 7 as usize);
+    assert_eq(m.end, 18 as usize);
+}
+
+test "regex captures and non-greedy quantifiers" {
+    mut Regex re = regex.compile(ctx.allocator, "<([a-z]+)>(.*?)</([a-z]+)>").unwrap();
+    defer re.destroy();
+
+    Captures c = re.captures("<b>one</b><b>two</b>").unwrap();
+    assert_eq(c.len(), 4 as usize);
+    assert_eq(c.group(0).unwrap().text, "<b>one</b>");
+    assert_eq(c.group(1).unwrap().text, "b");
+    assert_eq(c.group(2).unwrap().text, "one");
+    assert_eq(c.group(3).unwrap().text, "b");
+}
+
+test "regex find_all and replace_all" {
+    mut Regex re = regex.compile(ctx.allocator, "[0-9]+").unwrap();
+    defer re.destroy();
+
+    mut List<Match> ms = re.find_all(ctx.allocator, "a1 b22 c333").unwrap();
+    defer ms.destroy();
+    assert_eq(ms.len(), 3 as usize);
+    assert_eq(ms.items()[0].text, "1");
+    assert_eq(ms.items()[1].text, "22");
+    assert_eq(ms.items()[2].text, "333");
+
+    string rep = re.replace_all(ctx.allocator, "a1 b22 c333", "#").unwrap();
+    defer mem.free_slice(ctx.allocator, @slice(rep.ptr as mut u8*, rep.len));
+    assert_eq(rep, "a# b# c#");
+}
+
+test "regex linear time pathological pattern" {
+    // Classic backtracking killer: (a+)+b against 30 'a's with no 'b' — completes instantly in Pike VM.
+    mut Regex re = regex.compile(ctx.allocator, "(a+)+b").unwrap();
+    defer re.destroy();
+    assert(!re.is_match("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"));
+    assert(re.is_match("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaab"));
+}
+
+test "regex syntax errors" {
+    assert_eq(regex.compile(ctx.allocator, "(abc").unwrap_err(), RegexError.UnclosedGroup);
+    assert_eq(regex.compile(ctx.allocator, "[a-z").unwrap_err(), RegexError.UnclosedClass);
+    assert_eq(regex.compile(ctx.allocator, "*abc").unwrap_err(), RegexError.InvalidQuantifier);
+}

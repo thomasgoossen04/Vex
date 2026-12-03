@@ -1,0 +1,11 @@
+// torture: known_unsound
+// Double free through mem.destroy(): not caught (glibc aborts at run time).
+
+module memsafety_double_free;
+import std.mem;
+int main() {
+    mut int* p = mem.create<int>(ctx.allocator).expect("oom");
+    mem.destroy(ctx.allocator, p);
+    mem.destroy(ctx.allocator, p);
+    return 0;
+}

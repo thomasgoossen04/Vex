@@ -1,0 +1,743 @@
+/// Pure-Vex compression and decompression: DEFLATE (RFC 1951), zlib (RFC 1950), and gzip
+/// (RFC 1952), over byte slices and `std.io.Reader` / `std.io.Writer`.
+///
+/// ```vex
+/// import std.compress;
+/// import std.mem;
+/// import std.string;
+///
+/// string msg = "hello hello hello vex compression!";
+/// mut u8[] gz = compress.gzip_compress(ctx.allocator, string.as_bytes(msg)).unwrap();
+/// defer mem.free_slice(ctx.allocator, gz);
+/// mut u8[] raw = compress.gzip_decompress(ctx.allocator, gz).unwrap();
+/// defer mem.free_slice(ctx.allocator, raw);
+/// assert_eq(string.from_bytes(raw), msg);
+/// ```
+module std.compress;
+
+import std.bytes;
+import std.collections.list;
+import std.collections.list.List;
+import std.core.*;
+import std.hash;
+import std.io;
+import std.io.IoError;
+import std.mem;
+import std.mem.Allocator;
+
+/// Default maximum decompressed output size (64 MiB) to guard against zip bombs.
+pub usize DEFAULT_MAX_OUTPUT = 64 * 1024 * 1024;
+
+/// Compression effort level.
+pub enum Level {
+    /// Stored uncompressed blocks (`BTYPE = 0`).
+    None,
+    /// Fast LZ77 + fixed Huffman (`BTYPE = 1`).
+    Fast,
+    /// Standard LZ77 + fixed Huffman (`BTYPE = 1`).
+    Default,
+}
+
+/// Errors returned by compression and decompression functions.
+pub enum CompressError {
+    InvalidHeader,
+    InvalidData,
+    ChecksumMismatch,
+    UnexpectedEof,
+    OutputTooLarge,
+    OutOfMemory,
+    Io,
+}
+
+// ----- Adler-32 (RFC 1950) -----
+
+/// Computes the Adler-32 checksum of `data`.
+pub u32 adler32(u8[] data) {
+    return adler32_update(1, data);
+}
+
+/// Updates a running Adler-32 checksum with `data`.
+pub u32 adler32_update(u32 init, u8[] data) {
+    u32 MOD = 65521;
+    mut u32 s1 = init & 0xFFFF;
+    mut u32 s2 = (init >> 16) & 0xFFFF;
+    for (b in data) {
+        s1 = (s1 + (b as u32)) % MOD;
+        s2 = (s2 + s1) % MOD;
+    }
+    return (s2 << 16) | s1;
+}
+
+// ----- RFC 1951 lookup tables -----
+
+u16[29] LEN_BASE = [
+    3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31,
+    35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258,
+];
+
+u8[29] LEN_EXTRA = [
+    0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2,
+    3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0,
+];
+
+u16[30] DIST_BASE = [
+    1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193,
+    257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577,
+];
+
+u8[30] DIST_EXTRA = [
+    0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6,
+    7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13,
+];
+
+usize[19] CLEN_ORDER = [
+    16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15,
+];
+
+// ----- LSB-first BitReader -----
+
+struct BitReader {
+    u8[] data;
+    usize byte_pos;
+    u32 bit_buf;
+    u32 bit_cnt;
+}
+
+Result<u32, CompressError> br_read_bits(mut BitReader* br, u32 n) {
+    assert(n <= 24, "compress: bit read > 24");
+    while (br.bit_cnt < n) {
+        if (br.byte_pos >= br.data.len) return err(CompressError.UnexpectedEof);
+        br.bit_buf |= (br.data[br.byte_pos] as u32) << br.bit_cnt;
+        br.byte_pos += 1;
+        br.bit_cnt += 8;
+    }
+    u32 mask = ((1 as u32) << n) - 1;
+    u32 val = br.bit_buf & mask;
+    br.bit_buf >>= n;
+    br.bit_cnt -= n;
+    return ok(val);
+}
+
+void br_align_byte(mut BitReader* br) {
+    u32 drop = br.bit_cnt & 7;
+    br.bit_buf >>= drop;
+    br.bit_cnt -= drop;
+}
+
+Result<u8, CompressError> br_read_byte(mut BitReader* br) {
+    if (br.bit_cnt >= 8) {
+        u8 b = (br.bit_buf & 0xFF) as u8;
+        br.bit_buf >>= 8;
+        br.bit_cnt -= 8;
+        return ok(b);
+    }
+    if (br.byte_pos >= br.data.len) return err(CompressError.UnexpectedEof);
+    u8 b = br.data[br.byte_pos];
+    br.byte_pos += 1;
+    return ok(b);
+}
+
+// ----- Canonical Huffman decoder (RFC 1951) -----
+
+struct HuffTable {
+    u16[16] count;
+    u16[288] sym;
+}
+
+Status<CompressError> build_huff(mut HuffTable* h, u8[] lengths, usize nsyms) {
+    for (i in 0..16 as usize) { h.count[i] = 0; }
+    for (i in 0..nsyms) {
+        u8 l = lengths[i];
+        if (l > 15) return Status.Err { error: CompressError.InvalidData };
+        h.count[l as usize] += 1;
+    }
+    if (h.count[0] as usize == nsyms) return Status.Ok;
+
+    mut i32 left = 1;
+    for (len in 1..16 as usize) {
+        left <<= 1;
+        left -= h.count[len] as i32;
+        if (left < 0) return Status.Err { error: CompressError.InvalidData };
+    }
+
+    mut u16[16] offs = [];
+    offs[1] = 0;
+    for (len in 1..15 as usize) {
+        offs[len + 1] = offs[len] + h.count[len];
+    }
+    for (i in 0..nsyms) {
+        u8 l = lengths[i];
+        if (l != 0) {
+            usize lu = l as usize;
+            h.sym[offs[lu] as usize] = i as u16;
+            offs[lu] += 1;
+        }
+    }
+    return Status.Ok;
+}
+
+Result<u16, CompressError> decode_huff(mut BitReader* br, HuffTable* h) {
+    mut i32 code = 0;
+    mut i32 first = 0;
+    mut i32 index = 0;
+    for (len in 1..16 as usize) {
+        u32 b = try br_read_bits(br, 1);
+        code |= b as i32;
+        i32 cnt = h.count[len] as i32;
+        if (code - cnt < first) {
+            return ok(h.sym[(index + (code - first)) as usize]);
+        }
+        index += cnt;
+        first += cnt;
+        first <<= 1;
+        code <<= 1;
+    }
+    return err(CompressError.InvalidData);
+}
+
+void build_fixed_tables(mut HuffTable* litlen, mut HuffTable* dist) {
+    mut u8[288] ll = [];
+    for (i in 0..144 as usize) { ll[i] = 8; }
+    for (i in 144..256 as usize) { ll[i] = 9; }
+    for (i in 256..280 as usize) { ll[i] = 7; }
+    for (i in 280..288 as usize) { ll[i] = 8; }
+    _ = build_huff(litlen, ll, 288);
+
+    mut u8[32] dl = [];
+    for (i in 0..32 as usize) { dl[i] = 5; }
+    _ = build_huff(dist, dl, 32);
+}
+
+Status<CompressError> decode_dynamic_tables(mut BitReader* br, mut HuffTable* litlen, mut HuffTable* dist) {
+    usize hlit = ((try br_read_bits(br, 5)) as usize) + 257;
+    usize hdist = ((try br_read_bits(br, 5)) as usize) + 1;
+    usize hclen = ((try br_read_bits(br, 4)) as usize) + 4;
+    if (hlit > 286 || hdist > 30) return Status.Err { error: CompressError.InvalidData };
+
+    mut u8[19] clens = [];
+    for (i in 0..hclen) {
+        clens[CLEN_ORDER[i]] = (try br_read_bits(br, 3)) as u8;
+    }
+
+    mut HuffTable cl_tree;
+    try build_huff(&mut cl_tree, clens, 19);
+
+    mut u8[320] lens = [];
+    usize total = hlit + hdist;
+    mut usize idx = 0;
+    while (idx < total) {
+        u16 sym = try decode_huff(br, &cl_tree);
+        if (sym < 16) {
+            lens[idx] = sym as u8;
+            idx += 1;
+        } else if (sym == 16) {
+            if (idx == 0) return Status.Err { error: CompressError.InvalidData };
+            usize rep = ((try br_read_bits(br, 2)) as usize) + 3;
+            u8 prev = lens[idx - 1];
+            if (idx + rep > total) return Status.Err { error: CompressError.InvalidData };
+            for (_ in 0..rep) { lens[idx] = prev; idx += 1; }
+        } else if (sym == 17) {
+            usize rep = ((try br_read_bits(br, 3)) as usize) + 3;
+            if (idx + rep > total) return Status.Err { error: CompressError.InvalidData };
+            for (_ in 0..rep) { lens[idx] = 0; idx += 1; }
+        } else if (sym == 18) {
+            usize rep = ((try br_read_bits(br, 7)) as usize) + 11;
+            if (idx + rep > total) return Status.Err { error: CompressError.InvalidData };
+            for (_ in 0..rep) { lens[idx] = 0; idx += 1; }
+        } else {
+            return Status.Err { error: CompressError.InvalidData };
+        }
+    }
+
+    try build_huff(litlen, lens[0..hlit], hlit);
+    return build_huff(dist, lens[hlit..total], hdist);
+}
+
+Status<CompressError> inflate_codes(
+    mut BitReader* br,
+    HuffTable* litlen,
+    HuffTable* dist,
+    mut List<u8>* out,
+    usize max_output
+) {
+    for (_ in 0..(max_output + 65536)) {
+        u16 sym = try decode_huff(br, litlen);
+        if (sym < 256) {
+            if (out.len() >= max_output) return Status.Err { error: CompressError.OutputTooLarge };
+            out.push(sym as u8) catch return Status.Err { error: CompressError.OutOfMemory };
+        } else if (sym == 256) {
+            return Status.Ok;
+        } else if (sym <= 285) {
+            usize li = (sym - 257) as usize;
+            mut usize length = LEN_BASE[li] as usize;
+            u8 lex = LEN_EXTRA[li];
+            if (lex > 0) {
+                length += (try br_read_bits(br, lex as u32)) as usize;
+            }
+
+            u16 dsym = try decode_huff(br, dist);
+            if (dsym >= 30) return Status.Err { error: CompressError.InvalidData };
+            mut usize distance = DIST_BASE[dsym as usize] as usize;
+            u8 dex = DIST_EXTRA[dsym as usize];
+            if (dex > 0) {
+                distance += (try br_read_bits(br, dex as u32)) as usize;
+            }
+            if (distance == 0 || distance > out.len()) return Status.Err { error: CompressError.InvalidData };
+            if (out.len() + length > max_output) return Status.Err { error: CompressError.OutputTooLarge };
+
+            for (_ in 0..length) {
+                u8 b = out.items()[out.len() - distance];
+                out.push(b) catch return Status.Err { error: CompressError.OutOfMemory };
+            }
+        } else {
+            return Status.Err { error: CompressError.InvalidData };
+        }
+    }
+    return Status.Err { error: CompressError.OutputTooLarge };
+}
+
+struct InflateResult {
+    mut u8[] data;
+    usize consumed;
+}
+
+Result<InflateResult, CompressError> inflate_raw(mut Allocator alloc, u8[] src, usize max_output) {
+    mut BitReader br = BitReader { data: src, byte_pos: 0, bit_buf: 0, bit_cnt: 0 };
+    mut List<u8> out = list.create<u8>(alloc);
+    errdefer out.destroy();
+
+    mut bool bfinal = false;
+    for (_ in 0..1_000_000) {
+        if (bfinal) break;
+        bfinal = (try br_read_bits(&mut br, 1)) != 0;
+        u32 btype = try br_read_bits(&mut br, 2);
+
+        if (btype == 0) {
+            br_align_byte(&mut br);
+            u8 b0 = try br_read_byte(&mut br);
+            u8 b1 = try br_read_byte(&mut br);
+            u8 b2 = try br_read_byte(&mut br);
+            u8 b3 = try br_read_byte(&mut br);
+            u16 len = (b0 as u16) | ((b1 as u16) << 8);
+            u16 nlen = (b2 as u16) | ((b3 as u16) << 8);
+            if ((len ^ 0xFFFF) != nlen) return err(CompressError.InvalidData);
+            if (out.len() + (len as usize) > max_output) return err(CompressError.OutputTooLarge);
+            for (_ in 0..(len as usize)) {
+                u8 rb = try br_read_byte(&mut br);
+                out.push(rb) catch return err(CompressError.OutOfMemory);
+            }
+        } else if (btype == 1) {
+            mut HuffTable litlen;
+            mut HuffTable dist;
+            build_fixed_tables(&mut litlen, &mut dist);
+            try inflate_codes(&mut br, &litlen, &dist, &mut out, max_output);
+        } else if (btype == 2) {
+            mut HuffTable litlen;
+            mut HuffTable dist;
+            try decode_dynamic_tables(&mut br, &mut litlen, &mut dist);
+            try inflate_codes(&mut br, &litlen, &dist, &mut out, max_output);
+        } else {
+            return err(CompressError.InvalidData);
+        }
+    }
+
+    br_align_byte(&mut br);
+    usize unused_bytes = (br.bit_cnt / 8) as usize;
+    usize consumed = br.byte_pos - unused_bytes;
+
+    mut u8[] data = out.take_items() catch return err(CompressError.OutOfMemory);
+    return ok(InflateResult { data: data, consumed: consumed });
+}
+
+// ----- LSB-first BitWriter & RFC 1951 Deflater -----
+
+struct BitWriter {
+    List<u8> out;
+    u32 bit_buf;
+    u32 bit_cnt;
+}
+
+Status<CompressError> bw_write_bits(mut BitWriter* bw, u32 val, u32 n) {
+    bw.bit_buf |= val << bw.bit_cnt;
+    bw.bit_cnt += n;
+    while (bw.bit_cnt >= 8) {
+        bw.out.push((bw.bit_buf & 0xFF) as u8) catch return Status.Err { error: CompressError.OutOfMemory };
+        bw.bit_buf >>= 8;
+        bw.bit_cnt -= 8;
+    }
+    return Status.Ok;
+}
+
+Status<CompressError> bw_flush_bits(mut BitWriter* bw) {
+    if (bw.bit_cnt > 0) {
+        bw.out.push((bw.bit_buf & 0xFF) as u8) catch return Status.Err { error: CompressError.OutOfMemory };
+        bw.bit_buf = 0;
+        bw.bit_cnt = 0;
+    }
+    return Status.Ok;
+}
+
+u32 reverse_bits(u32 v, u32 n) {
+    mut u32 r = 0;
+    mut u32 x = v;
+    for (_ in 0..n) {
+        r = (r << 1) | (x & 1);
+        x >>= 1;
+    }
+    return r;
+}
+
+Status<CompressError> bw_write_fixed_lit(mut BitWriter* bw, u16 sym) {
+    if (sym <= 143) {
+        u32 code = 0x30 + (sym as u32);
+        return bw_write_bits(bw, reverse_bits(code, 8), 8);
+    }
+    if (sym <= 255) {
+        u32 code = 0x190 + ((sym - 144) as u32);
+        return bw_write_bits(bw, reverse_bits(code, 9), 9);
+    }
+    if (sym <= 279) {
+        u32 code = (sym - 256) as u32;
+        return bw_write_bits(bw, reverse_bits(code, 7), 7);
+    }
+    u32 code = 0xC0 + ((sym - 280) as u32);
+    return bw_write_bits(bw, reverse_bits(code, 8), 8);
+}
+
+Status<CompressError> bw_write_match(mut BitWriter* bw, usize length, usize distance) {
+    // Find length code (257..285)
+    mut usize li = 0;
+    for (i in 0..29 as usize) {
+        if (i == 28 || length < (LEN_BASE[i + 1] as usize)) {
+            li = i;
+            break;
+        }
+    }
+    try bw_write_fixed_lit(bw, (257 + li) as u16);
+    u8 lex = LEN_EXTRA[li];
+    if (lex > 0) {
+        u32 extra = (length - (LEN_BASE[li] as usize)) as u32;
+        try bw_write_bits(bw, extra, lex as u32);
+    }
+
+    // Find distance code (0..29)
+    mut usize di = 0;
+    for (i in 0..30 as usize) {
+        if (i == 29 || distance < (DIST_BASE[i + 1] as usize)) {
+            di = i;
+            break;
+        }
+    }
+    try bw_write_bits(bw, reverse_bits(di as u32, 5), 5);
+    u8 dex = DIST_EXTRA[di];
+    if (dex > 0) {
+        u32 extra = (distance - (DIST_BASE[di] as usize)) as u32;
+        return bw_write_bits(bw, extra, dex as u32);
+    }
+    return Status.Ok;
+}
+
+usize lz_hash3(u8[] data, usize pos) {
+    u32 v = (data[pos] as u32) | ((data[pos + 1] as u32) << 8) | ((data[pos + 2] as u32) << 16);
+    return (((v * 2654435761) >> 20) & 4095) as usize;
+}
+
+Result<mut u8[], CompressError> deflate_stored(mut Allocator alloc, u8[] src) {
+    mut List<u8> out = list.create<u8>(alloc);
+    errdefer out.destroy();
+    mut usize pos = 0;
+    for (_ in 0..((src.len / 65535) + 2)) {
+        usize rem = src.len - pos;
+        usize chunk = min(rem, 65535 as usize);
+        bool last = (pos + chunk) >= src.len;
+        u8 hdr = if_last_byte(last);
+        u16 l16 = chunk as u16;
+        u16 nl16 = l16 ^ 0xFFFF;
+        out.push(hdr) catch return err(CompressError.OutOfMemory);
+        out.push((l16 & 0xFF) as u8) catch return err(CompressError.OutOfMemory);
+        out.push((l16 >> 8) as u8) catch return err(CompressError.OutOfMemory);
+        out.push((nl16 & 0xFF) as u8) catch return err(CompressError.OutOfMemory);
+        out.push((nl16 >> 8) as u8) catch return err(CompressError.OutOfMemory);
+        for (i in 0..chunk) {
+            out.push(src[pos + i]) catch return err(CompressError.OutOfMemory);
+        }
+        pos += chunk;
+        if (last) break;
+    }
+    return ok(out.take_items() catch return err(CompressError.OutOfMemory));
+}
+
+u8 if_last_byte(bool last) {
+    if (last) return 1;
+    return 0;
+}
+
+/// Compresses `src` using raw DEFLATE (RFC 1951) at `level`.
+pub Result<mut u8[], CompressError> deflate_compress_with_level(mut Allocator alloc, u8[] src, Level level) {
+    if (level == Level.None || src.len == 0) {
+        return deflate_stored(alloc, src);
+    }
+
+    mut BitWriter bw = BitWriter { out: list.create<u8>(alloc), bit_buf: 0, bit_cnt: 0 };
+    errdefer bw.out.destroy();
+    // BFINAL=1, BTYPE=01 (fixed Huffman)
+    try bw_write_bits(&mut bw, 1, 1);
+    try bw_write_bits(&mut bw, 1, 2);
+
+    // 4096-entry LZ77 hash table storing `pos + 1` (0 = empty)
+    mut u32[4096] head = [];
+    mut usize pos = 0;
+    while (pos < src.len) {
+        mut usize best_len = 0;
+        mut usize best_dist = 0;
+        if (pos + 3 <= src.len) {
+            usize h = lz_hash3(src, pos);
+            u32 prev1 = head[h];
+            head[h] = (pos + 1) as u32;
+            if (prev1 != 0) {
+                usize prev = (prev1 - 1) as usize;
+                usize dist = pos - prev;
+                if (dist > 0 && dist <= 32768) {
+                    usize max_l = min(258 as usize, src.len - pos);
+                    mut usize mlen = 0;
+                    while (mlen < max_l && src[prev + mlen] == src[pos + mlen]) {
+                        mlen += 1;
+                    }
+                    if (mlen >= 3) {
+                        best_len = mlen;
+                        best_dist = dist;
+                    }
+                }
+            }
+        }
+
+        if (best_len >= 3) {
+            try bw_write_match(&mut bw, best_len, best_dist);
+            // Insert intermediate positions into hash table for better compression
+            if (level == Level.Default) {
+                usize end_p = pos + best_len;
+                mut usize k = pos + 1;
+                while (k < end_p && k + 3 <= src.len) {
+                    head[lz_hash3(src, k)] = (k + 1) as u32;
+                    k += 1;
+                }
+            }
+            pos += best_len;
+        } else {
+            try bw_write_fixed_lit(&mut bw, src[pos] as u16);
+            pos += 1;
+        }
+    }
+
+    // End-of-block symbol 256
+    try bw_write_fixed_lit(&mut bw, 256);
+    try bw_flush_bits(&mut bw);
+
+    return ok(bw.out.take_items() catch return err(CompressError.OutOfMemory));
+}
+
+/// Compresses `src` using raw DEFLATE (RFC 1951) at `Level.Default`.
+pub Result<mut u8[], CompressError> deflate_compress(mut Allocator alloc, u8[] src) {
+    return deflate_compress_with_level(alloc, src, Level.Default);
+}
+
+/// Decompresses raw DEFLATE (RFC 1951) data with an explicit output size limit.
+pub Result<mut u8[], CompressError> deflate_decompress_limited(mut Allocator alloc, u8[] src, usize max_output) {
+    InflateResult r = try inflate_raw(alloc, src, max_output);
+    return ok(r.data);
+}
+
+/// Decompresses raw DEFLATE (RFC 1951) data (up to `DEFAULT_MAX_OUTPUT`).
+pub Result<mut u8[], CompressError> deflate_decompress(mut Allocator alloc, u8[] src) {
+    return deflate_decompress_limited(alloc, src, DEFAULT_MAX_OUTPUT);
+}
+
+// ----- zlib (RFC 1950) -----
+
+/// Compresses `src` into a zlib stream (RFC 1950) at `level`.
+pub Result<mut u8[], CompressError> zlib_compress_with_level(mut Allocator alloc, u8[] src, Level level) {
+    mut u8[] body = try deflate_compress_with_level(alloc, src, level);
+    defer if (body.len > 0) mem.free_slice(alloc, body);
+
+    usize total = 2 + body.len + 4;
+    mut u8[] out = mem.alloc_slice<u8>(alloc, total) catch return err(CompressError.OutOfMemory);
+
+    // CMF = 0x78 (DEFLATE, 32K window), FLG = 0x9C (default, FCHECK valid: 0x789C % 31 == 0)
+    out[0] = 0x78;
+    out[1] = 0x9C;
+    if (body.len > 0) _ = bytes.copy(@slice(&mut out[2], body.len), body);
+    u32 chk = adler32(src);
+    bytes.put_u32_be(@slice(&mut out[2 + body.len], 4), chk);
+    return ok(out);
+}
+
+/// Compresses `src` into a zlib stream (RFC 1950) at `Level.Default`.
+pub Result<mut u8[], CompressError> zlib_compress(mut Allocator alloc, u8[] src) {
+    return zlib_compress_with_level(alloc, src, Level.Default);
+}
+
+/// Decompresses a zlib stream (RFC 1950) with an explicit output limit and verifies Adler-32.
+pub Result<mut u8[], CompressError> zlib_decompress_limited(mut Allocator alloc, u8[] src, usize max_output) {
+    if (src.len < 6) return err(CompressError.InvalidHeader);
+    u8 cmf = src[0];
+    u8 flg = src[1];
+    if ((cmf & 0x0F) != 8 || (cmf >> 4) > 7) return err(CompressError.InvalidHeader);
+    u32 hdr16 = ((cmf as u32) << 8) | (flg as u32);
+    if ((hdr16 % 31) != 0) return err(CompressError.InvalidHeader);
+    if ((flg & 0x20) != 0) return err(CompressError.InvalidHeader); // FDICT unsupported
+
+    InflateResult res = try inflate_raw(alloc, src[2..src.len], max_output);
+    errdefer if (res.data.len > 0) mem.free_slice(alloc, res.data);
+
+    usize trailer_pos = 2 + res.consumed;
+    if (trailer_pos + 4 > src.len) return err(CompressError.UnexpectedEof);
+    u32 expected = bytes.get_u32_be(src[trailer_pos..(trailer_pos + 4)]);
+    u32 actual = adler32(res.data);
+    if (expected != actual) return err(CompressError.ChecksumMismatch);
+    return ok(res.data);
+}
+
+/// Decompresses a zlib stream (RFC 1950).
+pub Result<mut u8[], CompressError> zlib_decompress(mut Allocator alloc, u8[] src) {
+    return zlib_decompress_limited(alloc, src, DEFAULT_MAX_OUTPUT);
+}
+
+// ----- gzip (RFC 1952) -----
+
+/// Compresses `src` into a gzip stream (RFC 1952) at `level`.
+pub Result<mut u8[], CompressError> gzip_compress_with_level(mut Allocator alloc, u8[] src, Level level) {
+    mut u8[] body = try deflate_compress_with_level(alloc, src, level);
+    defer if (body.len > 0) mem.free_slice(alloc, body);
+
+    usize total = 10 + body.len + 8;
+    mut u8[] out = mem.alloc_slice<u8>(alloc, total) catch return err(CompressError.OutOfMemory);
+
+    out[0] = 0x1F;
+    out[1] = 0x8B;
+    out[2] = 0x08; // DEFLATE
+    out[3] = 0;    // FLG
+    out[4] = 0; out[5] = 0; out[6] = 0; out[7] = 0; // MTIME
+    out[8] = 0;    // XFL
+    out[9] = 0xFF; // OS = unknown
+
+    if (body.len > 0) _ = bytes.copy(@slice(&mut out[10], body.len), body);
+    u32 crc = hash.crc32(src);
+    u32 isize = (src.len & 0xFFFFFFFF) as u32;
+    bytes.put_u32_le(@slice(&mut out[10 + body.len], 4), crc);
+    bytes.put_u32_le(@slice(&mut out[14 + body.len], 4), isize);
+    return ok(out);
+}
+
+/// Compresses `src` into a gzip stream (RFC 1952) at `Level.Default`.
+pub Result<mut u8[], CompressError> gzip_compress(mut Allocator alloc, u8[] src) {
+    return gzip_compress_with_level(alloc, src, Level.Default);
+}
+
+/// Decompresses a gzip stream (RFC 1952) with an explicit output limit and verifies CRC-32 & ISIZE.
+pub Result<mut u8[], CompressError> gzip_decompress_limited(mut Allocator alloc, u8[] src, usize max_output) {
+    if (src.len < 18) return err(CompressError.InvalidHeader);
+    if (src[0] != 0x1F || src[1] != 0x8B || src[2] != 0x08) return err(CompressError.InvalidHeader);
+    u8 flg = src[3];
+    if ((flg & 0xE0) != 0) return err(CompressError.InvalidHeader);
+
+    mut usize pos = 10;
+    if ((flg & 0x04) != 0) { // FEXTRA
+        if (pos + 2 > src.len) return err(CompressError.InvalidHeader);
+        usize xlen = bytes.get_u16_le(src[pos..(pos + 2)]) as usize;
+        pos += 2 + xlen;
+        if (pos > src.len) return err(CompressError.InvalidHeader);
+    }
+    if ((flg & 0x08) != 0) { // FNAME
+        while (pos < src.len && src[pos] != 0) pos += 1;
+        if (pos >= src.len) return err(CompressError.InvalidHeader);
+        pos += 1;
+    }
+    if ((flg & 0x10) != 0) { // FCOMMENT
+        while (pos < src.len && src[pos] != 0) pos += 1;
+        if (pos >= src.len) return err(CompressError.InvalidHeader);
+        pos += 1;
+    }
+    if ((flg & 0x02) != 0) { // FHCRC
+        pos += 2;
+        if (pos > src.len) return err(CompressError.InvalidHeader);
+    }
+
+    InflateResult res = try inflate_raw(alloc, src[pos..src.len], max_output);
+    errdefer if (res.data.len > 0) mem.free_slice(alloc, res.data);
+
+    usize trailer_pos = pos + res.consumed;
+    if (trailer_pos + 8 > src.len) return err(CompressError.UnexpectedEof);
+    u32 expected_crc = bytes.get_u32_le(src[trailer_pos..(trailer_pos + 4)]);
+    u32 expected_size = bytes.get_u32_le(src[(trailer_pos + 4)..(trailer_pos + 8)]);
+    u32 actual_crc = hash.crc32(res.data);
+    u32 actual_size = (res.data.len & 0xFFFFFFFF) as u32;
+    if (expected_crc != actual_crc || expected_size != actual_size) return err(CompressError.ChecksumMismatch);
+    return ok(res.data);
+}
+
+/// Decompresses a gzip stream (RFC 1952).
+pub Result<mut u8[], CompressError> gzip_decompress(mut Allocator alloc, u8[] src) {
+    return gzip_decompress_limited(alloc, src, DEFAULT_MAX_OUTPUT);
+}
+
+// ----- Streaming over io.Reader / io.Writer -----
+
+/// Reads all bytes from `r`, compresses them with raw DEFLATE, and writes to `w`.
+pub Status<CompressError> deflate_compress_stream(mut Allocator alloc, mut io.Reader r, mut io.Writer w, Level level) {
+    mut u8[] src = io.read_all(r, alloc) catch return Status.Err { error: CompressError.Io };
+    defer if (src.len > 0) mem.free_slice(alloc, src);
+    mut u8[] out = try deflate_compress_with_level(alloc, src, level);
+    defer if (out.len > 0) mem.free_slice(alloc, out);
+    io.write_all(w, out) catch return Status.Err { error: CompressError.Io };
+    return Status.Ok;
+}
+
+/// Reads raw DEFLATE data from `r`, decompresses it, and writes to `w`.
+pub Status<CompressError> deflate_decompress_stream(mut Allocator alloc, mut io.Reader r, mut io.Writer w) {
+    mut u8[] src = io.read_all(r, alloc) catch return Status.Err { error: CompressError.Io };
+    defer if (src.len > 0) mem.free_slice(alloc, src);
+    mut u8[] out = try deflate_decompress(alloc, src);
+    defer if (out.len > 0) mem.free_slice(alloc, out);
+    io.write_all(w, out) catch return Status.Err { error: CompressError.Io };
+    return Status.Ok;
+}
+
+/// Reads all bytes from `r`, compresses them into a zlib stream, and writes to `w`.
+pub Status<CompressError> zlib_compress_stream(mut Allocator alloc, mut io.Reader r, mut io.Writer w, Level level) {
+    mut u8[] src = io.read_all(r, alloc) catch return Status.Err { error: CompressError.Io };
+    defer if (src.len > 0) mem.free_slice(alloc, src);
+    mut u8[] out = try zlib_compress_with_level(alloc, src, level);
+    defer if (out.len > 0) mem.free_slice(alloc, out);
+    io.write_all(w, out) catch return Status.Err { error: CompressError.Io };
+    return Status.Ok;
+}
+
+/// Reads a zlib stream from `r`, decompresses it, and writes to `w`.
+pub Status<CompressError> zlib_decompress_stream(mut Allocator alloc, mut io.Reader r, mut io.Writer w) {
+    mut u8[] src = io.read_all(r, alloc) catch return Status.Err { error: CompressError.Io };
+    defer if (src.len > 0) mem.free_slice(alloc, src);
+    mut u8[] out = try zlib_decompress(alloc, src);
+    defer if (out.len > 0) mem.free_slice(alloc, out);
+    io.write_all(w, out) catch return Status.Err { error: CompressError.Io };
+    return Status.Ok;
+}
+
+/// Reads all bytes from `r`, compresses them into a gzip stream, and writes to `w`.
+pub Status<CompressError> gzip_compress_stream(mut Allocator alloc, mut io.Reader r, mut io.Writer w, Level level) {
+    mut u8[] src = io.read_all(r, alloc) catch return Status.Err { error: CompressError.Io };
+    defer if (src.len > 0) mem.free_slice(alloc, src);
+    mut u8[] out = try gzip_compress_with_level(alloc, src, level);
+    defer if (out.len > 0) mem.free_slice(alloc, out);
+    io.write_all(w, out) catch return Status.Err { error: CompressError.Io };
+    return Status.Ok;
+}
+
+/// Reads a gzip stream from `r`, decompresses it, and writes to `w`.
+pub Status<CompressError> gzip_decompress_stream(mut Allocator alloc, mut io.Reader r, mut io.Writer w) {
+    mut u8[] src = io.read_all(r, alloc) catch return Status.Err { error: CompressError.Io };
+    defer if (src.len > 0) mem.free_slice(alloc, src);
+    mut u8[] out = try gzip_decompress(alloc, src);
+    defer if (out.len > 0) mem.free_slice(alloc, out);
+    io.write_all(w, out) catch return Status.Err { error: CompressError.Io };
+    return Status.Ok;
+}

@@ -1,0 +1,61 @@
+/// Cryptographic building blocks: OS randomness (`fill_random`), timing-safe comparison
+/// (`constant_time_eq`), and the submodules `std.crypto.sha256`, `std.crypto.sha1` and
+/// `std.crypto.hmac`.
+///
+/// These are primitives, not a protocol library: use HMAC-SHA256 for message authentication and
+/// SHA-256 for integrity; SHA-1 is provided only for legacy formats (WebSocket handshakes, Git
+/// object ids) and must not be used for new security designs.
+///
+/// ```vex
+/// import std.crypto;
+///
+/// mut u8[16] key = [];
+/// crypto.fill_random(&mut key).unwrap();
+/// assert(crypto.constant_time_eq(key, key));
+/// ```
+module std.crypto;
+
+import std.core.*;
+import std.io;
+import std.io.IoError;
+
+@c_import("vx_sys.h") as sys;
+
+/// Fills `buf` with cryptographically secure random bytes from the operating system
+/// (`getrandom` / `arc4random_buf` / `rand_s`, falling back to `/dev/urandom`). Use it for keys,
+/// nonces and tokens; use `std.rand` for simulations and games.
+pub Status<IoError> fill_random(mut u8[] buf) {
+    if (buf.len == 0) return Status.Ok;
+    sys.vx_sys_set_errno(0);
+    if (!sys.vx_os_random(buf.ptr, buf.len)) return Status.Err { error: io.last_os_error() };
+    return Status.Ok;
+}
+
+/// Returns a cryptographically secure random `u64` from the operating system.
+///
+/// # Panics
+///
+/// Panics if the OS random source is unavailable.
+pub u64 random_u64() {
+    mut u8[8] b = [];
+    fill_random(&mut b).expect("crypto.random_u64: OS random source unavailable");
+    mut u64 v = 0;
+    for (x in b) { v = (v << 8) | (x as u64); }
+    return v;
+}
+
+/// Compares `a` and `b` in time that depends only on their lengths, not their contents, so it does
+/// not leak where they differ. Use it to check MACs, tokens and password hashes.
+pub bool constant_time_eq(u8[] a, u8[] b) {
+    if (a.len != b.len) return false;
+    mut u8 diff = 0;
+    for (i, x in a) { diff |= x ^ b[i]; }
+    return diff == 0;
+}
+
+/// Overwrites `buf` with zeros in a way the C compiler may not optimize away. Use it to wipe keys
+/// from memory when done.
+pub void secure_zero(mut u8[] buf) {
+    if (buf.len == 0) return;
+    sys.vx_secure_zero(buf.ptr, buf.len);
+}

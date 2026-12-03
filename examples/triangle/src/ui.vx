@@ -1,0 +1,161 @@
+/// Minimal 2D UI button overlay for the triangle example.
+///
+/// Renders a crisp clickable button with a 5x7 pixel-font label (`"VK -> GL"` / `"GL -> VK"`)
+/// directly into a `shaders.Vertex[]` slice so it shares the main raster pipeline with zero
+/// extra shaders or font dependencies.
+module ui;
+
+import std.math.vec.Vec3;
+import std.math.vec.vec3;
+import shaders;
+
+/// Maximum vertices needed for the button background, border, and 8-character pixel label.
+pub usize MAX_UI_VERTS = 2048;
+
+/// A clickable 2D UI button in window pixel coordinates (origin at top-left).
+pub struct Button {
+    pub f32 x;
+    pub f32 y;
+    pub f32 w;
+    pub f32 h;
+    pub bool hovered;
+}
+
+/// Returns `true` if pixel coordinate `(mx, my)` lies inside the button.
+pub bool contains(Button* self, f32 mx, f32 my) {
+    return mx >= self.x && mx <= (self.x + self.w) && my >= self.y && my <= (self.y + self.h);
+}
+
+/// Updates the button's hover state from the current cursor position.
+pub void update_hover(mut Button* self, f32 mx, f32 my) {
+    self.hovered = self.contains(mx, my);
+}
+
+void push_quad(
+    mut shaders.Vertex[] out,
+    mut usize* count,
+    f32 x, f32 y, f32 w, f32 h,
+    f32 win_w, f32 win_h,
+    Vec3 col
+) {
+    if (*count + 6 > out.len) return;
+    // Pixel (top-left origin) -> NDC (x: -1..1, y: +1..-1)
+    f32 x0 = (x / win_w) * 2.0 - 1.0;
+    f32 x1 = ((x + w) / win_w) * 2.0 - 1.0;
+    f32 y0 = 1.0 - (y / win_h) * 2.0;
+    f32 y1 = 1.0 - ((y + h) / win_h) * 2.0;
+
+    usize i = *count;
+    out[i + 0] = shaders.Vertex { pos: vec3(x0, y0, 0.0), color: col };
+    out[i + 1] = shaders.Vertex { pos: vec3(x0, y1, 0.0), color: col };
+    out[i + 2] = shaders.Vertex { pos: vec3(x1, y1, 0.0), color: col };
+    out[i + 3] = shaders.Vertex { pos: vec3(x0, y0, 0.0), color: col };
+    out[i + 4] = shaders.Vertex { pos: vec3(x1, y1, 0.0), color: col };
+    out[i + 5] = shaders.Vertex { pos: vec3(x1, y0, 0.0), color: col };
+    *count = i + 6;
+}
+
+/// 5x7 bitmap glyph rows (5 bits per row, MSB = left) for backend labels (`DX12`, `DX11`, `VK`, `GL`).
+u8[7] glyph_rows(u8 ch) {
+    if (ch == 'D') return [0x1E, 0x11, 0x11, 0x11, 0x11, 0x11, 0x1E];
+    if (ch == 'X') return [0x11, 0x11, 0x0A, 0x04, 0x0A, 0x11, 0x11];
+    if (ch == '1') return [0x04, 0x0C, 0x04, 0x04, 0x04, 0x04, 0x0E];
+    if (ch == '2') return [0x0E, 0x11, 0x01, 0x02, 0x04, 0x08, 0x1F];
+    if (ch == 'V') return [0x11, 0x11, 0x11, 0x11, 0x11, 0x0A, 0x04];
+    if (ch == 'K') return [0x11, 0x12, 0x14, 0x18, 0x14, 0x12, 0x11];
+    if (ch == 'G') return [0x0E, 0x11, 0x10, 0x17, 0x11, 0x11, 0x0E];
+    if (ch == 'L') return [0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x1F];
+    if (ch == '-') return [0x00, 0x00, 0x00, 0x1F, 0x00, 0x00, 0x00];
+    if (ch == 'M') return [0x11, 0x1B, 0x15, 0x15, 0x11, 0x11, 0x11];
+    if (ch == 'T') return [0x1F, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04];
+    if (ch == '>') return [0x08, 0x04, 0x02, 0x01, 0x02, 0x04, 0x08];
+    return [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00];
+}
+
+void push_text(
+    mut shaders.Vertex[] out,
+    mut usize* count,
+    string text,
+    f32 start_x, f32 start_y,
+    f32 px,
+    f32 win_w, f32 win_h,
+    Vec3 col
+) {
+    mut f32 cx = start_x;
+    for (ch in text) {
+        u8[7] rows = glyph_rows(ch);
+        for (ry in 0..7) {
+            u8 row = rows[ry];
+            for (rx in 0..5) {
+                u32 bit = (1 as u32) << ((4 - rx) as u32);
+                if (((row as u32) & bit) != 0) {
+                    push_quad(
+                        out, count,
+                        cx + (rx as f32) * px,
+                        start_y + (ry as f32) * px,
+                        px, px,
+                        win_w, win_h,
+                        col
+                    );
+                }
+            }
+        }
+        cx += 6.0 * px;
+    }
+}
+
+/// Builds the button's triangle vertices into `out` and returns the vertex count.
+/// `theme_id`: 0 = DirectX 12, 1 = DirectX 11, 2 = Vulkan, 3 = OpenGL, 4 = Metal.
+pub usize build_button_mesh(
+    Button* btn,
+    f32 win_w,
+    f32 win_h,
+    u32 theme_id,
+    mut shaders.Vertex[] out
+) {
+    mut usize count = 0;
+    mut f32 w = win_w;
+    mut f32 h = win_h;
+    if (w < 1.0) w = 800.0;
+    if (h < 1.0) h = 600.0;
+
+    // Color theme: DX12 = emerald, DX11 = teal, Vulkan = indigo/cyan, OpenGL = amber, Metal = rose
+    mut Vec3 border = vec3(0.35, 0.65, 0.95);
+    mut Vec3 bg = vec3(0.12, 0.17, 0.28);
+    mut string label = "VK -> GL";
+    if (theme_id == 0) {
+        border = vec3(0.25, 0.88, 0.45);
+        bg = vec3(0.08, 0.24, 0.14);
+        label = "DX12->11";
+    } else if (theme_id == 1) {
+        border = vec3(0.25, 0.82, 0.85);
+        bg = vec3(0.08, 0.22, 0.25);
+        label = "DX11->MTL";
+    } else if (theme_id == 4) {
+        border = vec3(0.95, 0.35, 0.55);
+        bg = vec3(0.26, 0.09, 0.16);
+        label = "MTL->VK";
+    } else if (theme_id == 3) {
+        border = vec3(0.95, 0.62, 0.25);
+        bg = vec3(0.26, 0.16, 0.10);
+        label = "GL -> DX";
+    }
+    if (btn.hovered) {
+        bg = bg.add(vec3(0.08, 0.08, 0.10));
+        border = border.add(vec3(0.12, 0.12, 0.12));
+    }
+
+    // Outer border + inner fill
+    push_quad(out, &mut count, btn.x, btn.y, btn.w, btn.h, w, h, border);
+    push_quad(out, &mut count, btn.x + 2.0, btn.y + 2.0, btn.w - 4.0, btn.h - 4.0, w, h, bg);
+
+    // Centered pixel label
+    f32 px = 2.5;
+    f32 text_w = (label.len as f32) * 6.0 * px - px;
+    f32 text_h = 7.0 * px;
+    f32 tx = btn.x + (btn.w - text_w) * 0.5;
+    f32 ty = btn.y + (btn.h - text_h) * 0.5;
+    push_text(out, &mut count, label, tx, ty, px, w, h, vec3(0.95, 0.97, 1.0));
+
+    return count;
+}

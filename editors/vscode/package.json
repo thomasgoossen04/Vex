@@ -1,0 +1,83 @@
+{
+  "name": "vex-lang",
+  "displayName": "Vex Language",
+  "description": "Syntax highlighting, live diagnostics, completions, hover docs, formatting, go-to-definition, and test runner CodeLenses for the Vex programming language (.vx)",
+  "version": "0.2.0",
+  "publisher": "vex",
+  "license": "(MIT OR Apache-2.0)",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/thomasgoossen04/Vex"
+  },
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": [
+    "Programming Languages"
+  ],
+  "activationEvents": [
+    "onLanguage:vex"
+  ],
+  "main": "./out/extension.js",
+  "scripts": {
+    "vscode:prepublish": "npm run compile",
+    "compile": "tsc -p ./",
+    "watch": "tsc -watch -p ./",
+    "package": "vsce package"
+  },
+  "contributes": {
+    "languages": [
+      {
+        "id": "vex",
+        "aliases": ["Vex", "vex"],
+        "extensions": [".vx"],
+        "configuration": "./language-configuration.json"
+      }
+    ],
+    "grammars": [
+      {
+        "language": "vex",
+        "scopeName": "source.vex",
+        "path": "./syntaxes/vex.tmLanguage.json"
+      }
+    ],
+    "commands": [
+      {
+        "command": "vex.runMain",
+        "title": "Vex: Run main"
+      },
+      {
+        "command": "vex.runTest",
+        "title": "Vex: Run Test"
+      },
+      {
+        "command": "vex.restartServer",
+        "title": "Vex: Restart Language Server"
+      }
+    ],
+    "configuration": {
+      "title": "Vex",
+      "properties": {
+        "vex.lsp.path": {
+          "type": "string",
+          "default": "vex",
+          "description": "Path to the `vex` compiler executable used to start `vex lsp`."
+        },
+        "vex.vmm.path": {
+          "type": "string",
+          "default": "vmm",
+          "description": "Path to the `vmm` package manager executable."
+        }
+      }
+    }
+  },
+  "dependencies": {
+    "vscode-languageclient": "^9.0.1"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "@types/vscode": "^1.85.0",
+    "@vscode/vsce": "^3.2.1",
+    "typescript": "^5.7.2"
+  }
+}

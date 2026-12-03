@@ -1,0 +1,128 @@
+/// Saving and loading game state with `std.pack`: a binary save file, loading a save written by an
+/// older version of the game, a readable text dump, and delta-compressed network snapshots.
+module main;
+
+import std.core.*;
+import std.fmt;
+import std.fs;
+import std.io;
+import std.math.vec.Vec3;
+import std.mem.arena_allocator.ArenaAllocator;
+import std.pack;
+import std.pack.Buffer;
+import std.pack.Quant;
+import std.pack.Skip;
+import std.pack.Was;
+import std.pack.text;
+import std.pack.wire;
+import std.path;
+import std.string.builder;
+import std.string.builder.StringBuilder;
+
+enum Faction { Neutral, Player, Hostile }
+
+enum Item {
+    Coins { u32 amount },
+    Potion { f32 heal },
+    Key { string door }
+}
+
+struct Entity {
+    string name;
+    Faction faction;
+    @Quant(bits: 16, min: -1000, max: 1000) Vec3 pos;
+    @Quant(bits: 7, min: 0, max: 100) u8 health;
+    Item[] inventory;
+    Option<u32> target;
+    /// Runtime only: never saved.
+    @Skip u64 render_handle;
+}
+
+@pack.Pack(name: "World", version: 2)
+struct World {
+    string level;
+    @Was("ticks") u64 tick;
+    Entity[] entities;
+}
+
+/// Version 1 of the save format: no factions or targets, the tick counter was called `ticks`.
+struct EntityV1 {
+    string name;
+    Vec3 pos;
+    u8 health;
+    Item[] inventory;
+}
+
+@pack.Pack(name: "World", version: 1)
+struct WorldV1 {
+    string level;
+    u32 ticks;
+    EntityV1[] entities;
+}
+
+int main() {
+    mut ArenaAllocator arena = ArenaAllocator { child: ctx.allocator };
+    defer arena.destroy();
+    mut Buffer buf = pack.buffer(ctx.allocator);
+    defer buf.destroy();
+
+    Item[2] hero_items = [Item.Coins { amount: 120 }, Item.Key { door: "crypt" }];
+    Item[1] slime_items = [Item.Potion { heal: 25 }];
+    Entity[2] entities = [
+        Entity { name: "hero", faction: Faction.Player, pos: Vec3 { x: 1, y: 0, z: -4 }, health: 100, inventory: hero_items, target: some(1 as u32), render_handle: 77 },
+        Entity { name: "slime", faction: Faction.Hostile, pos: Vec3 { x: 12.5, y: 0, z: 3 }, health: 40, inventory: slime_items, target: none() },
+    ];
+    World world = World { level: "caves", tick: 9001, entities: entities };
+
+    // 1. Save to disk and load it back.
+    pack.encode(&mut buf, &world).unwrap();
+    mut StringBuilder sb = builder.create(&mut arena);
+    string file = path.join(&mut sb, fs.temp_dir(), "vex_savegame.bin").unwrap();
+    fs.write_file(file, buf.view()).unwrap();
+    u8[] saved = fs.read_all(file, &mut arena).unwrap();
+    mut World loaded = World {};
+    pack.decode(saved, &mut loaded, &mut arena).unwrap();
+    fmt.println("saved {} bytes, loaded level `{}` at tick {} with {} entities (save version {})", [
+        fmt.u(saved.len as u64), fmt.s(loaded.level), fmt.u(loaded.tick), fmt.u(loaded.entities.len as u64), fmt.u(pack.info(saved).unwrap().version as u64),
+    ]);
+    _ = fs.remove(file);
+
+    // 2. A save written by version 1 of the game still loads.
+    Item[1] old_items = [Item.Coins { amount: 5 }];
+    EntityV1[1] old_entities = [EntityV1 { name: "old hero", pos: Vec3 { x: 2 }, health: 70, inventory: old_items }];
+    WorldV1 old = WorldV1 { level: "village", ticks: 42, entities: old_entities };
+    buf.clear();
+    pack.encode(&mut buf, &old).unwrap();
+    mut World migrated = World {};
+    pack.decode(buf.view(), &mut migrated, &mut arena).unwrap();
+    fmt.println("migrated v1 save: level `{}`, tick {}, `{}` has {} hp", [
+        fmt.s(migrated.level), fmt.u(migrated.tick), fmt.s(migrated.entities[0].name), fmt.u(migrated.entities[0].health as u64),
+    ]);
+
+    // 3. Inspect a save file as text without knowing its type.
+    mut Buffer dump = pack.buffer(ctx.allocator);
+    defer dump.destroy();
+    text.dump(saved, &mut dump, &mut arena).unwrap();
+    io.print(dump.as_str());
+
+    // 4. Network snapshots: the full state once, then only what changed.
+    buf.clear();
+    mut wire.BitWriter w = wire.bit_writer(&mut buf);
+    wire.write(&mut w, &world.entities[1]).unwrap();
+    w.flush().unwrap();
+    usize full = buf.len;
+    mut Entity moved = world.entities[1];
+    moved.pos.x += 0.5;
+    moved.health -= 10;
+    buf.clear();
+    mut wire.BitWriter dw = wire.bit_writer(&mut buf);
+    wire.write_delta(&mut dw, &world.entities[1], &moved).unwrap();
+    dw.flush().unwrap();
+    mut Entity received = Entity {};
+    mut wire.BitReader r = wire.bit_reader(buf.view());
+    wire.read_delta(&mut r, &world.entities[1], &mut received, &mut arena).unwrap();
+    fmt.println("snapshot {} bytes, delta {} bytes -> `{}` at x = {:.2} with {} hp", [
+        fmt.u(full as u64), fmt.u(buf.len as u64), fmt.s(received.name), fmt.f(received.pos.x as f64), fmt.u(received.health as u64),
+    ]);
+    return 0;
+}

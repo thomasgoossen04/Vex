@@ -1,0 +1,13 @@
+// torture: expect_fail
+// torture: expect_error: E0591
+// Using arena memory after arena.reset().
+
+module memsafety_arena_use_after_reset;
+int main() {
+    mut Arena arena = Arena.create(1024);
+    defer arena.destroy();
+    mut int* p = arena.alloc<int>();
+    arena.reset();
+    *p = 1;
+    return 0;
+}
