@@ -42,7 +42,8 @@ multicall shim in `~/.vex`) installs released toolchains side by side.
   `x86_64-windows`), `ubuntu-24.04-arm` (`aarch64-linux`) and `macos-latest` (`aarch64-macos`, `x86_64-macos`).
   Linux binaries are static musl builds, so they run on any distro.
 - The `publish` job writes `sha256sums.txt` and creates the GitHub Release with generated notes; the `docs` job
-  builds `scripts/build-docs.sh` and deploys `target/pages` to GitHub Pages (source: GitHub Actions).
+  runs `scripts/build-docs.sh` and uploads `target/pages`, and the separate `pages` job deploys it to GitHub
+  Pages (source: GitHub Actions). Deploying in the uploading job raced with the artifact becoming visible.
 
 ## Bootstrap installers
 - `install.sh` (Linux/macOS) and `install.ps1` (Windows) work both as `curl ... | sh` / `irm ... | iex` remote

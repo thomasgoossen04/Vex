@@ -5,7 +5,8 @@
 #                 (no commit when the version already matches Cargo.toml, e.g. the first 0.2.0 release)
 #   3. build      release archives on Linux x86_64 (+ Windows x86_64), Linux arm64 and macOS (arm64 + x86_64)
 #   4. publish    the GitHub Release with every archive and sha256sums.txt
-#   5. docs       builds the docs site (scripts/build-docs.sh) and deploys it to GitHub Pages
+#   5. docs       builds the docs site (scripts/build-docs.sh)
+#   6. pages      deploys it to GitHub Pages
 #
 # No tests run here: the commit is assumed to be good (run `./test.sh`, or the manual `ci` workflow, first).
 #
@@ -196,15 +197,9 @@ jobs:
             "${flags[@]}"
 
   docs:
-    name: Docs to GitHub Pages
+    name: Build the docs site
     needs: [prepare, publish]
     runs-on: ubuntu-24.04
-    permissions:
-      pages: write
-      id-token: write
-    environment:
-      name: github-pages
-      url: ${{ steps.deploy.outputs.page_url }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -219,5 +214,18 @@ jobs:
         with:
           path: target/pages
 
+  pages:
+    # A separate job, as in GitHub's Pages template: deploying in the same job as the upload can race with the
+    # artifact becoming visible ("No artifacts named github-pages were found").
+    name: Deploy to GitHub Pages
+    needs: docs
+    runs-on: ubuntu-24.04
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
       - id: deploy
         uses: actions/deploy-pages@v4
