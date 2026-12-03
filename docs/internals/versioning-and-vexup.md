@@ -1,6 +1,6 @@
 # Versioning, releases & `vexup` (`build.rs`, `src/version.rs`, `src/vexup.rs`)
 
-The version is set by hand and released from a git tag; `vexup` (a `rustup`-style version manager and
+Releases are made by the manual `release` workflow; `vexup` (a `rustup`-style version manager and
 multicall shim in `~/.vex`) installs released toolchains side by side.
 
 ## Version (`build.rs`, `src/version.rs`)
@@ -31,6 +31,18 @@ multicall shim in `~/.vex`) installs released toolchains side by side.
 - Each release carries one archive per host, `vex-<ver>-<target>.tar.gz` (`.zip` on Windows), for `x86_64-linux`,
   `aarch64-linux`, `aarch64-macos`, `x86_64-macos` and `x86_64-windows`, laid out as `bin/{vex,vmm,vexup}` plus
   `share/vex/{std,pkgs/<name>}`, and optionally `sha256sums.txt`, which `vexup` and `install.sh` verify against.
+
+## Release workflow (`.github/workflows/release.yml`)
+- Started by hand (Actions → release → Run workflow) on `main`, with an optional version (default: bump the
+  patch) and a pre-release flag. The `authorize` job refuses anyone but the repository owner.
+- It runs the whole of `ci.yml` on the commit, then `scripts/bump-version.sh` (skipped when the version already
+  matches `Cargo.toml`), commits as `github-actions[bot]`, tags `v<ver>` and pushes both atomically, so the
+  release stops if `main` moved in the meantime.
+- `scripts/package.sh` builds the archives on three runners: `ubuntu-24.04` (`x86_64-linux` and, with MinGW,
+  `x86_64-windows`), `ubuntu-24.04-arm` (`aarch64-linux`) and `macos-latest` (`aarch64-macos`, `x86_64-macos`).
+  Linux binaries are static musl builds, so they run on any distro.
+- The `publish` job writes `sha256sums.txt` and creates the GitHub Release with generated notes; the `docs` job
+  builds `scripts/build-docs.sh` and deploys `target/pages` to GitHub Pages (source: GitHub Actions).
 
 ## Bootstrap installers
 - `install.sh` (Linux/macOS) and `install.ps1` (Windows) work both as `curl ... | sh` / `irm ... | iex` remote

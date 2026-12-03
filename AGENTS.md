@@ -15,7 +15,9 @@ plugins in `editors/`).
 - `examples/`: sample programs, one vmm project each (`examples/<name>/src/main.vx`, tests build them all);
   `tutorial/`: guided tutorial lessons compiled into `vex docs` (keep their snippets compiling via
   `cargo test tutorial_`; `docs/tutorial.md` is the index).
-- `scripts/`: `bump-version.sh`, `package.sh` (release archives), `publish-docs.sh` (GitHub Pages).
+- `scripts/`: `bump-version.sh`, `package.sh` (release archives), `build-docs.sh` (the GitHub Pages site).
+- `.github/workflows/`: `ci.yml` (tests on Linux x86_64/arm64 and macOS for pushes and PRs) and `release.yml`
+  (manual, owner-only: version bump, tag, release archives, GitHub Release, Pages).
 
 ## Before you start
 
@@ -24,8 +26,8 @@ plugins in `editors/`).
 2. Look up how a subsystem works in `docs/internals/` before reading its code or designing a change to it,
    and update the note when you change how the subsystem works. Search for existing functions before
    writing new ones.
-3. Build and test with the `build-and-test` skill (`.agents/skills/build-and-test/SKILL.md`); there is no CI,
-   so run `./test.sh` (at least `--quick`) before finishing.
+3. Build and test with the `build-and-test` skill (`.agents/skills/build-and-test/SKILL.md`); run
+   `./test.sh` (at least `--quick`) before finishing, as CI runs the same checks.
 
 ## Keep the `writing-vex` skill in sync
 

@@ -16,7 +16,8 @@ cargo test                   # unit and end-to-end compiler tests
 ./test.sh --quick            # build, clippy and the compiler tests only
 ```
 
-There is no CI yet, so please run `./test.sh` (or at least `./test.sh --quick`) before opening a pull request.
+CI (`.github/workflows/ci.yml`) runs the same checks on Linux (x86_64, arm64) and macOS for every pull request,
+but running `./test.sh` (or at least `./test.sh --quick`) first saves you a round trip.
 `.agents/skills/build-and-test/SKILL.md` has more detail (single-file runs, cross-compiling, testing the zig
 download).
 
@@ -31,7 +32,8 @@ download).
 - `editors/`: VS Code and Neovim plugins.
 - `docs/internals/`: how the compiler and std are built: the pipeline, the analyzer, C lowering, the toolchain
   and more. Read the relevant note before changing a subsystem, and update it when you change how one works.
-- `scripts/`: release and docs helpers (`bump-version.sh`, `package.sh`, `publish-docs.sh`).
+- `scripts/`: release and docs helpers (`bump-version.sh`, `package.sh`, `build-docs.sh`), used by the release
+  workflow in `.github/workflows/release.yml`.
 
 ## Rules
 

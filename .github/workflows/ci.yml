@@ -1,0 +1,152 @@
+# Builds and tests the compiler and the std test suite on Linux (x86_64, arm64) and macOS (arm64), on every push
+# to main, every pull request, and as the first stage of the release workflow.
+#
+# The Linux jobs run in an `ubuntu:26.04` container because the tests need clang >= 19 (C23 `#embed`).
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_call:
+  workflow_dispatch:
+    inputs:
+      torture_iters:
+        description: "Iteration count for the torture soak tests"
+        required: false
+        default: "100"
+
+permissions:
+  contents: read
+
+concurrency:
+  # A newer push to the same branch or PR cancels the older run. Inside the release workflow `github.workflow`
+  # is `release` and the event is `workflow_dispatch`, so release runs get their own group and are never cancelled.
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || github.event_name == 'push' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  linux-x64:
+    name: Linux x86_64
+    runs-on: ubuntu-24.04
+    container: ubuntu:26.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup
+
+      - name: Build
+        run: cargo build --locked --bins
+
+      - name: Clippy
+        run: cargo clippy --locked --all-targets -- -D warnings
+
+      - name: Install zig
+        run: target/debug/vex toolchain install && target/debug/vex toolchain
+
+      - name: Compiler tests
+        run: cargo test --locked
+
+      - name: Torture tests (soak)
+        env:
+          VEX_TORTURE_ITERS: ${{ inputs.torture_iters || '100' }}
+        run: cargo test --locked --test torture -- --ignored
+
+      - name: std tests (zig)
+        working-directory: std
+        run: ../target/debug/vmm test
+
+      - name: std tests (scalar math backend)
+        working-directory: std
+        run: ../target/debug/vmm test -D VEX_MATH_BACKEND=scalar math
+
+      - name: std tests (clang)
+        working-directory: std
+        run: ../target/debug/vmm test --cc clang
+
+      - name: std tests (static musl)
+        working-directory: std
+        run: ../target/debug/vmm test --target linux-static
+
+      - name: std cross-compile (macos, macos-x64, windows, windows-arm64)
+        working-directory: std
+        run: |
+          for t in macos macos-x64 windows windows-arm64; do
+            echo "::group::$t"
+            ../target/debug/vmm test --no-run --target "$t"
+            echo "::endgroup::"
+          done
+
+  linux-arm64:
+    name: Linux arm64
+    runs-on: ubuntu-24.04-arm
+    container: ubuntu:26.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup
+
+      - name: Build
+        run: cargo build --locked --bins
+
+      - name: Install zig
+        run: target/debug/vex toolchain install && target/debug/vex toolchain
+
+      - name: Compiler tests
+        run: cargo test --locked
+
+      - name: std tests (zig)
+        working-directory: std
+        run: ../target/debug/vmm test
+
+      - name: std tests (scalar math backend)
+        working-directory: std
+        run: ../target/debug/vmm test -D VEX_MATH_BACKEND=scalar math
+
+      - name: std tests (clang)
+        working-directory: std
+        run: ../target/debug/vmm test --cc clang
+
+      - name: std tests (static musl)
+        working-directory: std
+        run: ../target/debug/vmm test --target linux-static
+
+  macos:
+    name: macOS arm64
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup
+
+      - name: Build
+        run: cargo build --locked --bins
+
+      - name: Install zig
+        run: target/debug/vex toolchain install && target/debug/vex toolchain
+
+      - name: Compiler tests
+        run: cargo test --locked
+
+      - name: std tests (zig)
+        working-directory: std
+        run: ../target/debug/vmm test
+
+      - name: std tests (scalar math backend)
+        working-directory: std
+        run: ../target/debug/vmm test -D VEX_MATH_BACKEND=scalar math
+
+      - name: std tests (clang)
+        working-directory: std
+        run: ../target/debug/vmm test --cc clang
+
+      - name: std tests (macos-x64, under Rosetta when available)
+        working-directory: std
+        run: |
+          ../target/debug/vmm test --no-run --target macos-x64
+          if arch -x86_64 /usr/bin/true 2>/dev/null; then
+            arch -x86_64 target/x86_64-macos/debug/std-test
+          else
+            echo "Rosetta is not installed; the macos-x64 test runner was built but not run"
+          fi

@@ -262,8 +262,8 @@ Every folder in [`examples/`](examples/) is a small `vmm` project. These are the
 
 Vex is a hobby project, but I'd be glad to get bug reports, ideas or pull requests. I can't promise quick
 replies, though. [CONTRIBUTING.md](CONTRIBUTING.md) explains how to build and test the compiler, and
-[docs/internals](docs/internals/) describes how it works inside. There's no CI yet, so please run `./test.sh`
-before opening a pull request.
+[docs/internals](docs/internals/) describes how it works inside. CI runs the tests on every pull request, but
+running `./test.sh` locally first saves you a round trip.
 
 ## License
 

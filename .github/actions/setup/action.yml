@@ -1,0 +1,54 @@
+name: Set up Vex build
+description: >
+  Installs the system packages (inside the Ubuntu container jobs), Rust, and the pinned zig toolchain that
+  `vex` uses, with the cargo build and the zig download cached between runs.
+
+inputs:
+  zig:
+    description: Install (and cache) the pinned zig toolchain into $VEX_HOME.
+    default: "true"
+
+runs:
+  using: composite
+  steps:
+    - name: System packages (Ubuntu container)
+      if: runner.os == 'Linux'
+      shell: bash
+      run: |
+        if [ -f /.dockerenv ] && command -v apt-get >/dev/null; then
+          export DEBIAN_FRONTEND=noninteractive
+          apt-get -o Acquire::Retries=5 update
+          apt-get -o Acquire::Retries=5 install -y --no-install-recommends \
+            ca-certificates curl git xz-utils zip jq build-essential clang
+        fi
+
+    - name: Rust
+      shell: bash
+      run: |
+        if ! command -v rustup >/dev/null; then
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          export PATH="$HOME/.cargo/bin:$PATH"
+        fi
+        rustup toolchain install stable --profile minimal -c clippy
+        rustup default stable
+        rustc --version
+
+    - uses: Swatinem/rust-cache@v2
+
+    - name: Locate the zig toolchain
+      if: inputs.zig == 'true'
+      id: zig
+      shell: bash
+      run: |
+        echo "VEX_HOME=$RUNNER_TEMP/vex-home" >> "$GITHUB_ENV"
+        echo "home=$RUNNER_TEMP/vex-home" >> "$GITHUB_OUTPUT"
+        ver="$(sed -n 's/^pub const ZIG_VERSION: &str = "\(.*\)";/\1/p' src/toolchain.rs)"
+        echo "version=$ver" >> "$GITHUB_OUTPUT"
+
+    - name: Cache the zig toolchain
+      if: inputs.zig == 'true'
+      uses: actions/cache@v4
+      with:
+        path: ${{ steps.zig.outputs.home }}/toolchain
+        key: zig-${{ steps.zig.outputs.version }}-${{ runner.os }}-${{ runner.arch }}

@@ -5,7 +5,8 @@
 #
 #   scripts/package.sh                      # the host target only
 #   scripts/package.sh x86_64-windows ...   # the listed targets (the matching Rust target must be installed,
-#                                           # with a linker for it, e.g. mingw-w64 for x86_64-windows)
+#                                           # with a linker for it, e.g. mingw-w64 for x86_64-windows;
+#                                           # Linux targets build static musl binaries)
 #
 # Targets: x86_64-linux, aarch64-linux, aarch64-macos, x86_64-macos, x86_64-windows.
 # Upload the result with e.g. `gh release create v<ver> dist/*`.
@@ -33,8 +34,9 @@ host_target() {
 
 rust_target() {
     case "$1" in
-        x86_64-linux) echo x86_64-unknown-linux-gnu ;;
-        aarch64-linux) echo aarch64-unknown-linux-gnu ;;
+        # Linux builds are static musl binaries, so they run on any distro regardless of its glibc version.
+        x86_64-linux) echo x86_64-unknown-linux-musl ;;
+        aarch64-linux) echo aarch64-unknown-linux-musl ;;
         aarch64-macos) echo aarch64-apple-darwin ;;
         x86_64-macos) echo x86_64-apple-darwin ;;
         x86_64-windows) echo x86_64-pc-windows-gnu ;;

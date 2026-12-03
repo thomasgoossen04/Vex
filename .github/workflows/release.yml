@@ -1,0 +1,227 @@
+# Manual release: Actions → release → "Run workflow" (on main). Only the repository owner can start it.
+#
+#   1. authorize  refuses anyone but the repository owner, and any branch but main
+#   2. test       the full CI suite on the commit being released
+#   3. prepare    sets the version (scripts/bump-version.sh), commits it to main and tags v<version>
+#                 (no commit when the version already matches Cargo.toml, e.g. the first 0.2.0 release)
+#   4. build      release archives on Linux x86_64 (+ Windows x86_64), Linux arm64 and macOS (arm64 + x86_64)
+#   5. publish    the GitHub Release with every archive and sha256sums.txt
+#   6. docs       builds the docs site (scripts/build-docs.sh) and deploys it to GitHub Pages
+#
+# One-time setup: Settings → Pages → Source: "GitHub Actions".
+name: release
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version to release, e.g. 0.3.0. Leave empty to bump the patch version."
+        required: false
+        default: ""
+      prerelease:
+        description: "Mark the GitHub Release as a pre-release"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  authorize:
+    name: Authorize
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Only the repository owner may release, and only from main
+        env:
+          ACTOR: ${{ github.triggering_actor }}
+          OWNER: ${{ github.repository_owner }}
+          REF: ${{ github.ref }}
+        run: |
+          if [ "$ACTOR" != "$OWNER" ]; then
+            echo "::error::Only $OWNER can run releases (started by $ACTOR)."
+            exit 1
+          fi
+          if [ "$REF" != "refs/heads/main" ]; then
+            echo "::error::Releases run from main only (got $REF)."
+            exit 1
+          fi
+
+  test:
+    name: Test
+    needs: authorize
+    uses: ./.github/workflows/ci.yml
+
+  prepare:
+    name: Version and tag
+    needs: test
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }} # exactly the commit that was tested
+          fetch-depth: 0
+
+      - name: Work out the version
+        id: version
+        env:
+          REQUESTED: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          current="$(sed -n 's/^version = "\([0-9.]*\)"$/\1/p' Cargo.toml | head -n1)"
+          if [ -n "$REQUESTED" ]; then
+            ver="${REQUESTED#v}"
+          else
+            IFS=. read -r major minor patch <<< "$current"
+            ver="$major.$minor.$((patch + 1))"
+          fi
+          if ! [[ "$ver" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::'$ver' is not a version like 1.2.3"
+            exit 1
+          fi
+          if git rev-parse -q --verify "refs/tags/v$ver" >/dev/null; then
+            echo "::error::Tag v$ver already exists."
+            exit 1
+          fi
+          lowest="$(printf '%s\n%s\n' "$current" "$ver" | sort -V | head -n1)"
+          if [ "$lowest" != "$current" ]; then
+            echo "::error::$ver is lower than the current version $current."
+            exit 1
+          fi
+          echo "version=$ver" >> "$GITHUB_OUTPUT"
+          echo "current=$current" >> "$GITHUB_OUTPUT"
+          echo "Releasing $ver (Cargo.toml has $current)"
+
+      - name: Commit the version and tag it
+        env:
+          VER: ${{ steps.version.outputs.version }}
+          CURRENT: ${{ steps.version.outputs.current }}
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          if [ "$VER" != "$CURRENT" ]; then
+            scripts/bump-version.sh "$VER"
+            git commit -am "Release Vex $VER"
+          fi
+          git tag -a "v$VER" -m "Vex $VER"
+          # Atomic: if main moved since this run started, nothing is pushed and the release stops here.
+          git push --atomic origin HEAD:refs/heads/main "refs/tags/v$VER"
+
+  build:
+    name: Build ${{ matrix.name }}
+    needs: prepare
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - name: Linux x86_64 + Windows x86_64
+            runner: ubuntu-24.04
+            targets: x86_64-linux x86_64-windows
+            rust_targets: x86_64-unknown-linux-musl x86_64-pc-windows-gnu
+          - name: Linux arm64
+            runner: ubuntu-24.04-arm
+            targets: aarch64-linux
+            rust_targets: aarch64-unknown-linux-musl
+          - name: macOS arm64 + x86_64
+            runner: macos-latest
+            targets: aarch64-macos x86_64-macos
+            rust_targets: aarch64-apple-darwin x86_64-apple-darwin
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: v${{ needs.prepare.outputs.version }}
+
+      - name: Rust targets
+        run: rustup target add ${{ matrix.rust_targets }}
+
+      - name: MinGW linker for Windows
+        if: contains(matrix.targets, 'windows')
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gcc-mingw-w64-x86-64
+          echo "CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER=x86_64-w64-mingw32-gcc" >> "$GITHUB_ENV"
+
+      - name: Package
+        run: scripts/package.sh ${{ matrix.targets }}
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: archives-${{ matrix.runner }}
+          path: |
+            dist/*.tar.gz
+            dist/*.zip
+          if-no-files-found: error
+
+  publish:
+    name: Publish the release
+    needs: [prepare, build]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: archives-*
+          path: dist
+          merge-multiple: true
+
+      - name: Checksums
+        working-directory: dist
+        run: |
+          sha256sum vex-* > sha256sums.txt
+          cat sha256sums.txt
+
+      - name: Create the GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VER: ${{ needs.prepare.outputs.version }}
+          PRERELEASE: ${{ inputs.prerelease }}
+        run: |
+          flags=()
+          [ "$PRERELEASE" = "true" ] && flags+=(--prerelease)
+          gh release create "v$VER" dist/* \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "Vex $VER" \
+            --generate-notes \
+            --verify-tag \
+            "${flags[@]}"
+
+  docs:
+    name: Docs to GitHub Pages
+    needs: [prepare, publish]
+    runs-on: ubuntu-24.04
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: v${{ needs.prepare.outputs.version }}
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build the docs site
+        run: scripts/build-docs.sh
+
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: target/pages
+
+      - id: deploy
+        uses: actions/deploy-pages@v4
