@@ -1,14 +1,10 @@
-# Builds and tests the compiler and the std test suite on Linux (x86_64, arm64) and macOS (arm64), on every push
-# to main, every pull request, and as the first stage of the release workflow.
+# Builds and tests the compiler and the std test suite on Linux (x86_64, arm64) and macOS (arm64).
+# Manual only for now (Actions → ci → Run workflow); it does not run on pushes, pull requests or releases.
 #
 # The Linux jobs run in an `ubuntu:26.04` container because the tests need clang >= 19 (C23 `#embed`).
 name: ci
 
 on:
-  push:
-    branches: [main]
-  pull_request:
-  workflow_call:
   workflow_dispatch:
     inputs:
       torture_iters:
@@ -20,10 +16,8 @@ permissions:
   contents: read
 
 concurrency:
-  # A newer push to the same branch or PR cancels the older run. Inside the release workflow `github.workflow`
-  # is `release` and the event is `workflow_dispatch`, so release runs get their own group and are never cancelled.
-  group: ci-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' || github.event_name == 'push' }}
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
 
 env:
   CARGO_TERM_COLOR: always

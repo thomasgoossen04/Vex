@@ -16,8 +16,8 @@ cargo test                   # unit and end-to-end compiler tests
 ./test.sh --quick            # build, clippy and the compiler tests only
 ```
 
-CI (`.github/workflows/ci.yml`) runs the same checks on Linux (x86_64, arm64) and macOS for every pull request,
-but running `./test.sh` (or at least `./test.sh --quick`) first saves you a round trip.
+Tests don't run automatically on pull requests yet, so please run `./test.sh` (or at least
+`./test.sh --quick`) before opening one.
 `.agents/skills/build-and-test/SKILL.md` has more detail (single-file runs, cross-compiling, testing the zig
 download).
 

@@ -16,8 +16,8 @@ plugins in `editors/`).
   `tutorial/`: guided tutorial lessons compiled into `vex docs` (keep their snippets compiling via
   `cargo test tutorial_`; `docs/tutorial.md` is the index).
 - `scripts/`: `bump-version.sh`, `package.sh` (release archives), `build-docs.sh` (the GitHub Pages site).
-- `.github/workflows/`: `ci.yml` (tests on Linux x86_64/arm64 and macOS for pushes and PRs) and `release.yml`
-  (manual, owner-only: version bump, tag, release archives, GitHub Release, Pages).
+- `.github/workflows/`: `release.yml` (manual, owner-only: version bump, tag, release archives, GitHub Release,
+  Pages; runs no tests) and `ci.yml` (the test suite on Linux x86_64/arm64 and macOS, manual only).
 
 ## Before you start
 
@@ -26,8 +26,8 @@ plugins in `editors/`).
 2. Look up how a subsystem works in `docs/internals/` before reading its code or designing a change to it,
    and update the note when you change how the subsystem works. Search for existing functions before
    writing new ones.
-3. Build and test with the `build-and-test` skill (`.agents/skills/build-and-test/SKILL.md`); run
-   `./test.sh` (at least `--quick`) before finishing, as CI runs the same checks.
+3. Build and test with the `build-and-test` skill (`.agents/skills/build-and-test/SKILL.md`); nothing
+   runs the tests automatically, so run `./test.sh` (at least `--quick`) before finishing.
 
 ## Keep the `writing-vex` skill in sync
 

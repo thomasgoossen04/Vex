@@ -35,8 +35,8 @@ multicall shim in `~/.vex`) installs released toolchains side by side.
 ## Release workflow (`.github/workflows/release.yml`)
 - Started by hand (Actions → release → Run workflow) on `main`, with an optional version (default: bump the
   patch) and a pre-release flag. The `authorize` job refuses anyone but the repository owner.
-- It runs the whole of `ci.yml` on the commit, then `scripts/bump-version.sh` (skipped when the version already
-  matches `Cargo.toml`), commits as `github-actions[bot]`, tags `v<ver>` and pushes both atomically, so the
+- It runs no tests (the commit is assumed to be good; `ci.yml` is a separate manual workflow). It runs
+  `scripts/bump-version.sh` (skipped when the version already matches `Cargo.toml`), commits as `github-actions[bot]`, tags `v<ver>` and pushes both atomically, so the
   release stops if `main` moved in the meantime.
 - `scripts/package.sh` builds the archives on three runners: `ubuntu-24.04` (`x86_64-linux` and, with MinGW,
   `x86_64-windows`), `ubuntu-24.04-arm` (`aarch64-linux`) and `macos-latest` (`aarch64-macos`, `x86_64-macos`).

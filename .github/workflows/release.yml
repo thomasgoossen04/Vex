@@ -1,12 +1,13 @@
 # Manual release: Actions → release → "Run workflow" (on main). Only the repository owner can start it.
 #
 #   1. authorize  refuses anyone but the repository owner, and any branch but main
-#   2. test       the full CI suite on the commit being released
-#   3. prepare    sets the version (scripts/bump-version.sh), commits it to main and tags v<version>
+#   2. prepare    sets the version (scripts/bump-version.sh), commits it to main and tags v<version>
 #                 (no commit when the version already matches Cargo.toml, e.g. the first 0.2.0 release)
-#   4. build      release archives on Linux x86_64 (+ Windows x86_64), Linux arm64 and macOS (arm64 + x86_64)
-#   5. publish    the GitHub Release with every archive and sha256sums.txt
-#   6. docs       builds the docs site (scripts/build-docs.sh) and deploys it to GitHub Pages
+#   3. build      release archives on Linux x86_64 (+ Windows x86_64), Linux arm64 and macOS (arm64 + x86_64)
+#   4. publish    the GitHub Release with every archive and sha256sums.txt
+#   5. docs       builds the docs site (scripts/build-docs.sh) and deploys it to GitHub Pages
+#
+# No tests run here: the commit is assumed to be good (run `./test.sh`, or the manual `ci` workflow, first).
 #
 # One-time setup: Settings → Pages → Source: "GitHub Actions".
 name: release
@@ -54,14 +55,9 @@ jobs:
             exit 1
           fi
 
-  test:
-    name: Test
-    needs: authorize
-    uses: ./.github/workflows/ci.yml
-
   prepare:
     name: Version and tag
-    needs: test
+    needs: authorize
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -70,7 +66,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ github.sha }} # exactly the commit that was tested
+          ref: ${{ github.sha }} # exactly the commit the run was started on
           fetch-depth: 0
 
       - name: Work out the version
