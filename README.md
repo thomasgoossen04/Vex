@@ -1,3 +1,5 @@
+<p align="center"><img src="docs/logo.svg" alt="Vex logo" width="128"></p>
+
 # Vex
 
 **A small systems language I made for fun, aimed at games and data-heavy programs. It compiles to readable C.**
