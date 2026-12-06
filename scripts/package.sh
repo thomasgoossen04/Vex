@@ -57,9 +57,10 @@ stage_share() {
         local name
         name="$(basename "$pkg")"
         mkdir -p "$share/pkgs/$name"
-        [ -f "$pkg/vmm.toml" ] && cp "$pkg/vmm.toml" "$share/pkgs/$name/vmm.toml"
+        # `if`, not `[ ] && cmd`: a false test as the loop's last command would make stage_share fail under `set -e`.
+        if [ -f "$pkg/vmm.toml" ]; then cp "$pkg/vmm.toml" "$share/pkgs/$name/vmm.toml"; fi
         cp -R "$pkg/src" "$share/pkgs/$name/src"
-        [ -d "$pkg/emitters" ] && cp -R "$pkg/emitters" "$share/pkgs/$name/emitters"
+        if [ -d "$pkg/emitters" ]; then cp -R "$pkg/emitters" "$share/pkgs/$name/emitters"; fi
     done
 }
 
