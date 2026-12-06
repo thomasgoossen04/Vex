@@ -20,6 +20,10 @@ cargo build --release --locked --bin vex --bin vmm
 vex="$PWD/target/release/vex"
 vmm="$PWD/target/release/vmm"
 
+# The UI docs use `#embed`, which needs clang >= 19 (CI runners ship older system compilers): make sure the managed
+# zig is installed, since it takes priority over system clang/gcc.
+"$vex" toolchain install
+
 ui_docs=()
 if [ -f examples/ui_docs/vmm.toml ]; then
     ui_docs=(--link "UI docs=ui-docs.html=Interactive docs for the ui and uic packages: live component previews with their code and API tables")
