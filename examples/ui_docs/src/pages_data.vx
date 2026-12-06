@@ -1,0 +1,374 @@
+/// Data display, rich text, layout and rendering component pages.
+module pages_data;
+
+import doc;
+import std.core.*;
+import doc.p;
+import shaders;
+import state;
+import state.Demo;
+import std.fmt;
+import ui;
+import ui.color.Color;
+import ui.cx.Cx;
+import ui.element.Element;
+import ui.store;
+import ui.style.Align;
+import uic;
+import uic.tokens.Size;
+import uic.tokens.Tone;
+import uic.tokens.Variant;
+
+/// Table page.
+pub mut Element* table(mut Demo* d, mut Cx* cx) {
+    f32[4] w = [140.0, 110.0, 90.0, 0.0];
+    return ui.column().full_width().gap(16.0).children([
+        doc.page("Components", "Table", "Compact header and body rows with fixed or flexible columns."),
+        doc.demo("table-basic", &mut d.tabs[50], ui.column().full_width().rounded(6.0).border(1.0, cx.theme().border).clip().children([
+            uic.table_header(["Package", "Version", "Size", "Notes"], w),
+            uic.table_row(["ui", "0.1.0", "412 KB", "Layout, input, backends"], w, false),
+            uic.table_row(["uic", "0.1.0", "188 KB", "Component library"], w, true),
+            uic.table_row(["gpu", "0.1.0", "1.2 MB", "Vulkan / Metal / D3D"], w, false),
+        ])),
+        doc.section("API Reference"),
+        doc.props_table([
+            p("cols / cells", "string[]", "required", "Header titles / row values."),
+            p("widths", "f32[]", "required", "Column px; 0.0 or missing grows."),
+            p("striped", "bool", "required", "table_row: subtle zebra background."),
+        ]),
+    ]);
+}
+
+/// Tree view page.
+pub mut Element* tree(mut Demo* d, mut Cx* cx) {
+    _ = cx;
+    mut Element* tr_root = uic.tree_item("tr-root", "pkgs/uic", 0, true, &mut d.tree_root_open, d.tree_selected == 0);
+    if (tr_root.clicked()) { d.tree_selected = 0; }
+    mut Element* col = ui.column().width(300.0).gap(2.0).child(tr_root);
+    if (d.tree_root_open) {
+        mut Element* tr_src = uic.tree_item("tr-src", "src", 1, true, &mut d.tree_src_open, d.tree_selected == 1);
+        if (tr_src.clicked()) { d.tree_selected = 1; }
+        col = col.child(tr_src);
+        if (d.tree_src_open) {
+            mut bool leaf = false;
+            mut Element* f1 = uic.tree_item("tr-f1", "lib.vx", 2, false, &mut leaf, d.tree_selected == 2);
+            mut Element* f2 = uic.tree_item("tr-f2", "overlays.vx", 2, false, &mut leaf, d.tree_selected == 3);
+            if (f1.clicked()) { d.tree_selected = 2; }
+            if (f2.clicked()) { d.tree_selected = 3; }
+            col = col.child(f1).child(f2);
+        }
+    }
+    return ui.column().full_width().gap(16.0).children([
+        doc.page("Components", "Tree View", "Indented, collapsible items for file explorers and outlines."),
+        doc.demo("tree-basic", &mut d.tabs[51], col),
+        doc.section("API Reference"),
+        doc.props_table([
+            p("depth", "usize", "required", "Indent level."),
+            p("has_children", "bool", "required", "Shows a chevron."),
+            p("expanded", "mut bool*", "required", "Expanded state."),
+            p("selected", "bool", "required", "Highlights the row."),
+        ]),
+    ]);
+}
+
+/// Key-value and timeline page.
+pub mut Element* timeline(mut Demo* d, mut Cx* cx) {
+    _ = cx;
+    return ui.column().full_width().gap(16.0).children([
+        doc.page("Components", "Timeline", "Activity feeds and property inspectors."),
+        doc.demo("timeline-basic", &mut d.tabs[52], ui.column().width(420.0).children([
+            uic.timeline_item("Built WASM", "ui_docs.wasm compiled in 1.9s", "just now", Tone.Accent, false),
+            uic.timeline_item("Tests passed", "20/20 checks green", "2m ago", Tone.Success, true),
+        ])),
+        doc.sub("Key-value rows", "Label on the left, text or any element on the right."),
+        doc.demo("timeline-kv", &mut d.tabs[53], ui.column().width(360.0).gap(4.0).children([
+            uic.kv_text("Target", "wasm32-wasi-musl"),
+            uic.kv_text("Scale", "1.2x HiDPI"),
+            uic.kv_row("Status", uic.badge("Healthy", Tone.Success)),
+        ])),
+        doc.section("API Reference"),
+        doc.props_table([
+            p("title / description / timestamp", "string", "required", "timeline_item content."),
+            p("is_last", "bool", "required", "Hides the connector line."),
+            p("kv_text(key, value)", "Element", "", "Plain text value."),
+            p("kv_row(key, element)", "Element", "", "Any element as the value."),
+        ]),
+    ]);
+}
+
+/// Skeleton and empty state page.
+pub mut Element* skeleton(mut Demo* d, mut Cx* cx) {
+    _ = cx;
+    return ui.column().full_width().gap(16.0).children([
+        doc.page("Components", "Skeleton", "Pulsing placeholders and an empty state."),
+        doc.demo("skeleton-basic", &mut d.tabs[54], ui.row().gap(16.0).align(Align.Start).children([
+            uic.skeleton_card(),
+            ui.column().gap(8.0).children([uic.skeleton(160.0, 12.0, 4.0), uic.skeleton(110.0, 12.0, 4.0)]),
+        ])),
+        doc.sub("Empty state", "Explain what to do when there is nothing to show."),
+        doc.demo("skeleton-empty", &mut d.tabs[55], uic.empty_state("No projects", "Create one to get started.", uic.btn_primary("New project"))),
+        doc.section("API Reference"),
+        doc.props_table([
+            p("skeleton(w, h, radius)", "Element", "", "Single pulsing bar."),
+            p("skeleton_card()", "Element", "", "Avatar plus two lines."),
+            p("empty_state(title, desc, action)", "Element", "", "action is Element? (null for none)."),
+        ]),
+    ]);
+}
+
+/// Code block page.
+pub mut Element* code_block(mut Demo* d, mut Cx* cx) {
+    _ = cx;
+    return ui.column().full_width().gap(16.0).children([
+        doc.page("Components", "Code Block", "Syntax highlighting for Vex, TOML, C and shell with a Copy button. Every demo on this site uses it."),
+        doc.demo("code-basic", &mut d.tabs[56], ui.column().full_width().child(uic.code_block_highlighted("code-demo", "vex", [
+            "pub void greet(string name) {",
+            "    fmt.println(\"Hello, {}!\", [fmt.s(name)]);",
+            "}",
+        ], true))),
+        doc.section("API Reference"),
+        doc.props_table([
+            p("id_name", "string", "required", "Stable id (namespaces the Copy button)."),
+            p("lang", "string", "required", "vex, toml, c, json, bash."),
+            p("lines", "string[]", "required", "Source, one entry per line."),
+            p("show_line_numbers", "bool", "required", "Left gutter."),
+            p("code_block(lines)", "Element", "", "Shorthand: vex, no line numbers."),
+        ]),
+    ]);
+}
+
+/// Markdown page.
+pub mut Element* markdown(mut Demo* d, mut Cx* cx) {
+    _ = cx;
+    return ui.column().full_width().gap(16.0).children([
+        doc.page("Components", "Markdown", "Headings, bold, inline code, lists, quotes and fenced code."),
+        doc.demo("markdown-basic", &mut d.tabs[57], uic.markdown("docs-md", [
+            "## Markdown",
+            "Supports **bold**, inline `code` and lists:",
+            "- Zero JavaScript bundlers",
+            "- Built-in Copy on every block",
+            "> Compiles to GPU, CPU or single-file WASM.",
+            "```vex",
+            "int x = 1;",
+            "```",
+        ])),
+        doc.section("API Reference"),
+        doc.props_table([
+            p("id_name", "string", "required", "Stable id."),
+            p("lines", "string[]", "required", "Markdown source lines."),
+        ]),
+    ]);
+}
+
+/// Diff and log viewer page.
+pub mut Element* diff_log(mut Demo* d, mut Cx* cx) {
+    _ = cx;
+    mut Element* lf = uic.segmented("log-flt", ["All", "INFO+", "WARN+", "ERR"], d.log_filter);
+    if (lf.selected().is_some()) { d.log_filter = lf.selected().unwrap(); }
+    return ui.column().full_width().gap(16.0).children([
+        doc.page("Components", "Diff and Logs", "Unified diffs and a level-filtered console log."),
+        doc.demo("diff-basic", &mut d.tabs[58], ui.column().full_width().child(uic.diff_viewer("pkgs/uic/src/theme.vx", [
+            "@@ -14,2 +14,2 @@",
+            "-accent: Color.hex(0x4F8CFF),",
+            "+accent: Color.hex(0xE57B50),",
+            " corner_radius: 6.0,",
+        ]))),
+        doc.sub("Log viewer", "Filter by minimum level."),
+        doc.demo("diff-log", &mut d.tabs[59], ui.column().full_width().gap(8.0).children([
+            lf,
+            uic.log_viewer(
+                ["DEBUG", "INFO", "WARN", "ERR"],
+                ["14:01:02", "14:01:03", "14:01:05", "14:01:06"],
+                ["Loaded font atlas", "Compiled ui_docs.wasm", "Frame took 18.2ms", "Connection refused on :8080"],
+                d.log_filter
+            ),
+        ])),
+        doc.section("API Reference"),
+        doc.props_table([
+            p("filename", "string", "required", "diff_viewer: title bar."),
+            p("lines", "string[]", "required", "diff_viewer: +, - and @@ lines are tinted."),
+            p("levels / timestamps / messages", "string[]", "required", "log_viewer: parallel arrays."),
+            p("filter_level", "usize", "required", "0 All, 1 INFO+, 2 WARN+, 3 ERR."),
+        ]),
+    ]);
+}
+
+/// Sparkline and color picker page.
+pub mut Element* widgets(mut Demo* d, mut Cx* cx) {
+    _ = cx;
+    Color[8] sw = state.accent_swatches();
+    return ui.column().full_width().gap(16.0).children([
+        doc.page("Components", "Sparkline and Color Picker", "Inline metrics and swatch selection."),
+        doc.demo("widgets-spark", &mut d.tabs[60], ui.row().gap(20.0).align(Align.Center).children([
+            uic.sparkline([18.0, 26.0, 22.0, 40.0, 34.0, 52.0, 48.0, 61.0], Tone.Accent, 28.0),
+            uic.sparkline([60.0, 52.0, 48.0, 30.0, 34.0, 20.0, 12.0, 8.0], Tone.Danger, 28.0),
+        ])),
+        doc.sub("Color picker", "Selects a swatch; check .changed()."),
+        doc.demo("widgets-color", &mut d.tabs[61], uic.color_picker("docs-cp", sw, &mut d.accent_idx)),
+        doc.section("API Reference"),
+        doc.props_table([
+            p("values", "f32[]", "required", "sparkline: data points."),
+            p("height", "f32", "required", "sparkline: px."),
+            p("swatches", "Color[]", "required", "color_picker: choices."),
+            p("selected", "mut usize*", "required", "color_picker: chosen index."),
+        ]),
+    ]);
+}
+
+/// Layout page (settings, master-detail, split pane).
+pub mut Element* layouts(mut Demo* d, mut Cx* cx) {
+    _ = cx;
+    mut Element* a = uic.sidebar_item("md-a", "Production", d.md_item == 0, "ok");
+    mut Element* b = uic.sidebar_item("md-b", "Staging", d.md_item == 1, "2");
+    if (a.clicked()) { d.md_item = 0; }
+    if (b.clicked()) { d.md_item = 1; }
+    mut string title = "Production cluster";
+    if (d.md_item == 1) { title = "Staging cluster"; }
+    return ui.column().full_width().gap(16.0).children([
+        doc.page("Layouts", "Layouts", "High-level building blocks. This site is an app_shell with a sidebar and content."),
+        doc.demo("layouts-settings", &mut d.tabs[62], uic.settings_section("Appearance", "How the app looks.", [
+            uic.settings_row("Dark mode", "Follow the system or force a theme.", uic.switch_toggle("", &mut d.switch_a)),
+            uic.settings_row("Telemetry", "Share anonymous usage data.", uic.switch_toggle("", &mut d.switch_b)),
+        ])),
+        doc.sub("Master and detail", "A fixed list beside a growable detail pane."),
+        doc.demo("layouts-master", &mut d.tabs[63], uic.master_detail(
+            180.0,
+            ui.column().full_width().gap(4.0).children([a, b]),
+            ui.column().full_width().gap(8.0).children([
+                ui.label(title).text_size(14.0),
+                uic.kv_text("Latency p95", "11.4 ms"),
+                uic.kv_row("Health", uic.status_dot("All regions green", Tone.Success)),
+            ])
+        )),
+        doc.sub("Status bar and split pane", "IDE style chrome."),
+        doc.demo("layouts-split", &mut d.tabs[64], ui.column().full_width().height(160.0).children([
+            uic.split_pane(0.4, false, ui.label("Left").padding(12.0), ui.label("Right").padding(12.0)),
+            uic.status_bar([uic.status_dot("Ready", Tone.Success)], [ui.label("Ln 1, Col 1").text_size(11.5)]),
+        ])),
+        doc.section("API Reference"),
+        doc.props_table([
+            p("app_shell(sidebar, topbar, content, bottom, overlay)", "Element", "", "Full-viewport frame; content scrolls."),
+            p("split_pane(ratio, vertical, first, second)", "Element", "", "Two panes at a ratio."),
+            p("settings_section(title, desc, rows)", "Element", "", "Hairline-divided settings rows."),
+            p("settings_row(label, hint, control)", "Element", "", "One row."),
+            p("master_detail(list_width, list, detail)", "Element", "", "Fixed list plus detail."),
+            p("status_bar(left, right)", "Element", "", "26px bottom bar."),
+        ]),
+    ]);
+}
+
+/// Notification page.
+pub mut Element* notification(mut Demo* d, mut Cx* cx) {
+    _ = cx;
+    mut Element* col = ui.column().width(480.0).gap(8.0);
+    if (d.notif_1) {
+        mut Element* n1 = uic.notification_item("dn-1", "Build succeeded", "Exported single-file bundle.", "just now", Tone.Success, true);
+        if (n1.clicked()) { d.notif_1 = false; }
+        col = col.child(n1);
+    }
+    if (d.notif_2) {
+        mut Element* n2 = uic.notification_item("dn-2", "New components", "60+ components are ready.", "3m ago", Tone.Accent, false);
+        if (n2.clicked()) { d.notif_2 = false; }
+        col = col.child(n2);
+    }
+    if (!d.notif_1 && !d.notif_2) {
+        mut Element* rst = uic.btn("Restore", Variant.Outline, Size.Sm);
+        if (rst.clicked()) { d.notif_1 = true; d.notif_2 = true; }
+        col = col.child(rst);
+    }
+    return ui.column().full_width().gap(16.0).children([
+        doc.page("Components", "Notification", "A feed item with an unread dot. Click to dismiss."),
+        doc.demo("notification-basic", &mut d.tabs[65], col),
+        doc.section("API Reference"),
+        doc.props_table([
+            p("id_name", "string", "required", "Stable widget id."),
+            p("title / body / timestamp", "string", "required", "Content."),
+            p("tone", "Tone", "required", "Accent color."),
+            p("unread", "bool", "required", "Shows the unread dot."),
+        ]),
+    ]);
+}
+
+/// Custom shader page.
+pub mut Element* shader(mut Demo* d, mut Cx* cx) {
+    string glow_pct = cx.fmt("{:.0}%", [fmt.f((d.glow_intensity * 100.0) as f64)]);
+    return ui.column().full_width().gap(16.0).children([
+        doc.page("Rendering", "Shaders", "Write a fragment shader once in Vex. It runs as SPIR-V, GLSL, HLSL, MSL, WebGL2 or C on the software renderer."),
+        doc.demo("shader-basic", &mut d.tabs[66], ui.column().width(480.0).gap(10.0).children([
+            ui.shader("shaders", "geist_glow", shaders.geist_glow)
+                .shader_params([d.glow_intensity])
+                .shader_animated(true)
+                .full_width()
+                .height(160.0)
+                .rounded(8.0),
+            ui.row().full_width().gap(12.0).align(Align.Center).children([
+                ui.label("Intensity").width(70.0).text_size(12.5),
+                uic.slider("glow-slider", &mut d.glow_intensity, 0.15, 1.0).grow(1.0),
+                ui.label(glow_pct).width(44.0).text_size(12.5),
+            ]),
+        ])),
+        doc.section("API Reference"),
+        doc.props_table([
+            p("ui.shader(module, entry, fn)", "Element", "", "Element backed by an @ui_shader.fragment function."),
+            p(".shader_params([...])", "f32[]", "", "Up to 8 floats in UiShaderParams p0 / p1."),
+            p(".shader_animated(bool)", "bool", "false", "Redraw every frame; u.time advances."),
+        ]),
+    ]);
+}
+
+/// Storage page (`ui.store`: local and session key-value storage).
+pub mut Element* storage(mut Demo* d, mut Cx* cx) {
+    mut store.Store* local = store.local();
+    mut store.Store* session = store.session();
+
+    mut Element* note = uic.text_field(&mut d.storage_note);
+    if (note.changed()) {
+        mut u8[] buf = cx.frame_arena.alloc_slice<u8>(d.storage_note.len() + 1);
+        _ = local.set("docs.note", d.storage_note.copy_text(buf));
+    }
+    mut Element* clear_local = uic.btn("Clear local", Variant.Outline, Size.Sm);
+    if (clear_local.clicked()) { local.clear(); d.storage_note.clear(); }
+    mut Element* clear_session = uic.btn("Clear session", Variant.Outline, Size.Sm);
+    if (clear_session.clicked()) { session.clear(); }
+
+    string visits = cx.fmt("Local: opened {} time(s) on this device", [fmt.i(d.visits_local)]);
+    string opens = cx.fmt("Session: opened {} time(s) in this tab", [fmt.i(d.visits_session)]);
+    mut string where = "memory only (could not open the data file)";
+    if (local.persistent) { where = "a file in your user data directory"; }
+    @if(target.arch == "wasm32") { where = "the browser's localStorage and sessionStorage"; }
+
+    mut Element* keys = ui.column().gap(2.0);
+    mut usize shown = local.len();
+    for (i in 0..shown) {
+        Option<string> k = local.key_at(i, cx);
+        if (k.is_some()) { keys = keys.child(uic.inline_code(k.unwrap())); }
+    }
+    string counts = cx.fmt("{} local key(s), {} session key(s)", [fmt.u(local.len() as u64), fmt.u(session.len() as u64)]);
+
+    return ui.column().full_width().gap(16.0).children([
+        doc.page("Platform", "Storage", "Key-value storage with local (persistent) and session scopes. Backed by std.kv on native and by localStorage / sessionStorage in the browser."),
+        doc.demo("storage-note", &mut d.tabs[67], ui.column().width(420.0).gap(10.0).children([
+            uic.field("Note", "Saved to local storage as you type. Reload the page to see it come back.", note),
+            ui.row().gap(8.0).children([clear_local, clear_session]),
+            uic.muted(visits),
+            uic.muted(opens),
+            uic.muted(counts),
+        ])),
+        doc.sub("Where the data lives", where),
+        doc.demo("storage-keys", &mut d.tabs[68], ui.column().gap(6.0).children([
+            uic.overline("LOCAL KEYS"),
+            keys,
+        ])),
+        doc.section("API Reference"),
+        doc.props_table([
+            p("store.local()", "mut Store*", "", "Persistent store (file on native, localStorage on the web)."),
+            p("store.session()", "mut Store*", "", "Lasts until the app / tab closes (memory, sessionStorage)."),
+            p("get(key, cx)", "Option<string>", "", "Value copied into the frame arena. get_in(key, alloc) copies with your allocator."),
+            p("set(key, value)", "bool", "", "False when the key is empty / too long or the write failed."),
+            p("get_i64 / get_f64 / get_bool", "(key, fallback)", "", "Typed reads; set_i64 / set_f64 / set_bool write them."),
+            p("remove(key) / clear()", "bool / void", "", "Delete one key or all of this app's keys in the scope."),
+            p("len() / key_at(i, cx)", "usize / Option<string>", "", "Count and enumerate keys."),
+            p("AppConfig.storage_id", "string", "title", "Namespaces the data so apps never see each other's keys."),
+        ]),
+    ]);
+}

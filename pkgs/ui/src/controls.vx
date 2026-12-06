@@ -12,6 +12,7 @@ import ui.color.Color;
 import ui.cx;
 import ui.cx.Cx;
 import ui.cx.FrameKey;
+import ui.cx.Motion;
 import ui.element.Element;
 import ui.event.CursorIcon;
 import ui.event.ElementId;
@@ -90,12 +91,12 @@ pub mut Element* checkbox(string text, mut bool* checked) {
         el.was_changed = true;
     }
 
-    mut Color box_bg = t.control;
-    mut Color box_border = t.border_strong;
-    if (*checked) {
-        box_bg = t.accent;
-        box_border = t.accent;
-    }
+    mut f32 target_fill = 0.0;
+    if (*checked) { target_fill = 1.0; }
+    f32 fill_t = math.clamp_f(c.animate_id(el.id.child_index(999), target_fill, Motion.control_spring()), 0.0, 1.0);
+
+    Color box_bg = t.control.lerp(t.accent, fill_t);
+    Color box_border = t.border_strong.lerp(t.accent, fill_t);
 
     mut Element* box_el = cx.div()
         .size(18.0, 18.0)
@@ -104,14 +105,21 @@ pub mut Element* checkbox(string text, mut bool* checked) {
         .border(1.0, box_border)
         .align(Align.Center)
         .justify(Justify.Center);
-    if (*checked) {
-        _ = box_el.child(cx.div().size(8.0, 8.0).rounded(2.0).background(t.accent_text));
+    if (fill_t > 0.05) {
+        f32 mark_sz = math.max_f(2.0, 8.0 * fill_t);
+        _ = box_el.child(
+            cx.div()
+                .size(mark_sz, mark_sz)
+                .rounded(2.0)
+                .background(t.accent_text)
+                .opacity(fill_t)
+        );
     }
 
     return el.child(box_el).child(cx.label(text));
 }
 
-/// Labeled toggle switch that toggles `*enabled` when clicked.
+/// Labeled toggle switch that toggles `*enabled` when clicked (spring-animated knob & track).
 pub mut Element* switch_control(string text, mut bool* enabled) {
     mut Cx* c = cx.current();
     Theme* t = c.theme();
@@ -130,21 +138,23 @@ pub mut Element* switch_control(string text, mut bool* enabled) {
         el.was_changed = true;
     }
 
-    mut Color track_bg = t.control;
-    mut Justify knob_just = Justify.Start;
-    if (*enabled) {
-        track_bg = t.accent;
-        knob_just = Justify.End;
-    }
+    mut f32 target_pos = 0.0;
+    if (*enabled) { target_pos = 1.0; }
+    f32 pos = c.animate_id(el.id.child_index(999), target_pos, Motion.control_spring());
+    f32 pos_clamped = math.clamp_f(pos, 0.0, 1.0);
+    Color track_bg = t.control.lerp(t.accent, pos_clamped);
 
-    mut Element* track = cx.row()
+    mut Element* track = cx.div()
         .size(38.0, 22.0)
-        .padding(3.0)
         .rounded(11.0)
         .background(track_bg)
-        .align(Align.Center)
-        .justify(knob_just)
-        .child(cx.div().size(16.0, 16.0).rounded(8.0).background(Color.white()));
+        .child(
+            cx.div()
+                .absolute(3.0 + 16.0 * pos, 3.0)
+                .size(16.0, 16.0)
+                .rounded(8.0)
+                .background(Color.white())
+        );
 
     return el.child(track).child(cx.label(text));
 }
@@ -218,11 +228,12 @@ pub mut Element* progress(Option<f32> fraction) {
         );
 }
 
-/// Horizontal tab bar; check `.selected()` for tab changes.
+/// Horizontal tab bar with spring-animated sliding pill + accent underline; check `.selected()` for tab changes.
 pub mut Element* tabs(string id_name, string[] labels, usize active_index) {
     mut Cx* c = cx.current();
     Theme* t = c.theme();
     ElementId base_id = ElementId.from_str(id_name);
+    f32 pos = c.animate_id(base_id.child_index(999), active_index as f32, Motion.control_spring());
 
     mut Element* bar = cx.row()
         .element_id(base_id)
@@ -231,14 +242,53 @@ pub mut Element* tabs(string id_name, string[] labels, usize active_index) {
         .rounded(t.corner_radius)
         .background(t.panel);
 
+    // Sliding active indicator interpolated from previous frame's laid-out tab rects
+    mut bool has_indicator = false;
+    if (labels.len > 0) {
+        Option<Rect> bar_r = c.rect_of(base_id);
+        if (bar_r.is_some()) {
+            Rect br = bar_r.unwrap();
+            usize last = labels.len - 1;
+            mut f32 clamped_pos = math.clamp_f(pos, 0.0, last as f32);
+            usize base = (math.floor(clamped_pos) as usize);
+            mut usize next = base + 1;
+            if (next > last) { next = last; }
+            f32 frac = clamped_pos - (base as f32);
+            Option<Rect> r0 = c.rect_of(base_id.child_index(base));
+            Option<Rect> r1 = c.rect_of(base_id.child_index(next));
+            if (r0.is_some() && r1.is_some()) {
+                Rect a = r0.unwrap();
+                Rect b = r1.unwrap();
+                f32 px = (a.x + (b.x - a.x) * frac) - br.x;
+                f32 pw = math.max_f(16.0, a.width + (b.width - a.width) * frac);
+                f32 bar_inset = math.min_f(8.0, pw * 0.25);
+                _ = bar.child(
+                    cx.div()
+                        .absolute(px, 4.0)
+                        .size(pw, 28.0)
+                        .rounded(t.corner_radius - 2.0)
+                        .background(t.surface)
+                );
+                _ = bar.child(
+                    cx.div()
+                        .absolute(px + bar_inset, 30.0)
+                        .size(math.max_f(4.0, pw - bar_inset * 2.0), 2.0)
+                        .rounded(1.0)
+                        .background(t.accent)
+                );
+                has_indicator = true;
+            }
+        }
+    }
+
     for (i, text in labels) {
         ElementId item_id = base_id.child_index(i);
         bool is_active = i == active_index;
+        f32 closeness = math.clamp_f(1.0 - math.abs_f((i as f32) - pos), 0.0, 1.0);
+        Color fg = t.text_muted.lerp(t.text, closeness);
         mut Color bg = Color.transparent();
-        mut Color fg = t.text_muted;
-        if (is_active) {
+        if (!has_indicator && is_active) {
             bg = t.surface;
-            fg = t.text;
         }
         mut Element* tab_el = cx.row()
             .element_id(item_id)
@@ -265,9 +315,82 @@ pub mut Element* tabs(string id_name, string[] labels, usize active_index) {
     return bar;
 }
 
-/// Segmented control; check `.selected()` for selection changes.
+/// Segmented control with spring-animated sliding accent pill; check `.selected()` for selection changes.
 pub mut Element* segmented(string id_name, string[] labels, usize active_index) {
-    return tabs(id_name, labels, active_index);
+    mut Cx* c = cx.current();
+    Theme* t = c.theme();
+    ElementId base_id = ElementId.from_str(id_name);
+    f32 pos = c.animate_id(base_id.child_index(999), active_index as f32, Motion.control_spring());
+
+    mut Element* bar = cx.row()
+        .element_id(base_id)
+        .gap(2.0)
+        .padding(3.0)
+        .rounded(999.0)
+        .background(t.control)
+        .border(1.0, t.border);
+
+    mut bool has_pill = false;
+    if (labels.len > 0) {
+        Option<Rect> bar_r = c.rect_of(base_id);
+        if (bar_r.is_some()) {
+            Rect br = bar_r.unwrap();
+            usize last = labels.len - 1;
+            mut f32 clamped_pos = math.clamp_f(pos, 0.0, last as f32);
+            usize base = (math.floor(clamped_pos) as usize);
+            mut usize next = base + 1;
+            if (next > last) { next = last; }
+            f32 frac = clamped_pos - (base as f32);
+            Option<Rect> r0 = c.rect_of(base_id.child_index(base));
+            Option<Rect> r1 = c.rect_of(base_id.child_index(next));
+            if (r0.is_some() && r1.is_some()) {
+                Rect a = r0.unwrap();
+                Rect b = r1.unwrap();
+                f32 px = (a.x + (b.x - a.x) * frac) - br.x;
+                f32 pw = math.max_f(16.0, a.width + (b.width - a.width) * frac);
+                _ = bar.child(
+                    cx.div()
+                        .absolute(px, 3.0)
+                        .size(pw, 26.0)
+                        .rounded(13.0)
+                        .background(t.accent)
+                );
+                has_pill = true;
+            }
+        }
+    }
+
+    for (i, text in labels) {
+        ElementId item_id = base_id.child_index(i);
+        bool is_active = i == active_index;
+        f32 closeness = math.clamp_f(1.0 - math.abs_f((i as f32) - pos), 0.0, 1.0);
+        Color fg = t.text_muted.lerp(t.accent_text, closeness);
+        mut Color bg = Color.transparent();
+        if (!has_pill && is_active) {
+            bg = t.accent;
+        }
+        mut Element* seg_el = cx.row()
+            .element_id(item_id)
+            .height(26.0)
+            .padding_xy(12.0, 0.0)
+            .align(Align.Center)
+            .justify(Justify.Center)
+            .rounded(13.0)
+            .background(bg)
+            .text_color(fg)
+            .cursor(CursorIcon.Pointer)
+            .focusable()
+            .selectable(false)
+            .child(cx.label(text).text_size(12.5));
+        c.apply_interaction(seg_el);
+        if (seg_el.clicked() && !is_active) {
+            bar.selected_index = some(i);
+            bar.was_changed = true;
+        }
+        _ = bar.child(seg_el);
+    }
+
+    return bar;
 }
 
 /// View-owned mutable state for a single-line text input field.

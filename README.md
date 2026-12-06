@@ -13,8 +13,8 @@ There's no garbage collector, no classes, no exceptions and no borrow checker. I
 with a compiler that points out mistakes before they turn into crashes.
 
 [**Docs**](https://thomasgoossen04.github.io/Vex/) ·
-[**Tutorial**](docs/tutorial.md) ·
-[**Language reference**](spec/) ·
+[**Tutorial**](https://thomasgoossen04.github.io/Vex/#tutorial:getting-started) ·
+[**Language reference**](https://thomasgoossen04.github.io/Vex/#spec:introduction) ·
 [**Examples**](examples/) ·
 [**Releases**](https://github.com/thomasgoossen04/Vex/releases)
 
@@ -218,7 +218,7 @@ vex docs --open        # the std docs, tutorial and language reference, offline 
 
 For a single file you don't need a project at all: `vex run hello.vx` is enough.
 
-After that, the [tutorial](docs/tutorial.md) is the best next step. It's 19 short lessons, from "hello world"
+After that, the [tutorial](https://thomasgoossen04.github.io/Vex/#tutorial:getting-started) is the best next step. It's 19 short lessons, from "hello world"
 to parallelism and error handling. Every snippet in it is compiled by the test suite, so the examples should
 always work.
 
@@ -229,9 +229,9 @@ always work.
 | `vex` | The compiler: `run`, `build`, `check`, `test`, `emit` (show the C), `fmt`, `docs`, and `lsp` |
 | `vmm` | The package manager: projects, path and git dependencies, C libraries, tests, docs |
 | `vexup` | The toolchain manager: install and switch between Vex versions, `rustup`-style |
-| `std` | A standard library that's always there: collections, strings, formatting, files, math (vectors, matrices, quaternions), time, random, JSON, TOML, HTTP, a key-value store, compression and more |
-| `gpu` | An opt-in graphics package: windows and input, shaders written in Vex, Vulkan, DirectX 12/11, Metal and OpenGL backends, and hardware raytracing |
-| `ecs` | An opt-in entity component system |
+| [`std`](https://thomasgoossen04.github.io/Vex/#m:std) | A standard library that's always there: collections, strings, formatting, files, math (vectors, matrices, quaternions), time, random, JSON, TOML, HTTP, a key-value store, compression and more |
+| [`gpu`](https://thomasgoossen04.github.io/Vex/#m:gpu) | An opt-in graphics package: windows and input, shaders written in Vex, Vulkan, DirectX 12/11, Metal and OpenGL backends, and hardware raytracing |
+| [`ecs`](https://thomasgoossen04.github.io/Vex/#m:ecs) | An opt-in entity component system |
 | Editors | A VS Code extension and a Neovim setup in [`editors/`](editors/), on top of the built-in language server |
 
 You don't need a second language for GPU work either: a `gpu module` holds shaders written in Vex, and a
@@ -256,9 +256,9 @@ Every folder in [`examples/`](examples/) is a small `vmm` project. These are the
 
 - **[Docs site](https://thomasgoossen04.github.io/Vex/)**: the standard library, tutorial, GPU guide and language
   reference in one place. `vex docs --open` shows the same pages offline.
-- **[Tutorial](docs/tutorial.md)**: where I'd start.
-- **[Language reference](spec/)**: the full rules, one chapter per topic.
-- **[GPU guide](guides/gpu/)**: from opening a window to hardware raytracing.
+- **[Tutorial](https://thomasgoossen04.github.io/Vex/#tutorial:getting-started)**: where I'd start.
+- **[Language reference](https://thomasgoossen04.github.io/Vex/#spec:introduction)**: the full rules, one chapter per topic.
+- **[GPU guide](https://thomasgoossen04.github.io/Vex/#guide:gpu/getting-started)**: from opening a window to hardware raytracing.
 
 ## Contributing
 

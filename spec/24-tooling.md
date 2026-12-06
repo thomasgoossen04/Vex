@@ -13,7 +13,7 @@ vex test  <file.vx> [--filter STR]   build and run the `test` blocks
 vex test  --doc [dir] [--std]        build and run the doc tests of a package
 vex emit  <file.vx> [-o out.c] [--standalone]   print or write the generated C23
 vex artifacts <file.vx> [-o dir]     write the files custom module kinds generate (e.g. `gpu` shader bundles), no build
-vex doc   [path] [--std] [--private] [--open] [-o page.html]   write the documentation page
+vex doc   [path] [--std] [--private] [--open] [--link T=HREF[=TEXT]] [-o page.html]   write the documentation page
 vex docs  [path] [--std] [--private]  write it and open it in the browser
 vex fmt   <files...> [--check]       format source files
 vex lsp                              start the language server on stdio
@@ -47,7 +47,8 @@ Build options (`check`, `build`, `run`, `test`, `emit`, `artifacts`):
   standard library when there is none; `vex doc <dir>` a package, `vex doc <file.vx>` a single file,
   `vex doc --std` the standard library (into `~/.vex/doc/std-<version>.html`).
 - `vex docs` does the same and opens the page in the browser: `$BROWSER` if set, else the system default.
-- `--private` also documents non-`pub` items; `-o` chooses the output file.
+- `--private` also documents non-`pub` items; `-o` chooses the output file; `--link TITLE=HREF[=SUMMARY]` (repeatable) adds a link to a
+  related page (another package's page, an interactive demo) in the sidebar and on the home page.
 - The page has a module tree, a search box (`/` or `Ctrl+K`), source views, and documents every
   `@if` branch with its condition.
 

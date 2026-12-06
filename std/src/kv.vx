@@ -51,7 +51,6 @@ import std.collections.map as hmap;
 import std.collections.map.Map;
 import std.core.*;
 import std.io.IoError;
-import std.io;
 import std.kv.page;
 import std.kv.page.Commit;
 import std.kv.page.Meta;

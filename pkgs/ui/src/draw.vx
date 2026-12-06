@@ -45,11 +45,40 @@ pub struct ShaderCmd {
     pub ShaderAA aa;
 }
 
+/// A single 24x24 viewBox stroke primitive inside a vector icon (`kind == 0`: line `(a,b)->(c,d)`, `kind == 1`: circle `(a,b,r=c)`).
+pub struct IconStroke {
+    pub u8 kind;
+    pub f32 a;
+    pub f32 b;
+    pub f32 c;
+    pub f32 d;
+}
+
+/// Helper to construct a line stroke `(x0, y0) -> (x1, y1)` in 24x24 icon coordinates.
+pub IconStroke IconStroke.line(f32 x0, f32 y0, f32 x1, f32 y1) {
+    return IconStroke { kind: 0, a: x0, b: y0, c: x1, d: y1 };
+}
+
+/// Helper to construct a circle stroke `(cx, cy, r)` in 24x24 icon coordinates.
+pub IconStroke IconStroke.circle(f32 cx, f32 cy, f32 r) {
+    return IconStroke { kind: 1, a: cx, b: cy, c: r, d: 0.0 };
+}
+
+/// A 24x24 vector stroke icon draw command rendered natively as SDF strokes (GPU/CPU) or `<svg>` (Web).
+pub struct IconCmd {
+    pub Rect bounds;
+    pub Color color;
+    pub f32 stroke_width;
+    pub IconStroke[12] strokes;
+    pub usize count;
+}
+
 /// A single 2D drawing primitive emitted by the UI painter.
 pub enum DrawCmd {
     Quad { QuadCmd quad },
     Text { TextCmd text },
     Shader { ShaderCmd shader },
+    Icon { IconCmd icon },
     PushClip { Rect clip },
     PopClip
 }
@@ -99,6 +128,11 @@ pub void push_text(mut DrawList* self, TextCmd t) {
 /// Append a custom UI shader command.
 pub void push_shader(mut DrawList* self, ShaderCmd s) {
     _ = self.cmds.push(DrawCmd.Shader { shader: s });
+}
+
+/// Append a vector stroke icon command.
+pub void push_icon(mut DrawList* self, IconCmd ic) {
+    _ = self.cmds.push(DrawCmd.Icon { icon: ic });
 }
 
 /// Push a rectangular clip region (intersected with any active clip).

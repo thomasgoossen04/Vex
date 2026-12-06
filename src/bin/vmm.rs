@@ -411,7 +411,7 @@ fn run_cmd(command: Cmd, progress: &Progress) -> Result<ExitCode, String> {
         Cmd::Doc { private, open, output } => {
             let root = find_project_root(Path::new("."))?;
             let proj = resolve_project(&root, false)?;
-            let path = vex::vmm::doc_project(&proj, private, output)?;
+            let path = vex::vmm::doc_project(&proj, private, output, Vec::new())?;
             progress.status("Documented", &format!("`{}` -> {}", proj.manifest.package.name, path.display()));
             if open {
                 vex::doc::open_in_browser(&std::fs::canonicalize(&path).unwrap_or(path))?;

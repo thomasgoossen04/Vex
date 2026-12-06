@@ -15,16 +15,20 @@ import std.mem;
 import std.string;
 import ui.backend.BackendError;
 import ui.backend.web;
+import ui.color.Color;
 import ui.controls;
 import ui.controls.TextField;
 import ui.cx;
 import ui.cx.Cx;
 import ui.draw.DrawList;
+import ui.draw.IconStroke;
 import ui.element.Element;
 import ui.event.Action;
 import ui.event.UiEvent;
+import ui.font;
 import ui.layout;
 import ui.shader.UiFragment;
+import ui.store;
 import ui.shader.UiShaderParams;
 import ui.theme.Theme;
 
@@ -33,6 +37,7 @@ import ui.theme.Theme;
     import std.encoding.base64.Variant;
     import std.fmt;
     import std.fs;
+    import std.compress;
     import std.http;
     import std.io;
     import std.mem.Allocator;
@@ -86,6 +91,8 @@ pub struct AppConfig {
     pub Renderer renderer;
     /// Prefer a discrete high-performance GPU instead of an integrated low-power GPU (default: `false`, prefers iGPU).
     pub bool high_performance_gpu;
+    /// Global UI scale multiplier applied on top of OS HiDPI scaling (default: `1.2`; overridable via `VEX_UI_SCALE`).
+    pub f32 ui_scale;
     pub Option<Theme> theme;
     /// Enable live hot reload on file save (also enabled automatically by `vmm dev` via `VEX_HOT_RELOAD=1`).
     pub bool hot_reload;
@@ -95,6 +102,9 @@ pub struct AppConfig {
     pub u16 web_port;
     /// Optional frame/request limit (0 = run until window closes; useful for smoke tests).
     pub usize max_frames;
+    /// Id that namespaces this app's `ui.store` data (file name on native, key prefix in the browser).
+    /// Empty (the default) uses `title`.
+    pub string storage_id;
 }
 
 /// Default desktop `AppConfig` (`1280x820`, resizable, `Renderer.Auto`).
@@ -107,10 +117,12 @@ pub AppConfig AppConfig.default(string title) {
         high_dpi: true,
         headless: false,
         renderer: Renderer.Auto,
+        ui_scale: 1.2,
         theme: none(),
         web_out_path: "dist",
         web_port: 8080,
         max_frames: 0,
+        storage_id: "",
     };
 }
 
@@ -125,6 +137,9 @@ pub mut Element* row() { return cx.row(); }
 /// Create a vertical flex container (`Direction.Column`).
 pub mut Element* column() { return cx.column(); }
 
+/// Create a vertically scrollable container (`Overflow.Scroll`) persisted by `id_name`.
+pub mut Element* scroll_y(string id_name) { return cx.scroll_y(id_name); }
+
 /// Create a text label element.
 pub mut Element* label(string text) { return cx.label(text); }
 
@@ -134,6 +149,22 @@ pub mut Element* spacer() { return cx.spacer(); }
 /// Create a custom portable UI shader element (`@ui_shader.fragment pub Vec4 fn(UiFragment, UiShaderParams*)`).
 pub mut Element* shader(string mod_name, string entry_name, fn(UiFragment, UiShaderParams*) -> Vec4 func) {
     return cx.shader(mod_name, entry_name, func);
+}
+
+/// Create a crisp 24x24 vector stroke icon element (`IconStroke[]`).
+pub mut Element* vector_icon(f32 size, Color color, f32 stroke_width, IconStroke[] strokes) {
+    return cx.vector_icon(size, color, stroke_width, strokes);
+}
+
+/// Load a custom TrueType font (`.ttf` / `.otf`) from embedded or in-memory bytes (re-bakes the glyph atlas).
+pub bool load_font_bytes(u8[] ttf_bytes) { return font.set_custom_ttf(ttf_bytes); }
+
+/// Restore the built-in embedded Inter Medium font.
+pub void reset_font() { font.reset_default(); }
+
+@if(target.arch != "wasm32") {
+/// Load a custom TrueType font (`.ttf` / `.otf`) from disk and re-bake the glyph atlas.
+pub Result<bool, io.IoError> load_font_file(string file_path) { return font.load_ttf_file(file_path); }
 }
 
 /// Secondary button styled from the active `Theme`.
@@ -286,6 +317,7 @@ pub string render_static_html_with_wasm(
     string wasm_base64
 ) {
     mut Cx frame_cx = Cx.create(ctx.allocator, theme);
+    frame_cx.css_motion = true;
     defer frame_cx.destroy();
     mut DrawList dl = DrawList.create(ctx.allocator);
     defer dl.destroy();
@@ -378,6 +410,7 @@ pub Status<BackendError> serve_ssr(
     fmt.println("Vex UI SSR listening on http://127.0.0.1:{}", [fmt.u(port as u64)]);
 
     mut Cx frame_cx = Cx.create(ctx.allocator, theme);
+    frame_cx.css_motion = true;
     defer frame_cx.destroy();
     mut DrawList dl = DrawList.create(ctx.allocator);
     defer dl.destroy();
@@ -392,6 +425,8 @@ pub Status<BackendError> serve_ssr(
         frame_cx.paint_tree(init_root, &mut dl);
     }
 
+    // Last fragment sent to the page, so the next response can be a small patch against it.
+    mut string prev_frag = "";
     mut usize served = 0;
     while (true) {
         if (max_requests > 0 && served >= max_requests) { break; }
@@ -414,15 +449,44 @@ pub Status<BackendError> serve_ssr(
         if (req.method == http.Method.Post && req.target == "/_ui/event") {
             string payload = string.from_bytes(req.body);
             string frag = handle_ssr_event(view, &mut frame_cx, &mut dl, width, height, payload);
-            mut u8[] frag_bytes = @slice(frag.ptr as mut u8*, frag.len);
+            mut usize base = 0;
+            Option<string> base_hdr = req.headers.get("X-Vx-Base");
+            if (base_hdr.is_some()) {
+                Result<u64, string.ParseError> pb = string.parse_u64(base_hdr.unwrap(), 10);
+                if (pb.is_ok()) { base = pb.unwrap() as usize; }
+            }
+            // Send only what changed since the last fragment; fall back to the whole fragment (gzipped).
+            string patch = web.diff_fragments(ctx.allocator, prev_frag, frag, base);
+            mut u8[] body = @slice(frag.ptr as mut u8*, frag.len);
+            mut bool owns_body = false;
+            if (patch.len > 0) {
+                _ = hdrs.set("X-Vx-Mode", "patch");
+                _ = hdrs.set("Content-Type", "text/plain; charset=utf-8");
+                body = @slice(patch.ptr as mut u8*, patch.len);
+                owns_body = true;
+            } else {
+                _ = hdrs.set("X-Vx-Mode", "full");
+            }
+            Option<string> ae = req.headers.get("Accept-Encoding");
+            if (ae.is_some() && string.contains(ae.unwrap(), "gzip") && body.len > 512) {
+                Result<mut u8[], compress.CompressError> gz = compress.gzip_compress(ctx.allocator, body);
+                if (gz.is_ok()) {
+                    if (owns_body) { mem.free_slice(ctx.allocator, body); }
+                    body = gz.unwrap();
+                    owns_body = true;
+                    _ = hdrs.set("Content-Encoding", "gzip");
+                }
+            }
             http.Response resp = http.Response {
                 version: http.HTTP_1_1,
                 status: http.STATUS_OK,
                 headers: hdrs,
-                body: frag_bytes,
+                body: body,
             };
             _ = http.write_response(&mut stream, &resp);
-            mem.free_slice(ctx.allocator, frag_bytes);
+            if (owns_body) { mem.free_slice(ctx.allocator, body); }
+            if (prev_frag.len > 0) { mem.free_slice(ctx.allocator, @slice(prev_frag.ptr as mut u8*, prev_frag.len)); }
+            prev_frag = frag;
         } else {
             frame_cx.begin_frame(width, height, 1.0, 1.0 / 60.0);
             with ctx.active_cx = &mut frame_cx;
@@ -610,6 +674,7 @@ Status<BackendError> export_web_static(
 /// Prefer `ui.run_app(app, cfg)` when compiling for WASM so the view state is heap-owned
 /// after `main()` returns.
 pub Status<BackendError> run(mut View view, AppConfig cfg) {
+    if (cfg.storage_id.len > 0) { store.set_app_id(cfg.storage_id); } else { store.set_app_id(cfg.title); }
     Theme initial_theme = cfg.theme.unwrap_or(Theme.dark());
     mut f32 w = cfg.width as f32;
     if (w <= 0.0) { w = 1280.0; }
@@ -626,12 +691,15 @@ pub Status<BackendError> run(mut View view, AppConfig cfg) {
             width: w,
             height: h,
         };
+        st.frame_cx.css_motion = true;
         g_wasm_app = st;
         wasm_bridge.vx_wasm_register(wasm_on_init, wasm_on_event);
         return Status.Ok;
     } @else {
     match (cfg.renderer) {
         Renderer.WebStatic => {
+            // The page is rendered once here and again in the browser: keep this machine's saved data out of it.
+            store.set_ephemeral(true);
             return export_web_static(view, initial_theme, cfg.title, w, h, cfg.web_out_path);
         },
         Renderer.WebSsr => {
@@ -642,6 +710,17 @@ pub Status<BackendError> run(mut View view, AppConfig cfg) {
         else => {},
     }
 
+    mut f32 ui_scale = cfg.ui_scale;
+    if (ui_scale <= 0.0) { ui_scale = 1.2; }
+    Option<string> env_scale = os.env("VEX_UI_SCALE");
+    if (env_scale.is_some()) {
+        Result<f64, string.ParseError> parsed = string.parse_f64(env_scale.unwrap());
+        if (parsed.is_ok()) {
+            f32 s = parsed.unwrap() as f32;
+            if (s >= 0.5 && s <= 4.0) { ui_scale = s; }
+        }
+    }
+
     BackendConfig bcfg = BackendConfig {
         title: cfg.title,
         width: cfg.width,
@@ -650,6 +729,7 @@ pub Status<BackendError> run(mut View view, AppConfig cfg) {
         high_dpi: cfg.high_dpi,
         headless: cfg.headless,
         high_performance_gpu: cfg.high_performance_gpu,
+        ui_scale: ui_scale,
     };
 
     mut HotReloader reloader = HotReloader.inactive(ctx.allocator);

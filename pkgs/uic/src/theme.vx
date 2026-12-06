@@ -1,0 +1,206 @@
+/// Built-in popular theme presets for `pkgs/uic`.
+///
+/// Includes Linear / Geist (dark & light), Catppuccin Mocha, Tokyo Night, Nord,
+/// Dracula, Rosé Pine, and Gruvbox Dark. Any preset can be further customized via
+/// `Theme` builders (`.with_accent(...)`, `.with_radius(...)`, `.with_density(...)`,
+/// `.with_surfaces(...)`, `.with_syntax(...)`) or generated via `Theme.from_palette(...)`.
+module uic.theme;
+
+import ui.color.Color;
+import ui.theme.Theme;
+
+/// Linear / Geist dark theme: deep obsidian canvas, crisp hairline borders, compact density,
+/// and subtle Linear-indigo accent (`#5E6AD2`).
+pub Theme geist_dark() {
+    return Theme.from_palette(true, Color.hex(0x0A0A0C), Color.hex(0x111114), Color.hex(0x5E6AD2))
+        .with_radius(6.0)
+        .with_density(30.0, 14.0)
+        .with_semantics(Color.hex(0x46A758), Color.hex(0xF5A623), Color.hex(0xE5484D))
+        .with_syntax(
+            Color.hex(0x0D0D10),
+            Color.hex(0xA5A8FF),
+            Color.hex(0x7DD3FC),
+            Color.hex(0x6EE7B7),
+            Color.hex(0xFCD34D),
+            Color.hex(0xF9A8D4)
+        );
+}
+
+/// Linear / Geist light theme: crisp pure-white cards on subtle `#FAFAFB` canvas with hairline borders.
+pub Theme geist_light() {
+    return Theme.from_palette(false, Color.hex(0xFAFAFB), Color.hex(0xFFFFFF), Color.hex(0x5E6AD2))
+        .with_radius(6.0)
+        .with_density(30.0, 14.0)
+        .with_semantics(Color.hex(0x2F9447), Color.hex(0xD9820B), Color.hex(0xDC3E42))
+        .with_syntax(
+            Color.hex(0xF4F4F7),
+            Color.hex(0x5E6AD2),
+            Color.hex(0x0284C7),
+            Color.hex(0x059669),
+            Color.hex(0xD97706),
+            Color.hex(0xDB2777)
+        );
+}
+
+/// Sans stack of the `vex doc` website (Inter, embedded by the web backends).
+string DOCS_SANS = "'Inter Variable', ui-sans-serif, system-ui, -apple-system, 'Segoe UI', sans-serif";
+/// Mono stack of the `vex doc` website (JetBrains Mono, embedded by the web backends).
+string DOCS_MONO = "'JetBrains Mono Variable', ui-monospace, 'SF Mono', Menlo, Consolas, monospace";
+
+/// Vex docs website dark theme (terracotta accent on neutral zinc, as in `vex docs`), with the site's Inter / JetBrains Mono fonts on the web.
+pub Theme vex_docs_dark() {
+    mut Theme t = Theme.from_palette(true, Color.hex(0x131316), Color.hex(0x1A1A1E), Color.hex(0xE57B50))
+        .with_radius(6.0)
+        .with_density(30.0, 14.0)
+        .with_semantics(Color.hex(0xA8CC7F), Color.hex(0xE3B465), Color.hex(0xE5594F))
+        .with_syntax(
+            Color.hex(0x1E1E23),
+            Color.hex(0xEF8C63),
+            Color.hex(0x6FC0D6),
+            Color.hex(0xA8CC7F),
+            Color.hex(0xE3B465),
+            Color.hex(0xD897D1)
+        )
+        .with_fonts(DOCS_SANS, DOCS_MONO);
+    t.text = Color.hex(0xECECEF);
+    t.text_muted = Color.hex(0x8B8B95);
+    t.border = Color.hex(0x2A2A30);
+    t.border_strong = Color.hex(0x3A3A42);
+    return t;
+}
+
+/// Vex docs website light theme (terracotta accent on white / `#F7F7F8`, as in `vex docs`).
+pub Theme vex_docs_light() {
+    mut Theme t = Theme.from_palette(false, Color.hex(0xF7F7F8), Color.hex(0xFFFFFF), Color.hex(0xB2441E))
+        .with_radius(6.0)
+        .with_density(30.0, 14.0)
+        .with_semantics(Color.hex(0x46742A), Color.hex(0x9A5A00), Color.hex(0xC0392B))
+        .with_syntax(
+            Color.hex(0xF1F1F3),
+            Color.hex(0xA23A17),
+            Color.hex(0x1D6680),
+            Color.hex(0x46742A),
+            Color.hex(0x9A5A00),
+            Color.hex(0x8C3A83)
+        )
+        .with_fonts(DOCS_SANS, DOCS_MONO);
+    t.text = Color.hex(0x18181B);
+    t.text_muted = Color.hex(0x71717A);
+    t.border = Color.hex(0xD4D4D8);
+    t.border_strong = Color.hex(0xB4B4BC);
+    return t;
+}
+
+/// Catppuccin Mocha: soothing pastel dark theme with Mauve accent (`#CBA6F7`).
+pub Theme catppuccin_mocha() {
+    mut Theme t = Theme.from_palette(true, Color.hex(0x11111B), Color.hex(0x1E1E2E), Color.hex(0xCBA6F7))
+        .with_radius(8.0)
+        .with_density(30.0, 14.0)
+        .with_semantics(Color.hex(0xA6E3A1), Color.hex(0xF9E2AF), Color.hex(0xF38BA8))
+        .with_syntax(
+            Color.hex(0x181825),
+            Color.hex(0xCBA6F7),
+            Color.hex(0x89B4FA),
+            Color.hex(0xA6E3A1),
+            Color.hex(0xFAB387),
+            Color.hex(0xF5C2E7)
+        );
+    t.text = Color.hex(0xCDD6F4);
+    t.text_muted = Color.hex(0xA6ADC8);
+    return t;
+}
+
+/// Tokyo Night: rich indigo-midnight developer palette with luminous blue accent (`#7AA2F7`).
+pub Theme tokyo_night() {
+    mut Theme t = Theme.from_palette(true, Color.hex(0x16161E), Color.hex(0x1A1B26), Color.hex(0x7AA2F7))
+        .with_radius(6.0)
+        .with_density(30.0, 14.0)
+        .with_semantics(Color.hex(0x9ECE6A), Color.hex(0xE0AF68), Color.hex(0xF7768E))
+        .with_syntax(
+            Color.hex(0x13141C),
+            Color.hex(0xBB9AF7),
+            Color.hex(0x7DCFFF),
+            Color.hex(0x9ECE6A),
+            Color.hex(0xFF9E64),
+            Color.hex(0xF7768E)
+        );
+    t.text = Color.hex(0xC0CAF5);
+    t.text_muted = Color.hex(0x787C99);
+    return t;
+}
+
+/// Nord: arctic, north-bluish polar night surfaces with Frost cyan accent (`#88C0D0`).
+pub Theme nord() {
+    mut Theme t = Theme.from_palette(true, Color.hex(0x242933), Color.hex(0x2E3440), Color.hex(0x88C0D0))
+        .with_radius(6.0)
+        .with_density(30.0, 14.0)
+        .with_semantics(Color.hex(0xA3BE8C), Color.hex(0xEBCB8B), Color.hex(0xBF616A))
+        .with_syntax(
+            Color.hex(0x222730),
+            Color.hex(0x81A1C1),
+            Color.hex(0x8FBCBB),
+            Color.hex(0xA3BE8C),
+            Color.hex(0xB48EAD),
+            Color.hex(0xD08770)
+        );
+    t.text = Color.hex(0xECEFF4);
+    t.text_muted = Color.hex(0x9AA5B8);
+    return t;
+}
+
+/// Dracula: vibrant dark purple-slate surfaces with signature violet accent (`#BD93F9`).
+pub Theme dracula() {
+    mut Theme t = Theme.from_palette(true, Color.hex(0x21222C), Color.hex(0x282A36), Color.hex(0xBD93F9))
+        .with_radius(7.0)
+        .with_density(30.0, 14.0)
+        .with_semantics(Color.hex(0x50FA7B), Color.hex(0xF1FA8C), Color.hex(0xFF5555))
+        .with_syntax(
+            Color.hex(0x1E1F29),
+            Color.hex(0xFF79C6),
+            Color.hex(0x8BE9FD),
+            Color.hex(0xF1FA8C),
+            Color.hex(0xBD93F9),
+            Color.hex(0xFFB86C)
+        );
+    t.text = Color.hex(0xF8F8F2);
+    t.text_muted = Color.hex(0x9699B7);
+    return t;
+}
+
+/// Rosé Pine: atmospheric low-contrast plum-slate palette with Iris accent (`#C4A7E7`).
+pub Theme rose_pine() {
+    mut Theme t = Theme.from_palette(true, Color.hex(0x191724), Color.hex(0x1F1D2E), Color.hex(0xC4A7E7))
+        .with_radius(8.0)
+        .with_density(30.0, 14.0)
+        .with_semantics(Color.hex(0x9CCFD8), Color.hex(0xF6C177), Color.hex(0xEB6F92))
+        .with_syntax(
+            Color.hex(0x16141F),
+            Color.hex(0x31748F),
+            Color.hex(0x9CCFD8),
+            Color.hex(0xF6C177),
+            Color.hex(0xEBBCBA),
+            Color.hex(0xC4A7E7)
+        );
+    t.text = Color.hex(0xE0DEF4);
+    t.text_muted = Color.hex(0x908CAA);
+    return t;
+}
+
+/// Gruvbox Dark: warm retro groove charcoal surfaces with golden amber accent (`#FABD2F`).
+pub Theme gruvbox_dark() {
+    mut Theme t = Theme.from_palette(true, Color.hex(0x1D2021), Color.hex(0x282828), Color.hex(0xFABD2F))
+        .with_radius(5.0)
+        .with_density(30.0, 14.0)
+        .with_semantics(Color.hex(0xB8BB26), Color.hex(0xFABD2F), Color.hex(0xFB4934))
+        .with_syntax(
+            Color.hex(0x191B1C),
+            Color.hex(0xFB4934),
+            Color.hex(0x83A598),
+            Color.hex(0xB8BB26),
+            Color.hex(0xD3869B),
+            Color.hex(0xFE8019)
+        );
+    t.text = Color.hex(0xEBDBB2);
+    t.text_muted = Color.hex(0xA89984);
+    return t;
+}

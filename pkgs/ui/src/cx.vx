@@ -16,6 +16,8 @@ import std.string.builder.StringBuilder;
 import ui.clipboard;
 import ui.color.Color;
 import ui.draw.DrawList;
+import ui.draw.IconCmd;
+import ui.draw.IconStroke;
 import ui.draw.QuadCmd;
 import ui.draw.ShaderCmd;
 import ui.draw.TextCmd;
@@ -56,6 +58,11 @@ pub Motion Motion.spring() {
     return Motion.Spring { stiffness: 320.0, damping: 28.0 };
 }
 
+/// Snappy, fluid control spring (~220ms, near-critically damped) for toggles, tabs, and pills.
+pub Motion Motion.control_spring() {
+    return Motion.Spring { stiffness: 520.0, damping: 42.0 };
+}
+
 /// Smooth ease-out curve over `duration` seconds.
 pub Motion Motion.ease(f32 duration) {
     return Motion.Ease { duration: duration };
@@ -87,6 +94,8 @@ pub struct HitEntry {
     pub f32 text_size;
     pub usize text_offset;
     pub usize text_len;
+    pub bool scrollable;
+    pub f32 scroll_content_h;
 }
 
 /// Key event buffered for the current frame.
@@ -107,6 +116,12 @@ pub struct Cx {
     pub f32 elapsed_time;
     pub bool needs_redraw;
     pub bool animating;
+    /// Web runtimes only: `animate` / `animate_id` return their target immediately and the browser tweens the
+    /// result with CSS transitions (the page morphs its DOM in place), so no spring is stepped server side.
+    pub bool css_motion;
+    /// Web runtime only: element a pointer event was aimed at by id. While non-zero, `hit_test` resolves to it
+    /// regardless of clip rects, because the browser (not Vex) owns scrolling there.
+    pub ElementId web_target;
 
     // Pointer & interaction state
     pub Point mouse_pos;
@@ -151,7 +166,7 @@ pub struct Cx {
 /// Create a `Cx` with the given `Theme` and allocator.
 pub Cx Cx.create(mut Allocator alloc, Theme theme) {
     return Cx {
-        frame_arena: Arena.create(65536),
+        frame_arena: Arena.create(1024 * 1024),
         theme: theme,
         scale_factor: 1.0,
         dt: 1.0 / 60.0,
@@ -280,10 +295,10 @@ pub Option<Rect> rect_of(Cx* self, ElementId id) {
     return none();
 }
 
-/// Framework-owned animated scalar value keyed by `name`.
+/// Framework-owned animated scalar value keyed by `ElementId`.
 /// Starts settled at `target` on first call; smoothly approaches `target` on changes.
-pub f32 animate(mut Cx* self, string name, f32 target, Motion motion) {
-    ElementId key = ElementId.from_str(name);
+pub f32 animate_id(mut Cx* self, ElementId key, f32 target, Motion motion) {
+    if (self.css_motion) { return target; }
     f32 dt = math.clamp_f(self.dt, 0.001, 0.05);
     mut bool found = false;
     mut bool moving = false;
@@ -305,9 +320,13 @@ pub f32 animate(mut Cx* self, string name, f32 target, Motion motion) {
                 moving = true;
                 match (motion) {
                     Motion.Spring { stiffness, damping } => {
-                        f32 force = diff * stiffness - e.velocity * damping;
-                        e.velocity += force * dt;
-                        e.value += e.velocity * dt;
+                        f32 sub_dt = dt * 0.5;
+                        for (_ in 0..2) {
+                            f32 d = target - e.value;
+                            f32 force = d * stiffness - e.velocity * damping;
+                            e.velocity += force * sub_dt;
+                            e.value += e.velocity * sub_dt;
+                        }
                     },
                     Motion.Ease { duration } => {
                         f32 d = math.max_f(duration, 0.01);
@@ -335,6 +354,44 @@ pub f32 animate(mut Cx* self, string name, f32 target, Motion motion) {
     return target;
 }
 
+/// Read a framework-persisted scalar UI state keyed by `ElementId` (e.g. active highlight index).
+pub f32 get_state(Cx* self, ElementId key, f32 default_val) {
+    AnimEntry[] entries = self.anims.items();
+    for (e in entries) {
+        if ((e.id as u64) == (key as u64)) {
+            return e.value;
+        }
+    }
+    return default_val;
+}
+
+/// Write a framework-persisted scalar UI state keyed by `ElementId` without triggering animation.
+pub void set_state(mut Cx* self, ElementId key, f32 val) {
+    mut AnimEntry[] entries = self.anims.items_mut();
+    for (mut e* in entries) {
+        if ((e.id as u64) == (key as u64)) {
+            e.value = val;
+            e.target = val;
+            e.velocity = 0.0;
+            e.settled = true;
+            return;
+        }
+    }
+    _ = self.anims.push(AnimEntry {
+        id: key,
+        value: val,
+        velocity: 0.0,
+        target: val,
+        settled: true,
+    });
+}
+
+/// Framework-owned animated scalar value keyed by `name`.
+/// Starts settled at `target` on first call; smoothly approaches `target` on changes.
+pub f32 animate(mut Cx* self, string name, f32 target, Motion motion) {
+    return self.animate_id(ElementId.from_str(name), target, motion);
+}
+
 /// Reset per-frame scratch state at the beginning of a frame.
 pub void begin_frame(mut Cx* self, f32 width, f32 height, f32 scale_factor, f32 dt) {
     self.frame_arena.reset();
@@ -351,6 +408,13 @@ pub void begin_frame(mut Cx* self, f32 width, f32 height, f32 scale_factor, f32 
 /// Find the topmost hit entry containing point `p`.
 Option<usize> hit_test(Cx* self, Point p) {
     HitEntry[] entries = self.hit_entries.items();
+    if ((self.web_target as u64) != 0) {
+        mut usize j = entries.len;
+        while (j > 0) {
+            j -= 1;
+            if ((entries[j].id as u64) == (self.web_target as u64) && !entries[j].disabled) { return some(j); }
+        }
+    }
     mut usize i = entries.len;
     while (i > 0) {
         i -= 1;
@@ -555,6 +619,7 @@ pub void process_events(mut Cx* self, UiEvent[] events) {
             UiEvent.KeyDown { key, mods, repeat } => {
                 if (key == Key.Tab) {
                     cycle_focus(self, mods.shift);
+                    _ = self.frame_keys.push(FrameKey { key: key, mods: mods, repeat: repeat });
                 } else if ((self.focused_id as u64) == 0 && (self.text_sel_anchor_id as u64) != 0 && (mods.ctrl || mods.super_key) && (key == Key.C || key == Key.A)) {
                     if (key == Key.A) {
                         mut ElementId first_id = 0 as ElementId;
@@ -633,9 +698,36 @@ pub void process_events(mut Cx* self, UiEvent[] events) {
             UiEvent.TextInput { codepoint } => {
                 _ = self.frame_chars.push(codepoint);
             },
+            UiEvent.Scroll { dx, dy, x, y } => {
+                _ = dx;
+                Point pt = Point.new(x, y);
+                mut bool found_scroll = false;
+                mut ElementId scroll_id = 0 as ElementId;
+                mut f32 max_scroll = 0.0;
+                HitEntry[] entries = self.hit_entries.items();
+                mut usize idx = entries.len;
+                while (idx > 0) {
+                    idx -= 1;
+                    HitEntry e = entries[idx];
+                    if (e.scrollable && e.clip.contains(pt) && e.rect.contains(pt)) {
+                        found_scroll = true;
+                        scroll_id = e.id;
+                        max_scroll = math.max_f(0.0, e.scroll_content_h - e.rect.height);
+                        break;
+                    }
+                }
+                if (found_scroll) {
+                    ElementId skey = scroll_id.child_index(997);
+                    f32 cur = self.get_state(skey, 0.0);
+                    f32 next = math.clamp_f(cur - dy * 40.0, 0.0, max_scroll);
+                    self.set_state(skey, next);
+                    self.needs_redraw = true;
+                }
+            },
             else => {},
         }
     }
+    self.web_target = 0 as ElementId;
 }
 
 /// Number of key presses received this frame.
@@ -698,8 +790,9 @@ void paint_node(
     mut Option<Color> bc = el.style.border_color;
     mut ResolvedText text_cfg = el.text_style.resolve(parent_text);
 
-    // Record hit entry for interactive / focusable / shortcut-bearing elements
-    if (el.interactive || el.focusable || el.bound_shortcut.is_some()) {
+    // Record hit entry for interactive / focusable / shortcut-bearing / scrollable elements
+    bool is_scrollable = el.style.overflow == Overflow.Scroll;
+    if (el.interactive || el.focusable || el.bound_shortcut.is_some() || is_scrollable) {
         _ = self.hit_entries.push(HitEntry {
             id: el.id,
             rect: el.layout_rect,
@@ -709,6 +802,8 @@ void paint_node(
             cursor: el.cursor,
             click_action: el.click_action,
             shortcut: el.bound_shortcut,
+            scrollable: is_scrollable,
+            scroll_content_h: el.scroll_content_h,
         });
     }
 
@@ -835,10 +930,20 @@ void paint_node(
                 });
             }
         },
+        ElementKind.Icon => {
+            Color ic_col = el.icon_color.with_alpha(el.icon_color.a * alpha);
+            out.push_icon(IconCmd {
+                bounds: el.layout_rect,
+                color: ic_col,
+                stroke_width: el.icon_stroke_width,
+                strokes: el.icon_strokes,
+                count: el.icon_stroke_count,
+            });
+        },
         ElementKind.Container => {},
     }
 
-    bool clipped = el.style.overflow == Overflow.Clip;
+    bool clipped = el.style.overflow == Overflow.Clip || el.style.overflow == Overflow.Scroll;
     mut Rect child_clip = cur_clip;
     if (clipped) {
         child_clip = cur_clip.intersect(el.layout_rect);
@@ -851,6 +956,22 @@ void paint_node(
             paint_node(self, c, text_cfg, child_clip, alpha, cur_selectable, cur_copyable, cur_sel_style, out);
             cur = c.next_sibling;
         }
+    }
+
+    if (el.style.overflow == Overflow.Scroll && el.scroll_content_h > el.layout_rect.height + 1.0 && el.layout_rect.height > 16.0) {
+        f32 vh = el.layout_rect.height;
+        f32 max_scroll = math.max_f(1.0, el.scroll_content_h - vh);
+        f32 scroll_y = math.clamp_f(el.scroll_offset_y, 0.0, max_scroll);
+        f32 thumb_h = math.clamp_f(vh * (vh / el.scroll_content_h), 24.0, vh - 8.0);
+        f32 travel = math.max_f(0.0, vh - thumb_h - 8.0);
+        f32 thumb_y = el.layout_rect.y + 4.0 + travel * (scroll_y / max_scroll);
+        out.push_quad(QuadCmd {
+            bounds: Rect.new(el.layout_rect.right() - 7.0, thumb_y, 4.0, thumb_h),
+            background: self.theme.border_strong.with_alpha(self.theme.border_strong.a * alpha * 0.85),
+            border_color: Color.transparent(),
+            border_width: 0.0,
+            corner_radius: 2.0,
+        });
     }
 
     if (clipped) {
@@ -903,6 +1024,16 @@ pub mut Element* column() {
     return el;
 }
 
+/// Create a vertically scrollable flex container (`Overflow.Scroll`) persisted by `id_name`.
+pub mut Element* scroll_y(string id_name) {
+    mut Cx* c = current();
+    ElementId eid = ElementId.from_str(id_name);
+    mut Element* el = column().element_id(eid);
+    el.style.overflow = Overflow.Scroll;
+    el.scroll_offset_y = c.get_state(eid.child_index(997), 0.0);
+    return el;
+}
+
 /// Create a text label element using `ctx.active_cx`.
 pub mut Element* label(string text) {
     mut Cx* cx = current();
@@ -918,4 +1049,10 @@ pub mut Element* spacer() {
 pub mut Element* shader(string mod_name, string entry_name, fn(UiFragment, UiShaderParams*) -> Vec4 func) {
     mut Cx* cx = current();
     return cx.alloc_element(Element.shader_node(mod_name, entry_name, func));
+}
+
+/// Create a crisp 24x24 vector stroke icon element (`IconStroke[]`).
+pub mut Element* vector_icon(f32 size, Color color, f32 stroke_width, IconStroke[] strokes) {
+    mut Cx* cx = current();
+    return cx.alloc_element(Element.icon_node(size, color, stroke_width, strokes));
 }

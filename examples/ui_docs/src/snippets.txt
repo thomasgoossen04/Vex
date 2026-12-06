@@ -1,0 +1,322 @@
+### button-variants
+mut Element* deploy = uic.btn_primary("Deploy");
+if (deploy.clicked()) { self.clicks += 1; }
+uic.btn_secondary("Preview");
+uic.btn_outline("Outline");
+uic.btn_ghost("Ghost");
+uic.btn_danger("Delete");
+### button-sizes
+uic.btn("Small", Variant.Secondary, Size.Sm);
+uic.btn("Medium", Variant.Secondary, Size.Md);
+uic.btn("Large", Variant.Secondary, Size.Lg);
+### button-icon
+uic.icon_button("ib-plus", "+", Variant.Outline, Size.Md);
+uic.icon_button("ib-x", "x", Variant.Ghost, Size.Md);
+uic.kbd("Ctrl+K");
+### intro-start
+// vmm.toml:  vex_packages = ["uic"]
+import ui;
+import uic;
+
+mut AppConfig cfg = AppConfig.default("My App");
+cfg.theme = some(uic.vex_docs_dark());
+ui.run_app(app, cfg).expect("ui.run_app failed");
+### install-toml
+[package]
+name = "my_app"
+version = "0.1.0"
+entry = "src/main.vx"
+vex_packages = ["uic"]
+### install-view
+module main;
+
+import ui;
+import ui.cx.Cx;
+import ui.element.Element;
+import uic;
+
+struct App : ui.View {
+    int clicks;
+}
+
+mut Element* render(mut App* self, mut Cx* cx) {
+    mut Element* b = uic.btn_primary("Click me");
+    if (b.clicked()) { self.clicks += 1; }
+    return ui.column().padding(24.0).child(b);
+}
+
+void on_action(mut App* self, Action act, mut Cx* cx) { }
+### install-run
+vmm run                                   # native window
+vmm run -- --software                     # CPU renderer
+vmm run -- --web-static dist/index.html   # single-file WebAssembly
+### theme-editor
+mut Theme t = uic.vex_docs_dark()
+    .with_accent(Color.hex(0xE57B50))
+    .with_radius(6.0)
+    .with_density(30.0, 14.0);
+cx.set_theme(t);
+### icons-grid
+uic.icon(LucideIcon.Search, 18.0);
+uic.icon(LucideIcon.Settings, 18.0);
+// 36 icons: Search, Check, X, Plus, Minus, Chevron*, Arrow*, Sun, Moon, Home, ...
+### icons-styled
+uic.icon(LucideIcon.Sparkles, 24.0);
+uic.icon_muted(LucideIcon.Settings, 24.0);
+uic.icon_styled(LucideIcon.Bell, 24.0, Color.hex(0xE5594F), 2.4);
+### type-scale
+uic.heading("Heading 1", 1);
+uic.lead("Lead paragraph for introductions.");
+uic.body_text("Body text for most content.");
+uic.muted("Muted caption");
+uic.inline_code("ui.load_font_bytes(ttf)");
+uic.link_text("link-id", "A link");
+uic.blockquote("Load any .ttf or .otf at startup.");
+### badge-tones
+uic.badge("Neutral", Tone.Neutral);
+uic.badge("In Progress", Tone.Accent);
+uic.badge("Deployed", Tone.Success);
+uic.badge("Degraded", Tone.Warning);
+uic.badge("Failed", Tone.Danger);
+### badge-status
+uic.status_dot("API Healthy", Tone.Success);
+uic.status_dot("Building", Tone.Accent);
+### badge-chip
+mut Element* chip = uic.tag_chip("ch-wasm", "wasm32", Tone.Accent);
+if (chip.clicked()) { self.show_wasm = false; }
+### avatar-basic
+uic.avatar("VX", Tone.Accent, Size.Sm);
+uic.avatar("TH", Tone.Success, Size.Md);
+uic.avatar("UI", Tone.Warning, Size.Lg);
+### avatar-group
+uic.avatar_group(
+    ["VX", "TH", "UI", "GP", "EC"],
+    [Tone.Accent, Tone.Success, Tone.Warning, Tone.Danger, Tone.Neutral],
+    3,
+    Size.Md
+);
+### card-basic
+uic.card().width(360.0).children([
+    uic.card_header("Create project", "Deploy your new project in one click."),
+    uic.separator(),
+    ui.row().gap(8.0).justify(Justify.End).children([
+        uic.btn_ghost("Cancel"),
+        uic.btn_primary("Deploy"),
+    ]),
+]);
+### card-stat
+uic.stat_card("Build time", "0.58s", "-42%", Tone.Success);
+uic.stat_card("Bundle", "2.0 MB", "WASM", Tone.Accent);
+### alert-callout
+uic.callout("Heads up", "Skeleton bars pulse with Cx.elapsed_time.", Tone.Accent);
+uic.callout("Deployed", "Your site is live.", Tone.Success);
+uic.callout("Careful", "This action cannot be undone.", Tone.Danger);
+### alert-banner
+uic.banner("A new version is available.", Tone.Accent, uic.btn_primary("Update"));
+### alert-toast
+if (self.toast_visible) {
+    col = col.child(uic.toast("Bundle ready", "Exported to dist/index.html.", Tone.Success));
+}
+### checkbox-basic
+uic.checkbox("Strict C23 warnings", &mut self.check_strict);
+uic.checkbox("Treat warnings as errors", &mut self.check_b);
+### switch-basic
+uic.switch_toggle("Incremental rebuilds", &mut self.switch_a);
+uic.switch_toggle("Telemetry", &mut self.switch_b);
+### slider-basic
+uic.slider("alloc", &mut self.value, 0.0, 100.0).grow(1.0);
+uic.progress_bar(self.value / 100.0, Tone.Accent);
+### select-basic
+uic.field("Region", "", uic.select(
+    "region",
+    ["us-east-1", "eu-west-1", "ap-northeast-1"],
+    &mut self.idx,
+    &mut self.open
+));
+### radio-basic
+uic.field("Renderer", "", uic.radio_group(
+    "renderer",
+    ["Auto (iGPU)", "CPU Software", "WebAssembly"],
+    &mut self.mode
+));
+### number-basic
+uic.field("Workers", "Clamped 1..16", uic.number_stepper("workers", &mut self.n, 1, 16, 1));
+### text-basic
+// state: TextField.with_text(ctx.allocator, "ws", "vex-studio")
+uic.field("Workspace", "Lowercase letters and dashes.", uic.text_field(&mut self.workspace));
+### text-search
+uic.search_input("search", &mut self.search, "Ctrl+K");
+### toggle-basic
+uic.toggle_group("fmt", ["B", "I", "Code"], &mut self.flags);
+### tabs-basic
+mut Element* tb = uic.tabs("tabs", ["Design", "Code", "Tokens"], self.tab);
+if (tb.selected().is_some()) { self.tab = tb.selected().unwrap(); }
+### tabs-segmented
+mut Element* sg = uic.segmented("seg", ["Day", "Week", "Month"], self.seg);
+if (sg.selected().is_some()) { self.seg = sg.selected().unwrap(); }
+### accordion-basic
+uic.accordion("acc-a", "Does idle CPU stay near 0%?", &mut self.open_a,
+    ui.label("Event loops block on OS events when settled."));
+uic.accordion("acc-b", "How does single-file WASM work?", &mut self.open_b,
+    ui.label("The wasm is embedded inline in index.html."));
+### stepper-basic
+uic.stepper(["Configure", "Compile", "Bundle", "Deploy"], self.step);
+### stepper-pagination
+uic.pagination("pager", &mut self.page, 5);
+### breadcrumb-basic
+uic.breadcrumb(["Docs", "Components", "Breadcrumb"]);
+### breadcrumb-sidebar
+mut Element* a = uic.sidebar_item("a", "Production", self.sel == 0, "ok");
+mut Element* b = uic.sidebar_item("b", "Staging", self.sel == 1, "2");
+if (a.clicked()) { self.sel = 0; }
+if (b.clicked()) { self.sel = 1; }
+### tooltip-basic
+uic.tooltip("tt", "Open Command Palette", "Ctrl+K", uic.btn_outline("Hover me"));
+### menu-basic
+mut Element* dup = uic.menu_item("dup", "Duplicate", "Ctrl+D", false);
+mut Element* del = uic.menu_item("del", "Delete", "Del", true);
+if (dup.clicked()) { duplicate(); }
+uic.popover_menu(240.0, [dup, uic.separator(), del]);
+### dialog-modal
+// in render(): pass the dialog as the app_shell overlay
+if (self.modal_open) {
+    overlay = uic.modal_backdrop(uic.dialog_card(
+        "Modal Dialog",
+        "Rendered with uic.modal_backdrop + uic.dialog_card.",
+        ui.label("Works on every backend."),
+        uic.btn_primary("Done").on_click_action(Action.of(ACT_CLOSE_MODAL))
+    ));
+}
+### dialog-alert
+if (self.alert_open) {
+    overlay = uic.alert_dialog(
+        "alert",
+        "Reset Workspace?",
+        "This cannot be undone.",
+        "Reset",
+        true,
+        &mut self.alert_open
+    );
+}
+### drawer-basic
+overlay = uic.drawer(
+    "Component Inspector",
+    "Slide-in side sheet from the right edge.",
+    true,
+    ui.column().gap(8.0).children([uic.kv_text("Package", "pkgs/uic")]),
+    uic.btn_primary("Close").on_click_action(Action.of(ACT_CLOSE_DRAWER))
+);
+### palette-basic
+mut Element* pal = uic.command_palette(
+    "cmd",
+    &mut self.query,
+    ["Go to Overview", "Toggle Theme"],
+    ["1", "T"],
+    &mut self.open
+);
+if (pal.selected().is_some()) { run(pal.selected().unwrap()); }
+overlay = pal;
+### table-basic
+f32[4] w = [140.0, 110.0, 90.0, 0.0];
+uic.table_header(["Package", "Version", "Size", "Notes"], w);
+uic.table_row(["ui", "0.1.0", "412 KB", "Layout, input, backends"], w, false);
+uic.table_row(["uic", "0.1.0", "188 KB", "Component library"], w, true);
+### tree-basic
+mut Element* root = uic.tree_item("root", "pkgs/uic", 0, true, &mut self.root_open, self.sel == 0);
+if (root.clicked()) { self.sel = 0; }
+mut bool leaf = false;
+mut Element* f = uic.tree_item("f1", "lib.vx", 2, false, &mut leaf, self.sel == 2);
+### timeline-basic
+uic.timeline_item("Built WASM", "ui_docs.wasm compiled in 1.9s", "just now", Tone.Accent, false);
+uic.timeline_item("Tests passed", "20/20 checks green", "2m ago", Tone.Success, true);
+### timeline-kv
+uic.kv_text("Target", "wasm32-wasi-musl");
+uic.kv_row("Status", uic.badge("Healthy", Tone.Success));
+### skeleton-basic
+uic.skeleton_card();
+uic.skeleton(160.0, 12.0, 4.0);
+### skeleton-empty
+uic.empty_state("No projects", "Create one to get started.", uic.btn_primary("New project"));
+### code-basic
+uic.code_block_highlighted("code-demo", "vex", [
+    "pub void greet(string name) {",
+    "    fmt.println(\"Hello, {}!\", [fmt.s(name)]);",
+    "}",
+], true);
+### markdown-basic
+uic.markdown("md", [
+    "## Markdown",
+    "Supports **bold**, inline `code` and lists:",
+    "- Zero JavaScript bundlers",
+    "> Compiles to GPU, CPU or single-file WASM.",
+]);
+### diff-basic
+uic.diff_viewer("pkgs/uic/src/theme.vx", [
+    "@@ -14,2 +14,2 @@",
+    "-accent: Color.hex(0x4F8CFF),",
+    "+accent: Color.hex(0xE57B50),",
+    " corner_radius: 6.0,",
+]);
+### diff-log
+uic.log_viewer(
+    ["DEBUG", "INFO", "WARN", "ERR"],
+    ["14:01:02", "14:01:03", "14:01:05", "14:01:06"],
+    ["Loaded font atlas", "Compiled ui_docs.wasm", "Frame took 18.2ms", "Connection refused"],
+    self.filter   // 0 All, 1 INFO+, 2 WARN+, 3 ERR
+);
+### widgets-spark
+uic.sparkline([18.0, 26.0, 22.0, 40.0, 34.0, 52.0, 48.0, 61.0], Tone.Accent, 28.0);
+### widgets-color
+mut Element* cp = uic.color_picker("cp", swatches, &mut self.accent_idx);
+if (cp.changed()) { cx.set_theme(theme.with_accent(swatches[self.accent_idx])); }
+### layouts-settings
+uic.settings_section("Appearance", "How the app looks.", [
+    uic.settings_row("Dark mode", "Follow the system.", uic.switch_toggle("", &mut self.dark)),
+    uic.settings_row("Telemetry", "Anonymous usage data.", uic.switch_toggle("", &mut self.telemetry)),
+]);
+### layouts-master
+uic.master_detail(
+    180.0,
+    ui.column().full_width().gap(4.0).children([prod_item, staging_item]),
+    ui.column().full_width().gap(8.0).children([
+        ui.label("Production cluster"),
+        uic.kv_text("Latency p95", "11.4 ms"),
+    ])
+);
+### layouts-split
+uic.split_pane(0.4, false, left_panel, right_panel);
+uic.status_bar([uic.status_dot("Ready", Tone.Success)], [ui.label("Ln 1, Col 1")]);
+### notification-basic
+mut Element* n = uic.notification_item("dn-1", "Build succeeded", "Exported single-file bundle.", "just now", Tone.Success, true);
+if (n.clicked()) { self.show = false; }
+### shader-basic
+// shaders.vx
+ui_shader module shaders;
+@ui_shader.fragment
+pub Vec4 geist_glow(UiFragment inp, UiShaderParams* u) { ... }
+
+// view
+ui.shader("shaders", "geist_glow", shaders.geist_glow)
+    .shader_params([self.glow])
+    .shader_animated(true)
+    .full_width()
+    .height(160.0);
+### storage-note
+import ui.store;
+
+mut store.Store* local = store.local();        // persists
+mut store.Store* session = store.session();    // until the app / tab closes
+
+// load on startup
+string saved = local.get_or("docs.note", "", cx);
+i64 visits = local.get_i64("docs.visits", 0) + 1;
+_ = local.set_i64("docs.visits", visits);
+
+// save when the field changes
+mut Element* note = uic.text_field(&mut self.note);
+if (note.changed()) { _ = local.set("docs.note", text); }
+### storage-keys
+for (i in 0..local.len()) {
+    Option<string> key = local.key_at(i, cx);
+    if (key.is_some()) { uic.inline_code(key.unwrap()); }
+}

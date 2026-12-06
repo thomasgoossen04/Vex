@@ -13,12 +13,15 @@ import std.fmt;
 import std.fs;
 import std.math;
 import std.mem.Allocator;
+import std.encoding.base64;
+import std.mem;
 import std.string;
 import std.string.builder;
 import std.string.builder.StringBuilder;
 import ui.backend.BackendError;
 import ui.color.Color;
 import ui.cx.Cx;
+import ui.draw.IconStroke;
 import ui.element.Element;
 import ui.event.CursorIcon;
 import ui.event.ElementId;
@@ -205,7 +208,9 @@ void emit_element_html(
 
     match (el.kind) {
         ElementKind.Text => {
-            _ = html.append("<span class=\"vx-text vx-n");
+            _ = html.append("<span class=\"vx-text ");
+            if (el.text_style.mono) { _ = html.append("vx-mono "); }
+            _ = html.append("vx-n");
             append_u64(html, cid as u64);
             _ = html.append("\" style=\"");
             append_length(html, "width", el.style.width);
@@ -227,6 +232,9 @@ void emit_element_html(
             }
             if (el.text_style.truncate) {
                 _ = html.append("overflow:hidden;text-overflow:ellipsis;white-space:nowrap;");
+            } else {
+                // Keep runs of spaces (syntax-highlighted code, indentation) but still wrap.
+                _ = html.append("white-space:pre-wrap;");
             }
             _ = html.append("\">");
             append_html_escaped(html, el.text);
@@ -278,6 +286,43 @@ void emit_element_html(
                 _ = html.append(glsl_src.unwrap());
                 _ = html.append("</script>");
             }
+            return;
+        },
+        ElementKind.Icon => {
+            mut f32 sz = el.layout_rect.width;
+            if (sz <= 0.0) { sz = 16.0; }
+            _ = html.append("<svg class=\"vx-icon\" width=\"");
+            append_f32(html, sz);
+            _ = html.append("\" height=\"");
+            append_f32(html, sz);
+            _ = html.append("\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"");
+            append_css_color(html, el.icon_color);
+            _ = html.append("\" stroke-width=\"");
+            append_f32(html, el.icon_stroke_width);
+            _ = html.append("\" stroke-linecap=\"round\" stroke-linejoin=\"round\" style=\"flex-shrink:0;display:block;\">");
+            for (si in 0..el.icon_stroke_count) {
+                IconStroke st = el.icon_strokes[si];
+                if (st.kind == 0) {
+                    _ = html.append("<line x1=\"");
+                    append_f32(html, st.a);
+                    _ = html.append("\" y1=\"");
+                    append_f32(html, st.b);
+                    _ = html.append("\" x2=\"");
+                    append_f32(html, st.c);
+                    _ = html.append("\" y2=\"");
+                    append_f32(html, st.d);
+                    _ = html.append("\"/>");
+                } else {
+                    _ = html.append("<circle cx=\"");
+                    append_f32(html, st.a);
+                    _ = html.append("\" cy=\"");
+                    append_f32(html, st.b);
+                    _ = html.append("\" r=\"");
+                    append_f32(html, st.c);
+                    _ = html.append("\"/>");
+                }
+            }
+            _ = html.append("</svg>");
             return;
         },
         ElementKind.Container => {},
@@ -346,6 +391,8 @@ void emit_element_html(
     }
     if (el.style.overflow == Overflow.Clip) {
         _ = html.append("overflow:hidden;");
+    } else if (el.style.overflow == Overflow.Scroll) {
+        _ = html.append("overflow-y:auto;overflow-x:hidden;");
     }
     if (el.style.background.is_some()) {
         _ = html.append("background:");
@@ -397,6 +444,24 @@ void emit_element_html(
     _ = html.append("</div>");
 }
 
+/// Inter variable font (OFL), embedded for themes whose `font_family` names `Inter Variable`.
+u8[] INTER_WOFF2 = @embed("../assets/inter.woff2");
+/// JetBrains Mono variable font (OFL), embedded for themes whose mono family names `JetBrains Mono Variable`.
+u8[] MONO_WOFF2 = @embed("../assets/jetbrains-mono.woff2");
+
+/// Append an `@font-face` rule with the font inlined as a base64 data URI.
+void append_font_face(mut StringBuilder* doc, string family, string weights, u8[] woff2) {
+    _ = doc.append("@font-face{font-family:\"");
+    _ = doc.append(family);
+    _ = doc.append("\";font-style:normal;font-weight:");
+    _ = doc.append(weights);
+    _ = doc.append(";font-display:swap;src:url(data:font/woff2;base64,");
+    mut u8[] enc = mem.alloc_slice<u8>(ctx.allocator, base64.encoded_len(woff2.len, base64.Variant.Standard)).expect("oom");
+    defer mem.free_slice(ctx.allocator, enc);
+    _ = doc.append(base64.encode(woff2, enc, base64.Variant.Standard));
+    _ = doc.append(") format(\"woff2\");}\n");
+}
+
 /// Render an `Element` tree into a full self-contained HTML5 document.
 ///
 /// When `wasm_base64` is non-empty, embeds the compiled WASM module inline so the single HTML file
@@ -425,7 +490,27 @@ pub string build_html_document_with_wasm(
     append_html_escaped(&mut doc, title);
     _ = doc.append("</title>\n<style>\n");
     _ = doc.append("*{box-sizing:border-box;margin:0;padding:0;}\n");
-    _ = doc.append("html,body,#vx-root{width:100%;height:100%;font-family:'Inter',-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;font-weight:500;-webkit-font-smoothing:antialiased;}\n");
+    // The server renders each control's final state; the browser tweens to it (springs are not stepped server side).
+    // Baseline border: a node that gains a border while morphing then tweens from transparent, not from currentColor (a white flash).
+    _ = doc.append(".vx-box{border:0 solid transparent;}\n");
+    _ = doc.append(".vx-box{transition:background-color 200ms cubic-bezier(.22,1,.36,1),color 200ms cubic-bezier(.22,1,.36,1),border-color 200ms cubic-bezier(.22,1,.36,1),opacity 200ms cubic-bezier(.22,1,.36,1),box-shadow 200ms ease;}\n");
+    _ = doc.append(".vx-box[style*=\"position:absolute\"]{transition-property:background-color,color,border-color,opacity,box-shadow,left,top,width,height,border-radius;transition-duration:240ms;transition-timing-function:cubic-bezier(.34,1.3,.5,1);}\n");
+    _ = doc.append(".vx-text{transition:color 200ms cubic-bezier(.22,1,.36,1);}\n");
+    // No browser default focus ring on mouse focus (it flashes white on click); keyboard focus gets an accent ring.
+    _ = doc.append(".vx-box{-webkit-tap-highlight-color:transparent;}\n.vx-box:focus{outline:none;}\n.vx-box:focus-visible{outline:2px solid ");
+    append_css_color(&mut doc, theme.accent);
+    _ = doc.append(";outline-offset:-2px;}\n");
+    _ = doc.append("@keyframes vx-in{from{opacity:0}to{opacity:1}}.vx-in{animation:vx-in 160ms ease-out;}\n");
+    if (string.contains(theme.font_family, "Inter Variable")) { append_font_face(&mut doc, "Inter Variable", "100 900", INTER_WOFF2); }
+    if (string.contains(theme.mono_font_family, "JetBrains Mono Variable")) { append_font_face(&mut doc, "JetBrains Mono Variable", "100 800", MONO_WOFF2); }
+    _ = doc.append(".vx-mono{font-family:");
+    _ = doc.append(theme.mono_font_family);
+    _ = doc.append(";font-variant-ligatures:none;}\n");
+    mut string ff = theme.font_family;
+    if (ff.len == 0) { ff = "'Inter',-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif"; }
+    _ = doc.append("html,body,#vx-root{width:100%;height:100%;font-family:");
+    _ = doc.append(ff);
+    _ = doc.append(";font-weight:500;-webkit-font-smoothing:antialiased;}\n");
     _ = doc.append("body{background:");
     append_css_color(&mut doc, theme.background);
     _ = doc.append(";color:");
@@ -433,6 +518,15 @@ pub string build_html_document_with_wasm(
     _ = doc.append(";font-size:");
     append_f32(&mut doc, theme.text_size);
     _ = doc.append("px;line-height:1.35;}\n");
+    _ = doc.append(".vx-net{position:fixed;left:50%;bottom:18px;transform:translateX(-50%);z-index:2147483647;padding:9px 16px;border-radius:");
+    append_f32(&mut doc, theme.corner_radius);
+    _ = doc.append("px;font-size:13px;background:");
+    append_css_color(&mut doc, theme.surface);
+    _ = doc.append(";color:");
+    append_css_color(&mut doc, theme.danger);
+    _ = doc.append(";border:1px solid ");
+    append_css_color(&mut doc, theme.danger);
+    _ = doc.append(";box-shadow:0 6px 24px rgba(0,0,0,.35);animation:vx-in 160ms ease-out;}\n");
     _ = doc.append("::selection{background:");
     append_css_color(&mut doc, theme.selection_background);
     _ = doc.append(";}\n");
@@ -503,6 +597,30 @@ pub string build_html_document_with_wasm(
     _ = doc.append("  };\n");
     _ = doc.append("})();\n");
     _ = doc.append("window.__vxInitShaders();\n");
+    // Morph the live DOM into the new HTML in place (same node, new attributes) so CSS transitions run,
+    // and focus and native scroll positions survive. Canvases are replaced because WebGL contexts are re-created.
+    _ = doc.append("window.__vxMount = (function(){\n");
+    _ = doc.append("  let first = true;\n");
+    _ = doc.append("  function sync(a, b){\n");
+    _ = doc.append("    if(a.nodeType !== b.nodeType || a.nodeName !== b.nodeName || a.nodeName === 'CANVAS'){ a.replaceWith(b); return; }\n");
+    _ = doc.append("    if(a.nodeType !== 1){ if(a.nodeValue !== b.nodeValue) a.nodeValue = b.nodeValue; return; }\n");
+    _ = doc.append("    for(const at of Array.from(a.attributes)){ if(!b.hasAttribute(at.name)) a.removeAttribute(at.name); }\n");
+    _ = doc.append("    for(const at of Array.from(b.attributes)){ if(a.getAttribute(at.name) !== at.value) a.setAttribute(at.name, at.value); }\n");
+    _ = doc.append("    kids(a, b);\n");
+    _ = doc.append("  }\n");
+    _ = doc.append("  function kids(a, b){\n");
+    _ = doc.append("    const x = Array.from(a.childNodes), y = Array.from(b.childNodes), n = Math.min(x.length, y.length);\n");
+    _ = doc.append("    for(let i = 0; i < n; i++) sync(x[i], y[i]);\n");
+    _ = doc.append("    for(let i = n; i < x.length; i++) x[i].remove();\n");
+    _ = doc.append("    for(let i = n; i < y.length; i++){ if(y[i].nodeType === 1) y[i].classList.add('vx-in'); a.appendChild(y[i]); }\n");
+    _ = doc.append("  }\n");
+    _ = doc.append("  return function(html){\n");
+    _ = doc.append("    const root = document.getElementById('vx-root');\n");
+    _ = doc.append("    if(first){ first = false; root.innerHTML = html; }\n");
+    _ = doc.append("    else { const t = document.createElement('template'); t.innerHTML = html; kids(root, t.content); }\n");
+    _ = doc.append("    window.__vxInitShaders();\n");
+    _ = doc.append("  };\n");
+    _ = doc.append("})();\n");
     _ = doc.append("</script>\n");
 
     if (wasm_base64.len > 0 || wasm_url.len > 0) {
@@ -530,6 +648,20 @@ pub string build_html_document_with_wasm(
         _ = doc.append("    clock_time_get: (id,p,out) => { new DataView(mem.buffer).setBigUint64(out, BigInt(Date.now())*1000000n, true); return 0; },\n");
         _ = doc.append("    random_get: (b,l) => { crypto.getRandomValues(new Uint8Array(mem.buffer,b,l)); return 0; }\n");
         _ = doc.append("  };\n");
+        // Web Storage for `ui.store` (wasm imports from the `vx` namespace); falls back to memory when the browser blocks storage.
+        _ = doc.append("  const vxMem = [0, 1].map(() => { const m = new Map(); return { getItem: k => m.has(k) ? m.get(k) : null, setItem: (k, v) => { m.set(k, v); }, removeItem: k => { m.delete(k); }, key: i => [...m.keys()][i] ?? null, get length(){ return m.size; } }; });\n");
+        _ = doc.append("  function vxArea(a){ try { const s = a === 0 ? window.localStorage : window.sessionStorage; if(s) return s; } catch(_) {} return vxMem[a]; }\n");
+        _ = doc.append("  const rd = (p, n) => dec.decode(new Uint8Array(mem.buffer, p, n));\n");
+        _ = doc.append("  function put(out, cap, str){ const b = enc.encode(str); if(b.length <= cap) new Uint8Array(mem.buffer, out, b.length).set(b); return b.length; }\n");
+        _ = doc.append("  function vxKeys(a, prefix){ const s = vxArea(a), out = []; for(let i = 0; i < s.length; i++){ const k = s.key(i); if(k !== null && k.startsWith(prefix)) out.push(k); } return out; }\n");
+        _ = doc.append("  const vxHost = {\n");
+        _ = doc.append("    storage_get: (a, k, kl, out, cap) => { const v = vxArea(a).getItem(rd(k, kl)); return v === null ? -1 : put(out, cap, v); },\n");
+        _ = doc.append("    storage_set: (a, k, kl, v, vl) => { try { vxArea(a).setItem(rd(k, kl), rd(v, vl)); return 1; } catch(_) { return 0; } },\n");
+        _ = doc.append("    storage_remove: (a, k, kl) => { vxArea(a).removeItem(rd(k, kl)); },\n");
+        _ = doc.append("    storage_count: (a, p, pl) => vxKeys(a, rd(p, pl)).length,\n");
+        _ = doc.append("    storage_key: (a, p, pl, i, out, cap) => { const pre = rd(p, pl), ks = vxKeys(a, pre); return i >= 0 && i < ks.length ? put(out, cap, ks[i].slice(pre.length)) : -1; },\n");
+        _ = doc.append("    storage_clear: (a, p, pl) => { const s = vxArea(a); for(const k of vxKeys(a, rd(p, pl))) s.removeItem(k); }\n");
+        _ = doc.append("  };\n");
         _ = doc.append("  try {\n");
         _ = doc.append("    let inst;\n");
         _ = doc.append("    const b64El = document.getElementById('vx-wasm-b64');\n");
@@ -537,21 +669,21 @@ pub string build_html_document_with_wasm(
         _ = doc.append("      const bin = atob(b64El.textContent.trim());\n");
         _ = doc.append("      const bytes = new Uint8Array(bin.length);\n");
         _ = doc.append("      for(let i=0;i<bin.length;i++) bytes[i] = bin.charCodeAt(i);\n");
-        _ = doc.append("      inst = (await WebAssembly.instantiate(bytes, {wasi_snapshot_preview1:wasi})).instance;\n");
+        _ = doc.append("      inst = (await WebAssembly.instantiate(bytes, {wasi_snapshot_preview1:wasi, vx:vxHost})).instance;\n");
         _ = doc.append("    } else {\n");
         _ = doc.append("      const resp = await fetch(wasmUrl);\n");
         _ = doc.append("      if(WebAssembly.instantiateStreaming){\n");
-        _ = doc.append("        try { inst = (await WebAssembly.instantiateStreaming(resp.clone(), {wasi_snapshot_preview1:wasi})).instance; }\n");
-        _ = doc.append("        catch(_) { inst = (await WebAssembly.instantiate(await resp.arrayBuffer(), {wasi_snapshot_preview1:wasi})).instance; }\n");
+        _ = doc.append("        try { inst = (await WebAssembly.instantiateStreaming(resp.clone(), {wasi_snapshot_preview1:wasi, vx:vxHost})).instance; }\n");
+        _ = doc.append("        catch(_) { inst = (await WebAssembly.instantiate(await resp.arrayBuffer(), {wasi_snapshot_preview1:wasi, vx:vxHost})).instance; }\n");
         _ = doc.append("      } else {\n");
-        _ = doc.append("        inst = (await WebAssembly.instantiate(await resp.arrayBuffer(), {wasi_snapshot_preview1:wasi})).instance;\n");
+        _ = doc.append("        inst = (await WebAssembly.instantiate(await resp.arrayBuffer(), {wasi_snapshot_preview1:wasi, vx:vxHost})).instance;\n");
         _ = doc.append("      }\n");
         _ = doc.append("    }\n");
         _ = doc.append("    ex = inst.exports; mem = ex.memory;\n");
         _ = doc.append("    if(ex._initialize) ex._initialize();\n");
         _ = doc.append("    function mount(){\n");
         _ = doc.append("      const ptr = ex.vx_web_result_ptr(), len = ex.vx_web_result_len();\n");
-        _ = doc.append("      if(len > 0){ document.getElementById('vx-root').innerHTML = dec.decode(new Uint8Array(mem.buffer, ptr, len)); window.__vxInitShaders(); }\n");
+        _ = doc.append("      if(len > 0) window.__vxMount(dec.decode(new Uint8Array(mem.buffer, ptr, len)));\n");
         _ = doc.append("    }\n");
         _ = doc.append("    ex.vx_web_start(window.innerWidth || 1280, window.innerHeight || 820);\n");
         _ = doc.append("    mount();\n");
@@ -588,8 +720,10 @@ pub string build_html_document_with_wasm(
         _ = doc.append("        if(e.key.length === 1 && e.key !== 'c' && e.key !== 'a' && e.key !== 'v'){\n");
         _ = doc.append("          e.preventDefault(); send('key:' + e.key.toUpperCase() + ':1:' + (e.shiftKey?1:0));\n");
         _ = doc.append("        }\n");
-        _ = doc.append("      } else if(e.key === 'Backspace' || e.key === 'Enter'){\n");
-        _ = doc.append("        send('key:' + e.key + ':0:0');\n");
+        _ = doc.append("      } else if(e.key === 'Escape' || e.key === 'Tab' || e.key === 'Backspace' || e.key === 'Enter' || e.key === 'Delete' || e.key.startsWith('Arrow')){\n");
+        _ = doc.append("        if(e.key === 'Tab' || e.key === 'ArrowUp' || e.key === 'ArrowDown') e.preventDefault();\n");
+        _ = doc.append("        const k = e.key.startsWith('Arrow') ? e.key.slice(5) : e.key;\n");
+        _ = doc.append("        send('key:' + k + ':0:' + (e.shiftKey?1:0));\n");
         _ = doc.append("      } else if(e.key.length === 1){\n");
         _ = doc.append("        send('char:' + e.key.charCodeAt(0));\n");
         _ = doc.append("      }\n");
@@ -604,12 +738,44 @@ pub string build_html_document_with_wasm(
         _ = doc.append("(function(){\n");
         _ = doc.append("  let inFlight = false, pendingEv = null, dragId = null, dragRect = null, didDrag = false;\n");
         _ = doc.append("  function rxFor(rect, x){ return rect.width > 0 ? Math.max(0, Math.min(1, (x - rect.left) / rect.width)) : 0.5; }\n");
+        _ = doc.append("  let cur = [];\n");
+        _ = doc.append("  function chunkify(t){ const o = []; let last = 0; for(let i = 1; i < t.length; i++){ if(t.charCodeAt(i) === 60 || t.charCodeAt(i) === 10){ o.push(t.slice(last, i)); last = i; } } if(t.length) o.push(t.slice(last)); return o; }\n");
+        _ = doc.append("  function applyPatch(t){\n");
+        _ = doc.append("    const hs = t.slice(1).split('\\x02'); hs.pop();\n");
+        _ = doc.append("    for(let k = hs.length - 1; k >= 0; k--){\n");
+        _ = doc.append("      const a = hs[k].indexOf('\\x01'), b = hs[k].indexOf('\\x01', a + 1);\n");
+        _ = doc.append("      cur.splice(+hs[k].slice(0, a), +hs[k].slice(a + 1, b), ...chunkify(hs[k].slice(b + 1)));\n");
+        _ = doc.append("    }\n");
+        _ = doc.append("  }\n");
+        // Network failures keep the page alive: show a banner, retry with backoff, and re-sync once the server is back.
+        _ = doc.append("  let offline = false, retryTimer = 0, retryMs = 1000;\n");
+        _ = doc.append("  function netBanner(on){\n");
+        _ = doc.append("    let b = document.getElementById('vx-net');\n");
+        _ = doc.append("    if(!on){ if(b) b.remove(); return; }\n");
+        _ = doc.append("    if(b) return;\n");
+        _ = doc.append("    b = document.createElement('div'); b.id = 'vx-net'; b.className = 'vx-net'; b.setAttribute('role', 'alert');\n");
+        _ = doc.append("    b.textContent = 'Network error: lost connection to the server. Reconnecting\\u2026';\n");
+        _ = doc.append("    document.body.appendChild(b);\n");
+        _ = doc.append("  }\n");
+        _ = doc.append("  function goOffline(){\n");
+        _ = doc.append("    offline = true; pendingEv = null; netBanner(true);\n");
+        _ = doc.append("    if(!retryTimer) retryTimer = setTimeout(retry, retryMs);\n");
+        _ = doc.append("    retryMs = Math.min(retryMs * 2, 8000);\n");
+        _ = doc.append("  }\n");
+        _ = doc.append("  function retry(){ retryTimer = 0; cur = []; send('sync'); }\n");
+        _ = doc.append("  window.addEventListener('online', function(){ if(offline){ clearTimeout(retryTimer); retry(); } });\n");
         _ = doc.append("  async function send(ev){\n");
         _ = doc.append("    if(inFlight){ pendingEv = ev; return; }\n");
         _ = doc.append("    inFlight = true;\n");
         _ = doc.append("    try {\n");
-        _ = doc.append("      const r = await fetch('/_ui/event',{method:'POST',body:ev});\n");
-        _ = doc.append("      if(r.ok){ document.getElementById('vx-root').innerHTML = await r.text(); window.__vxInitShaders(); }\n");
+        _ = doc.append("      const r = await fetch('/_ui/event',{method:'POST',body:ev,headers:{'X-Vx-Base':String(cur.length)}});\n");
+        _ = doc.append("      if(!r.ok) throw new Error('HTTP ' + r.status);\n");
+        _ = doc.append("      const t = await r.text();\n");
+        _ = doc.append("      if(r.headers.get('X-Vx-Mode') === 'patch') applyPatch(t); else cur = chunkify(t);\n");
+        _ = doc.append("      window.__vxMount(cur.join(''));\n");
+        _ = doc.append("      if(offline){ offline = false; retryMs = 1000; netBanner(false); }\n");
+        _ = doc.append("    } catch(err) {\n");
+        _ = doc.append("      cur = []; goOffline();\n");
         _ = doc.append("    } finally {\n");
         _ = doc.append("      inFlight = false;\n");
         _ = doc.append("      if(pendingEv){ const next = pendingEv; pendingEv = null; send(next); }\n");
@@ -638,8 +804,10 @@ pub string build_html_document_with_wasm(
         _ = doc.append("      if(e.key.length === 1 && e.key !== 'c' && e.key !== 'a' && e.key !== 'v'){\n");
         _ = doc.append("        e.preventDefault(); send('key:' + e.key.toUpperCase() + ':1:' + (e.shiftKey?1:0));\n");
         _ = doc.append("      }\n");
-        _ = doc.append("    } else if(e.key === 'Backspace' || e.key === 'Enter'){\n");
-        _ = doc.append("      send('key:' + e.key + ':0:0');\n");
+        _ = doc.append("    } else if(e.key === 'Escape' || e.key === 'Tab' || e.key === 'Backspace' || e.key === 'Enter' || e.key === 'Delete' || e.key.startsWith('Arrow')){\n");
+        _ = doc.append("      if(e.key === 'Tab' || e.key === 'ArrowUp' || e.key === 'ArrowDown') e.preventDefault();\n");
+        _ = doc.append("      const k = e.key.startsWith('Arrow') ? e.key.slice(5) : e.key;\n");
+        _ = doc.append("      send('key:' + k + ':0:' + (e.shiftKey?1:0));\n");
         _ = doc.append("    } else if(e.key.length === 1){\n");
         _ = doc.append("      send('char:' + e.key.charCodeAt(0));\n");
         _ = doc.append("    }\n");
@@ -683,9 +851,81 @@ pub string build_html_fragment(mut Allocator alloc, Element* root) {
     return out.finish();
 }
 
+/// Offsets where each chunk of `s` starts: index 0 and every `<` or newline after it. The last entry is `s.len`.
+/// Both ends of the SSR protocol split fragments this way, so chunk indices line up.
+mut usize[] chunk_starts(mut Allocator alloc, string s) {
+    mut usize n = 1;
+    for (i in 1..s.len) {
+        if (s[i] == '<' || s[i] == '\n') { n += 1; }
+    }
+    mut usize[] out = mem.alloc_slice<usize>(alloc, n + 1).expect("oom");
+    mut usize k = 1;
+    out[0] = 0;
+    for (i in 1..s.len) {
+        if (s[i] == '<' || s[i] == '\n') { out[k] = i; k += 1; }
+    }
+    out[n] = s.len;
+    return out;
+}
+
+bool chunk_eq(string a, usize[] sa, usize i, string b, usize[] sb, usize j) {
+    return string.eq(string.slice(a, sa[i], sa[i + 1]), string.slice(b, sb[j], sb[j + 1]));
+}
+
+void append_hunk(mut StringBuilder* out, usize idx, usize del, string text) {
+    append_u64(out, idx as u64);
+    _ = out.append_byte(1);
+    append_u64(out, del as u64);
+    _ = out.append_byte(1);
+    _ = out.append(text);
+    _ = out.append_byte(2);
+}
+
+/// Diff two SSR fragments chunk by chunk and return a patch the page applies to its copy of the old one.
+///
+/// Patch format: `P` followed by hunks `<chunk index>\x01<old chunks removed>\x01<replacement html>\x02`,
+/// in ascending order (the client applies them last to first). Returns `""` when the client should
+/// take the whole fragment instead: no previous fragment, the client's chunk count (`base_chunks`)
+/// disagrees with ours, or the patch would not be clearly smaller.
+pub string diff_fragments(mut Allocator alloc, string old, string new, usize base_chunks) {
+    if (old.len == 0 || new.len == 0) { return ""; }
+    mut usize[] so = chunk_starts(alloc, old);
+    defer mem.free_slice(alloc, so);
+    mut usize[] sn = chunk_starts(alloc, new);
+    defer mem.free_slice(alloc, sn);
+    usize no = so.len - 1;
+    usize nn = sn.len - 1;
+    if (no != base_chunks) { return ""; }
+
+    mut StringBuilder out = builder.create(alloc);
+    _ = out.append_byte('P');
+    if (no == nn) {
+        mut usize i = 0;
+        while (i < nn) {
+            if (chunk_eq(old, so, i, new, sn, i)) { i += 1; continue; }
+            mut usize j = i + 1;
+            while (j < nn && !chunk_eq(old, so, j, new, sn, j)) { j += 1; }
+            append_hunk(&mut out, i, j - i, string.slice(new, sn[i], sn[j]));
+            i = j;
+        }
+    } else {
+        mut usize pre = 0;
+        while (pre < no && pre < nn && chunk_eq(old, so, pre, new, sn, pre)) { pre += 1; }
+        mut usize suf = 0;
+        while (suf < no - pre && suf < nn - pre && chunk_eq(old, so, no - 1 - suf, new, sn, nn - 1 - suf)) { suf += 1; }
+        append_hunk(&mut out, pre, no - pre - suf, string.slice(new, sn[pre], sn[nn - suf]));
+    }
+    string patch = out.finish();
+    if (patch.len * 10 > new.len * 6) {
+        mem.free_slice(alloc, @slice(patch.ptr as mut u8*, patch.len));
+        return "";
+    }
+    return patch;
+}
+
 /// Parse an SSR event payload (`"click:<id>:<rx>"`, `"key:<name>:<ctrl>:<shift>"`, `"char:<cp>"`)
 /// into synthetic `UiEvent`s using `cx`'s previous-frame hit table.
-pub void decode_ssr_event(Cx* cx_ptr, string payload, mut List<UiEvent>* out) {
+pub void decode_ssr_event(mut Cx* cx_ptr, string payload, mut List<UiEvent>* out) {
     mut bool is_pointer = false;
     mut usize prefix_len = 0;
     if (string.starts_with(payload, "click:")) {
@@ -717,6 +957,8 @@ pub void decode_ssr_event(Cx* cx_ptr, string payload, mut List<UiEvent>* out) {
                 Rect rect = r.unwrap();
                 f32 x = rect.x + rect.width * rx;
                 f32 y = rect.y + rect.height * 0.5;
+                // The browser scrolls natively, so this layout-space point may lie outside a scroll clip.
+                cx_ptr.web_target = eid;
                 _ = out.push(UiEvent.MouseDown { button: MouseButton.Left, x: x, y: y, mods: Modifiers {} });
                 _ = out.push(UiEvent.MouseUp { button: MouseButton.Left, x: x, y: y, mods: Modifiers {} });
             }

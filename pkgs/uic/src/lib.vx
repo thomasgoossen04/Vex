@@ -1,0 +1,458 @@
+/// Pre-styled Linear / Geist component library built on `pkgs/ui`.
+///
+/// Add `vex_packages = ["uic"]` in `vmm.toml` (which transitively pulls in `ui` and `gpu`).
+/// Use `uic.geist_dark()` or `uic.geist_light()` for the default Linear / Geist theme.
+module uic;
+
+import ui.color.Color;
+import ui.controls.TextField;
+import ui.element.Element;
+import ui.theme.Theme;
+import uic.badge as badge_mod;
+import uic.button as button_mod;
+import uic.card as card_mod;
+import uic.data as data_mod;
+import uic.icons as icons_mod;
+import uic.icons.LucideIcon;
+import uic.inputs as inputs_mod;
+import uic.layout_shell as shell_mod;
+import uic.navigation as nav_mod;
+import uic.overlays as overlays_mod;
+import uic.rich_text as rich_mod;
+import uic.theme as theme_mod;
+import uic.tokens.Size;
+import uic.tokens.Tone;
+import uic.tokens.Variant;
+import uic.typography as typo_mod;
+import uic.widgets as widgets_mod;
+
+// --- Themes ---
+
+/// Default Linear / Geist dark theme.
+pub Theme geist_dark() { return theme_mod.geist_dark(); }
+
+/// Default Linear / Geist light theme.
+pub Theme geist_light() { return theme_mod.geist_light(); }
+
+/// Vex docs website dark theme (terracotta accent on neutral zinc).
+pub Theme vex_docs_dark() { return theme_mod.vex_docs_dark(); }
+
+/// Vex docs website light theme.
+pub Theme vex_docs_light() { return theme_mod.vex_docs_light(); }
+
+/// Catppuccin Mocha dark preset.
+pub Theme catppuccin_mocha() { return theme_mod.catppuccin_mocha(); }
+
+/// Tokyo Night dark preset.
+pub Theme tokyo_night() { return theme_mod.tokyo_night(); }
+
+/// Nord arctic dark preset.
+pub Theme nord() { return theme_mod.nord(); }
+
+/// Dracula dark preset.
+pub Theme dracula() { return theme_mod.dracula(); }
+
+/// Rosé Pine dark preset.
+pub Theme rose_pine() { return theme_mod.rose_pine(); }
+
+/// Gruvbox Dark warm retro preset.
+pub Theme gruvbox_dark() { return theme_mod.gruvbox_dark(); }
+
+// --- Buttons & Keycaps ---
+
+/// Pre-styled button with emphasis `variant` and compact `sz`.
+pub mut Element* btn(string text, Variant variant, Size sz) { return button_mod.button(text, variant, sz); }
+
+/// Primary accent button.
+pub mut Element* btn_primary(string text) { return button_mod.btn_primary(text); }
+
+/// Secondary elevated button.
+pub mut Element* btn_secondary(string text) { return button_mod.btn_secondary(text); }
+
+/// Hairline-bordered outline button.
+pub mut Element* btn_outline(string text) { return button_mod.btn_outline(text); }
+
+/// Borderless ghost button.
+pub mut Element* btn_ghost(string text) { return button_mod.btn_ghost(text); }
+
+/// Destructive danger button.
+pub mut Element* btn_danger(string text) { return button_mod.btn_danger(text); }
+
+/// Compact square icon/glyph button.
+pub mut Element* icon_button(string id_name, string glyph, Variant variant, Size sz) {
+    return button_mod.icon_button(id_name, glyph, variant, sz);
+}
+
+/// Keyboard shortcut keycap badge.
+pub mut Element* kbd(string keys) { return button_mod.kbd(keys); }
+
+// --- Badges, Status & Avatars ---
+
+/// Compact tinted pill badge.
+pub mut Element* badge(string text, Tone tone) { return badge_mod.badge(text, tone); }
+
+/// Linear-style status dot paired with a label.
+pub mut Element* status_dot(string label, Tone tone) { return badge_mod.status_dot(label, tone); }
+
+/// Circular initials avatar.
+pub mut Element* avatar(string initials, Tone tone, Size sz) { return badge_mod.avatar(initials, tone, sz); }
+
+// --- Cards, Callouts & Typography Helpers ---
+
+/// Elevated surface card with hairline border.
+pub mut Element* card() { return card_mod.card(); }
+
+/// Card title + optional muted subtitle stack.
+pub mut Element* card_header(string title, string subtitle) { return card_mod.card_header(title, subtitle); }
+
+/// Semantic callout / alert banner.
+pub mut Element* callout(string title, string body, Tone tone) { return card_mod.callout(title, body, tone); }
+
+/// Compact KPI / metric card.
+pub mut Element* stat_card(string label, string value, string delta, Tone delta_tone) {
+    return card_mod.stat_card(label, value, delta, delta_tone);
+}
+
+/// Full-width 1px hairline separator.
+pub mut Element* separator() { return card_mod.separator(); }
+
+/// Syntax-highlighted Vex code block with Copy button.
+pub mut Element* code_block(string[] lines) {
+    return rich_mod.code_block_highlighted("code-block", "vex", lines, true);
+}
+
+/// Syntax-highlighted code block with explicit `id_name`, language tag (`vex`, `toml`, `c`, `json`), and optional line numbers.
+pub mut Element* code_block_highlighted(string id_name, string lang, string[] lines, bool show_line_numbers) {
+    return rich_mod.code_block_highlighted(id_name, lang, lines, show_line_numbers);
+}
+
+/// Render Markdown lines with headings, inline `` `code` `` / `**bold**`, lists, blockquotes, and highlighted fenced code blocks.
+pub mut Element* markdown(string id_name, string[] lines) {
+    return rich_mod.markdown(id_name, lines);
+}
+
+/// Unified diff viewer with `+`/`-`/`@@` syntax tinting.
+pub mut Element* diff_viewer(string filename, string[] lines) {
+    return rich_mod.diff_viewer(filename, lines);
+}
+
+/// Level-colored console log viewer (`filter_level`: 0=All, 1=INFO+, 2=WARN+, 3=ERR only).
+pub mut Element* log_viewer(string[] levels, string[] timestamps, string[] messages, usize filter_level) {
+    return rich_mod.log_viewer(levels, timestamps, messages, filter_level);
+}
+
+// --- Form Controls ---
+
+/// Labeled form field wrapper with optional hint.
+pub mut Element* field(string label, string hint, mut Element* control) {
+    return inputs_mod.field(label, hint, control);
+}
+
+/// Single-line text input bound to `state`.
+pub mut Element* text_field(mut TextField* state) { return inputs_mod.text_field(state); }
+
+/// Labeled checkbox bound to `*checked`.
+pub mut Element* checkbox(string label, mut bool* checked) { return inputs_mod.checkbox(label, checked); }
+
+/// Labeled toggle switch bound to `*enabled`.
+pub mut Element* switch_toggle(string label, mut bool* enabled) { return inputs_mod.switch_toggle(label, enabled); }
+
+/// Horizontal range slider updating `*value` within `[min_val, max_val]`.
+pub mut Element* slider(string id_name, mut f32* value, f32 min_val, f32 max_val) {
+    return inputs_mod.slider(id_name, value, min_val, max_val);
+}
+
+/// Semantic progress bar (`0.0..=1.0`).
+pub mut Element* progress_bar(f32 fraction, Tone tone) { return inputs_mod.progress_bar(fraction, tone); }
+
+/// Dropdown option picker.
+pub mut Element* select(string id_name, string[] options, mut usize* selected, mut bool* open) {
+    return inputs_mod.select(id_name, options, selected, open);
+}
+
+/// Single-choice vertical radio group with spring-animated accent dots.
+pub mut Element* radio_group(string id_name, string[] options, mut usize* selected) {
+    return inputs_mod.radio_group(id_name, options, selected);
+}
+
+/// Compact `-` / value / `+` numeric stepper.
+pub mut Element* number_stepper(string id_name, mut i64* value, i64 min_val, i64 max_val, i64 step) {
+    return inputs_mod.number_stepper(id_name, value, min_val, max_val, step);
+}
+
+/// Inline search input with clear button and optional shortcut keycap.
+pub mut Element* search_input(string id_name, mut TextField* state, string shortcut_hint) {
+    return inputs_mod.search_input(id_name, state, shortcut_hint);
+}
+
+/// Removable filter pill / tag chip.
+pub mut Element* tag_chip(string id_name, string text, Tone tone) {
+    return inputs_mod.tag_chip(id_name, text, tone);
+}
+
+/// Multi-select toolbar toggle group.
+pub mut Element* toggle_group(string id_name, string[] labels, mut bool[] states) {
+    return inputs_mod.toggle_group(id_name, labels, states);
+}
+
+// --- Navigation ---
+
+/// Horizontal tab bar.
+pub mut Element* tabs(string id_name, string[] labels, usize active_index) {
+    return nav_mod.tabs(id_name, labels, active_index);
+}
+
+/// Segmented control.
+pub mut Element* segmented(string id_name, string[] labels, usize active_index) {
+    return nav_mod.segmented(id_name, labels, active_index);
+}
+
+/// Compact Linear-style sidebar navigation item.
+pub mut Element* sidebar_item(string id_name, string label, bool active, string badge_text) {
+    return nav_mod.sidebar_item(id_name, label, active, badge_text);
+}
+
+/// Collapsible accordion panel.
+pub mut Element* accordion(string id_name, string title, mut bool* open, mut Element* body) {
+    return nav_mod.accordion(id_name, title, open, body);
+}
+
+/// Horizontal breadcrumb trail.
+pub mut Element* breadcrumb(string[] parts) { return nav_mod.breadcrumb(parts); }
+
+// --- Overlays, Pagination & Steppers ---
+
+/// Linear-style `Ctrl+K` Command Palette overlay with live substring filtering.
+pub mut Element* command_palette(
+    string id_name,
+    mut TextField* query,
+    string[] items,
+    string[] shortcuts,
+    mut bool* open
+) {
+    return overlays_mod.command_palette(id_name, query, items, shortcuts, open);
+}
+
+/// Action row inside a `popover_menu`.
+pub mut Element* menu_item(string id_name, string label, string shortcut, bool danger) {
+    return overlays_mod.menu_item(id_name, label, shortcut, danger);
+}
+
+/// Floating popover / context menu container.
+pub mut Element* popover_menu(f32 width, mut Element*[] items) {
+    return overlays_mod.popover_menu(width, items);
+}
+
+/// Slide-in side sheet / drawer over a dimmed backdrop.
+pub mut Element* drawer(string title, string subtitle, bool from_right, mut Element* body, mut Element* footer) {
+    return overlays_mod.drawer(title, subtitle, from_right, body, footer);
+}
+
+/// Hover tooltip wrapper with optional shortcut keycap.
+pub mut Element* tooltip(string id_name, string tip, string shortcut, mut Element* child) {
+    return overlays_mod.tooltip(id_name, tip, shortcut, child);
+}
+
+/// Compact pagination bar (`Prev`, page numbers, `Next`).
+pub mut Element* pagination(string id_name, mut usize* page, usize total_pages) {
+    return overlays_mod.pagination(id_name, page, total_pages);
+}
+
+/// Numbered horizontal multi-step wizard header.
+pub mut Element* stepper(string[] steps, usize current_step) {
+    return overlays_mod.stepper(steps, current_step);
+}
+
+// --- Data Display & Overlays ---
+
+/// Compact table header row.
+pub mut Element* table_header(string[] cols, f32[] widths) { return data_mod.table_header(cols, widths); }
+
+/// Compact table body row.
+pub mut Element* table_row(string[] cells, f32[] widths, bool striped) {
+    return data_mod.table_row(cells, widths, striped);
+}
+
+/// Centered empty-state panel.
+pub mut Element* empty_state(string title, string description, mut Element? action) {
+    return data_mod.empty_state(title, description, action);
+}
+
+/// Full-viewport modal backdrop centering `dialog`.
+pub mut Element* modal_backdrop(mut Element* dialog) { return data_mod.modal_backdrop(dialog); }
+
+/// Elevated modal dialog card.
+pub mut Element* dialog_card(string title, string description, mut Element* body, mut Element* footer) {
+    return data_mod.dialog_card(title, description, body, footer);
+}
+
+/// Compact toast notification card.
+pub mut Element* toast(string title, string message, Tone tone) { return data_mod.toast(title, message, tone); }
+
+/// Indented collapsible tree / file-explorer item.
+pub mut Element* tree_item(
+    string id_name,
+    string label,
+    usize depth,
+    bool has_children,
+    mut bool* expanded,
+    bool selected
+) {
+    return data_mod.tree_item(id_name, label, depth, has_children, expanded, selected);
+}
+
+/// Two-column property inspector row with custom value element.
+pub mut Element* kv_row(string key, mut Element* value_el) { return data_mod.kv_row(key, value_el); }
+
+/// Two-column property inspector row for plain text values.
+pub mut Element* kv_text(string key, string value) { return data_mod.kv_text(key, value); }
+
+/// Shimmering skeleton placeholder bar.
+pub mut Element* skeleton(f32 width, f32 height, f32 radius) { return data_mod.skeleton(width, height, radius); }
+
+/// Pre-composed skeleton loading card.
+pub mut Element* skeleton_card() { return data_mod.skeleton_card(); }
+
+/// Row of compact avatars with `+N` overflow badge.
+pub mut Element* avatar_group(string[] initials, Tone[] tones, usize max_visible, Size sz) {
+    return data_mod.avatar_group(initials, tones, max_visible, sz);
+}
+
+/// Vertical activity feed / timeline item.
+pub mut Element* timeline_item(
+    string title,
+    string description,
+    string timestamp,
+    Tone tone,
+    bool is_last
+) {
+    return data_mod.timeline_item(title, description, timestamp, tone, is_last);
+}
+
+/// Full-width semantic announcement banner.
+pub mut Element* banner(string text, Tone tone, mut Element? action) {
+    return data_mod.banner(text, tone, action);
+}
+
+/// Full-width window / page topbar.
+pub mut Element* topbar(string title, string badge_text, mut Element? right) {
+    return data_mod.topbar(title, badge_text, right);
+}
+
+// --- High-Level App Shell & Layouts ---
+
+/// Full-viewport Linear / IDE application shell (sidebar + topbar + content + status bar + optional overlay).
+pub mut Element* app_shell(
+    mut Element? sidebar,
+    mut Element? topbar_el,
+    mut Element* content,
+    mut Element? bottom_bar,
+    mut Element? overlay
+) {
+    return shell_mod.app_shell(sidebar, topbar_el, content, bottom_bar, overlay);
+}
+
+/// Ratio-configured 2-pane horizontal or vertical split view.
+pub mut Element* split_pane(f32 ratio, bool vertical, mut Element* first, mut Element* second) {
+    return shell_mod.split_pane(ratio, vertical, first, second);
+}
+
+/// Single Linear-style settings row (left label/hint + right control).
+pub mut Element* settings_row(string label, string hint, mut Element* control) {
+    return shell_mod.settings_row(label, hint, control);
+}
+
+/// Linear-style settings section combining header + hairline-divided rows.
+pub mut Element* settings_section(string title, string description, mut Element*[] rows) {
+    return shell_mod.settings_section(title, description, rows);
+}
+
+/// Compact `26px` bottom IDE / app status bar.
+pub mut Element* status_bar(mut Element*[] left_items, mut Element*[] right_items) {
+    return shell_mod.status_bar(left_items, right_items);
+}
+
+/// Master-detail layout (fixed-width list pane + growable detail pane).
+pub mut Element* master_detail(f32 list_width, mut Element* list_panel, mut Element* detail_panel) {
+    return shell_mod.master_detail(list_width, list_panel, detail_panel);
+}
+
+// --- Pro-Tool & Workflow Widgets ---
+
+/// Swatch-based color picker updating `*selected` on click.
+pub mut Element* color_picker(string id_name, Color[] swatches, mut usize* selected) {
+    return widgets_mod.color_picker(id_name, swatches, selected);
+}
+
+/// Confirm/Cancel modal alert dialog preset (`was_changed` is `true` when confirmed).
+pub mut Element* alert_dialog(
+    string id_name,
+    string title,
+    string description,
+    string confirm_label,
+    bool danger,
+    mut bool* open
+) {
+    return widgets_mod.alert_dialog(id_name, title, description, confirm_label, danger, open);
+}
+
+/// Compact inline metric sparkline / mini bar chart.
+pub mut Element* sparkline(f32[] values, Tone tone, f32 height) {
+    return widgets_mod.sparkline(values, tone, height);
+}
+
+/// Faceted filter toolbar combining search, filter controls, and active tag chips.
+pub mut Element* filter_bar(mut Element* search, mut Element*[] controls, mut Element*[] chips) {
+    return widgets_mod.filter_bar(search, controls, chips);
+}
+
+/// Compact notification feed item with unread dot and dismiss action (check `.clicked()`).
+pub mut Element* notification_item(
+    string id_name,
+    string title,
+    string body,
+    string timestamp,
+    Tone tone,
+    bool unread
+) {
+    return widgets_mod.notification_item(id_name, title, body, timestamp, tone, unread);
+}
+
+// --- Lucide Vector Icons ---
+
+/// Render a crisp 24x24 Lucide vector icon using the active theme's text color.
+pub mut Element* icon(LucideIcon name, f32 size) { return icons_mod.lucide(name, size); }
+
+/// Render a crisp 24x24 Lucide vector icon using the active theme's muted ink color.
+pub mut Element* icon_muted(LucideIcon name, f32 size) { return icons_mod.lucide_muted(name, size); }
+
+/// Render a crisp 24x24 Lucide vector icon with explicit color and stroke width.
+pub mut Element* icon_styled(LucideIcon name, f32 size, Color color, f32 stroke_width) {
+    return icons_mod.lucide_styled(name, size, color, stroke_width);
+}
+
+// --- Typography ---
+
+/// Semantic heading (`level`: 1..=4).
+pub mut Element* heading(string text, usize level) { return typo_mod.heading(text, level); }
+
+/// Introductory lead paragraph (`15.5px`, muted ink).
+pub mut Element* lead(string text) { return typo_mod.lead(text); }
+
+/// Readable body copy (`13.5px`).
+pub mut Element* body_text(string text) { return typo_mod.body_text(text); }
+
+/// Muted secondary caption (`12px`).
+pub mut Element* muted(string text) { return typo_mod.muted(text); }
+
+/// Compact section overline label (`10.5px`).
+pub mut Element* overline(string text) { return typo_mod.overline(text); }
+
+/// Crisp bordered inline code chip.
+pub mut Element* inline_code(string text) { return typo_mod.inline_code(text); }
+
+/// Accent-striped blockquote block.
+pub mut Element* blockquote(string text) { return typo_mod.blockquote(text); }
+
+/// Interactive accent-colored link element (check `.clicked()`).
+pub mut Element* link_text(string id_name, string text) { return typo_mod.link_text(id_name, text); }

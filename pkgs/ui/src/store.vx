@@ -1,0 +1,475 @@
+/// Persistent and per-session key-value storage for apps, with the same API on every backend.
+///
+/// Two scopes mirror the browser's Web Storage:
+///
+/// - `Scope.Local` survives restarts: a `std.kv` file in the user's data directory on native targets,
+///   `localStorage` in the browser (`Renderer.WebStatic`).
+/// - `Scope.Session` lasts until the app closes: an in-memory `std.kv` on native targets,
+///   `sessionStorage` in the browser (so it is per tab and survives a reload).
+///
+/// Keys and values are strings; the typed helpers (`get_i64`, `set_f64`, `get_bool`, ...) store their
+/// text form. Every operation reports failure (full quota, unwritable file, oversized key) as a plain
+/// `false` / `none`: a storage problem should never take a UI down, and a store that cannot open its
+/// file falls back to memory (`persistent` is then `false`).
+///
+/// Data is namespaced by the app id: `AppConfig.storage_id`, which defaults to the window title, so two
+/// apps (or two sites on one origin) never see each other's keys.
+///
+/// With `Renderer.WebSsr` the app runs on the server, so both scopes use the server's storage (files and
+/// memory), not the visitor's browser.
+///
+/// ```vex no_run
+/// import ui.store;
+/// import ui.store.Store;
+///
+/// mut Store* prefs = store.local();
+/// i64 launches = prefs.get_i64("launches", 0) + 1;
+/// _ = prefs.set_i64("launches", launches);
+/// _ = store.session().set("last-tab", "settings");
+/// ```
+module ui.store;
+
+import std.core.*;
+import std.fmt;
+import std.mem;
+import std.mem.Allocator;
+import std.string;
+import ui.cx.Cx;
+
+@if(target.arch != "wasm32") {
+    import std.fs;
+    import std.kv;
+    import std.kv.TableDef;
+    import std.os;
+}
+@if(target.arch == "wasm32") {
+    @c_import("vx_web_wasm.h") as host;
+}
+
+/// Where a store keeps its data and how long it lives.
+pub enum Scope {
+    /// Survives restarts (file on native, `localStorage` on the web).
+    Local,
+    /// Lasts until the app (or browser tab) closes (memory on native, `sessionStorage` on the web).
+    Session,
+}
+
+/// Longest key accepted by every backend, in bytes.
+pub usize MAX_KEY_LEN = 512;
+
+mut string g_app_id = "app";
+mut bool g_ephemeral = false;
+mut Store? g_local = null;
+mut Store? g_session = null;
+
+/// Set the id that namespaces this app's data (`ui.run_app` calls it with `AppConfig.storage_id`).
+/// Stores that are already open keep the id they were opened with.
+pub void set_app_id(string id) {
+    g_app_id = sanitize_id(id);
+}
+
+/// Make `local()` and `session()` memory-only. Static HTML export uses it so the page never bakes in the
+/// developer machine's saved data.
+pub void set_ephemeral(bool on) {
+    g_ephemeral = on;
+}
+
+/// The app id as used in file names and key prefixes: letters, digits, `-` and `_`; anything else becomes `_`.
+pub string sanitize_id(string id) {
+    if (id.len == 0) { return "app"; }
+    mut u8[] out = mem.alloc_slice<u8>(ctx.allocator, id.len).expect("oom");
+    for (i, ch in id) {
+        bool ok = (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '-' || ch == '_';
+        if (ok) { out[i] = ch; } else { out[i] = '_'; }
+    }
+    return string.from_bytes(out);
+}
+
+/// The app-wide `Scope.Local` store, opened on first use.
+pub mut Store* local() {
+    if (mut Store* s = g_local) { return s; }
+    mut Store* s = open_scope(Scope.Local);
+    g_local = s;
+    return s;
+}
+
+/// The app-wide `Scope.Session` store, opened on first use.
+pub mut Store* session() {
+    if (mut Store* s = g_session) { return s; }
+    mut Store* s = open_scope(Scope.Session);
+    g_session = s;
+    return s;
+}
+
+void free_text(string text) {
+    if (text.len > 0) { mem.free_slice(ctx.allocator, @slice(text.ptr as mut u8*, text.len)); }
+}
+
+/// Read `key` as a signed integer; `fallback` when missing or not a number.
+pub i64 get_i64(Store* self, string key, i64 fallback) {
+    mut i64 out = fallback;
+    mut string text = "";
+    if (self.read_into(key, &mut text)) {
+        Result<i64, string.ParseError> p = string.parse_i64(string.trim(text), 10);
+        if (p.is_ok()) { out = p.unwrap(); }
+        free_text(text);
+    }
+    return out;
+}
+
+/// Read `key` as a float; `fallback` when missing or not a number.
+pub f64 get_f64(Store* self, string key, f64 fallback) {
+    mut f64 out = fallback;
+    mut string text = "";
+    if (self.read_into(key, &mut text)) {
+        Result<f64, string.ParseError> p = string.parse_f64(string.trim(text));
+        if (p.is_ok()) { out = p.unwrap(); }
+        free_text(text);
+    }
+    return out;
+}
+
+/// Read `key` as a bool (`true`/`false`, `1`/`0`); `fallback` when missing or unrecognised.
+pub bool get_bool(Store* self, string key, bool fallback) {
+    mut string text = "";
+    if (!self.read_into(key, &mut text)) { return fallback; }
+    string t = string.trim(text);
+    mut bool out = fallback;
+    if (t == "true" || t == "1") { out = true; }
+    else if (t == "false" || t == "0") { out = false; }
+    free_text(text);
+    return out;
+}
+
+/// Store a signed integer under `key`.
+pub bool set_i64(mut Store* self, string key, i64 value) {
+    string text = fmt.format(ctx.allocator, "{}", [fmt.i(value)]).expect("oom");
+    defer free_text(text);
+    return self.set(key, text);
+}
+
+/// Store a float under `key`.
+pub bool set_f64(mut Store* self, string key, f64 value) {
+    string text = fmt.format(ctx.allocator, "{}", [fmt.f(value)]).expect("oom");
+    defer free_text(text);
+    return self.set(key, text);
+}
+
+/// Store a bool under `key` (`"true"` / `"false"`).
+pub bool set_bool(mut Store* self, string key, bool value) {
+    if (value) { return self.set(key, "true"); }
+    return self.set(key, "false");
+}
+
+/// The value of `key`, or `fallback`, as a string that stays valid until the end of the frame.
+pub string get_or(Store* self, string key, string fallback, mut Cx* cx) {
+    Option<string> v = self.get(key, cx);
+    if (v.is_some()) { return v.unwrap(); }
+    return fallback;
+}
+
+@if(target.arch != "wasm32") {
+
+/// The one table every store keeps its entries in.
+TableDef<string, string> table_def() {
+    return kv.define("ui_store", kv.string_codec(), kv.string_codec());
+}
+
+/// A key-value store (see the module docs). Obtain one with `local()`, `session()`, `open_file` or `open_memory`.
+pub struct Store {
+    /// Which scope the store was opened for.
+    pub Scope scope;
+    /// `true` when data is written to a file and survives the process (always `false` for `Scope.Session`).
+    pub bool persistent;
+    kv.Db db;
+}
+
+/// Directory that holds this app's files: `$XDG_DATA_HOME/<id>`, `~/.local/share/<id>`,
+/// `~/Library/Application Support/<id>` or `%APPDATA%\<id>`, depending on the platform.
+pub string data_dir(string app_id) {
+    mut string base = "";
+    Option<string> appdata = os.env("APPDATA");
+    Option<string> xdg = os.env("XDG_DATA_HOME");
+    Option<string> home = os.home_dir();
+    if (appdata.is_some() && appdata.unwrap().len > 0) {
+        base = appdata.unwrap();
+    } else if (xdg.is_some() && xdg.unwrap().len > 0) {
+        base = xdg.unwrap();
+    } else if (home.is_some()) {
+        @if(target.os == "macos") {
+            base = fmt.format(ctx.allocator, "{}/Library/Application Support", [fmt.s(home.unwrap())]).expect("oom");
+        } @else {
+            base = fmt.format(ctx.allocator, "{}/.local/share", [fmt.s(home.unwrap())]).expect("oom");
+        }
+    } else {
+        base = ".";
+    }
+    return fmt.format(ctx.allocator, "{}/{}", [fmt.s(base), fmt.s(app_id)]).expect("oom");
+}
+
+mut Store* open_scope(Scope scope) {
+    if (scope == Scope.Local && !g_ephemeral) {
+        mut string dir = data_dir(g_app_id);
+        if (fs.make_dir_all(dir).is_ok()) {
+            return open_file(fmt.format(ctx.allocator, "{}/ui-local.kv", [fmt.s(dir)]).expect("oom"));
+        }
+    }
+    mut Store* s = open_memory();
+    s.scope = scope;
+    return s;
+}
+
+/// Open (or create) a persistent store backed by the `std.kv` file at `path`. When the file cannot be
+/// opened (unwritable, or locked by another running copy of the app) the store works in memory instead
+/// and `persistent` is `false`.
+pub mut Store* open_file(string path) {
+    mut Store* s = mem.create<Store>(ctx.allocator).expect("oom");
+    s.scope = Scope.Local;
+    mut kv.Options opts = kv.default_options();
+    opts.durability = kv.Durability.Eventual;
+    Result<kv.Db, kv.KvError> r = kv.open(ctx.allocator, path, opts);
+    if (r.is_ok()) {
+        s.db = r.unwrap();
+        s.persistent = true;
+        return s;
+    }
+    s.db = kv.open_memory(ctx.allocator, kv.default_options()).expect("kv: cannot open an in-memory database");
+    s.persistent = false;
+    return s;
+}
+
+/// Open an empty in-memory store (it ends with the process).
+pub mut Store* open_memory() {
+    mut Store* s = mem.create<Store>(ctx.allocator).expect("oom");
+    s.scope = Scope.Session;
+    s.db = kv.open_memory(ctx.allocator, kv.default_options()).expect("kv: cannot open an in-memory database");
+    s.persistent = false;
+    return s;
+}
+
+/// Close the store, flushing a persistent one. The `Store*` must not be used afterwards.
+pub void close(mut Store* self) {
+    self.db.close();
+}
+
+/// Copy the value of `key` into `out` (a view that is valid until the next call into this store's
+/// memory); `false` when the key is missing. Allocation-free helper behind the typed getters.
+bool read_into(Store* self, string key, mut string* out) {
+    if (key.len == 0 || key.len > MAX_KEY_LEN) { return false; }
+    mut kv.ReadTxn r = self.db.begin_read() catch return false;
+    defer r.end();
+    var t = r.table(table_def()) catch return false;
+    Result<Option<string>, kv.KvError> g = r.get(t, key);
+    if (g.is_err()) { return false; }
+    Option<string> v = g.unwrap();
+    if (!v.is_some()) { return false; }
+    string s = v.unwrap();
+    // The view dies with the transaction: copy into a small stack-free heap block owned by the caller's string.
+    mut u8[] copy = mem.alloc_slice<u8>(ctx.allocator, s.len).expect("oom");
+    for (i in 0..s.len) { copy[i] = s[i]; }
+    *out = string.from_bytes(copy);
+    return true;
+}
+
+/// The value of `key`, copied into the frame arena of `cx` (valid until the end of the frame).
+pub Option<string> get(Store* self, string key, mut Cx* cx) {
+    mut string tmp = "";
+    if (!self.read_into(key, &mut tmp)) { return none(); }
+    mut u8[] buf = cx.frame_arena.alloc_slice<u8>(tmp.len);
+    for (i in 0..tmp.len) { buf[i] = tmp[i]; }
+    mem.free_slice(ctx.allocator, @slice(tmp.ptr as mut u8*, tmp.len));
+    return some(string.from_bytes(buf));
+}
+
+/// The value of `key` copied with `alloc` (the caller frees it).
+pub Option<string> get_in(Store* self, string key, mut Allocator alloc) {
+    mut string tmp = "";
+    if (!self.read_into(key, &mut tmp)) { return none(); }
+    mut u8[] buf = mem.alloc_slice<u8>(alloc, tmp.len).expect("oom");
+    for (i in 0..tmp.len) { buf[i] = tmp[i]; }
+    mem.free_slice(ctx.allocator, @slice(tmp.ptr as mut u8*, tmp.len));
+    return some(string.from_bytes(buf));
+}
+
+/// `true` when `key` exists.
+pub bool has(Store* self, string key) {
+    if (key.len == 0 || key.len > MAX_KEY_LEN) { return false; }
+    mut kv.ReadTxn r = self.db.begin_read() catch return false;
+    defer r.end();
+    var t = r.table(table_def()) catch return false;
+    Result<bool, kv.KvError> c = r.contains(t, key);
+    return c.is_ok() && c.unwrap();
+}
+
+/// Store `value` under `key`; `false` if the key is empty or too long or the write failed.
+pub bool set(mut Store* self, string key, string value) {
+    if (key.len == 0 || key.len > MAX_KEY_LEN) { return false; }
+    mut kv.WriteTxn tx = self.db.begin_write() catch return false;
+    defer tx.abort();
+    var t = tx.open_table(table_def()) catch return false;
+    if (tx.put(t, key, value).is_err()) { return false; }
+    return tx.commit().is_ok();
+}
+
+/// Delete `key`; `true` when it existed.
+pub bool remove(mut Store* self, string key) {
+    if (key.len == 0 || key.len > MAX_KEY_LEN) { return false; }
+    mut kv.WriteTxn tx = self.db.begin_write() catch return false;
+    defer tx.abort();
+    var t = tx.open_table(table_def()) catch return false;
+    Result<bool, kv.KvError> d = tx.delete(t, key);
+    if (d.is_err()) { return false; }
+    bool existed = d.unwrap();
+    if (tx.commit().is_err()) { return false; }
+    return existed;
+}
+
+/// Delete every key.
+pub void clear(mut Store* self) {
+    mut kv.WriteTxn tx = self.db.begin_write() catch return;
+    defer tx.abort();
+    _ = tx.delete_table("ui_store");
+    _ = tx.commit();
+}
+
+/// Number of keys.
+pub usize len(Store* self) {
+    mut kv.ReadTxn r = self.db.begin_read() catch return 0;
+    defer r.end();
+    var t = r.table(table_def()) catch return 0;
+    return r.count(t) as usize;
+}
+
+/// The `index`-th key in sorted order (`none` past the end), copied into the frame arena of `cx`.
+pub Option<string> key_at(Store* self, usize index, mut Cx* cx) {
+    mut kv.ReadTxn r = self.db.begin_read() catch return none();
+    defer r.end();
+    var t = r.table(table_def()) catch return none();
+    mut kv.Cursor<string, string> c = r.scan(t);
+    mut usize i = 0;
+    while (c.next()) {
+        if (i == index) {
+            string k = c.key();
+            mut u8[] buf = cx.frame_arena.alloc_slice<u8>(k.len);
+            for (j in 0..k.len) { buf[j] = k[j]; }
+            return some(string.from_bytes(buf));
+        }
+        i += 1;
+    }
+    return none();
+}
+
+}
+
+@if(target.arch == "wasm32") {
+
+/// A key-value store (see the module docs). Obtain one with `local()` or `session()`.
+pub struct Store {
+    /// Which scope the store was opened for.
+    pub Scope scope;
+    /// `true` when data is kept by the browser across reloads (`localStorage` was reachable).
+    pub bool persistent;
+    /// Key prefix isolating this app inside the browser's shared storage.
+    string prefix;
+}
+
+mut Store* open_scope(Scope scope) {
+    mut Store* s = mem.create<Store>(ctx.allocator).expect("oom");
+    s.scope = scope;
+    s.persistent = scope == Scope.Local;
+    s.prefix = fmt.format(ctx.allocator, "vx:{}:", [fmt.s(g_app_id)]).expect("oom");
+    return s;
+}
+
+int area_of(Store* self) {
+    if (self.scope == Scope.Local) { return 0; }
+    return 1;
+}
+
+/// Copy the value of `key` into `out` (heap block owned by the caller); `false` when missing.
+bool read_into(Store* self, string key, mut string* out) {
+    if (key.len == 0 || key.len > MAX_KEY_LEN) { return false; }
+    string full = fmt.format(ctx.allocator, "{}{}", [fmt.s(self.prefix), fmt.s(key)]).expect("oom");
+    defer mem.free_slice(ctx.allocator, @slice(full.ptr as mut u8*, full.len));
+    mut usize cap = 512;
+    mut u8[] buf = mem.alloc_slice<u8>(ctx.allocator, cap).expect("oom");
+    mut int n = host.vx_js_storage_get(self.area_of(), full.ptr, full.len, buf.ptr, cap);
+    if (n < 0) { mem.free_slice(ctx.allocator, buf); return false; }
+    if ((n as usize) > cap) {
+        mem.free_slice(ctx.allocator, buf);
+        cap = n as usize;
+        buf = mem.alloc_slice<u8>(ctx.allocator, cap).expect("oom");
+        n = host.vx_js_storage_get(self.area_of(), full.ptr, full.len, buf.ptr, cap);
+        if ((n < 0) || ((n as usize) > cap)) { mem.free_slice(ctx.allocator, buf); return false; }
+    }
+    *out = string.from_bytes(buf[0..(n as usize)]);
+    return true;
+}
+
+/// The value of `key`, copied into the frame arena of `cx` (valid until the end of the frame).
+pub Option<string> get(Store* self, string key, mut Cx* cx) {
+    mut string tmp = "";
+    if (!self.read_into(key, &mut tmp)) { return none(); }
+    mut u8[] buf = cx.frame_arena.alloc_slice<u8>(tmp.len);
+    for (i in 0..tmp.len) { buf[i] = tmp[i]; }
+    return some(string.from_bytes(buf));
+}
+
+/// The value of `key` copied with `alloc` (the caller frees it).
+pub Option<string> get_in(Store* self, string key, mut Allocator alloc) {
+    mut string tmp = "";
+    if (!self.read_into(key, &mut tmp)) { return none(); }
+    mut u8[] buf = mem.alloc_slice<u8>(alloc, tmp.len).expect("oom");
+    for (i in 0..tmp.len) { buf[i] = tmp[i]; }
+    return some(string.from_bytes(buf));
+}
+
+/// `true` when `key` exists.
+pub bool has(Store* self, string key) {
+    mut string tmp = "";
+    return self.read_into(key, &mut tmp);
+}
+
+/// Store `value` under `key`; `false` if the key is empty or too long or the browser refused (quota, blocked).
+pub bool set(mut Store* self, string key, string value) {
+    if (key.len == 0 || key.len > MAX_KEY_LEN) { return false; }
+    string full = fmt.format(ctx.allocator, "{}{}", [fmt.s(self.prefix), fmt.s(key)]).expect("oom");
+    defer mem.free_slice(ctx.allocator, @slice(full.ptr as mut u8*, full.len));
+    return host.vx_js_storage_set(self.area_of(), full.ptr, full.len, value.ptr, value.len) != 0;
+}
+
+/// Delete `key`; `true` when it existed.
+pub bool remove(mut Store* self, string key) {
+    if (!self.has(key)) { return false; }
+    string full = fmt.format(ctx.allocator, "{}{}", [fmt.s(self.prefix), fmt.s(key)]).expect("oom");
+    defer mem.free_slice(ctx.allocator, @slice(full.ptr as mut u8*, full.len));
+    host.vx_js_storage_remove(self.area_of(), full.ptr, full.len);
+    return true;
+}
+
+/// Delete every key of this app in this scope.
+pub void clear(mut Store* self) {
+    host.vx_js_storage_clear(self.area_of(), self.prefix.ptr, self.prefix.len);
+}
+
+/// Number of keys of this app in this scope.
+pub usize len(Store* self) {
+    return host.vx_js_storage_count(self.area_of(), self.prefix.ptr, self.prefix.len) as usize;
+}
+
+/// The `index`-th key in the browser's storage order (`none` past the end), copied into the frame arena of `cx`.
+pub Option<string> key_at(Store* self, usize index, mut Cx* cx) {
+    mut usize cap = 256;
+    mut u8[] buf = cx.frame_arena.alloc_slice<u8>(cap);
+    mut int n = host.vx_js_storage_key(self.area_of(), self.prefix.ptr, self.prefix.len, index as int, buf.ptr, cap);
+    if (n < 0) { return none(); }
+    if ((n as usize) > cap) {
+        cap = n as usize;
+        buf = cx.frame_arena.alloc_slice<u8>(cap);
+        n = host.vx_js_storage_key(self.area_of(), self.prefix.ptr, self.prefix.len, index as int, buf.ptr, cap);
+        if (n < 0) { return none(); }
+    }
+    return some(string.from_bytes(buf[0..(n as usize)]));
+}
+
+}

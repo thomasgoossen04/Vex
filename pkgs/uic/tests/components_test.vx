@@ -1,0 +1,334 @@
+/// Unit tests for `pkgs/uic` (Linear / Geist component library).
+module components_test;
+
+import std.mem;
+import std.string;
+import ui;
+import ui.backend.web;
+import ui.color.Color;
+import ui.controls.TextField;
+import ui.cx.Cx;
+import ui.draw.DrawList;
+import ui.element.Element;
+import ui.event.Key;
+import ui.event.Modifiers;
+import ui.event.MouseButton;
+import ui.event.UiEvent;
+import ui.layout;
+import ui.theme.Theme;
+import uic;
+import uic.icons.LucideIcon;
+import uic.tokens.Size;
+import uic.tokens.Tone;
+
+test "geist dark and light themes provide distinct surface and accent tokens" {
+    Theme dark = uic.geist_dark();
+    Theme light = uic.geist_light();
+    assert(dark.dark, "geist_dark is dark");
+    assert(!light.dark, "geist_light is light");
+    assert(dark.background.r < 0.1, "geist_dark has obsidian background");
+    assert(light.background.r > 0.9, "geist_light has crisp light background");
+
+    // Verify all popular presets and Theme customization helpers
+    Theme custom = Theme.from_palette(true, Color.hex(0x0B0F14), Color.hex(0x131922), Color.hex(0xFABD2F))
+        .with_radius(10.0)
+        .with_density(36.0, 15.0);
+    assert(custom.corner_radius == 10.0, "with_radius applied");
+    assert(custom.control_height == 36.0, "with_density applied");
+    assert(custom.accent_text.r < 0.2, "bright amber accent picks dark ink automatically");
+
+    Theme cp = uic.catppuccin_mocha();
+    Theme tn = uic.tokyo_night();
+    Theme nd = uic.nord();
+    Theme dr = uic.dracula();
+    Theme rp = uic.rose_pine();
+    Theme gv = uic.gruvbox_dark();
+    assert(cp.dark && tn.dark && nd.dark && dr.dark && rp.dark && gv.dark, "all dark presets flagged dark");
+    assert(cp.syntax_keyword.a > 0.9 && gv.code_bg.a > 0.9, "syntax tokens populated on presets");
+}
+
+test "buttons, badges, cards, callouts, stat cards, and code blocks lay out and serialize to HTML" {
+    mut Cx cx = Cx.create(ctx.allocator, uic.geist_dark());
+    defer cx.destroy();
+    cx.begin_frame(900.0, 600.0, 1.0, 1.0 / 60.0);
+    with ctx.active_cx = &mut cx;
+
+    mut Element* root = ui.column().full_size().padding(20.0).gap(12.0).children([
+        ui.row().gap(8.0).children([
+            uic.btn_primary("Deploy"),
+            uic.btn_secondary("Preview"),
+            uic.btn_outline("Docs"),
+            uic.btn_ghost("Cancel"),
+            uic.btn_danger("Delete"),
+            uic.kbd("Ctrl+K"),
+        ]),
+        ui.row().gap(8.0).children([
+            uic.badge("Stable", Tone.Success),
+            uic.status_dot("Operational", Tone.Success),
+            uic.avatar("VX", Tone.Accent, Size.Md),
+        ]),
+        ui.row().full_width().gap(12.0).children([
+            uic.stat_card("Build Time", "0.58s", "-42%", Tone.Success),
+            uic.stat_card("Bundle", "2.0 MB", "WASM", Tone.Accent),
+        ]),
+        uic.callout("Zero-server static web", "Compiles directly to self-contained WASM.", Tone.Accent),
+        uic.code_block(["import uic;", "uic.btn_primary(\"Deploy\");"]),
+    ]);
+
+    layout.compute(root, 900.0, 600.0, cx.theme.default_text());
+    assert(root.layout_rect.width >= 899.0, "root fills width");
+
+    string html = web.build_html_document(ctx.allocator, root, cx.theme(), "Components Test", false);
+    defer mem.free_slice(ctx.allocator, @slice(html.ptr as mut u8*, html.len));
+    assert(string.contains(html, "Deploy"), "primary button rendered");
+    assert(string.contains(html, "Ctrl+K"), "kbd rendered");
+    assert(string.contains(html, "Operational"), "status dot rendered");
+    assert(string.contains(html, "Zero-server static web"), "callout rendered");
+}
+
+test "accordion toggles open state on click and renders body when expanded" {
+    mut Cx cx = Cx.create(ctx.allocator, uic.geist_dark());
+    defer cx.destroy();
+    mut DrawList dl = DrawList.create(ctx.allocator);
+    defer dl.destroy();
+
+    mut bool open = false;
+
+    // Frame 1: collapsed
+    cx.begin_frame(500.0, 300.0, 1.0, 1.0 / 60.0);
+    with ctx.active_cx = &mut cx;
+    mut Element* acc1 = uic.accordion("acc-1", "Compiler Details", &mut open, ui.label("Hidden body"));
+    layout.compute(acc1, 500.0, 300.0, cx.theme.default_text());
+    dl.clear(500.0, 300.0, 1.0, cx.theme.background);
+    cx.paint_tree(acc1, &mut dl);
+    f32 collapsed_h = acc1.layout_rect.height;
+
+    // Frame 2: click header
+    cx.process_events([
+        UiEvent.MouseDown { button: MouseButton.Left, x: 40.0, y: 18.0, mods: Modifiers {} },
+        UiEvent.MouseUp { button: MouseButton.Left, x: 40.0, y: 18.0, mods: Modifiers {} },
+    ]);
+    cx.begin_frame(500.0, 300.0, 1.0, 1.0 / 60.0);
+    mut Element* acc2 = uic.accordion("acc-1", "Compiler Details", &mut open, ui.label("Expanded body"));
+    layout.compute(acc2, 500.0, 300.0, cx.theme.default_text());
+    assert(open, "accordion toggled open on click");
+    assert(acc2.layout_rect.height > collapsed_h, "expanded accordion is taller than collapsed");
+}
+
+test "sidebar_item, table, dialog_card, and toast render cleanly" {
+    mut Cx cx = Cx.create(ctx.allocator, uic.geist_light());
+    defer cx.destroy();
+    cx.begin_frame(800.0, 500.0, 1.0, 1.0 / 60.0);
+    with ctx.active_cx = &mut cx;
+
+    mut Element* tbl = uic.card().padding(0.0).gap(0.0).clip().children([
+        uic.table_header(["Component", "Module"], [180.0, 0.0]),
+        uic.table_row(["btn_primary", "uic.button"], [180.0, 0.0], false),
+        uic.table_row(["callout", "uic.card"], [180.0, 0.0], true),
+    ]);
+    mut Element* root = ui.column().full_size().children([
+        uic.sidebar_item("nav-home", "Overview", true, "New"),
+        uic.breadcrumb(["Docs", "Components", "Buttons"]),
+        tbl,
+        uic.toast("Saved", "Changes written to disk.", Tone.Success),
+        uic.modal_backdrop(
+            uic.dialog_card(
+                "Confirm",
+                "Proceed with deployment?",
+                ui.label("Target: production"),
+                uic.btn_primary("Confirm")
+            )
+        ),
+    ]);
+    layout.compute(root, 800.0, 500.0, cx.theme.default_text());
+    string html = web.build_html_document(ctx.allocator, root, cx.theme(), "Data Test", false);
+    defer mem.free_slice(ctx.allocator, @slice(html.ptr as mut u8*, html.len));
+    assert(string.contains(html, "uic.button"), "table row rendered");
+    assert(string.contains(html, "Confirm"), "dialog rendered");
+    assert(string.contains(html, "Saved"), "toast rendered");
+}
+
+test "select, radio_group, number_stepper, search_input, tag_chip, and toggle_group render cleanly" {
+    mut Cx cx = Cx.create(ctx.allocator, uic.geist_dark());
+    defer cx.destroy();
+    cx.begin_frame(800.0, 600.0, 1.0, 1.0 / 60.0);
+    with ctx.active_cx = &mut cx;
+
+    mut usize sel = 1;
+    mut bool sel_open = true;
+    mut usize rad = 0;
+    mut i64 qty = 4;
+    mut TextField q = TextField.with_text(ctx.allocator, "q", "wasm");
+    defer q.destroy();
+    mut bool[3] fmt_flags = [true, false, true];
+
+    mut Element* root = ui.column().full_size().gap(10.0).children([
+        uic.select("sel-region", ["us-east", "eu-west", "ap-south"], &mut sel, &mut sel_open),
+        uic.radio_group("rad-mode", ["Auto", "GPU", "Software"], &mut rad),
+        uic.number_stepper("qty-step", &mut qty, 0, 10, 1),
+        uic.search_input("srch", &mut q, "Ctrl+K"),
+        uic.tag_chip("chip-1", "v0.1", Tone.Accent),
+        uic.toggle_group("fmt-grp", ["B", "I", "Code"], &mut fmt_flags),
+    ]);
+    layout.compute(root, 800.0, 600.0, cx.theme.default_text());
+    string html = web.build_html_document(ctx.allocator, root, cx.theme(), "Inputs Test", false);
+    defer mem.free_slice(ctx.allocator, @slice(html.ptr as mut u8*, html.len));
+    assert(string.contains(html, "eu-west"), "select option rendered");
+    assert(string.contains(html, "Software"), "radio option rendered");
+    assert(string.contains(html, "v0.1"), "tag chip rendered");
+}
+
+test "command_palette, popover_menu, drawer, tooltip, pagination, stepper, tree, kv, skeleton, avatars, timeline, banner, topbar" {
+    mut Cx cx = Cx.create(ctx.allocator, uic.geist_dark());
+    defer cx.destroy();
+    cx.begin_frame(1000.0, 800.0, 1.0, 1.0 / 60.0);
+    with ctx.active_cx = &mut cx;
+
+    mut TextField cmd_q = TextField.with_text(ctx.allocator, "cmd-q", "theme");
+    defer cmd_q.destroy();
+    mut bool pal_open = true;
+    mut usize page = 1;
+    mut bool tree_open = true;
+
+    mut Element* root = ui.column().full_size().gap(8.0).children([
+        uic.topbar("Vex Studio", "Beta", uic.btn_primary("Publish")),
+        uic.banner("WASM static mode ready", Tone.Accent, null),
+        uic.stepper(["Configure", "Build", "Deploy"], 1),
+        uic.pagination("pg", &mut page, 4),
+        uic.popover_menu(200.0, [
+            uic.menu_item("m-dup", "Duplicate", "Ctrl+D", false),
+            uic.menu_item("m-del", "Delete", "Del", true),
+        ]),
+        uic.tooltip("tt-1", "Toggle dark theme", "T", uic.btn_secondary("Theme")),
+        uic.tree_item("tr-src", "src", 0, true, &mut tree_open, true),
+        uic.kv_text("Target", "wasm32-wasi-musl"),
+        uic.skeleton_card(),
+        uic.avatar_group(["VX", "TH", "UI", "GP"], [Tone.Accent, Tone.Success, Tone.Warning, Tone.Danger], 3, Size.Sm),
+        uic.timeline_item("Deployed", "Release v0.1 live", "2m ago", Tone.Success, true),
+        uic.command_palette("cmd-pal", &mut cmd_q, ["Toggle Theme", "Export WASM"], ["T", "E"], &mut pal_open),
+        uic.drawer("Inspector", "Node properties", true, ui.label("Details"), uic.btn_primary("Close")),
+    ]);
+    layout.compute(root, 1000.0, 800.0, cx.theme.default_text());
+    string html = web.build_html_document(ctx.allocator, root, cx.theme(), "Full Suite Test", false);
+    defer mem.free_slice(ctx.allocator, @slice(html.ptr as mut u8*, html.len));
+    assert(string.contains(html, "Vex Studio"), "topbar rendered");
+    assert(string.contains(html, "WASM static mode ready"), "banner rendered");
+    assert(string.contains(html, "Toggle Theme"), "command palette filtered item rendered");
+    assert(string.contains(html, "+1"), "avatar group overflow rendered");
+    assert(string.contains(html, "Inspector"), "drawer rendered");
+}
+
+test "command_palette handles Up/Down/Tab/Enter/Escape and number_stepper fills width" {
+    mut Cx cx = Cx.create(ctx.allocator, uic.geist_dark());
+    defer cx.destroy();
+
+    mut TextField q = TextField.create(ctx.allocator, "pal-q");
+    defer q.destroy();
+    mut bool open = true;
+    string[3] cmds = ["Alpha", "Beta", "Gamma"];
+    string[3] scs = ["1", "2", "3"];
+
+    // Frame 1: Down arrow moves highlight from 0 -> 1, Tab moves 1 -> 2, Enter selects Gamma (index 2)
+    cx.process_events([
+        UiEvent.KeyDown { key: Key.Down, mods: Modifiers {}, repeat: false },
+        UiEvent.KeyDown { key: Key.Tab, mods: Modifiers {}, repeat: false },
+        UiEvent.KeyDown { key: Key.Enter, mods: Modifiers {}, repeat: false },
+    ]);
+    cx.begin_frame(800.0, 600.0, 1.0, 1.0 / 60.0);
+    with ctx.active_cx = &mut cx;
+    mut Element* pal = uic.command_palette("pal-nav", &mut q, cmds, scs, &mut open);
+    assert(!open, "Enter closed command palette");
+    assert(pal.selected().is_some() && pal.selected().unwrap() == 2, "Down + Tab + Enter selected index 2");
+
+    // Frame 2: Escape closes palette
+    open = true;
+    cx.process_events([UiEvent.KeyDown { key: Key.Escape, mods: Modifiers {}, repeat: false }]);
+    cx.begin_frame(800.0, 600.0, 1.0, 1.0 / 60.0);
+    _ = uic.command_palette("pal-nav", &mut q, cmds, scs, &mut open);
+    assert(!open, "Escape closed command palette");
+
+    // Number stepper fills its parent container width
+    mut i64 qty = 4;
+    mut Element* box = ui.column().width(240.0).child(uic.number_stepper("st-w", &mut qty, 0, 10, 1));
+    layout.compute(box, 800.0, 600.0, cx.theme.default_text());
+    if (Element* st = box.first_child) {
+        assert(st.layout_rect.width >= 239.0, "number_stepper fills parent width");
+    }
+}
+
+test "rich text (highlighted code, markdown, diff, logs), app_shell, split_pane, settings, color_picker, sparkline, notifications" {
+    mut Cx cx = Cx.create(ctx.allocator, uic.geist_dark());
+    defer cx.destroy();
+    cx.begin_frame(1100.0, 800.0, 1.0, 1.0 / 60.0);
+    with ctx.active_cx = &mut cx;
+
+    mut usize color_idx = 0;
+    mut bool alert_open = true;
+    mut bool sw = true;
+    mut TextField q = TextField.create(ctx.allocator, "fb-q");
+    defer q.destroy();
+
+    mut Element* body = ui.column().full_width().gap(10.0).children([
+        uic.markdown("md-1", [
+            "# Heading One",
+            "Inline `code` and **bold** text.",
+            "> Quoted callout line",
+            "- Bullet item",
+            "```vex",
+            "pub void main() { return; }",
+            "```",
+        ]),
+        uic.diff_viewer("src/main.vx", ["@@ -1,2 +1,2 @@", "-old_call();", "+new_call();"]),
+        uic.log_viewer(["INFO", "WARN", "ERR"], ["12:00:01", "12:00:02", "12:00:03"], ["Started", "Slow frame", "Failed"], 1),
+        uic.settings_section("General", "Workspace preferences", [
+            uic.settings_row("Telemetry", "Send anonymous metrics", uic.switch_toggle("On", &mut sw)),
+        ]),
+        uic.master_detail(180.0, ui.label("List"), ui.label("Detail")),
+        uic.split_pane(0.4, false, ui.label("Left"), ui.label("Right")),
+        uic.color_picker("cp", [Color.hex(0x5E6AD2), Color.hex(0x46A758)], &mut color_idx),
+        uic.sparkline([12.0, 24.0, 18.0, 35.0], Tone.Accent, 24.0),
+        uic.filter_bar(uic.search_input("fb-s", &mut q, ""), [uic.btn_secondary("Filter")], [uic.tag_chip("fb-c", "open", Tone.Accent)]),
+        uic.notification_item("nt-1", "Build OK", "WASM exported", "1m", Tone.Success, true),
+    ]);
+
+    mut Element* root = uic.app_shell(
+        ui.column().width(200.0).child(ui.label("Sidebar")),
+        uic.topbar("Studio", "v0.1", null),
+        body,
+        uic.status_bar([ui.label("main")], [ui.label("UTF-8")]),
+        uic.alert_dialog("al-1", "Delete?", "Cannot be undone.", "Delete", true, &mut alert_open)
+    );
+    layout.compute(root, 1100.0, 800.0, cx.theme.default_text());
+    string html = web.build_html_document(ctx.allocator, root, cx.theme(), "High-Level Test", false);
+    defer mem.free_slice(ctx.allocator, @slice(html.ptr as mut u8*, html.len));
+    assert(string.contains(html, "Heading One"), "markdown heading rendered");
+    assert(string.contains(html, "src/main.vx"), "diff viewer rendered");
+    assert(string.contains(html, "Slow frame"), "log viewer rendered");
+    assert(string.contains(html, "Delete?"), "alert dialog rendered");
+}
+
+test "lucide vector icons emit native SVG and typography components lay out cleanly" {
+    mut Cx cx = Cx.create(ctx.allocator, uic.geist_dark());
+    defer cx.destroy();
+    cx.begin_frame(800.0, 400.0, 1.0, 1.0 / 60.0);
+    with ctx.active_cx = &mut cx;
+
+    mut Element* root = ui.column().full_width().gap(8.0).children([
+        ui.row().gap(8.0).children([
+            uic.icon(LucideIcon.Search, 18.0),
+            uic.icon_muted(LucideIcon.Sparkles, 16.0),
+            uic.icon_styled(LucideIcon.CheckCircle, 20.0, Color.hex(0x46A758), 2.0),
+        ]),
+        uic.heading("Typography", 1),
+        uic.lead("Lead copy"),
+        uic.body_text("Body copy"),
+        uic.inline_code("ui.load_font_bytes"),
+        uic.blockquote("Custom TTF supported"),
+    ]);
+    layout.compute(root, 800.0, 400.0, cx.theme.default_text());
+    string html = web.build_html_document(ctx.allocator, root, cx.theme(), "Icons Test", false);
+    defer mem.free_slice(ctx.allocator, @slice(html.ptr as mut u8*, html.len));
+    assert(string.contains(html, "<svg class=\"vx-icon\""), "Lucide icon emits native SVG on web");
+    assert(string.contains(html, "viewBox=\"0 0 24 24\""), "Lucide SVG uses 24x24 viewBox");
+    assert(string.contains(html, "Typography"), "heading rendered");
+}

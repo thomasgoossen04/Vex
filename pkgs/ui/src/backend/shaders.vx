@@ -88,6 +88,30 @@ pub UiVaryings vs_ui(UiVertex v, UiUniforms* u) {
 
 @gpu.fragment
 pub Vec4 fs_ui(UiVaryings inp, UiUniforms* u) {
+    if (inp.params.w < -3.5) {
+        // Anti-aliased SDF circle ring stroke (border_color = cx, cy, r, _; params.x = half_stroke)
+        f32 dx = inp.uv.x - inp.border_color.x;
+        f32 dy = inp.uv.y - inp.border_color.y;
+        f32 dist = math.abs_f(math.sqrt(dx * dx + dy * dy) - inp.border_color.z) - inp.params.x;
+        f32 cov = math.smoothstep(-0.6, 0.6, -dist);
+        return vec4(inp.color.x, inp.color.y, inp.color.z, inp.color.w * cov);
+    }
+
+    if (inp.params.w < -2.5) {
+        // Anti-aliased SDF line capsule stroke (border_color = ax, ay, bx, by; params.x = half_stroke)
+        f32 pax = inp.uv.x - inp.border_color.x;
+        f32 pay = inp.uv.y - inp.border_color.y;
+        f32 bax = inp.border_color.z - inp.border_color.x;
+        f32 bay = inp.border_color.w - inp.border_color.y;
+        f32 denom = math.max_f(bax * bax + bay * bay, 0.0001);
+        f32 h = math.clamp_f((pax * bax + pay * bay) / denom, 0.0, 1.0);
+        f32 dx = pax - bax * h;
+        f32 dy = pay - bay * h;
+        f32 dist = math.sqrt(dx * dx + dy * dy) - inp.params.x;
+        f32 cov = math.smoothstep(-0.6, 0.6, -dist);
+        return vec4(inp.color.x, inp.color.y, inp.color.z, inp.color.w * cov);
+    }
+
     if (inp.params.w < -1.5) {
         // Textured rounded rectangle (custom ui_shader output)
         f32 hw = inp.params.x;

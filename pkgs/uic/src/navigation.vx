@@ -1,0 +1,151 @@
+/// Navigation controls: sidebar items, tabs, segmented controls, accordions, and breadcrumbs.
+module uic.navigation;
+
+import std.math;
+import ui.color.Color;
+import ui.controls;
+import ui.cx;
+import ui.cx.Cx;
+import ui.cx.Motion;
+import ui.element.Element;
+import ui.event.CursorIcon;
+import ui.event.ElementId;
+import ui.style.Align;
+import ui.style.Justify;
+import ui.style.Visual;
+import ui.theme.Theme;
+import uic.icons as icons_mod;
+import uic.icons.LucideIcon;
+
+/// Horizontal tab bar; check `.selected()` for tab changes.
+pub mut Element* tabs(string id_name, string[] labels, usize active_index) {
+    return controls.tabs(id_name, labels, active_index);
+}
+
+/// Segmented control; check `.selected()` for selection changes.
+pub mut Element* segmented(string id_name, string[] labels, usize active_index) {
+    return controls.segmented(id_name, labels, active_index);
+}
+
+/// Compact Linear-style sidebar navigation row with spring-animated active highlight, accent bar, and optional badge.
+pub mut Element* sidebar_item(string id_name, string label, bool active, string badge_text) {
+    mut Cx* c = cx.current();
+    Theme* t = c.theme();
+    ElementId eid = ElementId.from_str(id_name);
+
+    mut f32 target_a = 0.0;
+    if (active) { target_a = 1.0; }
+    f32 active_t = math.clamp_f(c.animate_id(eid.child_index(999), target_a, Motion.control_spring()), 0.0, 1.0);
+
+    Color bg = Color.transparent().lerp(t.control, active_t);
+    Color fg = t.text_muted.lerp(t.text, active_t);
+    Color bg_hover = t.panel.lerp(t.control_hover, active_t);
+
+    mut Element* left_group = cx.row().gap(7.0).align(Align.Center);
+    mut Element* bar_slot = cx.div().size(2.5, 14.0).align(Align.Center).justify(Justify.Center);
+    if (active_t > 0.04) {
+        bar_slot = bar_slot.child(
+            cx.div()
+                .size(2.5, 14.0 * active_t)
+                .rounded(2.0)
+                .background(t.accent)
+                .opacity(active_t)
+        );
+    }
+    left_group = left_group
+        .child(bar_slot)
+        .child(cx.label(label).text_size(13.0).text_color(fg).selectable(false));
+
+    mut Element* row = cx.row()
+        .element_id(eid)
+        .full_width()
+        .height(29.0)
+        .padding_xy(8.0, 0.0)
+        .align(Align.Center)
+        .justify(Justify.SpaceBetween)
+        .rounded(t.corner_radius)
+        .background(bg)
+        .hover(Visual.new().with_background(bg_hover))
+        .cursor(CursorIcon.Pointer)
+        .selectable(false)
+        .focusable()
+        .child(left_group);
+
+    if (badge_text.len > 0) {
+        row = row.child(
+            cx.row()
+                .height(18.0)
+                .padding_xy(6.0, 0.0)
+                .align(Align.Center)
+                .rounded(4.0)
+                .background(t.panel)
+                .selectable(false)
+                .child(cx.label(badge_text).text_size(11.0).text_color(t.text_muted).selectable(false))
+        );
+    }
+
+    c.apply_interaction(row);
+    return row;
+}
+
+/// Collapsible accordion panel that toggles `*open` when its header is clicked.
+pub mut Element* accordion(string id_name, string title, mut bool* open, mut Element* body) {
+    mut Cx* c = cx.current();
+    Theme* t = c.theme();
+    ElementId eid = ElementId.from_str(id_name);
+
+    mut LucideIcon chev_ic = LucideIcon.ChevronRight;
+    if (*open) { chev_ic = LucideIcon.ChevronDown; }
+
+    mut Element* header = cx.row()
+        .element_id(eid)
+        .full_width()
+        .height(36.0)
+        .padding_xy(12.0, 0.0)
+        .align(Align.Center)
+        .justify(Justify.SpaceBetween)
+        .background(t.surface)
+        .hover(Visual.new().with_background(t.panel))
+        .cursor(CursorIcon.Pointer)
+        .selectable(false)
+        .focusable()
+        .children([
+            cx.label(title).text_size(13.5).text_color(t.text).selectable(false),
+            icons_mod.lucide_muted(chev_ic, 14.0),
+        ]);
+    c.apply_interaction(header);
+    if (header.clicked()) {
+        *open = !(*open);
+    }
+
+    mut Element* container = cx.column()
+        .full_width()
+        .rounded(t.corner_radius)
+        .background(t.surface)
+        .border(1.0, t.border)
+        .clip()
+        .child(header);
+
+    if (*open) {
+        container = container
+            .child(cx.div().full_width().height(1.0).background(t.border))
+            .child(cx.column().full_width().padding(12.0).child(body));
+    }
+    return container;
+}
+
+/// Horizontal breadcrumb trail separated by `/` markers.
+pub mut Element* breadcrumb(string[] parts) {
+    mut Cx* c = cx.current();
+    Theme* t = c.theme();
+    mut Element* row = cx.row().gap(6.0).align(Align.Center);
+    for (i, part in parts) {
+        if (i > 0) {
+            row = row.child(cx.label("/").text_size(12.0).text_color(t.border_strong).selectable(false));
+        }
+        mut Color fg = t.text_muted;
+        if (i + 1 == parts.len) { fg = t.text; }
+        row = row.child(cx.label(part).text_size(12.5).text_color(fg));
+    }
+    return row;
+}

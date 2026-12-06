@@ -1,0 +1,402 @@
+/// Form fields, text inputs, checkboxes, switches, sliders, progress bars, selects,
+/// radio groups, number steppers, search inputs, removable tag chips, and toggle groups.
+module uic.inputs;
+
+import std.fmt;
+import std.math;
+import ui.color.Color;
+import ui.controls;
+import ui.controls.TextField;
+import ui.cx;
+import ui.cx.Cx;
+import ui.cx.Motion;
+import ui.element.Element;
+import ui.event.CursorIcon;
+import ui.event.ElementId;
+import ui.style.Align;
+import ui.style.Justify;
+import ui.style.Length;
+import ui.style.Visual;
+import ui.theme.Theme;
+import uic.button as button_mod;
+import uic.icons as icons_mod;
+import uic.icons.LucideIcon;
+import uic.tokens;
+import uic.tokens.Tone;
+
+/// Labeled form field container with optional muted helper text below `control`.
+pub mut Element* field(string label, string hint, mut Element* control) {
+    mut Cx* c = cx.current();
+    Theme* t = c.theme();
+    mut Element* col = cx.column()
+        .gap(5.0)
+        .children([
+            cx.label(label).text_size(12.5).text_color(t.text),
+            control,
+        ]);
+    if (hint.len > 0) {
+        col = col.child(cx.label(hint).text_size(11.5).text_color(t.text_muted));
+    }
+    return col;
+}
+
+/// Linear / Geist single-line text input bound to `state`.
+pub mut Element* text_field(mut TextField* state) {
+    return controls.text_input(state);
+}
+
+/// Labeled checkbox bound to `*checked`.
+pub mut Element* checkbox(string label, mut bool* checked) {
+    return controls.checkbox(label, checked);
+}
+
+/// Labeled toggle switch bound to `*enabled`.
+pub mut Element* switch_toggle(string label, mut bool* enabled) {
+    return controls.switch_control(label, enabled);
+}
+
+/// Horizontal range slider updating `*value` within `[min_val, max_val]`.
+pub mut Element* slider(string id_name, mut f32* value, f32 min_val, f32 max_val) {
+    return controls.slider(id_name, value, min_val, max_val);
+}
+
+/// Semantic progress bar (`fraction` in `0.0..=1.0`, colored by `tone`).
+pub mut Element* progress_bar(f32 fraction, Tone tone) {
+    mut Cx* c = cx.current();
+    Theme* t = c.theme();
+    f32 clamped = math.clamp_f(fraction, 0.0, 1.0);
+    Color fill = tokens.tone_color(t, tone);
+    return cx.row()
+        .full_width()
+        .height(6.0)
+        .rounded(3.0)
+        .background(t.control)
+        .clip()
+        .child(
+            cx.div()
+                .width_len(Length.fraction(clamped))
+                .full_height()
+                .background(fill)
+        );
+}
+
+/// Dropdown option picker; toggles `*open` on trigger click and updates `*selected` when an option is chosen.
+pub mut Element* select(string id_name, string[] options, mut usize* selected, mut bool* open) {
+    mut Cx* c = cx.current();
+    Theme* t = c.theme();
+    ElementId base_id = ElementId.from_str(id_name);
+
+    mut string current_label = "Select...";
+    if (*selected < options.len) {
+        current_label = options[*selected];
+    }
+    mut LucideIcon chev_ic = LucideIcon.ChevronDown;
+    if (*open) { chev_ic = LucideIcon.ChevronUp; }
+
+    mut Element* trigger = cx.row()
+        .element_id(base_id)
+        .full_width()
+        .height(30.0)
+        .padding_xy(10.0, 0.0)
+        .align(Align.Center)
+        .justify(Justify.SpaceBetween)
+        .rounded(t.corner_radius)
+        .background(t.control)
+        .border(1.0, t.border)
+        .hover(Visual.new().with_background(t.control_hover).with_border(t.border_strong))
+        .cursor(CursorIcon.Pointer)
+        .selectable(false)
+        .focusable()
+        .children([
+            cx.label(current_label).text_size(13.0).text_color(t.text).selectable(false),
+            icons_mod.lucide_muted(chev_ic, 14.0),
+        ]);
+    c.apply_interaction(trigger);
+    if (trigger.clicked()) {
+        *open = !(*open);
+    }
+
+    mut Element* wrap = cx.column().gap(4.0).child(trigger);
+    if (*open) {
+        mut Element* menu = cx.column()
+            .full_width()
+            .padding(4.0)
+            .gap(2.0)
+            .rounded(t.corner_radius)
+            .background(t.surface)
+            .border(1.0, t.border_strong);
+
+        for (i, opt in options) {
+            bool is_sel = i == *selected;
+            mut Color bg = Color.transparent();
+            mut Color fg = t.text_muted;
+            if (is_sel) {
+                bg = t.control;
+                fg = t.text;
+            }
+            mut Element* item = cx.row()
+                .element_id(base_id.child_index(i + 1))
+                .full_width()
+                .height(27.0)
+                .padding_xy(8.0, 0.0)
+                .align(Align.Center)
+                .justify(Justify.SpaceBetween)
+                .rounded(t.corner_radius - 2.0)
+                .background(bg)
+                .hover(Visual.new().with_background(t.panel))
+                .cursor(CursorIcon.Pointer)
+                .selectable(false)
+                .focusable()
+                .child(cx.label(opt).text_size(12.5).text_color(fg).selectable(false));
+            if (is_sel) {
+                item = item.child(icons_mod.lucide_styled(LucideIcon.Check, 13.0, t.accent, 2.2));
+            }
+            c.apply_interaction(item);
+            if (item.clicked()) {
+                *selected = i;
+                *open = false;
+                wrap.was_changed = true;
+            }
+            menu = menu.child(item);
+        }
+        wrap = wrap.child(menu);
+    }
+    return wrap;
+}
+
+/// Single-choice vertical radio group with spring-animated accent dots.
+pub mut Element* radio_group(string id_name, string[] options, mut usize* selected) {
+    mut Cx* c = cx.current();
+    Theme* t = c.theme();
+    ElementId base_id = ElementId.from_str(id_name);
+
+    mut Element* col = cx.column().gap(8.0);
+    for (i, label in options) {
+        ElementId item_id = base_id.child_index(i + 1);
+        bool is_sel = i == *selected;
+        mut f32 target_v = 0.0;
+        if (is_sel) { target_v = 1.0; }
+        f32 dot_t = math.clamp_f(c.animate_id(item_id.child_index(999), target_v, Motion.control_spring()), 0.0, 1.0);
+
+        Color ring_c = t.border_strong.lerp(t.accent, dot_t);
+        mut Element* ring = cx.div()
+            .size(16.0, 16.0)
+            .rounded(8.0)
+            .background(t.control)
+            .border(1.5, ring_c)
+            .align(Align.Center)
+            .justify(Justify.Center);
+        if (dot_t > 0.05) {
+            f32 dsz = math.max_f(2.0, 8.0 * dot_t);
+            ring = ring.child(cx.div().size(dsz, dsz).rounded(dsz * 0.5).background(t.accent).opacity(dot_t));
+        }
+
+        mut Element* row = cx.row()
+            .element_id(item_id)
+            .gap(8.0)
+            .align(Align.Center)
+            .cursor(CursorIcon.Pointer)
+            .selectable(false)
+            .focusable()
+            .children([
+                ring,
+                cx.label(label).text_size(13.0).text_color(t.text_muted.lerp(t.text, dot_t)).selectable(false),
+            ]);
+        c.apply_interaction(row);
+        if (row.clicked()) {
+            *selected = i;
+            col.was_changed = true;
+        }
+        col = col.child(row);
+    }
+    return col;
+}
+
+/// Compact `-` / value / `+` numeric stepper clamped to `[min_val, max_val]`.
+pub mut Element* number_stepper(string id_name, mut i64* value, i64 min_val, i64 max_val, i64 step) {
+    mut Cx* c = cx.current();
+    Theme* t = c.theme();
+    ElementId base_id = ElementId.from_str(id_name);
+
+    f32 inner_r = math.max_f(t.corner_radius - 2.0, 2.0);
+
+    mut Element* dec_btn = cx.row()
+        .element_id(base_id.child_index(1))
+        .size(24.0, 24.0)
+        .align(Align.Center)
+        .justify(Justify.Center)
+        .rounded(inner_r)
+        .background(t.control)
+        .hover(Visual.new().with_background(t.control_hover))
+        .cursor(CursorIcon.Pointer)
+        .selectable(false)
+        .focusable()
+        .child(icons_mod.lucide(LucideIcon.Minus, 13.0));
+    c.apply_interaction(dec_btn);
+
+    mut Element* inc_btn = cx.row()
+        .element_id(base_id.child_index(2))
+        .size(24.0, 24.0)
+        .align(Align.Center)
+        .justify(Justify.Center)
+        .rounded(inner_r)
+        .background(t.control)
+        .hover(Visual.new().with_background(t.control_hover))
+        .cursor(CursorIcon.Pointer)
+        .selectable(false)
+        .focusable()
+        .child(icons_mod.lucide(LucideIcon.Plus, 13.0));
+    c.apply_interaction(inc_btn);
+
+    mut bool changed = false;
+    if (dec_btn.clicked()) {
+        mut i64 next = *value - step;
+        if (next < min_val) { next = min_val; }
+        if (next != *value) { *value = next; changed = true; }
+    }
+    if (inc_btn.clicked()) {
+        mut i64 next = *value + step;
+        if (next > max_val) { next = max_val; }
+        if (next != *value) { *value = next; changed = true; }
+    }
+
+    string val_str = c.fmt("{}", [fmt.i(*value)]);
+    mut Element* box = cx.row()
+        .full_width()
+        .min_width(110.0)
+        .height(30.0)
+        .padding_xy(2.0, 2.0)
+        .gap(2.0)
+        .align(Align.Center)
+        .rounded(t.corner_radius)
+        .background(t.surface)
+        .border(1.0, t.border)
+        .children([
+            dec_btn,
+            cx.row().grow(1.0).min_width(44.0).full_height().align(Align.Center).justify(Justify.Center).child(
+                cx.label(val_str).text_size(13.0).text_color(t.text)
+            ),
+            inc_btn,
+        ]);
+    box.was_changed = changed;
+    return box;
+}
+
+/// Inline search bar with text field, clear button (when non-empty), and optional keyboard shortcut cap.
+pub mut Element* search_input(string id_name, mut TextField* state, string shortcut_hint) {
+    mut Cx* c = cx.current();
+    Theme* t = c.theme();
+    ElementId base_id = ElementId.from_str(id_name);
+
+    mut Element* bar = cx.row()
+        .full_width()
+        .height(34.0)
+        .padding_xy(8.0, 0.0)
+        .gap(8.0)
+        .align(Align.Center)
+        .rounded(t.corner_radius)
+        .background(t.surface)
+        .border(1.0, t.border)
+        .children([
+            icons_mod.lucide_muted(LucideIcon.Search, 14.0),
+            controls.text_input(state).grow(1.0).border(0.0, Color.transparent()).background(Color.transparent()),
+        ]);
+
+    if (state.len() > 0) {
+        mut Element* clr = cx.row()
+            .element_id(base_id.child_index(1))
+            .size(20.0, 20.0)
+            .align(Align.Center)
+            .justify(Justify.Center)
+            .rounded(4.0)
+            .hover(Visual.new().with_background(t.control_hover))
+            .cursor(CursorIcon.Pointer)
+            .selectable(false)
+            .child(icons_mod.lucide_muted(LucideIcon.X, 12.0));
+        c.apply_interaction(clr);
+        if (clr.clicked()) {
+            state.set_text("");
+            bar.was_changed = true;
+        }
+        bar = bar.child(clr);
+    } else if (shortcut_hint.len > 0) {
+        bar = bar.child(button_mod.kbd(shortcut_hint));
+    }
+    return bar;
+}
+
+/// Removable filter pill / tag chip (check `.clicked()` to remove the tag).
+pub mut Element* tag_chip(string id_name, string text, Tone tone) {
+    mut Cx* c = cx.current();
+    Theme* t = c.theme();
+    ElementId eid = ElementId.from_str(id_name);
+    Color fg = tokens.tone_color(t, tone);
+    Color bg = tokens.tone_surface(t, tone);
+    Color bd = tokens.tone_border(t, tone);
+
+    mut Element* el = cx.row()
+        .element_id(eid)
+        .height(24.0)
+        .padding_xy(8.0, 0.0)
+        .gap(6.0)
+        .align(Align.Center)
+        .rounded(999.0)
+        .background(bg)
+        .border(1.0, bd)
+        .hover(Visual.new().with_border(fg))
+        .cursor(CursorIcon.Pointer)
+        .selectable(false)
+        .focusable()
+        .children([
+            cx.label(text).text_size(12.0).text_color(fg).selectable(false),
+            icons_mod.lucide_muted(LucideIcon.X, 11.0),
+        ]);
+    c.apply_interaction(el);
+    return el;
+}
+
+/// Multi-select toolbar toggle group (e.g. Bold / Italic / Code); toggles `states[i]` on click.
+pub mut Element* toggle_group(string id_name, string[] labels, mut bool[] states) {
+    mut Cx* c = cx.current();
+    Theme* t = c.theme();
+    ElementId base_id = ElementId.from_str(id_name);
+
+    mut Element* group = cx.row()
+        .height(30.0)
+        .padding(2.0)
+        .gap(2.0)
+        .align(Align.Center)
+        .rounded(t.corner_radius)
+        .background(t.panel)
+        .border(1.0, t.border);
+
+    for (i, text in labels) {
+        mut bool active = false;
+        if (i < states.len) { active = states[i]; }
+        ElementId item_id = base_id.child_index(i + 1);
+        mut f32 target_a = 0.0;
+        if (active) { target_a = 1.0; }
+        f32 at = math.clamp_f(c.animate_id(item_id.child_index(999), target_a, Motion.control_spring()), 0.0, 1.0);
+
+        mut Element* item = cx.row()
+            .element_id(item_id)
+            .height(24.0)
+            .padding_xy(10.0, 0.0)
+            .align(Align.Center)
+            .justify(Justify.Center)
+            .rounded(t.corner_radius - 2.0)
+            .background(Color.transparent().lerp(t.accent, at))
+            .hover(Visual.new().with_background(t.control_hover.lerp(t.accent_hover, at)))
+            .cursor(CursorIcon.Pointer)
+            .selectable(false)
+            .focusable()
+            .child(cx.label(text).text_size(12.0).text_color(t.text_muted.lerp(t.accent_text, at)).selectable(false));
+        c.apply_interaction(item);
+        if (item.clicked() && i < states.len) {
+            states[i] = !states[i];
+            group.was_changed = true;
+        }
+        group = group.child(item);
+    }
+    return group;
+}

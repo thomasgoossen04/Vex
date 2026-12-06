@@ -1,0 +1,451 @@
+/// Navigation & overlay components: Command Palette (Ctrl+K), Popover / Context Menu,
+/// Slide-in Drawer / Sheet, Hover Tooltip, Pagination, and multi-step Stepper / Wizard.
+module uic.overlays;
+
+import std.core.*;
+import std.fmt;
+import std.math;
+import ui.color.Color;
+import ui.controls;
+import ui.controls.TextField;
+import ui.cx;
+import ui.cx.Cx;
+import ui.cx.FrameKey;
+import ui.cx.Motion;
+import ui.element.Element;
+import ui.event.CursorIcon;
+import ui.event.ElementId;
+import ui.event.Key;
+import ui.style.Align;
+import ui.style.Justify;
+import ui.style.Visual;
+import ui.theme.Theme;
+import uic.button as button_mod;
+import uic.data as data_mod;
+import uic.tokens.Size;
+import uic.tokens.Variant;
+
+/// Case-insensitive ASCII substring match for Command Palette filtering.
+bool contains_icase(string hay, string needle) {
+    if (needle.len == 0) { return true; }
+    if (needle.len > hay.len) { return false; }
+    usize limit = hay.len - needle.len;
+    for (i in 0..(limit + 1)) {
+        mut bool ok = true;
+        for (j in 0..needle.len) {
+            mut u8 a = hay[i + j];
+            mut u8 b = needle[j];
+            if (a >= 'A' && a <= 'Z') { a = a + 32; }
+            if (b >= 'A' && b <= 'Z') { b = b + 32; }
+            if (a != b) { ok = false; break; }
+        }
+        if (ok) { return true; }
+    }
+    return false;
+}
+
+/// Linear-style `Ctrl+K` Command Palette overlay with live substring filtering and shortcut badges.
+/// Check `.selected()` on the returned element for the chosen command index; closes `*open` on selection or backdrop click.
+pub mut Element* command_palette(
+    string id_name,
+    mut TextField* query,
+    string[] items,
+    string[] shortcuts,
+    mut bool* open
+) {
+    mut Cx* c = cx.current();
+    Theme* t = c.theme();
+    ElementId base_id = ElementId.from_str(id_name);
+    ElementId hl_key = base_id.child_index(998);
+
+    // Keep the search field focused while the palette is open
+    c.focus(query.id);
+
+    mut u8[256] qbuf = [];
+    string q = query.copy_text(&mut qbuf);
+
+    // Collect filtered item indices first so Up/Down/Tab/Enter operate over visible matches
+    mut usize[64] visible_ids = [];
+    mut usize shown = 0;
+    for (i, label in items) {
+        if (!contains_icase(label, q)) { continue; }
+        if (shown < 64) {
+            visible_ids[shown] = i;
+            shown += 1;
+        }
+    }
+
+    mut usize hl = c.get_state(hl_key, 0.0) as usize;
+    if (shown > 0 && hl >= shown) { hl = 0; }
+    mut Option<usize> picked = none();
+
+    // Handle keyboard navigation: Esc, Up/Down, Tab/Shift+Tab, Enter
+    usize kn = c.key_count();
+    for (ki in 0..kn) {
+        FrameKey fk = c.key_at(ki);
+        if (fk.key == Key.Escape) {
+            *open = false;
+        } else if (shown > 0) {
+            if (fk.key == Key.Down || (fk.key == Key.Tab && !fk.mods.shift)) {
+                hl = (hl + 1) % shown;
+            } else if (fk.key == Key.Up || (fk.key == Key.Tab && fk.mods.shift)) {
+                hl = (hl + shown - 1) % shown;
+            } else if (fk.key == Key.Enter) {
+                picked = some(visible_ids[hl]);
+                *open = false;
+            }
+        }
+    }
+    c.set_state(hl_key, hl as f32);
+
+    mut Element* list_col = cx.column().full_width().padding(6.0).gap(2.0);
+    for (vi in 0..shown) {
+        usize i = visible_ids[vi];
+        string label = items[i];
+        bool is_hl = vi == hl;
+        mut Color bg = Color.transparent();
+        mut Color fg = t.text_muted;
+        if (is_hl) {
+            bg = t.control;
+            fg = t.text;
+        }
+
+        mut Element* left = cx.row().gap(8.0).align(Align.Center);
+        mut Element* bar_slot = cx.div().size(2.5, 14.0).rounded(2.0);
+        if (is_hl) {
+            bar_slot = bar_slot.background(t.accent);
+        }
+        left = left.child(bar_slot).child(cx.label(label).text_size(13.0).text_color(fg).selectable(false));
+
+        mut Element* row = cx.row()
+            .element_id(base_id.child_index(i + 1))
+            .full_width()
+            .height(32.0)
+            .padding_xy(8.0, 0.0)
+            .align(Align.Center)
+            .justify(Justify.SpaceBetween)
+            .rounded(t.corner_radius)
+            .background(bg)
+            .hover(Visual.new().with_background(t.control_hover))
+            .cursor(CursorIcon.Pointer)
+            .selectable(false)
+            .focusable()
+            .child(left);
+
+        if (i < shortcuts.len && shortcuts[i].len > 0) {
+            row = row.child(button_mod.kbd(shortcuts[i]));
+        }
+        c.apply_interaction(row);
+        if (row.clicked()) {
+            picked = some(i);
+            *open = false;
+        }
+        list_col = list_col.child(row);
+    }
+
+    if (shown == 0) {
+        list_col = list_col.child(
+            cx.row().full_width().height(48.0).align(Align.Center).justify(Justify.Center).child(
+                cx.label("No matching commands").text_size(12.5).text_color(t.text_muted)
+            )
+        );
+    }
+
+    mut Element* close_btn = button_mod.button("Esc", Variant.Ghost, Size.Sm);
+    if (close_btn.clicked()) { *open = false; }
+
+    mut Element* header = cx.row()
+        .full_width()
+        .height(42.0)
+        .padding_xy(12.0, 0.0)
+        .gap(8.0)
+        .align(Align.Center)
+        .children([
+            cx.label(">").text_size(13.0).text_color(t.accent).selectable(false),
+            controls.text_input(query).grow(1.0).border(0.0, Color.transparent()).background(Color.transparent()),
+            close_btn,
+        ]);
+
+    mut Element* panel = cx.column()
+        .width(500.0)
+        .rounded(t.corner_radius + 4.0)
+        .background(t.surface)
+        .border(1.0, t.border_strong)
+        .clip()
+        .children([
+            header,
+            cx.div().full_width().height(1.0).background(t.border),
+            list_col,
+        ]);
+
+    mut Element* overlay = data_mod.modal_backdrop(panel);
+    if (picked.is_some()) {
+        overlay.selected_index = picked;
+        overlay.was_changed = true;
+    }
+    return overlay;
+}
+
+/// Single action row inside a `popover_menu`, with optional shortcut cap and destructive tone.
+pub mut Element* menu_item(string id_name, string label, string shortcut, bool danger) {
+    mut Cx* c = cx.current();
+    Theme* t = c.theme();
+    ElementId eid = ElementId.from_str(id_name);
+    mut Color fg = t.text;
+    mut Color hover_bg = t.control;
+    if (danger) {
+        fg = t.danger;
+        hover_bg = t.danger.with_alpha(0.14);
+    }
+
+    mut Element* row = cx.row()
+        .element_id(eid)
+        .full_width()
+        .height(28.0)
+        .padding_xy(8.0, 0.0)
+        .gap(16.0)
+        .align(Align.Center)
+        .justify(Justify.SpaceBetween)
+        .rounded(t.corner_radius - 2.0)
+        .hover(Visual.new().with_background(hover_bg))
+        .cursor(CursorIcon.Pointer)
+        .selectable(false)
+        .focusable()
+        .child(cx.label(label).text_size(12.5).text_color(fg).selectable(false));
+    if (shortcut.len > 0) {
+        row = row.child(button_mod.kbd(shortcut));
+    }
+    c.apply_interaction(row);
+    return row;
+}
+
+/// Floating popover / context menu container with hairline border.
+pub mut Element* popover_menu(f32 width, mut Element*[] items) {
+    mut Cx* c = cx.current();
+    Theme* t = c.theme();
+    mut Element* menu = cx.column()
+        .width(width)
+        .padding(4.0)
+        .gap(2.0)
+        .rounded(t.corner_radius + 2.0)
+        .background(t.surface)
+        .border(1.0, t.border_strong);
+    for (it in items) {
+        menu = menu.child(it);
+    }
+    return menu;
+}
+
+/// Slide-in side sheet / drawer anchored to the left or right edge over a dimmed backdrop.
+pub mut Element* drawer(
+    string title,
+    string subtitle,
+    bool from_right,
+    mut Element* body,
+    mut Element* footer
+) {
+    mut Cx* c = cx.current();
+    Theme* t = c.theme();
+
+    mut Element* sheet = cx.column()
+        .width(360.0)
+        .full_height()
+        .padding(20.0)
+        .gap(14.0)
+        .background(t.surface)
+        .border(1.0, t.border_strong)
+        .children([
+            cx.column().gap(4.0).children([
+                cx.label(title).text_size(16.0).text_color(t.text),
+                cx.label(subtitle).text_size(12.5).text_color(t.text_muted),
+            ]),
+            cx.div().full_width().height(1.0).background(t.border),
+            cx.column().grow(1.0).full_width().child(body),
+            cx.div().full_width().height(1.0).background(t.border),
+            cx.row().full_width().justify(Justify.End).gap(8.0).child(footer),
+        ]);
+
+    mut Justify side = Justify.Start;
+    if (from_right) { side = Justify.End; }
+
+    return cx.row()
+        .absolute(0.0, 0.0)
+        .full_size()
+        .justify(side)
+        .background(Color.rgba(0.0, 0.0, 0.0, 0.56))
+        .child(sheet);
+}
+
+/// Hover tooltip wrapper displaying a compact floating hint bubble + optional shortcut when hovered.
+pub mut Element* tooltip(string id_name, string tip, string shortcut, mut Element* child) {
+    mut Cx* c = cx.current();
+    Theme* t = c.theme();
+    ElementId eid = ElementId.from_str(id_name);
+
+    mut Element* wrap = cx.column()
+        .element_id(eid)
+        .align(Align.Center)
+        .child(child);
+    c.apply_interaction(wrap);
+
+    mut bool show = wrap.hovered() || child.hovered();
+    mut f32 target_o = 0.0;
+    if (show) { target_o = 1.0; }
+    f32 op = math.clamp_f(c.animate_id(eid.child_index(999), target_o, Motion.control_spring()), 0.0, 1.0);
+
+    if (op > 0.04) {
+        mut Element* bubble = cx.row()
+            .absolute(0.0, -34.0)
+            .height(26.0)
+            .padding_xy(8.0, 0.0)
+            .gap(6.0)
+            .align(Align.Center)
+            .rounded(t.corner_radius)
+            .background(t.panel)
+            .border(1.0, t.border_strong)
+            .opacity(op)
+            .child(cx.label(tip).text_size(11.5).text_color(t.text).selectable(false));
+        if (shortcut.len > 0) {
+            bubble = bubble.child(button_mod.kbd(shortcut));
+        }
+        wrap = wrap.child(bubble);
+    }
+    return wrap;
+}
+
+/// Compact pagination bar (`Prev`, numbered page buttons, `Next`) mutating `*page` (0-indexed).
+pub mut Element* pagination(string id_name, mut usize* page, usize total_pages) {
+    mut Cx* c = cx.current();
+    Theme* t = c.theme();
+    ElementId base_id = ElementId.from_str(id_name);
+
+    mut usize total = total_pages;
+    if (total == 0) { total = 1; }
+
+    mut Element* bar = cx.row().gap(4.0).align(Align.Center);
+
+    mut Element* prev = cx.row()
+        .element_id(base_id.child_index(1000))
+        .height(28.0)
+        .padding_xy(10.0, 0.0)
+        .align(Align.Center)
+        .justify(Justify.Center)
+        .rounded(t.corner_radius)
+        .background(t.control)
+        .border(1.0, t.border)
+        .hover(Visual.new().with_background(t.control_hover))
+        .cursor(CursorIcon.Pointer)
+        .selectable(false)
+        .focusable()
+        .child(cx.label("Prev").text_size(12.0).text_color(t.text).selectable(false));
+    c.apply_interaction(prev);
+    if (prev.clicked() && *page > 0) {
+        *page -= 1;
+        bar.was_changed = true;
+    }
+    bar = bar.child(prev);
+
+    for (i in 0..total) {
+        bool is_cur = i == *page;
+        mut Color bg = Color.transparent();
+        mut Color fg = t.text_muted;
+        mut Color bd = t.border;
+        if (is_cur) {
+            bg = t.accent;
+            fg = t.accent_text;
+            bd = t.accent;
+        }
+        string num = c.fmt("{}", [fmt.u((i + 1) as u64)]);
+        mut Element* pbtn = cx.row()
+            .element_id(base_id.child_index(i + 1))
+            .size(28.0, 28.0)
+            .align(Align.Center)
+            .justify(Justify.Center)
+            .rounded(t.corner_radius)
+            .background(bg)
+            .border(1.0, bd)
+            .hover(Visual.new().with_background(t.control_hover))
+            .cursor(CursorIcon.Pointer)
+            .selectable(false)
+            .focusable()
+            .child(cx.label(num).text_size(12.0).text_color(fg).selectable(false));
+        c.apply_interaction(pbtn);
+        if (pbtn.clicked() && !is_cur) {
+            *page = i;
+            bar.was_changed = true;
+        }
+        bar = bar.child(pbtn);
+    }
+
+    mut Element* next = cx.row()
+        .element_id(base_id.child_index(1001))
+        .height(28.0)
+        .padding_xy(10.0, 0.0)
+        .align(Align.Center)
+        .justify(Justify.Center)
+        .rounded(t.corner_radius)
+        .background(t.control)
+        .border(1.0, t.border)
+        .hover(Visual.new().with_background(t.control_hover))
+        .cursor(CursorIcon.Pointer)
+        .selectable(false)
+        .focusable()
+        .child(cx.label("Next").text_size(12.0).text_color(t.text).selectable(false));
+    c.apply_interaction(next);
+    if (next.clicked() && *page + 1 < total) {
+        *page += 1;
+        bar.was_changed = true;
+    }
+    return bar.child(next);
+}
+
+/// Numbered horizontal multi-step wizard header (`current_step` is 0-indexed).
+pub mut Element* stepper(string[] steps, usize current_step) {
+    mut Cx* c = cx.current();
+    Theme* t = c.theme();
+
+    mut Element* row = cx.row().full_width().gap(8.0).align(Align.Center);
+    for (i, label in steps) {
+        bool done = i < current_step;
+        bool active = i == current_step;
+
+        mut Color circle_bg = t.control;
+        mut Color circle_fg = t.text_muted;
+        mut Color circle_bd = t.border;
+        mut Color text_c = t.text_muted;
+        mut string badge_str = c.fmt("{}", [fmt.u((i + 1) as u64)]);
+
+        if (done) {
+            circle_bg = t.success;
+            circle_fg = Color.white();
+            circle_bd = t.success;
+            text_c = t.text;
+            badge_str = "ok";
+        } else if (active) {
+            circle_bg = t.accent;
+            circle_fg = t.accent_text;
+            circle_bd = t.accent;
+            text_c = t.text;
+        }
+
+        mut Element* item = cx.row().gap(8.0).align(Align.Center).children([
+            cx.row()
+                .size(24.0, 24.0)
+                .align(Align.Center)
+                .justify(Justify.Center)
+                .rounded(12.0)
+                .background(circle_bg)
+                .border(1.0, circle_bd)
+                .child(cx.label(badge_str).text_size(11.0).text_color(circle_fg).selectable(false)),
+            cx.label(label).text_size(12.5).text_color(text_c),
+        ]);
+        row = row.child(item);
+
+        if (i + 1 < steps.len) {
+            mut Color line_c = t.border;
+            if (done) { line_c = t.success.with_alpha(0.6); }
+            row = row.child(cx.div().grow(1.0).height(1.0).background(line_c));
+        }
+    }
+    return row;
+}

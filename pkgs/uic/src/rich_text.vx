@@ -1,0 +1,503 @@
+/// Syntax-highlighted code blocks, Markdown renderer, unified diff viewer, and console log viewer.
+module uic.rich_text;
+
+import std.fmt;
+import std.string;
+import std.string.builder;
+import std.string.builder.StringBuilder;
+import ui.clipboard;
+import ui.color.Color;
+import ui.cx;
+import ui.cx.Cx;
+import ui.element.Element;
+import ui.event.CursorIcon;
+import ui.event.ElementId;
+import ui.style.Align;
+import ui.style.Justify;
+import ui.style.Visual;
+import ui.theme.Theme;
+import uic.badge as badge_mod;
+import uic.tokens.Tone;
+
+bool is_ident_start(u8 b) {
+    return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_';
+}
+
+bool is_ident_char(u8 b) {
+    return is_ident_start(b) || (b >= '0' && b <= '9');
+}
+
+bool is_digit(u8 b) {
+    return b >= '0' && b <= '9';
+}
+
+bool is_keyword(string tok) {
+    return tok == "pub" || tok == "mut" || tok == "struct" || tok == "enum"
+        || tok == "interface" || tok == "fn" || tok == "if" || tok == "else"
+        || tok == "for" || tok == "while" || tok == "return" || tok == "match"
+        || tok == "import" || tok == "module" || tok == "defer" || tok == "errdefer"
+        || tok == "try" || tok == "catch" || tok == "with" || tok == "true"
+        || tok == "false" || tok == "null" || tok == "as" || tok == "in"
+        || tok == "ui_shader" || tok == "gpu" || tok == "test" || tok == "void"
+        || tok == "const" || tok == "static" || tok == "break" || tok == "continue";
+}
+
+bool is_primitive_type(string tok) {
+    return tok == "string" || tok == "bool" || tok == "f32" || tok == "f64"
+        || tok == "i8" || tok == "i16" || tok == "i32" || tok == "i64"
+        || tok == "u8" || tok == "u16" || tok == "u32" || tok == "u64"
+        || tok == "usize" || tok == "isize" || tok == "int" || tok == "char";
+}
+
+/// Tokenize one source line into syntax-colored spans inside a horizontal `row`.
+mut Element* render_highlighted_line(Theme* t, string line, bool is_toml) {
+    mut Color c_kw = t.syntax_keyword;
+    mut Color c_ty = t.syntax_type;
+    mut Color c_str = t.syntax_string;
+    mut Color c_num = t.syntax_number;
+    mut Color c_attr = t.syntax_attribute;
+    Color c_cmt = t.text_muted;
+    Color c_plain = t.text;
+
+    if (c_kw.a <= 0.0) {
+        c_kw = Color.hex(0xA5A8FF);
+        c_ty = Color.hex(0x7DD3FC);
+        c_str = Color.hex(0x6EE7B7);
+        c_num = Color.hex(0xFCD34D);
+        c_attr = Color.hex(0xF9A8D4);
+        if (!t.dark) {
+            c_kw = Color.hex(0x5E6AD2);
+            c_ty = Color.hex(0x0284C7);
+            c_str = Color.hex(0x059669);
+            c_num = Color.hex(0xD97706);
+            c_attr = Color.hex(0xDB2777);
+        }
+    }
+
+    mut Element* row = cx.row().align(Align.Center);
+    if (line.len == 0) {
+        return row.child(cx.label(" ").text_size(12.5).mono().text_color(c_plain));
+    }
+
+    mut usize i = 0;
+    while (i < line.len) {
+        u8 ch = line[i];
+
+        // Line comment (`//` or `#` for TOML)
+        if ((ch == '/' && i + 1 < line.len && line[i + 1] == '/') || (is_toml && ch == '#')) {
+            string rest = string.slice(line, i, line.len);
+            row = row.child(cx.label(rest).text_size(12.5).mono().text_color(c_cmt));
+            break;
+        }
+
+        // String literal
+        if (ch == '"' || ch == '\'') {
+            mut usize j = i + 1;
+            while (j < line.len) {
+                if (line[j] == '\\' && j + 1 < line.len) { j += 2; continue; }
+                if (line[j] == ch) { j += 1; break; }
+                j += 1;
+            }
+            row = row.child(cx.label(string.slice(line, i, j)).text_size(12.5).mono().text_color(c_str));
+            i = j;
+            continue;
+        }
+
+        // Attribute `@foo.bar`
+        if (ch == '@') {
+            mut usize j = i + 1;
+            while (j < line.len && (is_ident_char(line[j]) || line[j] == '.')) { j += 1; }
+            row = row.child(cx.label(string.slice(line, i, j)).text_size(12.5).mono().text_color(c_attr));
+            i = j;
+            continue;
+        }
+
+        // Number literal
+        if (is_digit(ch)) {
+            mut usize j = i + 1;
+            while (j < line.len && (is_digit(line[j]) || line[j] == '.' || line[j] == 'x' || line[j] == 'X'
+                || (line[j] >= 'a' && line[j] <= 'f') || (line[j] >= 'A' && line[j] <= 'F'))) {
+                j += 1;
+            }
+            row = row.child(cx.label(string.slice(line, i, j)).text_size(12.5).mono().text_color(c_num));
+            i = j;
+            continue;
+        }
+
+        // Identifier / keyword / type
+        if (is_ident_start(ch)) {
+            mut usize j = i + 1;
+            while (j < line.len && is_ident_char(line[j])) { j += 1; }
+            string tok = string.slice(line, i, j);
+            mut Color col = c_plain;
+            if (is_keyword(tok)) {
+                col = c_kw;
+            } else if (is_primitive_type(tok) || (tok[0] >= 'A' && tok[0] <= 'Z')) {
+                col = c_ty;
+            }
+            row = row.child(cx.label(tok).text_size(12.5).mono().text_color(col));
+            i = j;
+            continue;
+        }
+
+        // Punctuation / whitespace run
+        mut usize j = i + 1;
+        while (j < line.len) {
+            u8 nb = line[j];
+            if (is_ident_start(nb) || is_digit(nb) || nb == '"' || nb == '\'' || nb == '@'
+                || (nb == '/' && j + 1 < line.len && line[j + 1] == '/')
+                || (is_toml && nb == '#')) {
+                break;
+            }
+            j += 1;
+        }
+        row = row.child(cx.label(string.slice(line, i, j)).text_size(12.5).mono().text_color(c_plain));
+        i = j;
+    }
+    return row;
+}
+
+/// Syntax-highlighted code block with language badge, optional line numbers, and working Copy button.
+pub mut Element* code_block_highlighted(
+    string id_name,
+    string lang,
+    string[] lines,
+    bool show_line_numbers
+) {
+    mut Cx* c = cx.current();
+    Theme* t = c.theme();
+    ElementId base_id = ElementId.from_str(id_name);
+
+    mut Color bg = t.code_bg;
+    if (bg.a <= 0.0) {
+        bg = Color.hex(0x0D0D10);
+        if (!t.dark) { bg = Color.hex(0xF6F6F9); }
+    }
+
+    bool is_toml = lang == "toml" || lang == "bash" || lang == "sh";
+
+    mut Element* copy_btn = cx.row()
+        .element_id(base_id.child_index(1))
+        .height(22.0)
+        .padding_xy(8.0, 0.0)
+        .align(Align.Center)
+        .justify(Justify.Center)
+        .rounded(4.0)
+        .background(t.control)
+        .border(1.0, t.border)
+        .hover(Visual.new().with_background(t.control_hover))
+        .cursor(CursorIcon.Pointer)
+        .selectable(false)
+        .child(cx.label("Copy").text_size(11.0).text_color(t.text_muted).selectable(false));
+    c.apply_interaction(copy_btn);
+    if (copy_btn.clicked()) {
+        mut StringBuilder sb = builder.create(ctx.allocator);
+        defer sb.destroy();
+        for (i, ln in lines) {
+            if (i > 0) { _ = sb.append("\n"); }
+            _ = sb.append(ln);
+        }
+        clipboard.set_text(sb.view());
+    }
+
+    mut string lang_lbl = lang;
+    if (lang_lbl.len == 0) { lang_lbl = "vex"; }
+
+    mut Element* header = cx.row()
+        .full_width()
+        .height(30.0)
+        .padding_xy(12.0, 0.0)
+        .align(Align.Center)
+        .justify(Justify.SpaceBetween)
+        .background(t.panel)
+        .children([
+            cx.label(lang_lbl).text_size(11.5).text_color(t.text_muted).selectable(false),
+            copy_btn,
+        ]);
+
+    mut Element* body = cx.column().full_width().padding_xy(12.0, 10.0).gap(3.0);
+    for (i, line in lines) {
+        mut Element* ln_el = render_highlighted_line(t, line, is_toml);
+        if (show_line_numbers) {
+            string num = c.fmt("{}", [fmt.u((i + 1) as u64)]);
+            body = body.child(
+                cx.row().full_width().gap(12.0).align(Align.Center).children([
+                    cx.label(num).width(22.0).text_size(11.5).text_color(t.border_strong).selectable(false),
+                    ln_el,
+                ])
+            );
+        } else {
+            body = body.child(ln_el);
+        }
+    }
+
+    return cx.column()
+        .full_width()
+        .rounded(t.corner_radius + 1.0)
+        .background(bg)
+        .border(1.0, t.border)
+        .clip()
+        .children([
+            header,
+            cx.div().full_width().height(1.0).background(t.border),
+            body,
+        ]);
+}
+
+/// Render a line of Markdown text supporting inline `` `code` `` and `**bold**` spans.
+mut Element* render_md_inline(Theme* t, string text, f32 font_size, Color base_color) {
+    mut Element* row = cx.row().align(Align.Center);
+    mut usize i = 0;
+    while (i < text.len) {
+        if (text[i] == '`') {
+            mut usize j = i + 1;
+            while (j < text.len && text[j] != '`') { j += 1; }
+            if (j < text.len) {
+                string code = string.slice(text, i + 1, j);
+                row = row.child(
+                    cx.row()
+                        .padding_xy(5.0, 1.0)
+                        .rounded(4.0)
+                        .background(t.panel)
+                        .border(1.0, t.border)
+                        .child(cx.label(code).text_size(font_size - 1.0).mono().text_color(t.accent))
+                );
+                i = j + 1;
+                continue;
+            }
+        }
+        if (text[i] == '*' && i + 1 < text.len && text[i + 1] == '*') {
+            mut usize j = i + 2;
+            while (j + 1 < text.len && !(text[j] == '*' && text[j + 1] == '*')) { j += 1; }
+            if (j + 1 < text.len) {
+                string bold_txt = string.slice(text, i + 2, j);
+                row = row.child(cx.label(bold_txt).text_size(font_size).text_color(t.text));
+                i = j + 2;
+                continue;
+            }
+        }
+        mut usize j = i + 1;
+        while (j < text.len && text[j] != '`' && !(text[j] == '*' && j + 1 < text.len && text[j + 1] == '*')) {
+            j += 1;
+        }
+        row = row.child(cx.label(string.slice(text, i, j)).text_size(font_size).text_color(base_color));
+        i = j;
+    }
+    return row;
+}
+
+/// Render a Markdown document (headings, paragraphs, inline `` `code` `` / `**bold**`,
+/// bullet lists, blockquotes, horizontal rules, and syntax-highlighted fenced code blocks).
+pub mut Element* markdown(string id_name, string[] lines) {
+    mut Cx* c = cx.current();
+    Theme* t = c.theme();
+    mut Element* col = cx.column().full_width().gap(8.0);
+
+    mut usize i = 0;
+    mut usize code_seq = 0;
+    while (i < lines.len) {
+        string raw = lines[i];
+        string trimmed = string.trim(raw);
+
+        if (trimmed.len == 0) {
+            i += 1;
+            continue;
+        }
+
+        // Fenced code block ```lang
+        if (string.starts_with(trimmed, "```")) {
+            string lang = string.trim(string.slice(trimmed, 3, trimmed.len));
+            usize start = i + 1;
+            mut usize end = start;
+            while (end < lines.len && !string.starts_with(string.trim(lines[end]), "```")) {
+                end += 1;
+            }
+            string block_id = c.fmt("{}-cb-{}", [fmt.s(id_name), fmt.u(code_seq as u64)]);
+            code_seq += 1;
+            col = col.child(code_block_highlighted(block_id, lang, lines[start..end], true));
+            i = end + 1;
+            continue;
+        }
+
+        // Horizontal rule
+        if (trimmed == "---" || trimmed == "***") {
+            col = col.child(cx.div().full_width().height(1.0).background(t.border));
+            i += 1;
+            continue;
+        }
+
+        // Headings
+        if (string.starts_with(trimmed, "### ")) {
+            col = col.child(cx.label(string.slice(trimmed, 4, trimmed.len)).text_size(14.5).text_color(t.text));
+            i += 1;
+            continue;
+        }
+        if (string.starts_with(trimmed, "## ")) {
+            col = col.child(cx.label(string.slice(trimmed, 3, trimmed.len)).text_size(17.0).text_color(t.text));
+            i += 1;
+            continue;
+        }
+        if (string.starts_with(trimmed, "# ")) {
+            col = col.child(cx.label(string.slice(trimmed, 2, trimmed.len)).text_size(21.0).text_color(t.text));
+            i += 1;
+            continue;
+        }
+
+        // Blockquote
+        if (string.starts_with(trimmed, "> ")) {
+            string body = string.slice(trimmed, 2, trimmed.len);
+            col = col.child(
+                cx.row()
+                    .full_width()
+                    .padding_xy(12.0, 8.0)
+                    .gap(10.0)
+                    .align(Align.Center)
+                    .rounded(t.corner_radius)
+                    .background(t.panel)
+                    .children([
+                        cx.div().width(3.0).height(18.0).rounded(2.0).background(t.accent),
+                        render_md_inline(t, body, 13.0, t.text_muted),
+                    ])
+            );
+            i += 1;
+            continue;
+        }
+
+        // Bullet list item
+        if (string.starts_with(trimmed, "- ") || string.starts_with(trimmed, "* ")) {
+            string body = string.slice(trimmed, 2, trimmed.len);
+            col = col.child(
+                cx.row()
+                    .full_width()
+                    .padding_xy(6.0, 0.0)
+                    .gap(8.0)
+                    .align(Align.Center)
+                    .children([
+                        cx.div().size(5.0, 5.0).rounded(3.0).background(t.accent),
+                        render_md_inline(t, body, 13.0, t.text_muted),
+                    ])
+            );
+            i += 1;
+            continue;
+        }
+
+        // Paragraph
+        col = col.child(render_md_inline(t, trimmed, 13.0, t.text_muted));
+        i += 1;
+    }
+    return col;
+}
+
+/// Unified diff viewer highlighting `+` additions (emerald), `-` removals (danger), and `@@` hunks.
+pub mut Element* diff_viewer(string filename, string[] lines) {
+    mut Cx* c = cx.current();
+    Theme* t = c.theme();
+    mut Color bg = t.code_bg;
+    if (bg.a <= 0.0) {
+        bg = Color.hex(0x0D0D10);
+        if (!t.dark) { bg = Color.hex(0xF6F6F9); }
+    }
+
+    mut Element* body = cx.column().full_width().padding_xy(0.0, 4.0);
+    for (i, line in lines) {
+        mut Color row_bg = Color.transparent();
+        mut Color fg = t.text_muted;
+        if (line.len > 0) {
+            if (line[0] == '+') {
+                row_bg = t.success.with_alpha(0.14);
+                fg = t.success;
+            } else if (line[0] == '-') {
+                row_bg = t.danger.with_alpha(0.14);
+                fg = t.danger;
+            } else if (string.starts_with(line, "@@")) {
+                row_bg = t.accent.with_alpha(0.12);
+                fg = t.accent;
+            } else {
+                fg = t.text;
+            }
+        }
+        string num = c.fmt("{}", [fmt.u((i + 1) as u64)]);
+        body = body.child(
+            cx.row()
+                .full_width()
+                .padding_xy(10.0, 3.0)
+                .gap(10.0)
+                .align(Align.Center)
+                .background(row_bg)
+                .children([
+                    cx.label(num).width(22.0).text_size(11.0).text_color(t.border_strong).selectable(false),
+                    cx.label(line).text_size(12.5).mono().text_color(fg),
+                ])
+        );
+    }
+
+    return cx.column()
+        .full_width()
+        .rounded(t.corner_radius + 1.0)
+        .background(bg)
+        .border(1.0, t.border)
+        .clip()
+        .children([
+            cx.row()
+                .full_width()
+                .height(30.0)
+                .padding_xy(12.0, 0.0)
+                .align(Align.Center)
+                .justify(Justify.SpaceBetween)
+                .background(t.panel)
+                .children([
+                    cx.label(filename).text_size(12.0).mono().text_color(t.text),
+                    badge_mod.badge("diff", Tone.Neutral),
+                ]),
+            cx.div().full_width().height(1.0).background(t.border),
+            body,
+        ]);
+}
+
+/// Level-colored console log viewer (`filter_level`: 0=All, 1=INFO+, 2=WARN+, 3=ERR only).
+pub mut Element* log_viewer(string[] levels, string[] timestamps, string[] messages, usize filter_level) {
+    mut Cx* c = cx.current();
+    Theme* t = c.theme();
+    mut Color bg = t.code_bg;
+    if (bg.a <= 0.0) {
+        bg = Color.hex(0x0D0D10);
+        if (!t.dark) { bg = Color.hex(0xF6F6F9); }
+    }
+
+    mut Element* col = cx.column()
+        .full_width()
+        .padding(8.0)
+        .gap(4.0)
+        .rounded(t.corner_radius + 1.0)
+        .background(bg)
+        .border(1.0, t.border);
+
+    mut usize n = levels.len;
+    if (messages.len < n) { n = messages.len; }
+    for (i in 0..n) {
+        string lv = levels[i];
+        mut usize sev = 0;
+        mut Tone tn = Tone.Neutral;
+        if (lv == "INFO") { sev = 1; tn = Tone.Accent; }
+        else if (lv == "WARN") { sev = 2; tn = Tone.Warning; }
+        else if (lv == "ERR" || lv == "ERROR") { sev = 3; tn = Tone.Danger; }
+        if (sev < filter_level) { continue; }
+
+        mut string ts = "";
+        if (i < timestamps.len) { ts = timestamps[i]; }
+
+        col = col.child(
+            cx.row()
+                .full_width()
+                .padding_xy(6.0, 3.0)
+                .gap(10.0)
+                .align(Align.Center)
+                .children([
+                    cx.label(ts).width(64.0).text_size(11.5).mono().text_color(t.text_muted),
+                    badge_mod.badge(lv, tn),
+                    cx.label(messages[i]).grow(1.0).text_size(12.5).mono().text_color(t.text),
+                ])
+        );
+    }
+    return col;
+}

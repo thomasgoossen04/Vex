@@ -1,0 +1,51 @@
+/// Portable `ui_shader` visual preview for the self-hosted Vex UI documentation.
+ui_shader module shaders;
+
+import std.math;
+import std.math.vec.Vec2;
+import std.math.vec.Vec4;
+import std.math.vec.vec2;
+import std.math.vec.vec4;
+import ui.shader.UiFragment;
+import ui.shader.UiShaderParams;
+
+/// Subtle Linear / Geist animated indigo mesh gradient with crisp grid lines.
+@ui_shader.fragment
+pub Vec4 geist_glow(UiFragment inp, UiShaderParams* u) {
+    Vec2 uv = inp.uv;
+    f32 t = u.time;
+    f32 intensity = math.clamp_f(u.p0.x, 0.15, 1.0);
+    f32 aspect = u.size.x / math.max_f(u.size.y, 1.0);
+
+    // Subtle obsidian base
+    mut f32 r = 0.045;
+    mut f32 g = 0.047;
+    mut f32 b = 0.058;
+
+    // Two orbiting Linear-indigo / violet radial glows
+    Vec2 c1 = vec2(0.32 + 0.18 * (math.sin(t * 0.7) as f32), 0.45 + 0.14 * (math.cos(t * 0.5) as f32));
+    Vec2 c2 = vec2(0.72 + 0.14 * (math.cos(t * 0.6) as f32), 0.55 + 0.16 * (math.sin(t * 0.8) as f32));
+
+    Vec2 d1 = vec2((uv.x - c1.x) * aspect, uv.y - c1.y);
+    Vec2 d2 = vec2((uv.x - c2.x) * aspect, uv.y - c2.y);
+
+    f32 g1 = (math.exp(-3.8 * (d1.x * d1.x + d1.y * d1.y)) as f32) * intensity;
+    f32 g2 = (math.exp(-4.5 * (d2.x * d2.x + d2.y * d2.y)) as f32) * intensity;
+
+    r += g1 * 0.32 + g2 * 0.22;
+    g += g1 * 0.36 + g2 * 0.16;
+    b += g1 * 0.78 + g2 * 0.56;
+
+    // Crisp subtle hairline dot/grid overlay
+    f32 sx = uv.x * 16.0;
+    f32 sy = uv.y * 8.0;
+    f32 gx = math.abs_f((sx - (math.floor(sx) as f32)) - 0.5);
+    f32 gy = math.abs_f((sy - (math.floor(sy) as f32)) - 0.5);
+    f32 grid = (1.0 - math.smoothstep(0.0, 0.04, gx)) + (1.0 - math.smoothstep(0.0, 0.04, gy));
+    f32 line_alpha = math.clamp_f(grid, 0.0, 1.0) * 0.045;
+    r += line_alpha;
+    g += line_alpha;
+    b += line_alpha * 1.15;
+
+    return vec4(math.clamp_f(r, 0.0, 1.0), math.clamp_f(g, 0.0, 1.0), math.clamp_f(b, 0.0, 1.0), 1.0);
+}

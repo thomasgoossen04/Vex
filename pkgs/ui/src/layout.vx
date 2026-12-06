@@ -14,6 +14,7 @@ import ui.geom.Size;
 import ui.style.Align;
 import ui.style.Direction;
 import ui.style.Length;
+import ui.style.Overflow;
 import ui.style.Position;
 import ui.style.ResolvedText;
 
@@ -92,6 +93,12 @@ void measure_node(mut Element* el, f32 avail_w, f32 avail_h, ResolvedText parent
                 clamp_len(w, el.style.min_width, el.style.max_width, avail_w),
                 clamp_len(h, el.style.min_height, el.style.max_height, avail_h),
             );
+            return;
+        },
+        ElementKind.Icon => {
+            f32 iw = resolve_len(el.style.width, avail_w).unwrap_or(16.0);
+            f32 ih = resolve_len(el.style.height, avail_h).unwrap_or(iw);
+            el.measured_size = Size.new(iw, ih);
             return;
         },
         ElementKind.Container => {},
@@ -226,6 +233,17 @@ void place_node(mut Element* el, Rect rect) {
         }
     }
 
+    bool is_scroll_y = !is_row && el.style.overflow == Overflow.Scroll;
+    if (is_scroll_y) {
+        el.scroll_content_h = base_main + gaps + el.style.padding.vertical_sum();
+    }
+    mut f32 scroll_offset = 0.0;
+    if (is_scroll_y) {
+        f32 max_scroll = math.max_f(0.0, el.scroll_content_h - el.layout_rect.height);
+        scroll_offset = math.clamp_f(el.scroll_offset_y, 0.0, max_scroll);
+        el.scroll_offset_y = scroll_offset;
+    }
+
     mut f32 cursor = lead_offset;
     cur = el.first_child;
     while (cur != null) {
@@ -261,7 +279,7 @@ void place_node(mut Element* el, Rect rect) {
                 }
                 if (free_space > 0.0 && total_grow > 0.0 && c.style.grow > 0.0) {
                     child_main += free_space * (c.style.grow / total_grow);
-                } else if (free_space < 0.0 && total_shrink > 0.0 && c.style.shrink > 0.0) {
+                } else if (!is_scroll_y && free_space < 0.0 && total_shrink > 0.0 && c.style.shrink > 0.0) {
                     child_main += free_space * (c.style.shrink / total_shrink);
                 }
                 if (is_row) {
@@ -304,7 +322,7 @@ void place_node(mut Element* el, Rect rect) {
                     cursor += child_main + c.style.margin.horizontal_sum() + el.style.gap + extra_gap;
                 } else {
                     f32 cx = content.x + cross_offset + c.style.margin.left;
-                    f32 cy = content.y + cursor + c.style.margin.top;
+                    f32 cy = content.y + cursor + c.style.margin.top - scroll_offset;
                     place_node(c, Rect.new(cx, cy, child_cross, child_main));
                     cursor += child_main + c.style.margin.vertical_sum() + el.style.gap + extra_gap;
                 }

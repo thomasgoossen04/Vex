@@ -6,3 +6,10 @@
 - Pico gotchas (all hit once): `<nav>` becomes a horizontal flex bar (sidebar is a `div role=navigation`); `<article>` is a card (reset on `.item`); `[role=search]` is an input group with margin; open `details > summary` gets a 1rem margin; Pico's theme vars live on `:root:not([data-theme=dark])` / `[data-theme=light]` / a dark media query, so our mapping of `--pico-*` onto our tokens uses `:root:root:root` to win in every theme.
 - The language reference `spec/*.md` is embedded via `doc/spec.rs` (`CHAPTERS`, include_str!) and rendered as pages with section anchors (`markdown::render_page`). Doc comments link into it with `[text](spec:<slug>/<section>)`. Tests: `spec_examples_compile` (every ```vex block compiles; `compile_fail E0xxx`, `ignore`, hidden `# ` lines), `spec_chapters_are_listed`, `spec_links_resolve` (also scans std).
 - Doc tests (`src/doctest.rs`, `vmm::build_doc_tests` / `run_doc_tests`): one module `__doctest__.tN` per snippet, compiled from memory via the `read` closure with a virtual entry `<src>/__doctest__.vx` (copies in `<out>/generated/`); runner is run with filter `__doctest__`. `split_snippet` keeps declarations top-level; the documented module is auto-imported (`import a.b;` + glob unless the snippet imports from it or declares a clashing name). `vex test --doc --std` builds into `~/.vex/cache/doctest/std` (installed std may be read-only); std docs go to `~/.vex/doc/std-<version>.html`.
+
+## Site build and related links
+`scripts/build-docs.sh` builds the GitHub Pages site: `index.html` (`vex docs --std`, which also documents every `pkgs/*`
+package, so `ui`/`uic`/`gpu`/`ecs` modules are in the one index), one page per package, and `ui-docs.html` (the
+single-file WebAssembly build of `examples/ui_docs`). Pages outside the generated one are reachable through
+`DocOptions::links` (`vex docs --link TITLE=HREF[=SUMMARY]`): a "Related" block in the sidebar and on the home page.
+Anchors usable from outside (README, other sites): `#m:<module>`, `#tutorial:<slug>`, `#guide:<pkg>/<slug>`, `#spec:<slug>`.

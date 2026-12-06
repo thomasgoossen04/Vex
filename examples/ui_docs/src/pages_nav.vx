@@ -1,0 +1,204 @@
+/// Navigation and overlay component pages.
+module pages_nav;
+
+import doc;
+import doc.p;
+import state.Demo;
+import ui;
+import ui.cx.Cx;
+import ui.element.Element;
+import ui.style.Align;
+import ui.theme.Theme;
+import uic;
+import uic.tokens.Size;
+import uic.tokens.Variant;
+
+/// Tabs page (tabs, segmented).
+pub mut Element* tabs(mut Demo* d, mut Cx* cx) {
+    _ = cx;
+    mut Element* tb = uic.tabs("docs-demo-tabs", ["Design", "Code", "Tokens"], d.demo_tab);
+    if (tb.selected().is_some()) { d.demo_tab = tb.selected().unwrap(); }
+    mut Element* sg = uic.segmented("docs-demo-seg", ["Day", "Week", "Month"], d.demo_seg);
+    if (sg.selected().is_some()) { d.demo_seg = sg.selected().unwrap(); }
+    return ui.column().full_width().gap(16.0).children([
+        doc.page("Components", "Tabs", "Tab bar and segmented control. Both report .selected() when the user picks a new index."),
+        doc.demo("tabs-basic", &mut d.tabs[30], tb),
+        doc.sub("Segmented", "A compact pill switcher."),
+        doc.demo("tabs-segmented", &mut d.tabs[31], sg),
+        doc.section("API Reference"),
+        doc.props_table([
+            p("id_name", "string", "required", "Stable widget id."),
+            p("labels", "string[]", "required", "One entry per tab."),
+            p("active_index", "usize", "required", "Currently active tab."),
+            p(".selected()", "Option<usize>", "", "Some(index) when the user picked a tab."),
+        ]),
+    ]);
+}
+
+/// Accordion page.
+pub mut Element* accordion(mut Demo* d, mut Cx* cx) {
+    Theme* t = cx.theme();
+    return ui.column().full_width().gap(16.0).children([
+        doc.page("Components", "Accordion", "Collapsible panels with an animated chevron."),
+        doc.demo("accordion-basic", &mut d.tabs[32], ui.column().width(520.0).gap(6.0).children([
+            uic.accordion("docs-acc-a", "Does idle CPU stay near 0%?", &mut d.acc_a,
+                ui.label("Event loops block on OS events when settled.").text_size(12.5).text_color(t.text_muted)),
+            uic.accordion("docs-acc-b", "How does single-file WASM work?", &mut d.acc_b,
+                ui.label("The wasm is embedded inline in index.html.").text_size(12.5).text_color(t.text_muted)),
+        ])),
+        doc.section("API Reference"),
+        doc.props_table([
+            p("id_name", "string", "required", "Stable widget id."),
+            p("title", "string", "required", "Header text."),
+            p("open", "mut bool*", "required", "Whether the body is shown."),
+            p("body", "mut Element*", "required", "Content shown when open."),
+        ]),
+    ]);
+}
+
+/// Stepper and pagination page.
+pub mut Element* stepper(mut Demo* d, mut Cx* cx) {
+    _ = cx;
+    mut Element* prev = uic.btn("Back", Variant.Outline, Size.Sm);
+    mut Element* next = uic.btn("Next", Variant.Primary, Size.Sm);
+    if (prev.clicked() && d.wizard_step > 0) { d.wizard_step -= 1; }
+    if (next.clicked() && d.wizard_step < 3) { d.wizard_step += 1; }
+    return ui.column().full_width().gap(16.0).children([
+        doc.page("Components", "Stepper", "Multi-step progress header and page navigation."),
+        doc.demo("stepper-basic", &mut d.tabs[33], ui.column().full_width().gap(12.0).children([
+            uic.stepper(["Configure", "Compile", "Bundle", "Deploy"], d.wizard_step),
+            ui.row().gap(6.0).children([prev, next]),
+        ])),
+        doc.sub("Pagination", "Prev, numbered pages and Next."),
+        doc.demo("stepper-pagination", &mut d.tabs[34], uic.pagination("docs-pg", &mut d.pager_idx, 5)),
+        doc.section("API Reference"),
+        doc.props_table([
+            p("steps", "string[]", "required", "Step titles."),
+            p("current_step", "usize", "required", "Zero-based active step."),
+            p("page", "mut usize*", "required", "pagination: zero-based current page."),
+            p("total_pages", "usize", "required", "pagination: number of pages."),
+        ]),
+    ]);
+}
+
+/// Breadcrumb and sidebar page.
+pub mut Element* breadcrumb(mut Demo* d, mut Cx* cx) {
+    _ = cx;
+    mut Element* s1 = uic.sidebar_item("bc-a", "Production", d.md_item == 0, "ok");
+    mut Element* s2 = uic.sidebar_item("bc-b", "Staging", d.md_item == 1, "2");
+    if (s1.clicked()) { d.md_item = 0; }
+    if (s2.clicked()) { d.md_item = 1; }
+    return ui.column().full_width().gap(16.0).children([
+        doc.page("Components", "Breadcrumb", "Trail of locations plus the sidebar item used by this site."),
+        doc.demo("breadcrumb-basic", &mut d.tabs[35], uic.breadcrumb(["Docs", "Components", "Breadcrumb"])),
+        doc.sub("Sidebar item", "An animated row with an accent bar and optional badge."),
+        doc.demo("breadcrumb-sidebar", &mut d.tabs[36], ui.column().width(220.0).gap(2.0).children([s1, s2])),
+        doc.section("API Reference"),
+        doc.props_table([
+            p("parts", "string[]", "required", "breadcrumb: segments, last is current."),
+            p("label", "string", "required", "sidebar_item: row text."),
+            p("active", "bool", "required", "sidebar_item: highlights the row."),
+            p("badge_text", "string", "\"\"", "sidebar_item: optional pill on the right."),
+        ]),
+    ]);
+}
+
+/// Tooltip page.
+pub mut Element* tooltip(mut Demo* d, mut Cx* cx) {
+    _ = cx;
+    return ui.column().full_width().gap(16.0).children([
+        doc.page("Components", "Tooltip", "A hover hint with an optional shortcut keycap."),
+        doc.demo("tooltip-basic", &mut d.tabs[37], uic.tooltip("docs-tt", "Open Command Palette", "Ctrl+K", uic.btn_outline("Hover me"))),
+        doc.section("API Reference"),
+        doc.props_table([
+            p("id_name", "string", "required", "Stable widget id."),
+            p("tip", "string", "required", "Tooltip text."),
+            p("shortcut", "string", "\"\"", "Keycap shown beside the text."),
+            p("child", "mut Element*", "required", "The element that triggers the tooltip."),
+        ]),
+    ]);
+}
+
+/// Popover menu page.
+pub mut Element* menu(mut Demo* d, mut Cx* cx) {
+    Theme* t = cx.theme();
+    mut Element* m1 = uic.menu_item("pop-dup", "Duplicate", "Ctrl+D", false);
+    mut Element* m2 = uic.menu_item("pop-exp", "Export WASM", "Ctrl+E", false);
+    mut Element* m3 = uic.menu_item("pop-del", "Delete", "Del", true);
+    if (m1.clicked()) { d.last_menu_action = "Duplicated"; }
+    if (m2.clicked()) { d.last_menu_action = "Exported WASM"; }
+    if (m3.clicked()) { d.last_menu_action = "Deleted"; }
+    return ui.column().full_width().gap(16.0).children([
+        doc.page("Components", "Popover Menu", "A list of actions with shortcuts."),
+        doc.demo("menu-basic", &mut d.tabs[38], ui.row().gap(20.0).align(Align.Start).children([
+            uic.popover_menu(240.0, [m1, m2, uic.separator(), m3]),
+            ui.column().gap(4.0).children([
+                ui.label("Last action").text_size(12.0).text_color(t.text_muted),
+                ui.label(d.last_menu_action).text_size(13.5),
+            ]),
+        ])),
+        doc.section("API Reference"),
+        doc.props_table([
+            p("width", "f32", "required", "popover_menu: panel width."),
+            p("items", "mut Element*[]", "required", "popover_menu: rows and separators."),
+            p("menu_item(id, label, shortcut, danger)", "Element", "", "Action row; check .clicked()."),
+        ]),
+    ]);
+}
+
+/// Dialog page (modal dialog, alert dialog).
+pub mut Element* dialog(mut Demo* d, mut Cx* cx) {
+    _ = cx;
+    mut Element* open_m = uic.btn_primary("Open dialog");
+    if (open_m.clicked()) { d.modal_open = true; }
+    mut Element* open_a = uic.btn_danger("Reset workspace");
+    if (open_a.clicked()) { d.alert_open = true; }
+    return ui.column().full_width().gap(16.0).children([
+        doc.page("Components", "Dialog", "Modal surfaces over a dimmed backdrop. Pass the result as the overlay of app_shell."),
+        doc.demo("dialog-modal", &mut d.tabs[39], open_m),
+        doc.sub("Alert dialog", "A confirm / cancel preset; the destructive flag tints the confirm button."),
+        doc.demo("dialog-alert", &mut d.tabs[40], open_a),
+        doc.section("API Reference"),
+        doc.props_table([
+            p("dialog_card(title, desc, body, footer)", "Element", "", "The dialog surface."),
+            p("modal_backdrop(dialog)", "Element", "", "Dims the screen and centers the dialog."),
+            p("alert_dialog(id, title, desc, confirm, danger, open)", "Element", "", "Preset; .changed() when confirmed."),
+        ]),
+    ]);
+}
+
+/// Drawer page.
+pub mut Element* drawer(mut Demo* d, mut Cx* cx) {
+    _ = cx;
+    mut Element* open_d = uic.btn_secondary("Open drawer");
+    if (open_d.clicked()) { d.drawer_open = true; }
+    return ui.column().full_width().gap(16.0).children([
+        doc.page("Components", "Drawer", "A side sheet that slides in from an edge."),
+        doc.demo("drawer-basic", &mut d.tabs[41], open_d),
+        doc.section("API Reference"),
+        doc.props_table([
+            p("title / subtitle", "string", "required", "Header text."),
+            p("from_right", "bool", "required", "Edge the sheet enters from."),
+            p("body / footer", "mut Element*", "required", "Content and footer actions."),
+        ]),
+    ]);
+}
+
+/// Command palette page.
+pub mut Element* palette(mut Demo* d, mut Cx* cx) {
+    _ = cx;
+    mut Element* open_p = uic.btn_outline("Open palette (Ctrl+K)");
+    if (open_p.clicked()) { d.palette_open = true; }
+    return ui.column().full_width().gap(16.0).children([
+        doc.page("Components", "Command Palette", "A keyboard-first launcher with live filtering. Try Ctrl+K anywhere on this site."),
+        doc.demo("palette-basic", &mut d.tabs[42], open_p),
+        doc.section("API Reference"),
+        doc.props_table([
+            p("query", "mut TextField*", "required", "Filter input state."),
+            p("items", "string[]", "required", "Command labels."),
+            p("shortcuts", "string[]", "required", "Right-aligned hints, same length as items."),
+            p("open", "mut bool*", "required", "Visibility."),
+            p(".selected()", "Option<usize>", "", "Index of the chosen command."),
+        ]),
+    ]);
+}

@@ -1,0 +1,369 @@
+/// Introduction, theming and the basic display components (button, badge, avatar, card, alerts, icons, type).
+module pages_basic;
+
+import doc;
+import doc.p;
+import state;
+import state.Demo;
+import std.fmt;
+import ui;
+import ui.color.Color;
+import ui.cx.Cx;
+import ui.element.Element;
+import ui.style.Align;
+import ui.style.Justify;
+import ui.theme.Theme;
+import uic;
+import uic.icons.LucideIcon;
+import uic.tokens.Size;
+import uic.tokens.Tone;
+import uic.tokens.Variant;
+
+/// Introduction page.
+pub mut Element* intro(mut Demo* d, mut Cx* cx) {
+    _ = d;
+    _ = cx;
+    return ui.column().full_width().gap(16.0).children([
+        doc.page("Getting Started", "Introduction", "Vex UI is a retained-free, immediate-style UI toolkit with a pre-styled component library. One codebase renders on GPU, CPU, SSR and WebAssembly."),
+        ui.row().full_width().gap(12.0).children([
+            uic.stat_card("Components", "60+", "uic", Tone.Accent),
+            uic.stat_card("Backends", "4", "GPU / SW / SSR / WASM", Tone.Success),
+            uic.stat_card("Static Web", "1 file", "zero-server WASM", Tone.Accent),
+        ]),
+        doc.section("How these docs work"),
+        uic.body_text("Every component page shows a live, interactive preview. Flip the toggle above a preview from Preview to Code to see the exact source, then read the API reference table below it."),
+        doc.section("Quick start"),
+        doc.code("intro-start", "vex"),
+    ]);
+}
+
+/// Installation page.
+pub mut Element* install(mut Demo* d, mut Cx* cx) {
+    _ = d;
+    _ = cx;
+    return ui.column().full_width().gap(16.0).children([
+        doc.page("Getting Started", "Installation", "Add the package in vmm.toml. It pulls in ui and gpu transitively."),
+        doc.section("1. Add the package"),
+        doc.code("install-toml", "toml"),
+        doc.section("2. Write a view"),
+        doc.code("install-view", "vex"),
+        doc.section("3. Run it"),
+        doc.code("install-run", "bash"),
+        uic.callout("Targets", "Renderer.Auto uses the GPU and falls back to software. WebStatic writes one index.html with the WASM inlined.", Tone.Accent),
+    ]);
+}
+
+/// Theming page (preset picker, accent, radius, density).
+pub mut Element* theming(mut Demo* d, mut Cx* cx) {
+    Theme* t = cx.theme();
+    mut bool dirty = false;
+    string[10] names = ["Vex Docs", "Vex Docs Light", "Catppuccin", "Tokyo Night", "Nord", "Dracula", "Rose Pine", "Gruvbox", "Geist Dark", "Geist Light"];
+    usize[10] ids = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9];
+    mut Element* row1 = ui.row().full_width().gap(8.0);
+    mut Element* row2 = ui.row().full_width().gap(8.0);
+    for (i, nm in names) {
+        mut Variant v = Variant.Outline;
+        if (d.theme_preset == ids[i]) { v = Variant.Primary; }
+        mut Element* b = uic.btn(nm, v, Size.Sm).grow(1.0);
+        if (b.clicked()) {
+            d.theme_preset = ids[i];
+            d.dark = ids[i] != 1 && ids[i] != 9;
+            d.custom_accent = false;
+            d.theme_radius = state.build_theme(d).corner_radius;
+            dirty = true;
+        }
+        if (i < 5) { row1 = row1.child(b); } else { row2 = row2.child(b); }
+    }
+    Color[8] accents = state.accent_swatches();
+    mut Element* cp = uic.color_picker("theme-ed-cp", accents, &mut d.accent_idx);
+    if (cp.changed()) { d.custom_accent = true; dirty = true; }
+    mut Element* reset_acc = uic.btn("Preset Accent", Variant.Ghost, Size.Sm);
+    if (reset_acc.clicked()) { d.custom_accent = false; dirty = true; }
+    mut Element* rad = uic.slider("theme-ed-rad", &mut d.theme_radius, 0.0, 14.0).grow(1.0);
+    if (rad.changed()) { dirty = true; }
+    string rad_txt = cx.fmt("{:.0}px", [fmt.f(d.theme_radius as f64)]);
+    mut Element* dens = uic.segmented("theme-ed-dens", ["Compact", "Default", "Comfortable"], d.theme_density);
+    if (dens.selected().is_some()) { d.theme_density = dens.selected().unwrap(); dirty = true; }
+    if (dirty) { cx.set_theme(state.build_theme(d)); state.save_theme(d); }
+
+    return ui.column().full_width().gap(16.0).children([
+        doc.page("Getting Started", "Theming", "Every component reads colors, radius and density from the active Theme. Change it at runtime with cx.set_theme."),
+        doc.demo("theme-editor", &mut d.tabs[0], ui.column().full_width().gap(12.0).children([
+            ui.label("Presets").text_size(12.5).text_color(t.text_muted),
+            row1,
+            row2,
+            uic.separator(),
+            uic.settings_row("Accent", "Hover, selection and ink contrast are derived.", ui.row().gap(8.0).align(Align.Center).children([cp, reset_acc])),
+            uic.settings_row("Corner radius", "Buttons, cards and inputs.", ui.row().width(240.0).gap(10.0).align(Align.Center).children([rad, ui.label(rad_txt).width(36.0).text_size(12.0)])),
+            uic.settings_row("Density", "Control height and font size.", dens),
+        ])),
+        doc.section("API Reference"),
+        doc.props_table([
+            p("Theme.from_palette", "(dark, bg, surface, accent)", "", "Derive a complete theme from three colors."),
+            p(".with_accent", "(Color)", "", "Replace the accent and re-derive hover / ink."),
+            p(".with_radius", "(f32)", "", "Base corner radius in px."),
+            p(".with_density", "(f32, f32)", "", "Control height and base font size."),
+            p(".with_semantics", "(ok, warn, danger)", "", "Success, warning and danger colors."),
+            p(".with_syntax", "(bg, kw, type, str, num, attr)", "", "Code highlighting colors."),
+            p(".with_fonts", "(sans, mono)", "", "Font family stacks (web) for text and code."),
+            p("vex_docs_dark()", "Theme", "", "The docs website look, dark. Also vex_docs_light()."),
+        ]),
+    ]);
+}
+
+/// Icons page.
+pub mut Element* icons(mut Demo* d, mut Cx* cx) {
+    LucideIcon[36] all = [
+        LucideIcon.Search, LucideIcon.Check, LucideIcon.X, LucideIcon.Plus, LucideIcon.Minus, LucideIcon.ChevronRight,
+        LucideIcon.ChevronDown, LucideIcon.ChevronUp, LucideIcon.ChevronLeft, LucideIcon.ArrowRight, LucideIcon.ArrowLeft, LucideIcon.Sun,
+        LucideIcon.Moon, LucideIcon.Settings, LucideIcon.Home, LucideIcon.Folder, LucideIcon.File, LucideIcon.Code,
+        LucideIcon.Terminal, LucideIcon.Copy, LucideIcon.Trash, LucideIcon.Bell, LucideIcon.Info, LucideIcon.AlertTriangle,
+        LucideIcon.AlertCircle, LucideIcon.CheckCircle, LucideIcon.Sparkles, LucideIcon.Palette, LucideIcon.Sliders, LucideIcon.Layers,
+        LucideIcon.Globe, LucideIcon.Cpu, LucideIcon.Download, LucideIcon.ExternalLink, LucideIcon.Refresh, LucideIcon.Command,
+    ];
+    string[36] names = ["Search", "Check", "X", "Plus", "Minus", "ChevronRight", "ChevronDown", "ChevronUp", "ChevronLeft", "ArrowRight", "ArrowLeft", "Sun", "Moon", "Settings", "Home", "Folder", "File", "Code", "Terminal", "Copy", "Trash", "Bell", "Info", "AlertTriangle", "AlertCircle", "CheckCircle", "Sparkles", "Palette", "Sliders", "Layers", "Globe", "Cpu", "Download", "ExternalLink", "Refresh", "Command"];
+    Theme* t = cx.theme();
+    mut Element* grid = ui.column().full_width().gap(8.0);
+    for (r in 0..6) {
+        mut Element* row = ui.row().full_width().gap(8.0);
+        for (c in 0..6) {
+            usize k = (r * 6 + c) as usize;
+            row = row.child(
+                ui.column()
+                    .grow(1.0)
+                    .height(76.0)
+                    .gap(8.0)
+                    .align(Align.Center)
+                    .justify(Justify.Center)
+                    .rounded(t.corner_radius)
+                    .background(t.panel)
+                    .border(1.0, t.border)
+                    .children([uic.icon(all[k], 24.0), ui.label(names[k]).text_size(10.5).text_color(t.text_muted)])
+            );
+        }
+        grid = grid.child(row);
+    }
+    return ui.column().full_width().gap(16.0).children([
+        doc.page("Foundations", "Icons", "36 Lucide vector icons. SDF strokes on GPU and software, native SVG on the web."),
+        doc.demo("icons-grid", &mut d.tabs[1], grid),
+        doc.sub("Styled icon", "Pick the color and stroke width."),
+        doc.demo("icons-styled", &mut d.tabs[2], ui.row().gap(16.0).align(Align.Center).children([
+            uic.icon(LucideIcon.Sparkles, 24.0),
+            uic.icon_muted(LucideIcon.Settings, 24.0),
+            uic.icon_styled(LucideIcon.Bell, 24.0, Color.hex(0xE5594F), 2.4),
+        ])),
+        doc.section("API Reference"),
+        doc.props_table([
+            p("name", "LucideIcon", "required", "Which icon to draw."),
+            p("size", "f32", "required", "Logical size in px."),
+            p("color", "Color", "theme text", "Only for icon_styled."),
+            p("stroke_width", "f32", "1.75", "Only for icon_styled."),
+        ]),
+    ]);
+}
+
+/// Typography page.
+pub mut Element* typography(mut Demo* d, mut Cx* cx) {
+    _ = cx;
+    return ui.column().full_width().gap(16.0).children([
+        doc.page("Foundations", "Typography", "Heading, body and code text primitives that follow the theme fonts."),
+        doc.demo("type-scale", &mut d.tabs[3], ui.column().full_width().gap(8.0).children([
+            uic.overline("TYPE SCALE"),
+            uic.heading("Heading 1", 1),
+            uic.heading("Heading 2", 2),
+            uic.heading("Heading 3", 3),
+            uic.lead("Lead paragraph for introductions."),
+            uic.body_text("Body text for most content."),
+            ui.row().gap(8.0).align(Align.Center).children([
+                uic.muted("Muted caption"),
+                uic.inline_code("ui.load_font_bytes(ttf)"),
+                uic.link_text("type-link", "A link"),
+            ]),
+            uic.blockquote("Load any .ttf or .otf at startup or at runtime."),
+        ])),
+        doc.section("API Reference"),
+        doc.props_table([
+            p("heading", "(text, level)", "", "Level 1 to 3."),
+            p("lead / body_text / muted", "(text)", "", "Intro, body and secondary text."),
+            p("overline", "(text)", "", "Small uppercase section label."),
+            p("inline_code", "(text)", "", "Monospace pill."),
+            p("blockquote", "(text)", "", "Indented quote with accent bar."),
+            p("link_text", "(id, text)", "", "Interactive link; check .clicked()."),
+        ]),
+    ]);
+}
+
+/// Button page.
+pub mut Element* button(mut Demo* d, mut Cx* cx) {
+    mut Element* b_pri = uic.btn_primary("Deploy");
+    mut Element* b_sec = uic.btn_secondary("Preview");
+    mut Element* b_out = uic.btn_outline("Outline");
+    mut Element* b_gho = uic.btn_ghost("Ghost");
+    mut Element* b_dan = uic.btn_danger("Delete");
+    if (b_pri.clicked() || b_sec.clicked() || b_out.clicked() || b_gho.clicked() || b_dan.clicked()) {
+        d.btn_clicks += 1;
+    }
+    string clicks = cx.fmt("Clicked {} times", [fmt.i(d.btn_clicks as i64)]);
+    return ui.column().full_width().gap(16.0).children([
+        doc.page("Components", "Button", "Displays a button with five emphasis variants and three sizes."),
+        doc.demo("button-variants", &mut d.tabs[4], ui.column().gap(10.0).align(Align.Center).children([
+            ui.row().gap(8.0).align(Align.Center).children([b_pri, b_sec, b_out, b_gho, b_dan]),
+            uic.muted(clicks),
+        ])),
+        doc.sub("Sizes", "Sm, Md and Lg."),
+        doc.demo("button-sizes", &mut d.tabs[5], ui.row().gap(8.0).align(Align.Center).children([
+            uic.btn("Small", Variant.Secondary, Size.Sm),
+            uic.btn("Medium", Variant.Secondary, Size.Md),
+            uic.btn("Large", Variant.Secondary, Size.Lg),
+        ])),
+        doc.sub("Icon button and keycap", "Square glyph button and keyboard hint."),
+        doc.demo("button-icon", &mut d.tabs[6], ui.row().gap(8.0).align(Align.Center).children([
+            uic.icon_button("ib-plus", "+", Variant.Outline, Size.Md),
+            uic.icon_button("ib-x", "x", Variant.Ghost, Size.Md),
+            uic.kbd("Ctrl+K"),
+        ])),
+        doc.section("API Reference"),
+        doc.props_table([
+            p("text", "string", "required", "Label shown inside the button."),
+            p("variant", "Variant", "Primary", "Primary, Secondary, Outline, Ghost or Danger."),
+            p("sz", "Size", "Md", "Sm, Md or Lg."),
+            p("btn_primary ... btn_danger", "(text)", "", "Shorthands for each variant at Md."),
+            p("icon_button", "(id, glyph, variant, sz)", "", "Square button with a text glyph."),
+            p("kbd", "(keys)", "", "Keycap badge, e.g. \"Ctrl+K\"."),
+            p(".clicked()", "bool", "", "True on the frame it was activated."),
+            p(".on_click_action", "(Action)", "", "Dispatch an Action instead of polling."),
+        ]),
+    ]);
+}
+
+/// Badge page (badge, status dot, tag chip).
+pub mut Element* badge(mut Demo* d, mut Cx* cx) {
+    _ = cx;
+    mut Element* chips = ui.row().gap(6.0).align(Align.Center);
+    if (d.chip_wasm) {
+        mut Element* c1 = uic.tag_chip("ch-wasm", "wasm32", Tone.Accent);
+        if (c1.clicked()) { d.chip_wasm = false; }
+        chips = chips.child(c1);
+    }
+    if (d.chip_gpu) {
+        mut Element* c2 = uic.tag_chip("ch-gpu", "vulkan", Tone.Success);
+        if (c2.clicked()) { d.chip_gpu = false; }
+        chips = chips.child(c2);
+    }
+    if (d.chip_ssr) {
+        mut Element* c3 = uic.tag_chip("ch-ssr", "ssr", Tone.Warning);
+        if (c3.clicked()) { d.chip_ssr = false; }
+        chips = chips.child(c3);
+    }
+    if (!d.chip_wasm || !d.chip_gpu || !d.chip_ssr) {
+        mut Element* rst = uic.btn("Restore", Variant.Ghost, Size.Sm);
+        if (rst.clicked()) { d.chip_wasm = true; d.chip_gpu = true; d.chip_ssr = true; }
+        chips = chips.child(rst);
+    }
+    return ui.column().full_width().gap(16.0).children([
+        doc.page("Components", "Badge", "Semantic pills, live status dots and removable chips."),
+        doc.demo("badge-tones", &mut d.tabs[7], ui.row().gap(8.0).align(Align.Center).children([
+            uic.badge("Neutral", Tone.Neutral),
+            uic.badge("In Progress", Tone.Accent),
+            uic.badge("Deployed", Tone.Success),
+            uic.badge("Degraded", Tone.Warning),
+            uic.badge("Failed", Tone.Danger),
+        ])),
+        doc.sub("Status dot", "A colored dot with a label."),
+        doc.demo("badge-status", &mut d.tabs[8], ui.row().gap(16.0).align(Align.Center).children([
+            uic.status_dot("API Healthy", Tone.Success),
+            uic.status_dot("Building", Tone.Accent),
+            uic.status_dot("Offline", Tone.Danger),
+        ])),
+        doc.sub("Tag chip", "Click a chip to remove it."),
+        doc.demo("badge-chip", &mut d.tabs[9], chips),
+        doc.section("API Reference"),
+        doc.props_table([
+            p("badge(text, tone)", "Element", "", "Pill with a tinted background."),
+            p("status_dot(label, tone)", "Element", "", "Dot plus label."),
+            p("tag_chip(id, text, tone)", "Element", "", "Clickable chip; check .clicked()."),
+            p("tone", "Tone", "Neutral", "Neutral, Accent, Success, Warning, Danger."),
+        ]),
+    ]);
+}
+
+/// Avatar page.
+pub mut Element* avatar(mut Demo* d, mut Cx* cx) {
+    _ = cx;
+    return ui.column().full_width().gap(16.0).children([
+        doc.page("Components", "Avatar", "Initials avatars, singly or stacked into a group."),
+        doc.demo("avatar-basic", &mut d.tabs[10], ui.row().gap(10.0).align(Align.Center).children([
+            uic.avatar("VX", Tone.Accent, Size.Sm),
+            uic.avatar("TH", Tone.Success, Size.Md),
+            uic.avatar("UI", Tone.Warning, Size.Lg),
+        ])),
+        doc.sub("Group", "Overflow collapses into a +N avatar."),
+        doc.demo("avatar-group", &mut d.tabs[11], uic.avatar_group(
+            ["VX", "TH", "UI", "GP", "EC"],
+            [Tone.Accent, Tone.Success, Tone.Warning, Tone.Danger, Tone.Neutral],
+            3,
+            Size.Md
+        )),
+        doc.section("API Reference"),
+        doc.props_table([
+            p("initials", "string", "required", "One to three letters."),
+            p("tone", "Tone", "Neutral", "Background tint."),
+            p("sz", "Size", "Md", "Sm, Md or Lg."),
+            p("max_visible", "usize", "required", "avatar_group: avatars shown before +N."),
+        ]),
+    ]);
+}
+
+/// Card page (card, callout, stat card, separator).
+pub mut Element* card(mut Demo* d, mut Cx* cx) {
+    _ = cx;
+    return ui.column().full_width().gap(16.0).children([
+        doc.page("Components", "Card", "A bordered surface for grouping content."),
+        doc.demo("card-basic", &mut d.tabs[12], uic.card().width(360.0).children([
+            uic.card_header("Create project", "Deploy your new project in one click."),
+            uic.separator(),
+            ui.row().gap(8.0).justify(Justify.End).children([uic.btn_ghost("Cancel"), uic.btn_primary("Deploy")]),
+        ])),
+        doc.sub("Stat card", "A metric with a colored delta."),
+        doc.demo("card-stat", &mut d.tabs[13], ui.row().gap(12.0).children([
+            uic.stat_card("Build time", "0.58s", "-42%", Tone.Success),
+            uic.stat_card("Bundle", "2.0 MB", "WASM", Tone.Accent),
+        ])),
+        doc.section("API Reference"),
+        doc.props_table([
+            p("card()", "Element", "", "Empty bordered container; add .children([...])."),
+            p("card_header(title, subtitle)", "Element", "", "Title and muted subtitle."),
+            p("stat_card(label, value, delta, tone)", "Element", "", "Metric tile."),
+            p("separator()", "Element", "", "Full-width 1px rule."),
+        ]),
+    ]);
+}
+
+/// Alert page (callout, banner, toast).
+pub mut Element* alert(mut Demo* d, mut Cx* cx) {
+    _ = cx;
+    mut Element* tg = uic.btn_outline("Toggle toast");
+    if (tg.clicked()) { d.toast_visible = !d.toast_visible; }
+    mut Element* col = ui.column().full_width().gap(10.0).align(Align.Center).child(tg);
+    if (d.toast_visible) {
+        col = col.child(uic.toast("Bundle ready", "Exported to dist/index.html.", Tone.Success));
+    }
+    return ui.column().full_width().gap(16.0).children([
+        doc.page("Components", "Alert", "Callouts, banners and toasts for feedback."),
+        doc.demo("alert-callout", &mut d.tabs[14], ui.column().full_width().gap(8.0).children([
+            uic.callout("Heads up", "Skeleton bars pulse with Cx.elapsed_time.", Tone.Accent),
+            uic.callout("Deployed", "Your site is live.", Tone.Success),
+            uic.callout("Careful", "This action cannot be undone.", Tone.Danger),
+        ])),
+        doc.sub("Banner", "A full-width announcement with an optional action."),
+        doc.demo("alert-banner", &mut d.tabs[15], uic.banner("A new version is available.", Tone.Accent, uic.btn_primary("Update"))),
+        doc.sub("Toast", "A compact transient notification."),
+        doc.demo("alert-toast", &mut d.tabs[16], col),
+        doc.section("API Reference"),
+        doc.props_table([
+            p("callout(title, body, tone)", "Element", "", "Tinted block with a title."),
+            p("banner(text, tone, action)", "Element", "", "action is Element? (null for none)."),
+            p("toast(title, message, tone)", "Element", "", "Card to place in a corner overlay."),
+        ]),
+    ]);
+}

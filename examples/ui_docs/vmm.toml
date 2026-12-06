@@ -1,0 +1,5 @@
+[package]
+name = "ui_docs"
+version = "0.1.0"
+entry = "src/main.vx"
+vex_packages = ["uic"]

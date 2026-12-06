@@ -32,6 +32,8 @@ pub struct BackendConfig {
     pub bool headless;
     /// Prefer a discrete high-performance GPU instead of an integrated low-power GPU (default: `false`, prefers iGPU).
     pub bool high_performance_gpu;
+    /// Global UI scale multiplier applied on top of the OS HiDPI scale factor (default: `1.2`).
+    pub f32 ui_scale;
 }
 
 /// Default desktop window configuration (`1280x820`, resizable).
@@ -43,6 +45,7 @@ pub BackendConfig BackendConfig.default(string title) {
         resizable: true,
         high_dpi: true,
         headless: false,
+        ui_scale: 1.2,
     };
 }
 

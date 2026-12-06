@@ -1,0 +1,193 @@
+/// Pro-tool & workflow widgets: Color Picker, Alert Dialog, Sparkline, Filter Bar, and Notification Item.
+module uic.widgets;
+
+import std.math;
+import ui.color.Color;
+import ui.cx;
+import ui.cx.Cx;
+import ui.element.Element;
+import ui.event.CursorIcon;
+import ui.event.ElementId;
+import ui.style.Align;
+import ui.style.Justify;
+import ui.style.Visual;
+import ui.theme.Theme;
+import uic.button as button_mod;
+import uic.data as data_mod;
+import uic.tokens;
+import uic.tokens.Size;
+import uic.tokens.Tone;
+import uic.tokens.Variant;
+
+/// Swatch-based color picker updating `*selected` when a swatch is clicked.
+pub mut Element* color_picker(string id_name, Color[] swatches, mut usize* selected) {
+    mut Cx* c = cx.current();
+    Theme* t = c.theme();
+    ElementId base_id = ElementId.from_str(id_name);
+
+    mut Element* row = cx.row().gap(8.0).align(Align.Center);
+    for (i, col in swatches) {
+        bool is_sel = i == *selected;
+        mut Color ring_c = t.border;
+        mut f32 ring_w = 1.0;
+        if (is_sel) {
+            ring_c = t.text;
+            ring_w = 2.0;
+        }
+        mut Element* sw = cx.div()
+            .element_id(base_id.child_index(i + 1))
+            .size(24.0, 24.0)
+            .rounded(12.0)
+            .background(col)
+            .border(ring_w, ring_c)
+            .hover(Visual.new().with_border(t.text))
+            .cursor(CursorIcon.Pointer)
+            .selectable(false)
+            .focusable();
+        c.apply_interaction(sw);
+        if (sw.clicked()) {
+            *selected = i;
+            row.was_changed = true;
+        }
+        row = row.child(sw);
+    }
+    return row;
+}
+
+/// Confirm/Cancel modal alert dialog preset (`was_changed` is `true` on the frame Confirm is clicked).
+pub mut Element* alert_dialog(
+    string id_name,
+    string title,
+    string description,
+    string confirm_label,
+    bool danger,
+    mut bool* open
+) {
+    _ = id_name;
+    mut Element* cancel_btn = button_mod.btn_secondary("Cancel");
+    mut Variant cv = Variant.Primary;
+    if (danger) { cv = Variant.Danger; }
+    mut Element* confirm_btn = button_mod.button(confirm_label, cv, Size.Md);
+
+    mut bool confirmed = false;
+    if (cancel_btn.clicked()) {
+        *open = false;
+    }
+    if (confirm_btn.clicked()) {
+        *open = false;
+        confirmed = true;
+    }
+
+    mut Element* footer = cx.row().gap(8.0).children([cancel_btn, confirm_btn]);
+    mut Element* dlg = data_mod.dialog_card(title, description, cx.div().height(2.0), footer);
+    mut Element* ov = data_mod.modal_backdrop(dlg);
+    ov.was_changed = confirmed;
+    return ov;
+}
+
+/// Compact inline metric sparkline / mini bar chart auto-normalized to `max(values)`.
+pub mut Element* sparkline(f32[] values, Tone tone, f32 height) {
+    mut Cx* c = cx.current();
+    Theme* t = c.theme();
+    Color bar_c = tokens.tone_color(t, tone);
+
+    mut f32 max_v = 0.0001;
+    for (v in values) {
+        if (v > max_v) { max_v = v; }
+    }
+
+    mut Element* row = cx.row().height(height).gap(3.0).align(Align.End);
+    for (v in values) {
+        f32 frac = math.clamp_f(v / max_v, 0.08, 1.0);
+        f32 bh = math.max_f(3.0, height * frac);
+        row = row.child(
+            cx.div()
+                .width(6.0)
+                .height(bh)
+                .rounded(2.0)
+                .background(bar_c.with_alpha(0.45 + 0.55 * frac))
+        );
+    }
+    return row;
+}
+
+/// Faceted filter toolbar combining a search control, filter dropdowns/buttons, and active tag chips.
+pub mut Element* filter_bar(
+    mut Element* search,
+    mut Element*[] controls,
+    mut Element*[] chips
+) {
+    mut Element* top = cx.row().full_width().gap(8.0).align(Align.Center).child(
+        cx.column().grow(1.0).child(search)
+    );
+    for (ctl in controls) {
+        top = top.child(ctl);
+    }
+
+    mut Element* col = cx.column().full_width().gap(8.0).child(top);
+    if (chips.len > 0) {
+        mut Element* chip_row = cx.row().full_width().gap(6.0).align(Align.Center);
+        for (ch in chips) {
+            chip_row = chip_row.child(ch);
+        }
+        col = col.child(chip_row);
+    }
+    return col;
+}
+
+/// Compact notification feed item with unread indicator dot and dismiss button (check `.clicked()` to dismiss).
+pub mut Element* notification_item(
+    string id_name,
+    string title,
+    string body,
+    string timestamp,
+    Tone tone,
+    bool unread
+) {
+    mut Cx* c = cx.current();
+    Theme* t = c.theme();
+    ElementId base_id = ElementId.from_str(id_name);
+    Color dot_c = tokens.tone_color(t, tone);
+
+    mut Color bg = t.surface;
+    if (unread) { bg = t.panel; }
+
+    mut Element* dismiss = cx.row()
+        .element_id(base_id.child_index(1))
+        .size(22.0, 22.0)
+        .align(Align.Center)
+        .justify(Justify.Center)
+        .rounded(4.0)
+        .hover(Visual.new().with_background(t.control_hover))
+        .cursor(CursorIcon.Pointer)
+        .selectable(false)
+        .child(cx.label("x").text_size(11.0).text_color(t.text_muted).selectable(false));
+    c.apply_interaction(dismiss);
+
+    mut Element* dot_slot = cx.div().size(8.0, 8.0).rounded(4.0);
+    if (unread) {
+        dot_slot = dot_slot.background(dot_c);
+    }
+
+    mut Element* card = cx.row()
+        .full_width()
+        .padding_xy(12.0, 10.0)
+        .gap(10.0)
+        .align(Align.Start)
+        .rounded(t.corner_radius)
+        .background(bg)
+        .border(1.0, t.border)
+        .children([
+            cx.column().padding_xy(0.0, 4.0).child(dot_slot),
+            cx.column().grow(1.0).gap(2.0).children([
+                cx.row().full_width().justify(Justify.SpaceBetween).align(Align.Center).children([
+                    cx.label(title).text_size(13.0).text_color(t.text),
+                    cx.label(timestamp).text_size(11.5).text_color(t.text_muted),
+                ]),
+                cx.label(body).text_size(12.0).text_color(t.text_muted),
+            ]),
+            dismiss,
+        ]);
+    card.was_clicked = dismiss.clicked();
+    return card;
+}

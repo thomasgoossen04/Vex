@@ -1,0 +1,159 @@
+/// High-level application layout components: App Shell, Split Pane, Settings Section,
+/// IDE Status Bar, and Master-Detail View.
+module uic.layout_shell;
+
+import std.math;
+import ui.cx;
+import ui.cx.Cx;
+import ui.element.Element;
+import ui.style.Align;
+import ui.style.Justify;
+import ui.theme.Theme;
+
+/// Full-viewport Linear / IDE application shell combining an optional sidebar, optional topbar,
+/// main content area, optional bottom status bar, and optional modal/drawer/palette overlay.
+pub mut Element* app_shell(
+    mut Element? sidebar,
+    mut Element? topbar,
+    mut Element* content,
+    mut Element? bottom_bar,
+    mut Element? overlay
+) {
+    mut Cx* c = cx.current();
+    Theme* t = c.theme();
+
+    mut Element* right_col = cx.column().grow(1.0).full_height();
+    if (mut Element* tb = topbar) {
+        right_col = right_col
+            .child(tb)
+            .child(cx.div().full_width().height(1.0).background(t.border));
+    }
+    right_col = right_col.child(cx.scroll_y("app-shell-content").grow(1.0).full_width().child(content));
+    if (mut Element* sb = bottom_bar) {
+        right_col = right_col
+            .child(cx.div().full_width().height(1.0).background(t.border))
+            .child(sb);
+    }
+
+    mut Element* frame = cx.row().full_size().background(t.background);
+    if (mut Element* side = sidebar) {
+        frame = frame
+            .child(side)
+            .child(cx.div().width(1.0).full_height().background(t.border));
+    }
+    frame = frame.child(right_col);
+
+    if (mut Element* ov = overlay) {
+        return cx.column().full_size().children([frame, ov]);
+    }
+    return frame;
+}
+
+/// Ratio-configured 2-pane split view (`vertical == false` is left/right, `true` is top/bottom).
+/// `ratio` is clamped to `0.15..=0.85`.
+pub mut Element* split_pane(f32 ratio, bool vertical, mut Element* first, mut Element* second) {
+    mut Cx* c = cx.current();
+    Theme* t = c.theme();
+    f32 r = math.clamp_f(ratio, 0.15, 0.85);
+    f32 r2 = 1.0 - r;
+
+    if (vertical) {
+        return cx.column()
+            .full_size()
+            .children([
+                cx.column().full_width().grow(r).child(first),
+                cx.div().full_width().height(1.0).background(t.border),
+                cx.column().full_width().grow(r2).child(second),
+            ]);
+    }
+    return cx.row()
+        .full_size()
+        .children([
+            cx.column().full_height().grow(r).child(first),
+            cx.div().width(1.0).full_height().background(t.border),
+            cx.column().full_height().grow(r2).child(second),
+        ]);
+}
+
+/// Single Linear-style settings row: left label + muted description, right-aligned control.
+pub mut Element* settings_row(string label, string hint, mut Element* control) {
+    mut Cx* c = cx.current();
+    Theme* t = c.theme();
+    mut Element* left = cx.column().grow(1.0).gap(2.0).child(
+        cx.label(label).text_size(13.0).text_color(t.text)
+    );
+    if (hint.len > 0) {
+        left = left.child(cx.label(hint).text_size(12.0).text_color(t.text_muted));
+    }
+    return cx.row()
+        .full_width()
+        .padding_xy(16.0, 12.0)
+        .gap(16.0)
+        .align(Align.Center)
+        .justify(Justify.SpaceBetween)
+        .children([left, control]);
+}
+
+/// Linear-style settings section combining a section header with hairline-divided `settings_row` items.
+pub mut Element* settings_section(string title, string description, mut Element*[] rows) {
+    mut Cx* c = cx.current();
+    Theme* t = c.theme();
+
+    mut Element* card_col = cx.column()
+        .full_width()
+        .rounded(t.corner_radius + 2.0)
+        .background(t.surface)
+        .border(1.0, t.border)
+        .clip();
+
+    for (i, r in rows) {
+        if (i > 0) {
+            card_col = card_col.child(cx.div().full_width().height(1.0).background(t.border));
+        }
+        card_col = card_col.child(r);
+    }
+
+    mut Element* header = cx.column().gap(3.0).child(cx.label(title).text_size(15.0).text_color(t.text));
+    if (description.len > 0) {
+        header = header.child(cx.label(description).text_size(12.5).text_color(t.text_muted));
+    }
+    return cx.column().full_width().gap(10.0).children([header, card_col]);
+}
+
+/// Compact `26px` bottom IDE / app status bar with left and right item groups.
+pub mut Element* status_bar(mut Element*[] left_items, mut Element*[] right_items) {
+    mut Cx* c = cx.current();
+    Theme* t = c.theme();
+
+    mut Element* left = cx.row().gap(12.0).align(Align.Center);
+    for (it in left_items) { left = left.child(it); }
+
+    mut Element* right = cx.row().gap(12.0).align(Align.Center);
+    for (it in right_items) { right = right.child(it); }
+
+    return cx.row()
+        .full_width()
+        .height(26.0)
+        .padding_xy(12.0, 0.0)
+        .align(Align.Center)
+        .justify(Justify.SpaceBetween)
+        .background(t.surface)
+        .children([left, right]);
+}
+
+/// Master-detail layout: fixed-width list pane on the left, hairline divider, growable detail pane on the right.
+pub mut Element* master_detail(f32 list_width, mut Element* list_panel, mut Element* detail_panel) {
+    mut Cx* c = cx.current();
+    Theme* t = c.theme();
+    return cx.row()
+        .full_width()
+        .rounded(t.corner_radius + 2.0)
+        .background(t.surface)
+        .border(1.0, t.border)
+        .clip()
+        .children([
+            cx.column().width(list_width).padding(8.0).gap(4.0).child(list_panel),
+            cx.div().width(1.0).full_height().background(t.border),
+            cx.column().grow(1.0).padding(16.0).gap(10.0).child(detail_panel),
+        ]);
+}

@@ -1,0 +1,95 @@
+/// Shared visual variants, semantic tones, and sizing tokens for `pkgs/uic`.
+module uic.tokens;
+
+import ui.color.Color;
+import ui.theme.Theme;
+
+/// Visual emphasis variant for buttons and interactive controls.
+pub enum Variant {
+    /// Solid Linear-indigo accent action.
+    Primary,
+    /// Subtle elevated control surface with hairline border.
+    Secondary,
+    /// Transparent surface with hairline border.
+    Outline,
+    /// Borderless surface that highlights only on hover.
+    Ghost,
+    /// High-emphasis destructive action.
+    Danger
+}
+
+/// Semantic color tone for badges, callouts, status indicators, progress bars, and toasts.
+pub enum Tone {
+    Neutral,
+    Accent,
+    Success,
+    Warning,
+    Danger
+}
+
+/// Compact pro-tool sizing scale.
+pub enum Size {
+    Sm,
+    Md,
+    Lg
+}
+
+/// Resolve the primary foreground/accent color for `tone` under `t`.
+pub Color tone_color(Theme* t, Tone tone) {
+    match (tone) {
+        Tone.Neutral => return t.text_muted;
+        Tone.Accent => return t.accent;
+        Tone.Success => return t.success;
+        Tone.Warning => return t.warning;
+        Tone.Danger => return t.danger;
+    }
+}
+
+/// Resolve a subtle tinted background surface for `tone` under `t`.
+pub Color tone_surface(Theme* t, Tone tone) {
+    match (tone) {
+        Tone.Neutral => return t.panel;
+        Tone.Accent => return t.accent.with_alpha(0.14);
+        Tone.Success => return t.success.with_alpha(0.14);
+        Tone.Warning => return t.warning.with_alpha(0.15);
+        Tone.Danger => return t.danger.with_alpha(0.15);
+    }
+}
+
+/// Resolve a crisp hairline border color for `tone` under `t`.
+pub Color tone_border(Theme* t, Tone tone) {
+    match (tone) {
+        Tone.Neutral => return t.border;
+        Tone.Accent => return t.accent.with_alpha(0.36);
+        Tone.Success => return t.success.with_alpha(0.36);
+        Tone.Warning => return t.warning.with_alpha(0.38);
+        Tone.Danger => return t.danger.with_alpha(0.38);
+    }
+}
+
+/// Resolve button/control height in logical pixels for `sz`.
+pub f32 size_height(Size sz) {
+    match (sz) {
+        Size.Sm => return 26.0;
+        Size.Md => return 30.0;
+        Size.Lg => return 36.0;
+    }
+}
+
+/// Resolve horizontal padding in logical pixels for `sz`.
+pub f32 size_pad_x(Size sz) {
+    match (sz) {
+        Size.Sm => return 10.0;
+        Size.Md => return 12.0;
+        Size.Lg => return 16.0;
+    }
+}
+
+/// Resolve label font size in logical pixels for `sz`.
+pub f32 size_text(Size sz) {
+    match (sz) {
+        Size.Sm => return 12.0;
+        Size.Md => return 13.0;
+        Size.Lg => return 14.0;
+    }
+}

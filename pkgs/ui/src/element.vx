@@ -4,6 +4,7 @@ module ui.element;
 import std.core.*;
 import std.math.vec.Vec4;
 import ui.color.Color;
+import ui.draw.IconStroke;
 import ui.event.Action;
 import ui.event.CursorIcon;
 import ui.event.ElementId;
@@ -31,7 +32,8 @@ import ui.style.Visual;
 pub enum ElementKind {
     Container,
     Text,
-    Shader
+    Shader,
+    Icon
 }
 
 /// One node in the per-frame UI tree, allocated in the frame `Arena`.
@@ -49,6 +51,10 @@ pub struct Element {
     pub Color shader_fallback;
     pub bool shader_is_animated;
     pub ShaderAA shader_aa_mode;
+    pub IconStroke[12] icon_strokes;
+    pub usize icon_stroke_count;
+    pub f32 icon_stroke_width;
+    pub Color icon_color;
 
     pub ElementId id;
     pub Option<CursorIcon> cursor;
@@ -89,6 +95,8 @@ pub struct Element {
     // Computed layout outputs (logical pixels)
     pub Size measured_size;
     pub Rect layout_rect;
+    pub f32 scroll_offset_y;
+    pub f32 scroll_content_h;
 }
 
 /// Initialize a new container `Element` with default style.
@@ -120,6 +128,25 @@ pub Element Element.shader_node(string mod_name, string entry_name, fn(UiFragmen
         shader_is_animated: false,
         shader_aa_mode: ShaderAA.Rgss4,
     };
+}
+
+/// Initialize a new vector stroke icon `Element` (24x24 viewBox).
+pub Element Element.icon_node(f32 sz, Color color, f32 stroke_width, IconStroke[] strokes) {
+    mut Element el = Element {
+        kind: ElementKind.Icon,
+        style: Style.default(),
+        icon_stroke_width: stroke_width,
+        icon_color: color,
+    };
+    el.style.width = Length.px(sz);
+    el.style.height = Length.px(sz);
+    mut usize n = strokes.len;
+    if (n > 12) { n = 12; }
+    for (i in 0..n) {
+        el.icon_strokes[i] = strokes[i];
+    }
+    el.icon_stroke_count = n;
+    return el;
 }
 
 // --- Tree composition ---
@@ -368,6 +395,12 @@ pub mut Element* text_size(mut Element* self, f32 px) {
 /// Set text color (inherited by descendants).
 pub mut Element* text_color(mut Element* self, Color c) {
     self.text_style.color = some(c);
+    return self;
+}
+
+/// Render text in the theme's monospace font family (`Theme.mono_font_family`) on web backends.
+pub mut Element* mono(mut Element* self) {
+    self.text_style.mono = true;
     return self;
 }
 

@@ -151,6 +151,9 @@ struct DocArgs {
     /// Output HTML file (default: `target/doc/<package>.html`; std: `~/.vex/doc/std-<version>.html`)
     #[arg(short, long)]
     output: Option<PathBuf>,
+    /// Link to a related page in the sidebar and on the home page: `TITLE=HREF[=SUMMARY]` (repeatable)
+    #[arg(long = "link", value_name = "TITLE=HREF[=SUMMARY]")]
+    links: Vec<String>,
 }
 
 #[derive(Subcommand)]
@@ -483,17 +486,18 @@ fn std_out_dir(sub: &str) -> PathBuf {
 fn doc_cmd(args: &DocArgs, open: bool) -> ExitCode {
     let result = (|| -> Result<PathBuf, String> {
         let (target, is_std) = doc_target(args.path.as_deref(), args.std, true)?;
+        let links = args.links.iter().map(|l| vex::doc::DocLink::parse(l)).collect::<Result<Vec<_>, _>>()?;
         match target {
             DocTarget::Project(proj) => {
                 let out = args.output.clone().or_else(|| is_std.then(|| std_out_dir("doc").join(format!("std-{}.html", vex::version::VERSION))));
-                let path = vex::vmm::doc_project(&proj, args.private, out)?;
+                let path = vex::vmm::doc_project(&proj, args.private, out, links)?;
                 eprintln!("  Documented `{}` -> {}", proj.manifest.package.name, path.display());
                 Ok(path)
             }
             DocTarget::File(file) => {
                 let stem = file.file_stem().unwrap_or_default().to_string_lossy().into_owned();
                 let display = file.file_name().unwrap_or_default().to_string_lossy().into_owned();
-                let options = vex::doc::DocOptions { title: stem.clone(), version: None, private: args.private };
+                let options = vex::doc::DocOptions { title: stem.clone(), version: None, private: args.private, links };
                 let set = vex::doc::DocSet::load(&[(file.clone(), display)], &|p| std::fs::read_to_string(p).ok(), options);
                 if !set.diags.list.is_empty() {
                     eprint!("{}", set.diags.render(&set.sources, std::io::stderr().is_terminal()));

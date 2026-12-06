@@ -1,10 +1,11 @@
-/// Visual theme tokens (dark/light palettes, accent, typography, spacing) for `ui`.
+/// Visual theme tokens (dark/light palettes, accent, typography, spacing, syntax) for `ui`.
 module ui.theme;
 
+import std.math;
 import ui.color.Color;
 import ui.style.ResolvedText;
 
-/// Shared visual design tokens read by built-in controls and application views.
+/// Shared visual design tokens read by built-in controls, `pkgs/uic`, and application views.
 pub struct Theme {
     pub bool dark;
     pub Color background;
@@ -25,9 +26,19 @@ pub struct Theme {
     pub Color danger;
     pub Color warning;
     pub Color success;
+    pub Color code_bg;
+    pub Color syntax_keyword;
+    pub Color syntax_type;
+    pub Color syntax_string;
+    pub Color syntax_number;
+    pub Color syntax_attribute;
     pub f32 text_size;
     pub f32 corner_radius;
     pub f32 control_height;
+    /// CSS / display font family stack (used by web backends and docs; custom desktop TTFs use `ui.load_font_bytes`).
+    pub string font_family;
+    /// Monospace font family stack for code blocks and keycaps on web backends.
+    pub string mono_font_family;
 }
 
 /// Default dark theme (layered near-black neutral surfaces with a crisp accent).
@@ -52,9 +63,17 @@ pub Theme Theme.dark() {
         danger: Color.hex(0xE05A5A),
         warning: Color.hex(0xE2A545),
         success: Color.hex(0x4EB87B),
+        code_bg: Color.hex(0x0D0D10),
+        syntax_keyword: Color.hex(0xA5A8FF),
+        syntax_type: Color.hex(0x7DD3FC),
+        syntax_string: Color.hex(0x6EE7B7),
+        syntax_number: Color.hex(0xFCD34D),
+        syntax_attribute: Color.hex(0xF9A8D4),
         text_size: 14.0,
         corner_radius: 8.0,
         control_height: 34.0,
+        font_family: "'Inter',-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif",
+        mono_font_family: "'JetBrains Mono',ui-monospace,SFMono-Regular,Menlo,Consolas,monospace",
     };
 }
 
@@ -80,18 +99,73 @@ pub Theme Theme.light() {
         danger: Color.hex(0xC93E3E),
         warning: Color.hex(0xC5821D),
         success: Color.hex(0x2E945B),
+        code_bg: Color.hex(0xF4F4F8),
+        syntax_keyword: Color.hex(0x5E6AD2),
+        syntax_type: Color.hex(0x0284C7),
+        syntax_string: Color.hex(0x059669),
+        syntax_number: Color.hex(0xD97706),
+        syntax_attribute: Color.hex(0xDB2777),
         text_size: 14.0,
         corner_radius: 8.0,
         control_height: 34.0,
+        font_family: "'Inter',-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif",
+        mono_font_family: "'JetBrains Mono',ui-monospace,SFMono-Regular,Menlo,Consolas,monospace",
     };
 }
 
-/// Return a copy of this theme with a custom accent color.
+/// Generate a complete cohesive `Theme` from just `(dark, background, surface, accent)`.
+/// Automatically derives layered panel/control/hover/active surfaces, borders, text ink, and syntax colors.
+pub Theme Theme.from_palette(bool dark, Color background, Color surface, Color accent) {
+    mut Theme t = Theme.dark();
+    if (!dark) { t = Theme.light(); }
+    t.dark = dark;
+    t.background = background;
+    t.surface = surface;
+    if (dark) {
+        t.panel = surface.lerp(Color.white(), 0.05);
+        t.control = surface.lerp(Color.white(), 0.09);
+        t.control_hover = surface.lerp(Color.white(), 0.14);
+        t.control_active = surface.lerp(Color.white(), 0.19);
+        t.code_bg = background.lerp(Color.black(), 0.18);
+        t.accent_hover = accent.lerp(Color.white(), 0.14);
+        t.selection_background = accent.with_alpha(0.34);
+    } else {
+        t.panel = background.lerp(Color.black(), 0.04);
+        t.control = background.lerp(Color.black(), 0.07);
+        t.control_hover = background.lerp(Color.black(), 0.12);
+        t.control_active = background.lerp(Color.black(), 0.17);
+        t.code_bg = background.lerp(Color.black(), 0.03);
+        t.accent_hover = accent.lerp(Color.black(), 0.12);
+        t.selection_background = accent.with_alpha(0.26);
+    }
+    t.accent = accent;
+    // Choose dark ink on bright accents (e.g. Gruvbox yellow, Nord frost, Catppuccin mauve)
+    f32 lum = 0.299 * accent.r + 0.587 * accent.g + 0.114 * accent.b;
+    if (lum > 0.64) {
+        t.accent_text = Color.hex(0x111114);
+    } else {
+        t.accent_text = Color.white();
+    }
+    return t;
+}
+
+/// Return a copy of this theme with a custom accent color (auto-updates hover, selection, and ink contrast).
 pub Theme with_accent(Theme self, Color accent) {
     mut Theme t = self;
     t.accent = accent;
-    t.accent_hover = accent.lerp(Color.white(), 0.15);
-    t.selection_background = accent.with_alpha(0.35);
+    if (t.dark) {
+        t.accent_hover = accent.lerp(Color.white(), 0.15);
+        t.selection_background = accent.with_alpha(0.35);
+    } else {
+        t.accent_hover = accent.lerp(Color.black(), 0.12);
+        t.selection_background = accent.with_alpha(0.28);
+    }
+    f32 lum = 0.299 * accent.r + 0.587 * accent.g + 0.114 * accent.b;
+    if (lum > 0.64) {
+        t.accent_text = Color.hex(0x111114);
+    } else {
+        t.accent_text = Color.white();
+    }
     return t;
 }
 
@@ -100,6 +174,67 @@ pub Theme with_selection(Theme self, Color background, f32 corner_radius) {
     mut Theme t = self;
     t.selection_background = background;
     t.selection_radius = corner_radius;
+    return t;
+}
+
+/// Return a copy of this theme with a custom base corner radius (clamped `0..=16`).
+pub Theme with_radius(Theme self, f32 corner_radius) {
+    mut Theme t = self;
+    t.corner_radius = math.clamp_f(corner_radius, 0.0, 16.0);
+    return t;
+}
+
+/// Return a copy of this theme with custom control height and base text size.
+pub Theme with_density(Theme self, f32 control_height, f32 text_size) {
+    mut Theme t = self;
+    t.control_height = math.clamp_f(control_height, 22.0, 48.0);
+    t.text_size = math.clamp_f(text_size, 11.0, 20.0);
+    return t;
+}
+
+/// Return a copy of this theme with custom `background`, `surface`, and `panel` colors.
+pub Theme with_surfaces(Theme self, Color background, Color surface, Color panel) {
+    mut Theme t = self;
+    t.background = background;
+    t.surface = surface;
+    t.panel = panel;
+    return t;
+}
+
+/// Return a copy of this theme with custom semantic `success`, `warning`, and `danger` colors.
+pub Theme with_semantics(Theme self, Color success, Color warning, Color danger) {
+    mut Theme t = self;
+    t.success = success;
+    t.warning = warning;
+    t.danger = danger;
+    return t;
+}
+
+/// Return a copy of this theme with custom syntax highlighting colors.
+pub Theme with_syntax(
+    Theme self,
+    Color code_bg,
+    Color keyword,
+    Color type_c,
+    Color str_c,
+    Color num_c,
+    Color attr_c
+) {
+    mut Theme t = self;
+    t.code_bg = code_bg;
+    t.syntax_keyword = keyword;
+    t.syntax_type = type_c;
+    t.syntax_string = str_c;
+    t.syntax_number = num_c;
+    t.syntax_attribute = attr_c;
+    return t;
+}
+
+/// Return a copy of this theme with custom font family stacks (sans-serif and monospace).
+pub Theme with_fonts(Theme self, string sans_family, string mono_family) {
+    mut Theme t = self;
+    if (sans_family.len > 0) { t.font_family = sans_family; }
+    if (mono_family.len > 0) { t.mono_font_family = mono_family; }
     return t;
 }
 

@@ -160,7 +160,7 @@ fn every_example_is_a_vmm_project_that_builds() {
         .map(|e| e.file_name().to_string_lossy().into_owned())
         .collect();
     names.sort();
-    assert_eq!(names, ["basics", "billion_rows", "clib", "ecs", "fractal", "gc", "gpu", "hello", "parallel", "raytracing", "savegame", "showcase", "systems", "triangle", "ui_demo"]);
+    assert_eq!(names, ["basics", "billion_rows", "clib", "ecs", "fractal", "gc", "gpu", "hello", "parallel", "raytracing", "savegame", "showcase", "systems", "triangle", "ui_demo", "ui_docs"]);
     for name in &names {
         let proj = resolve_project_with_cache(&examples.join(name), false, &cache_dir).unwrap();
         let art = build_project(&proj, false, false).unwrap_or_else(|e| panic!("{name}: {e}"));
@@ -189,7 +189,7 @@ fn every_example_is_a_vmm_project_that_builds() {
             assert!(art.exe_file.is_file(), "{name}: {}", art.exe_file.display());
         } else {
             let mut cmd = Command::new(&art.exe_file);
-            if name == "ecs" || name == "triangle" || name == "raytracing" || name == "ui_demo" {
+            if name == "ecs" || name == "triangle" || name == "raytracing" || name == "ui_demo" || name == "ui_docs" {
                 cmd.env("VEX_HEADLESS", "1");
             }
             let run = cmd.output().unwrap();
@@ -4319,7 +4319,7 @@ pub Option<int> nonzero(int v) { if (v == 0) return none(); return some(v); }
 fn doc_set(private: bool) -> crate::doc::DocSet {
     let path = PathBuf::from("src/geo.vx");
     let read = |_: &Path| Some(DOC_SRC.to_string());
-    crate::doc::DocSet::load(&[(path, "src/geo.vx".into())], &read, crate::doc::DocOptions { title: "geo".into(), version: Some("1.0".into()), private })
+    crate::doc::DocSet::load(&[(path, "src/geo.vx".into())], &read, crate::doc::DocOptions { title: "geo".into(), version: Some("1.0".into()), private, links: Vec::new() })
 }
 
 /// The doc model: pub items only, methods attached to their type, `@if` variants grouped with their

@@ -1,0 +1,185 @@
+/// Linear / Geist buttons, icon buttons, and keyboard shortcut caps (`kbd`).
+module uic.button;
+
+import ui.color.Color;
+import ui.cx;
+import ui.cx.Cx;
+import ui.element.Element;
+import ui.event.CursorIcon;
+import ui.event.ElementId;
+import ui.style.Align;
+import ui.style.Justify;
+import ui.style.Visual;
+import ui.theme.Theme;
+import uic.tokens;
+import uic.tokens.Size;
+import uic.tokens.Variant;
+
+/// Pre-styled Linear / Geist button with emphasis `variant` and compact `sz`.
+pub mut Element* button(string text, Variant variant, Size sz) {
+    mut Cx* c = cx.current();
+    Theme* t = c.theme();
+    ElementId eid = ElementId.from_str(text);
+
+    f32 h = tokens.size_height(sz);
+    f32 px = tokens.size_pad_x(sz);
+    f32 fs = tokens.size_text(sz);
+
+    mut Color bg = t.control;
+    mut Color bg_hover = t.control_hover;
+    mut Color bg_active = t.control_active;
+    mut Color fg = t.text;
+    mut Color border_c = t.border;
+    mut f32 border_w = 1.0;
+
+    match (variant) {
+        Variant.Primary => {
+            bg = t.accent;
+            bg_hover = t.accent_hover;
+            bg_active = t.accent.lerp(Color.black(), 0.14);
+            fg = t.accent_text;
+            border_c = t.accent_hover.with_alpha(0.55);
+            border_w = 1.0;
+        },
+        Variant.Secondary => {
+            bg = t.control;
+            bg_hover = t.control_hover;
+            bg_active = t.control_active;
+            fg = t.text;
+            border_c = t.border;
+            border_w = 1.0;
+        },
+        Variant.Outline => {
+            bg = Color.transparent();
+            bg_hover = t.panel;
+            bg_active = t.control;
+            fg = t.text;
+            border_c = t.border_strong;
+            border_w = 1.0;
+        },
+        Variant.Ghost => {
+            bg = Color.transparent();
+            bg_hover = t.panel;
+            bg_active = t.control;
+            fg = t.text_muted;
+            border_c = Color.transparent();
+            border_w = 0.0;
+        },
+        Variant.Danger => {
+            bg = t.danger;
+            bg_hover = t.danger.lerp(Color.white(), 0.10);
+            bg_active = t.danger.lerp(Color.black(), 0.14);
+            fg = Color.white();
+            border_c = t.danger.lerp(Color.white(), 0.25).with_alpha(0.5);
+            border_w = 1.0;
+        },
+    }
+
+    mut Element* el = cx.row()
+        .element_id(eid)
+        .height(h)
+        .padding_xy(px, 0.0)
+        .align(Align.Center)
+        .justify(Justify.Center)
+        .rounded(t.corner_radius)
+        .background(bg)
+        .hover(Visual.new().with_background(bg_hover))
+        .active(Visual.new().with_background(bg_active))
+        .focused_style(Visual.new().with_border(t.accent))
+        .cursor(CursorIcon.Pointer)
+        .selectable(false)
+        .focusable()
+        .child(cx.label(text).text_size(fs).text_color(fg).selectable(false));
+
+    if (border_w > 0.0) {
+        el = el.border(border_w, border_c);
+    }
+    c.apply_interaction(el);
+    return el;
+}
+
+/// Primary accent button (`Variant.Primary`, `Size.Md`).
+pub mut Element* btn_primary(string text) {
+    return button(text, Variant.Primary, Size.Md);
+}
+
+/// Secondary elevated button (`Variant.Secondary`, `Size.Md`).
+pub mut Element* btn_secondary(string text) {
+    return button(text, Variant.Secondary, Size.Md);
+}
+
+/// Hairline-bordered outline button (`Variant.Outline`, `Size.Md`).
+pub mut Element* btn_outline(string text) {
+    return button(text, Variant.Outline, Size.Md);
+}
+
+/// Borderless ghost button (`Variant.Ghost`, `Size.Md`).
+pub mut Element* btn_ghost(string text) {
+    return button(text, Variant.Ghost, Size.Md);
+}
+
+/// Destructive danger button (`Variant.Danger`, `Size.Md`).
+pub mut Element* btn_danger(string text) {
+    return button(text, Variant.Danger, Size.Md);
+}
+
+/// Compact square icon/glyph button (`id_name` provides stable hit-test identity).
+pub mut Element* icon_button(string id_name, string glyph, Variant variant, Size sz) {
+    mut Cx* c = cx.current();
+    Theme* t = c.theme();
+    ElementId eid = ElementId.from_str(id_name);
+    f32 side = tokens.size_height(sz);
+    f32 fs = tokens.size_text(sz);
+
+    mut Color bg = Color.transparent();
+    mut Color bg_hover = t.panel;
+    mut Color fg = t.text_muted;
+    mut f32 bw = 0.0;
+    if (variant == Variant.Secondary || variant == Variant.Outline) {
+        bg = t.control;
+        bg_hover = t.control_hover;
+        fg = t.text;
+        bw = 1.0;
+    } else if (variant == Variant.Primary) {
+        bg = t.accent;
+        bg_hover = t.accent_hover;
+        fg = t.accent_text;
+        bw = 1.0;
+    }
+
+    mut Element* el = cx.row()
+        .element_id(eid)
+        .size(side, side)
+        .align(Align.Center)
+        .justify(Justify.Center)
+        .rounded(t.corner_radius)
+        .background(bg)
+        .hover(Visual.new().with_background(bg_hover))
+        .focused_style(Visual.new().with_border(t.accent))
+        .cursor(CursorIcon.Pointer)
+        .selectable(false)
+        .focusable()
+        .child(cx.label(glyph).text_size(fs).text_color(fg).selectable(false));
+
+    if (bw > 0.0) {
+        el = el.border(bw, t.border);
+    }
+    c.apply_interaction(el);
+    return el;
+}
+
+/// Keyboard shortcut keycap badge (e.g. `kbd("Ctrl+K")`).
+pub mut Element* kbd(string keys) {
+    mut Cx* c = cx.current();
+    Theme* t = c.theme();
+    return cx.row()
+        .height(20.0)
+        .padding_xy(6.0, 0.0)
+        .align(Align.Center)
+        .justify(Justify.Center)
+        .rounded(4.0)
+        .background(t.panel)
+        .border(1.0, t.border_strong)
+        .selectable(false)
+        .child(cx.label(keys).text_size(11.0).mono().text_color(t.text_muted).selectable(false));
+}

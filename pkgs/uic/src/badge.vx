@@ -1,0 +1,70 @@
+/// Compact status badges, live status dots, and circular avatars.
+module uic.badge;
+
+import ui.color.Color;
+import ui.cx;
+import ui.cx.Cx;
+import ui.element.Element;
+import ui.style.Align;
+import ui.style.Justify;
+import ui.theme.Theme;
+import uic.tokens;
+import uic.tokens.Size;
+import uic.tokens.Tone;
+
+/// Compact tinted pill badge with hairline border.
+pub mut Element* badge(string text, Tone tone) {
+    mut Cx* c = cx.current();
+    Theme* t = c.theme();
+    Color fg = tokens.tone_color(t, tone);
+    Color bg = tokens.tone_surface(t, tone);
+    Color bd = tokens.tone_border(t, tone);
+    return cx.row()
+        .height(22.0)
+        .padding_xy(8.0, 0.0)
+        .align(Align.Center)
+        .justify(Justify.Center)
+        .rounded(999.0)
+        .background(bg)
+        .border(1.0, bd)
+        .child(cx.label(text).text_size(11.5).text_color(fg));
+}
+
+/// Linear-style status dot paired with a compact label.
+pub mut Element* status_dot(string label, Tone tone) {
+    mut Cx* c = cx.current();
+    Theme* t = c.theme();
+    Color dot_c = tokens.tone_color(t, tone);
+    return cx.row()
+        .gap(7.0)
+        .align(Align.Center)
+        .children([
+            cx.div().size(7.0, 7.0).rounded(4.0).background(dot_c),
+            cx.label(label).text_size(13.0).text_color(t.text),
+        ]);
+}
+
+/// Circular initials avatar with subtle tone tint and hairline ring.
+pub mut Element* avatar(string initials, Tone tone, Size sz) {
+    mut Cx* c = cx.current();
+    Theme* t = c.theme();
+    mut f32 side = 30.0;
+    mut f32 fs = 12.0;
+    match (sz) {
+        Size.Sm => { side = 24.0; fs = 10.5; },
+        Size.Md => { side = 30.0; fs = 12.0; },
+        Size.Lg => { side = 40.0; fs = 14.5; },
+    }
+    Color fg = tokens.tone_color(t, tone);
+    Color bg = tokens.tone_surface(t, tone);
+    Color bd = tokens.tone_border(t, tone);
+    return cx.row()
+        .size(side, side)
+        .align(Align.Center)
+        .justify(Justify.Center)
+        .rounded(side * 0.5)
+        .background(bg)
+        .border(1.0, bd)
+        .selectable(false)
+        .child(cx.label(initials).text_size(fs).text_color(fg).selectable(false));
+}

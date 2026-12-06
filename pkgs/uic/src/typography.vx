@@ -1,0 +1,96 @@
+/// Typography primitives & custom font helpers for `pkgs/uic`.
+module uic.typography;
+
+import ui.cx;
+import ui.cx.Cx;
+import ui.element.Element;
+import ui.event.CursorIcon;
+import ui.event.ElementId;
+import ui.style.Align;
+import ui.style.Visual;
+import ui.theme.Theme;
+
+/// Semantic heading (`level`: 1 = 26px, 2 = 20px, 3 = 16px, 4 = 14px).
+pub mut Element* heading(string text, usize level) {
+    mut Cx* c = cx.current();
+    Theme* t = c.theme();
+    mut f32 sz = 14.0;
+    if (level <= 1) { sz = 26.0; }
+    else if (level == 2) { sz = 20.0; }
+    else if (level == 3) { sz = 16.0; }
+    return cx.label(text).text_size(sz).text_color(t.text);
+}
+
+/// Prominent introductory lead paragraph (`15.5px`, muted ink).
+pub mut Element* lead(string text) {
+    mut Cx* c = cx.current();
+    Theme* t = c.theme();
+    return cx.label(text).text_size(15.5).text_color(t.text_muted);
+}
+
+/// Standard readable body copy (`13.5px`).
+pub mut Element* body_text(string text) {
+    mut Cx* c = cx.current();
+    Theme* t = c.theme();
+    return cx.label(text).text_size(13.5).text_color(t.text);
+}
+
+/// Muted secondary caption / helper text (`12px`).
+pub mut Element* muted(string text) {
+    mut Cx* c = cx.current();
+    Theme* t = c.theme();
+    return cx.label(text).text_size(12.0).text_color(t.text_muted);
+}
+
+/// Compact section overline label (`10.5px`, muted).
+pub mut Element* overline(string text) {
+    mut Cx* c = cx.current();
+    Theme* t = c.theme();
+    return cx.label(text).text_size(10.5).text_color(t.text_muted);
+}
+
+/// Crisp bordered inline code chip.
+pub mut Element* inline_code(string text) {
+    mut Cx* c = cx.current();
+    Theme* t = c.theme();
+    return cx.row()
+        .padding_xy(6.0, 1.5)
+        .rounded(4.0)
+        .background(t.panel)
+        .border(1.0, t.border)
+        .align(Align.Center)
+        .child(cx.label(text).text_size(12.0).mono().text_color(t.accent));
+}
+
+/// Accent-striped blockquote block.
+pub mut Element* blockquote(string text) {
+    mut Cx* c = cx.current();
+    Theme* t = c.theme();
+    return cx.row()
+        .full_width()
+        .padding_xy(12.0, 8.0)
+        .gap(10.0)
+        .align(Align.Center)
+        .rounded(t.corner_radius)
+        .background(t.panel)
+        .children([
+            cx.div().width(3.0).height(20.0).rounded(2.0).background(t.accent),
+            cx.label(text).text_size(13.0).text_color(t.text_muted),
+        ]);
+}
+
+/// Interactive accent-colored link element (check `.clicked()`).
+pub mut Element* link_text(string id_name, string text) {
+    mut Cx* c = cx.current();
+    Theme* t = c.theme();
+    ElementId eid = ElementId.from_str(id_name);
+    mut Element* el = cx.row()
+        .element_id(eid)
+        .cursor(CursorIcon.Pointer)
+        .selectable(false)
+        .focusable()
+        .hover(Visual.new().with_text(t.accent_hover))
+        .child(cx.label(text).text_size(13.0).text_color(t.accent).selectable(false));
+    c.apply_interaction(el);
+    return el;
+}

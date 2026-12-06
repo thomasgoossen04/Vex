@@ -1,7 +1,10 @@
 /// Unit and end-to-end tests for `pkgs/ui` (layout, events, controls, animations, software renderer).
 module ui_test;
 
+import std.core.*;
 import std.fmt;
+import std.fs;
+import std.process;
 import std.math;
 import std.math.vec.Vec4;
 import std.math.vec.vec4;
@@ -11,6 +14,7 @@ import ui;
 import ui.backend.BackendConfig;
 import ui.backend.NullBackend;
 import ui.backend.software.SoftwareBackend;
+import ui.backend.web;
 import ui.clipboard;
 import ui.color.Color;
 import ui.controls.TextField;
@@ -23,6 +27,7 @@ import ui.event.*;
 import ui.hot_reload.HotReloader;
 import ui.layout;
 import ui.shader.UiFragment;
+import ui.store;
 import ui.shader.UiShaderParams;
 import ui.style.*;
 import ui.theme.Theme;
@@ -663,4 +668,130 @@ test "web backend SSR mode includes hydration script and handles interactive cli
     string tab_frag = ui.handle_ssr_event(&mut view, &mut cx, &mut dl, 800.0, 600.0, tab_ev);
     defer mem.free_slice(ctx.allocator, @slice(tab_frag.ptr as mut u8*, tab_frag.len));
     assert_eq(view.tab, 1);
+}
+
+test "SSR fragment diff sends only changed chunks and falls back to a full fragment" {
+    // Chunks split at every `<` and newline: [`<div>`, `\n`..., ...]. The filler keeps the patch well under the full size.
+    string filler = "<p class=\"filler\" style=\"padding:4px;margin:2px;color:#999\">lorem ipsum dolor sit amet</p><p class=\"filler\" style=\"padding:4px;margin:2px;color:#999\">consectetur adipiscing elit</p>";
+    string old = fmt.format(ctx.allocator, "<div>{}<span>Hello</span>{}</div>", [fmt.s(filler), fmt.s(filler)]).expect("oom");
+    defer mem.free_slice(ctx.allocator, @slice(old.ptr as mut u8*, old.len));
+    string next = fmt.format(ctx.allocator, "<div>{}<span>Howdy</span>{}</div>", [fmt.s(filler), fmt.s(filler)]).expect("oom");
+    defer mem.free_slice(ctx.allocator, @slice(next.ptr as mut u8*, next.len));
+
+    // `<div>`, 4 filler, `<span>`, `</span>`, 4 filler, `</div>` = 12 chunks; the changed one is index 5.
+    mut string patch = web.diff_fragments(ctx.allocator, old, next, 12);
+    assert(patch.len > 0 && patch[0] == 'P', "same chunk count yields a patch");
+    assert(string.eq(patch, "P5\x011\x01<span>Howdy\x02"), "only the changed chunk is sent");
+    mem.free_slice(ctx.allocator, @slice(patch.ptr as mut u8*, patch.len));
+
+    // A client whose chunk count differs from the server's copy must get the whole fragment.
+    string stale = web.diff_fragments(ctx.allocator, old, next, 3);
+    assert(stale.len == 0, "stale client falls back to full");
+    string first = web.diff_fragments(ctx.allocator, "", next, 0);
+    assert(first.len == 0, "no previous fragment falls back to full");
+}
+
+test "ui.store memory store sets, gets, removes and counts keys" {
+    mut Cx cx = Cx.create(ctx.allocator, Theme.dark());
+    defer cx.destroy();
+    cx.begin_frame(100.0, 100.0, 1.0, 1.0 / 60.0);
+
+    mut store.Store* s = store.open_memory();
+    assert(!s.persistent, "memory store is not persistent");
+    assert(s.len() == 0, "starts empty");
+    assert(!s.has("name"), "missing key");
+    Option<string> missing = s.get("name", &mut cx);
+    assert(missing.is_none(), "missing key reads none");
+
+    bool ok1 = s.set("name", "ada");
+    bool ok2 = s.set("zeta", "z");
+    assert(ok1 && ok2, "set two keys");
+    assert(s.len() == 2, "two keys");
+    assert(s.has("name"), "key present");
+    string name = s.get("name", &mut cx).unwrap();
+    assert_eq(name, "ada");
+    string fb = s.get_or("nope", "fallback", &mut cx);
+    assert_eq(fb, "fallback");
+
+    bool ok3 = s.set("name", "grace");
+    assert(ok3, "overwrite");
+    string name2 = s.get("name", &mut cx).unwrap();
+    assert_eq(name2, "grace");
+    assert(s.len() == 2, "overwrite keeps the count");
+
+    string k0 = s.key_at(0, &mut cx).unwrap();
+    string k1 = s.key_at(1, &mut cx).unwrap();
+    assert_eq(k0, "name");
+    assert_eq(k1, "zeta");
+    Option<string> past = s.key_at(2, &mut cx);
+    assert(past.is_none(), "past the end");
+
+    bool removed = s.remove("name");
+    bool removed_again = s.remove("name");
+    assert(removed, "remove existing");
+    assert(!removed_again, "remove missing");
+    assert(s.len() == 1, "one left");
+    s.clear();
+    assert(s.len() == 0, "cleared");
+    s.close();
+}
+
+test "ui.store typed helpers round trip and fall back" {
+    mut store.Store* s = store.open_memory();
+    assert_eq(s.get_i64("n", 7), 7 as i64);
+    bool a = s.set_i64("n", -42);
+    assert(a, "set i64");
+    assert_eq(s.get_i64("n", 0), -42 as i64);
+    bool b = s.set_f64("ratio", 0.25);
+    assert(b, "set f64");
+    assert(math.abs(s.get_f64("ratio", 0.0) - 0.25) < 0.000001, "f64 round trip");
+    assert(!s.get_bool("flag", false), "bool default");
+    bool c = s.set_bool("flag", true);
+    assert(c, "set bool");
+    assert(s.get_bool("flag", false), "bool true");
+    bool d = s.set("junk", "not a number");
+    assert(d, "set text");
+    assert_eq(s.get_i64("junk", 5), 5 as i64);
+    assert(s.get_bool("junk", true), "unrecognised bool keeps the fallback");
+
+    // Empty and oversized keys are rejected instead of corrupting anything.
+    bool empty_ok = s.set("", "x");
+    assert(!empty_ok, "empty key");
+    mut u8[600] long_key = [];
+    for (i in 0..600) { long_key[i] = 'k'; }
+    bool long_ok = s.set(string.from_bytes(long_key), "x");
+    assert(!long_ok, "key over MAX_KEY_LEN");
+    s.close();
+}
+
+test "ui.store file store persists across reopen and falls back to memory when locked" {
+    string dir = fmt.format(ctx.allocator, "{}/vx-ui-store-test-{}", [fmt.s(fs.temp_dir()), fmt.u(process.current_pid() as u64)]).expect("oom");
+    assert(fs.make_dir_all(dir).is_ok(), "temp dir");
+    string path = fmt.format(ctx.allocator, "{}/prefs.kv", [fmt.s(dir)]).expect("oom");
+
+    mut store.Store* a = store.open_file(path);
+    assert(a.persistent, "file store reports persistent");
+    bool w1 = a.set("theme", "dark");
+    bool w2 = a.set_i64("launches", 3);
+    assert(w1 && w2, "writes");
+    a.close();
+
+    mut store.Store* b = store.open_file(path);
+    assert(b.persistent, "reopened");
+    string theme = b.get_in("theme", ctx.allocator).unwrap();
+    assert_eq(theme, "dark");
+    assert_eq(b.get_i64("launches", 0), 3 as i64);
+
+    // A second open of the same file while it is held falls back to memory instead of failing.
+    mut store.Store* c = store.open_file(path);
+    assert(!c.persistent, "locked file falls back to memory");
+    Option<string> none_val = c.get_in("theme", ctx.allocator);
+    assert(none_val.is_none(), "fallback starts empty");
+    c.close();
+    b.close();
+
+    _ = fs.remove(path);
+    _ = fs.remove_dir(dir);
+    assert_eq(store.sanitize_id("My App: v2!"), "My_App__v2_");
+    assert_eq(store.sanitize_id(""), "app");
 }

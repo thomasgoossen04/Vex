@@ -1,0 +1,201 @@
+/// Shared mutable state for every live demo in the docs app.
+module state;
+
+import ui.color.Color;
+import ui.controls.TextField;
+import ui.cx.Cx;
+import ui.store;
+import ui.theme.Theme;
+import uic;
+
+/// Number of `Preview | Code` toggles (one slot per demo frame).
+pub usize DEMO_SLOTS = 96;
+
+pub u32 ACT_TOGGLE_THEME = 1;
+pub u32 ACT_CLOSE_MODAL = 2;
+pub u32 ACT_OPEN_PALETTE = 3;
+pub u32 ACT_CLOSE_DRAWER = 4;
+
+/// All demo state: navigation, per-demo tab toggles and the values the live components edit.
+pub struct Demo {
+    pub usize page;
+    pub bool dark;
+    pub usize[96] tabs;
+    pub int btn_clicks;
+    pub bool check_strict;
+    pub bool check_b;
+    pub bool switch_a;
+    pub bool switch_b;
+    pub f32 slider_val;
+    pub f32 slider_b;
+    pub TextField workspace_input;
+    pub TextField search_field;
+    pub TextField palette_query;
+    pub usize select_idx;
+    pub bool select_open;
+    pub usize radio_idx;
+    pub i64 workers_qty;
+    pub bool[3] toolbar_flags;
+    pub bool chip_wasm;
+    pub bool chip_gpu;
+    pub bool chip_ssr;
+    pub usize demo_tab;
+    pub usize demo_seg;
+    pub bool acc_a;
+    pub bool acc_b;
+    pub usize pager_idx;
+    pub usize wizard_step;
+    pub bool modal_open;
+    pub bool drawer_open;
+    pub bool palette_open;
+    pub bool alert_open;
+    pub bool toast_visible;
+    pub string last_menu_action;
+    pub bool tree_root_open;
+    pub bool tree_src_open;
+    pub usize tree_selected;
+    pub usize log_filter;
+    pub usize accent_idx;
+    pub bool custom_accent;
+    pub usize theme_preset;
+    pub f32 theme_radius;
+    pub usize theme_density;
+    pub bool notif_1;
+    pub bool notif_2;
+    pub usize md_item;
+    pub f32 glow_intensity;
+    pub TextField storage_note;
+    pub bool storage_loaded;
+    pub i64 visits_local;
+    pub i64 visits_session;
+}
+
+/// Fresh state with the same defaults the previews are documented with.
+pub Demo Demo.create() {
+    return Demo {
+        page: 0,
+        dark: true,
+        btn_clicks: 0,
+        check_strict: true,
+        check_b: false,
+        switch_a: true,
+        switch_b: false,
+        slider_val: 68.0,
+        slider_b: 35.0,
+        workspace_input: TextField.with_text(ctx.allocator, "docs-ws", "vex-studio").placeholder("Workspace"),
+        search_field: TextField.create(ctx.allocator, "docs-srch").placeholder("Filter components..."),
+        palette_query: TextField.create(ctx.allocator, "docs-pal").placeholder("Type a command or page..."),
+        select_idx: 0,
+        select_open: false,
+        radio_idx: 0,
+        workers_qty: 4,
+        toolbar_flags: [true, false, true],
+        chip_wasm: true,
+        chip_gpu: true,
+        chip_ssr: true,
+        demo_tab: 0,
+        demo_seg: 1,
+        acc_a: true,
+        acc_b: false,
+        pager_idx: 1,
+        wizard_step: 2,
+        modal_open: false,
+        drawer_open: false,
+        palette_open: false,
+        alert_open: false,
+        toast_visible: true,
+        last_menu_action: "None yet",
+        tree_root_open: true,
+        tree_src_open: true,
+        tree_selected: 2,
+        log_filter: 0,
+        accent_idx: 0,
+        custom_accent: false,
+        theme_preset: 0,
+        theme_radius: 6.0,
+        theme_density: 1,
+        notif_1: true,
+        notif_2: true,
+        md_item: 0,
+        glow_intensity: 0.78,
+        storage_note: TextField.create(ctx.allocator, "docs-note").placeholder("Type something, then reload the page"),
+        visits_local: 0,
+        visits_session: 0,
+    };
+}
+
+/// The accent swatches shared by the theme editor and the color picker docs.
+pub Color[8] accent_swatches() {
+    return [
+        Color.hex(0xE57B50), Color.hex(0x3B82F6), Color.hex(0x88C0D0), Color.hex(0x46A758),
+        Color.hex(0xFABD2F), Color.hex(0xF97316), Color.hex(0xEC4899), Color.hex(0xE5484D),
+    ];
+}
+
+/// Name of the `uic` preset function for `idx` (used by the theme editor's live snippet).
+pub string preset_fn_name(usize idx) {
+    if (idx == 1) { return "uic.vex_docs_light()"; }
+    if (idx == 8) { return "uic.geist_dark()"; }
+    if (idx == 9) { return "uic.geist_light()"; }
+    if (idx == 2) { return "uic.catppuccin_mocha()"; }
+    if (idx == 3) { return "uic.tokyo_night()"; }
+    if (idx == 4) { return "uic.nord()"; }
+    if (idx == 5) { return "uic.dracula()"; }
+    if (idx == 6) { return "uic.rose_pine()"; }
+    if (idx == 7) { return "uic.gruvbox_dark()"; }
+    return "uic.vex_docs_dark()";
+}
+
+/// Build the active theme from the preset, accent, radius and density the editor tracks.
+pub Theme build_theme(Demo* d) {
+    mut Theme t = uic.vex_docs_dark();
+    if (d.theme_preset == 1) { t = uic.vex_docs_light(); }
+    else if (d.theme_preset == 8) { t = uic.geist_dark(); }
+    else if (d.theme_preset == 9) { t = uic.geist_light(); }
+    else if (d.theme_preset == 2) { t = uic.catppuccin_mocha(); }
+    else if (d.theme_preset == 3) { t = uic.tokyo_night(); }
+    else if (d.theme_preset == 4) { t = uic.nord(); }
+    else if (d.theme_preset == 5) { t = uic.dracula(); }
+    else if (d.theme_preset == 6) { t = uic.rose_pine(); }
+    else if (d.theme_preset == 7) { t = uic.gruvbox_dark(); }
+    Color[8] accents = accent_swatches();
+    if (d.custom_accent && d.accent_idx < 8) { t = t.with_accent(accents[d.accent_idx]); }
+    t = t.with_radius(d.theme_radius);
+    if (d.theme_density == 0) { t = t.with_density(26.0, 13.0); }
+    else if (d.theme_density == 2) { t = t.with_density(36.0, 15.0); }
+    else { t = t.with_density(30.0, 14.0); }
+    return t;
+}
+
+/// Restore what the user saved last time (theme, note) and count this visit. Runs once, on the first frame.
+pub void load_saved(mut Demo* d, mut Cx* cx) {
+    d.storage_loaded = true;
+    mut store.Store* local = store.local();
+    mut store.Store* session = store.session();
+    d.visits_local = local.get_i64("docs.visits", 0) + 1;
+    _ = local.set_i64("docs.visits", d.visits_local);
+    d.visits_session = session.get_i64("docs.opens", 0) + 1;
+    _ = session.set_i64("docs.opens", d.visits_session);
+    d.storage_note.set_text(local.get_or("docs.note", "", cx));
+
+    i64 preset = local.get_i64("docs.theme_preset", -1);
+    if (preset >= 0 && preset <= 9) {
+        d.theme_preset = preset as usize;
+        d.dark = d.theme_preset != 1 && d.theme_preset != 9;
+        d.custom_accent = local.get_bool("docs.custom_accent", false);
+        d.accent_idx = local.get_i64("docs.accent_idx", 0) as usize;
+        d.theme_radius = local.get_f64("docs.theme_radius", d.theme_radius as f64) as f32;
+        d.theme_density = local.get_i64("docs.theme_density", d.theme_density as i64) as usize;
+        cx.set_theme(build_theme(d));
+    }
+}
+
+/// Save the theme choices so they survive a reload.
+pub void save_theme(Demo* d) {
+    mut store.Store* local = store.local();
+    _ = local.set_i64("docs.theme_preset", d.theme_preset as i64);
+    _ = local.set_bool("docs.custom_accent", d.custom_accent);
+    _ = local.set_i64("docs.accent_idx", d.accent_idx as i64);
+    _ = local.set_f64("docs.theme_radius", d.theme_radius as f64);
+    _ = local.set_i64("docs.theme_density", d.theme_density as i64);
+}

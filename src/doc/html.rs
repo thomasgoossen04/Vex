@@ -82,7 +82,7 @@ pub fn render(set: &DocSet) -> String {
 </header>
 <div class="layout">
 <div class="sidebar" id="sidebar" role="navigation" aria-label="Modules">
-<p class="nav-label">Modules</p>
+{links_nav}<p class="nav-label">Modules</p>
 {tree}
 <p class="nav-label">Language</p>
 {spec_tree}
@@ -108,6 +108,7 @@ pub fn render(set: &DocSet) -> String {
         mono = base64(MONO),
         pico = PICO_CSS,
         css = DOCS_CSS,
+        links_nav = r.links_nav(),
         tree = r.tree(),
         spec_tree = spec_tree(),
         js = DOCS_JS,
@@ -141,6 +142,19 @@ impl Renderer<'_> {
     }
 
     /// The sidebar module tree, nested by dotted name.
+    /// Sidebar block for `DocOptions::links` (empty when there are none).
+    fn links_nav(&self) -> String {
+        if self.set.options.links.is_empty() {
+            return String::new();
+        }
+        let mut out = String::from("<p class=\"nav-label\">Related</p><div class=\"tree\"><ul>");
+        for l in &self.set.options.links {
+            let _ = write!(out, "<li class=\"leaf\"><a class=\"chapter\" href=\"{}\" title=\"{}\">{} &#8599;</a></li>", escape(&l.href), escape(&l.summary), escape(&l.title));
+        }
+        out.push_str("</ul></div>");
+        out
+    }
+
     fn tree(&self) -> String {
         #[derive(Default)]
         struct Node {
@@ -198,6 +212,13 @@ impl Renderer<'_> {
             && let Some(doc) = &set.ast.module(set.modules[mi].id).doc
         {
             let _ = writeln!(out, "<div class=\"doc lead\">{}</div>", self.markdown(mi, doc));
+        }
+        if !set.options.links.is_empty() {
+            out.push_str("<section class=\"group\"><h2 class=\"group-title\" id=\"home/related\">Related</h2>\n<table class=\"index\"><tbody>\n");
+            for l in &set.options.links {
+                let _ = writeln!(out, "<tr><td><a href=\"{}\">{} &#8599;</a></td><td>{}</td></tr>", escape(&l.href), escape(&l.title), escape(&l.summary));
+            }
+            out.push_str("</tbody></table></section>\n");
         }
         out.push_str("<section class=\"group\"><h2 class=\"group-title\" id=\"home/modules\">Modules</h2>\n<table class=\"index\"><tbody>\n");
         for m in &set.modules {

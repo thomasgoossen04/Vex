@@ -27,6 +27,31 @@ pub struct DocOptions {
     pub version: Option<String>,
     /// Also document non-`pub` items and fields (`--private`).
     pub private: bool,
+    /// Links to related pages (other packages, interactive demos), shown in the sidebar and on the home page.
+    pub links: Vec<DocLink>,
+}
+
+/// A link to a page outside this one (`vex docs --link TITLE=HREF[=SUMMARY]`).
+#[derive(Clone, Debug, Default)]
+pub struct DocLink {
+    pub title: String,
+    /// URL or path, relative to the page.
+    pub href: String,
+    /// One line shown next to the link on the home page (may be empty).
+    pub summary: String,
+}
+
+impl DocLink {
+    /// Parses `TITLE=HREF` or `TITLE=HREF=SUMMARY`.
+    pub fn parse(spec: &str) -> Result<DocLink, String> {
+        let mut parts = spec.splitn(3, '=');
+        let title = parts.next().unwrap_or("").trim();
+        let href = parts.next().unwrap_or("").trim();
+        if title.is_empty() || href.is_empty() {
+            return Err(format!("invalid link `{spec}`: expected TITLE=HREF[=SUMMARY]"));
+        }
+        Ok(DocLink { title: title.to_string(), href: href.to_string(), summary: parts.next().unwrap_or("").trim().to_string() })
+    }
 }
 
 /// Kind of a documented item, in the order the page lists them.

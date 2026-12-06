@@ -1,0 +1,379 @@
+/// Data display & overlays: compact tables, empty states, modal dialogs, and toasts.
+module uic.data;
+
+import std.fmt;
+import std.math;
+import ui.color.Color;
+import ui.cx;
+import ui.cx.Cx;
+import ui.element.Element;
+import ui.event.CursorIcon;
+import ui.event.ElementId;
+import ui.style.Align;
+import ui.style.Justify;
+import ui.style.Visual;
+import ui.theme.Theme;
+import uic.badge as badge_mod;
+import uic.icons as icons_mod;
+import uic.icons.LucideIcon;
+import uic.tokens;
+import uic.tokens.Size;
+import uic.tokens.Tone;
+
+/// Compact table header row with fixed column widths (`widths[i] <= 0.0` uses `.grow(1.0)`).
+pub mut Element* table_header(string[] cols, f32[] widths) {
+    mut Cx* c = cx.current();
+    Theme* t = c.theme();
+    mut Element* row = cx.row()
+        .full_width()
+        .height(30.0)
+        .padding_xy(12.0, 0.0)
+        .gap(12.0)
+        .align(Align.Center)
+        .background(t.panel);
+
+    for (i, col in cols) {
+        mut Element* cell = cx.label(col).text_size(11.5).text_color(t.text_muted);
+        if (i < widths.len && widths[i] > 0.0) {
+            cell = cell.width(widths[i]);
+        } else {
+            cell = cell.grow(1.0);
+        }
+        row = row.child(cell);
+    }
+    return row;
+}
+
+/// Compact table body row with hairline top border and optional subtle zebra striping.
+pub mut Element* table_row(string[] cells, f32[] widths, bool striped) {
+    mut Cx* c = cx.current();
+    Theme* t = c.theme();
+    mut Color bg = t.surface;
+    if (striped) {
+        bg = t.panel.with_alpha(0.45);
+    }
+    mut Element* row = cx.row()
+        .full_width()
+        .padding_xy(12.0, 8.0)
+        .gap(12.0)
+        .align(Align.Center)
+        .background(bg);
+
+    for (i, text in cells) {
+        mut Color fg = t.text_muted;
+        if (i == 0) { fg = t.text; }
+        mut Element* cell = cx.label(text).text_size(12.5).text_color(fg);
+        if (i < widths.len && widths[i] > 0.0) {
+            cell = cell.width(widths[i]);
+        } else {
+            cell = cell.grow(1.0);
+        }
+        row = row.child(cell);
+    }
+    return cx.column()
+        .full_width()
+        .children([
+            cx.div().full_width().height(1.0).background(t.border),
+            row,
+        ]);
+}
+
+/// Centered empty-state panel with title, muted description, and optional action element.
+pub mut Element* empty_state(string title, string description, mut Element? action) {
+    mut Cx* c = cx.current();
+    Theme* t = c.theme();
+    mut Element* box = cx.column()
+        .full_width()
+        .padding(28.0)
+        .gap(8.0)
+        .align(Align.Center)
+        .justify(Justify.Center)
+        .rounded(t.corner_radius + 2.0)
+        .background(t.surface)
+        .border(1.0, t.border)
+        .children([
+            cx.label(title).text_size(15.0).text_color(t.text),
+            cx.label(description).text_size(12.5).text_color(t.text_muted),
+        ]);
+    if (mut Element* act = action) {
+        box = box.child(cx.div().height(4.0)).child(act);
+    }
+    return box;
+}
+
+/// Full-viewport dimmed backdrop centering a modal `dialog` element (place inside a `full_size()` root).
+pub mut Element* modal_backdrop(mut Element* dialog) {
+    return cx.column()
+        .absolute(0.0, 0.0)
+        .full_size()
+        .align(Align.Center)
+        .justify(Justify.Center)
+        .background(Color.rgba(0.0, 0.0, 0.0, 0.62))
+        .child(dialog);
+}
+
+/// Elevated modal dialog card (`420px` wide) with title, description, body, and right-aligned footer.
+pub mut Element* dialog_card(string title, string description, mut Element* body, mut Element* footer) {
+    mut Cx* c = cx.current();
+    Theme* t = c.theme();
+    return cx.column()
+        .width(420.0)
+        .padding(20.0)
+        .gap(14.0)
+        .rounded(t.corner_radius + 4.0)
+        .background(t.surface)
+        .border(1.0, t.border_strong)
+        .children([
+            cx.column().gap(4.0).children([
+                cx.label(title).text_size(16.0).text_color(t.text),
+                cx.label(description).text_size(12.5).text_color(t.text_muted),
+            ]),
+            body,
+            cx.row().full_width().justify(Justify.End).gap(8.0).child(footer),
+        ]);
+}
+
+/// Compact toast notification card with semantic status stripe.
+pub mut Element* toast(string title, string message, Tone tone) {
+    mut Cx* c = cx.current();
+    Theme* t = c.theme();
+    Color fg = tokens.tone_color(t, tone);
+    Color bd = tokens.tone_border(t, tone);
+    return cx.row()
+        .padding_xy(12.0, 10.0)
+        .gap(10.0)
+        .align(Align.Center)
+        .rounded(t.corner_radius + 2.0)
+        .background(t.surface)
+        .border(1.0, bd)
+        .children([
+            cx.div().size(8.0, 8.0).rounded(4.0).background(fg),
+            cx.column().gap(2.0).children([
+                cx.label(title).text_size(13.0).text_color(t.text),
+                cx.label(message).text_size(12.0).text_color(t.text_muted),
+            ]),
+        ]);
+}
+
+/// Indented collapsible tree / file-explorer item. Toggles `*expanded` when `has_children` is true and clicked.
+pub mut Element* tree_item(
+    string id_name,
+    string label,
+    usize depth,
+    bool has_children,
+    mut bool* expanded,
+    bool selected
+) {
+    mut Cx* c = cx.current();
+    Theme* t = c.theme();
+    ElementId eid = ElementId.from_str(id_name);
+
+    f32 indent = 8.0 + (depth as f32) * 16.0;
+    mut Color bg = Color.transparent();
+    mut Color fg = t.text_muted;
+    if (selected) {
+        bg = t.control;
+        fg = t.text;
+    }
+
+    mut Element* icon_slot = icons_mod.lucide_muted(LucideIcon.File, 13.0);
+    if (has_children) {
+        mut LucideIcon chev = LucideIcon.ChevronRight;
+        if (*expanded) { chev = LucideIcon.ChevronDown; }
+        icon_slot = cx.row().gap(4.0).align(Align.Center).children([
+            icons_mod.lucide_muted(chev, 12.0),
+            icons_mod.lucide_muted(LucideIcon.Folder, 13.0),
+        ]);
+    }
+
+    mut Element* row = cx.row()
+        .element_id(eid)
+        .full_width()
+        .height(26.0)
+        .padding_xy(8.0, 0.0)
+        .gap(6.0)
+        .align(Align.Center)
+        .rounded(t.corner_radius - 1.0)
+        .background(bg)
+        .hover(Visual.new().with_background(t.panel))
+        .cursor(CursorIcon.Pointer)
+        .selectable(false)
+        .focusable()
+        .children([
+            cx.div().width(indent).height(1.0),
+            icon_slot,
+            cx.label(label).text_size(12.5).text_color(fg).selectable(false),
+        ]);
+    c.apply_interaction(row);
+    if (row.clicked() && has_children) {
+        *expanded = !(*expanded);
+    }
+    return row;
+}
+
+/// Two-column property inspector / key-value row with a custom value element.
+pub mut Element* kv_row(string key, mut Element* value_el) {
+    mut Cx* c = cx.current();
+    Theme* t = c.theme();
+    return cx.row()
+        .full_width()
+        .padding_xy(0.0, 6.0)
+        .gap(12.0)
+        .align(Align.Center)
+        .children([
+            cx.label(key).width(140.0).text_size(12.5).text_color(t.text_muted),
+            cx.row().grow(1.0).align(Align.Center).child(value_el),
+        ]);
+}
+
+/// Two-column property inspector row for plain text values.
+pub mut Element* kv_text(string key, string value) {
+    mut Cx* c = cx.current();
+    Theme* t = c.theme();
+    return kv_row(key, cx.label(value).text_size(12.5).text_color(t.text));
+}
+
+/// Shimmering skeleton placeholder bar (width <= 0.0 uses `full_width()`).
+pub mut Element* skeleton(f32 width, f32 height, f32 radius) {
+    mut Cx* c = cx.current();
+    Theme* t = c.theme();
+    f32 pulse = 0.55 + 0.35 * (0.5 + 0.5 * (math.sin(c.elapsed_time * 3.0) as f32));
+    mut Element* box = cx.div()
+        .height(height)
+        .rounded(radius)
+        .background(t.control)
+        .opacity(pulse);
+    if (width > 0.0) {
+        box = box.width(width);
+    } else {
+        box = box.full_width();
+    }
+    return box;
+}
+
+/// Pre-composed skeleton loading card with avatar + three pulsing text bars.
+pub mut Element* skeleton_card() {
+    mut Cx* c = cx.current();
+    Theme* t = c.theme();
+    return cx.row()
+        .full_width()
+        .padding(14.0)
+        .gap(12.0)
+        .align(Align.Center)
+        .rounded(t.corner_radius + 2.0)
+        .background(t.surface)
+        .border(1.0, t.border)
+        .children([
+            skeleton(34.0, 34.0, 17.0),
+            cx.column().grow(1.0).gap(7.0).children([
+                skeleton(160.0, 12.0, 4.0),
+                skeleton(0.0, 10.0, 4.0),
+                skeleton(210.0, 10.0, 4.0),
+            ]),
+        ]);
+}
+
+/// Row of compact avatars with an optional `+N` overflow counter when `initials.len > max_visible`.
+pub mut Element* avatar_group(string[] initials, Tone[] tones, usize max_visible, Size sz) {
+    mut Cx* c = cx.current();
+    Theme* t = c.theme();
+    mut Element* row = cx.row().gap(4.0).align(Align.Center);
+    mut usize show = initials.len;
+    if (max_visible > 0 && show > max_visible) { show = max_visible; }
+    for (i in 0..show) {
+        mut Tone tn = Tone.Accent;
+        if (i < tones.len) { tn = tones[i]; }
+        row = row.child(badge_mod.avatar(initials[i], tn, sz));
+    }
+    if (initials.len > show) {
+        string more = c.fmt("+{}", [fmt.u((initials.len - show) as u64)]);
+        row = row.child(badge_mod.avatar(more, Tone.Neutral, sz));
+    }
+    _ = t;
+    return row;
+}
+
+/// Vertical activity feed / timeline item with status dot, connector line, description, and timestamp.
+pub mut Element* timeline_item(
+    string title,
+    string description,
+    string timestamp,
+    Tone tone,
+    bool is_last
+) {
+    mut Cx* c = cx.current();
+    Theme* t = c.theme();
+    Color dot_c = tokens.tone_color(t, tone);
+
+    mut Element* rail = cx.column().width(14.0).align(Align.Center).gap(4.0).child(
+        cx.div().size(8.0, 8.0).rounded(4.0).background(dot_c)
+    );
+    if (!is_last) {
+        rail = rail.child(cx.div().width(1.5).height(26.0).background(t.border));
+    }
+
+    return cx.row()
+        .full_width()
+        .gap(10.0)
+        .align(Align.Start)
+        .children([
+            rail,
+            cx.column().grow(1.0).gap(2.0).children([
+                cx.row().full_width().justify(Justify.SpaceBetween).align(Align.Center).children([
+                    cx.label(title).text_size(13.0).text_color(t.text),
+                    cx.label(timestamp).text_size(11.5).text_color(t.text_muted),
+                ]),
+                cx.label(description).text_size(12.0).text_color(t.text_muted),
+            ]),
+        ]);
+}
+
+/// Full-width semantic announcement banner with optional right-side action element.
+pub mut Element* banner(string text, Tone tone, mut Element? action) {
+    mut Cx* c = cx.current();
+    Theme* t = c.theme();
+    Color fg = tokens.tone_color(t, tone);
+    Color bg = tokens.tone_surface(t, tone);
+    Color bd = tokens.tone_border(t, tone);
+
+    mut Element* bar = cx.row()
+        .full_width()
+        .padding_xy(14.0, 8.0)
+        .gap(12.0)
+        .align(Align.Center)
+        .justify(Justify.SpaceBetween)
+        .rounded(t.corner_radius)
+        .background(bg)
+        .border(1.0, bd)
+        .child(cx.label(text).text_size(12.5).text_color(fg));
+    if (mut Element* act = action) {
+        bar = bar.child(act);
+    }
+    return bar;
+}
+
+/// Full-width window / page topbar with title, optional badge, and right-aligned controls.
+pub mut Element* topbar(string title, string badge_text, mut Element? right) {
+    mut Cx* c = cx.current();
+    Theme* t = c.theme();
+    mut Element* left = cx.row().gap(8.0).align(Align.Center).child(
+        cx.label(title).text_size(14.0).text_color(t.text)
+    );
+    if (badge_text.len > 0) {
+        left = left.child(badge_mod.badge(badge_text, Tone.Accent));
+    }
+    mut Element* bar = cx.row()
+        .full_width()
+        .height(44.0)
+        .padding_xy(14.0, 0.0)
+        .align(Align.Center)
+        .justify(Justify.SpaceBetween)
+        .rounded(t.corner_radius)
+        .background(t.surface)
+        .border(1.0, t.border)
+        .child(left);
+    if (mut Element* r = right) {
+        bar = bar.child(r);
+    }
+    return bar;
+}

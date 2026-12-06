@@ -5,7 +5,11 @@
 module ui.font;
 
 @c_import("vx_font.h") as vf;
+import std.core.*;
+import std.fs;
+import std.io.IoError;
 import std.math;
+import std.mem;
 import std.string;
 import ui.geom.Size;
 
@@ -21,10 +25,41 @@ pub usize GLYPH_COUNT = 95;
 /// Embedded Inter Medium TrueType font bytes.
 u8[] INTER_TTF = @embed("assets/Inter-Medium.ttf");
 
-/// Global lazily-baked Inter font atlas.
+/// Global lazily-baked active font atlas (Inter Medium by default).
 mut vf.vx_font_atlas g_atlas;
+/// Monotonic counter incremented whenever the active font changes (so GPU backends re-upload the atlas).
+mut u64 g_font_gen = 1;
 
-/// Ensure the embedded Inter font atlas is baked and return a read-only pointer to it.
+/// Current font generation counter.
+pub u64 generation() {
+    return g_font_gen;
+}
+
+/// Replace the active TrueType font from in-memory `.ttf` / `.otf` bytes (e.g. `@embed("MyFont.ttf")`).
+/// Returns `true` if the font was parsed and baked successfully.
+pub bool set_custom_ttf(u8[] ttf_bytes) {
+    if (ttf_bytes.len < 64) { return false; }
+    if (vf.vx_font_bake(ttf_bytes.ptr, &mut g_atlas) != 0) {
+        g_font_gen += 1;
+        return true;
+    }
+    return false;
+}
+
+/// Load a custom TrueType font (`.ttf` / `.otf`) from disk and bake it into the UI glyph atlas.
+pub Result<bool, IoError> load_ttf_file(string file_path) {
+    mut u8[] data = try fs.read_all(file_path, ctx.allocator);
+    defer mem.free_slice(ctx.allocator, data);
+    return ok(set_custom_ttf(data));
+}
+
+/// Restore the built-in embedded Inter Medium font.
+pub void reset_default() {
+    _ = vf.vx_font_bake(INTER_TTF.ptr, &mut g_atlas);
+    g_font_gen += 1;
+}
+
+/// Ensure the active font atlas is baked and return a read-only pointer to it.
 vf.vx_font_atlas* ensure_atlas() {
     if (g_atlas.ready == 0) {
         _ = vf.vx_font_bake(INTER_TTF.ptr, &mut g_atlas);

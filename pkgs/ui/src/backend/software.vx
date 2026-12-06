@@ -24,6 +24,8 @@ import ui.backend.BackendError;
 import ui.backend.FrameInfo;
 import ui.draw.DrawCmd;
 import ui.draw.DrawList;
+import ui.draw.IconCmd;
+import ui.draw.IconStroke;
 import ui.draw.QuadCmd;
 import ui.draw.ShaderCmd;
 import ui.draw.TextCmd;
@@ -324,6 +326,74 @@ void raster_shader_band(
     }
 }
 
+/// Rasterize a 24x24 vector stroke icon inside horizontal band `[band_y0, band_y1)`.
+void raster_icon_band(
+    mut u8[] pixels,
+    u32 fb_w,
+    u32 band_y0,
+    u32 band_y1,
+    IconCmd ic,
+    Rect clip,
+    f32 scale
+) {
+    if (ic.count == 0 || ic.color.a <= 0.0 || ic.bounds.width <= 0.0 || ic.bounds.height <= 0.0) { return; }
+    f32 ox = ic.bounds.x * scale;
+    f32 oy = ic.bounds.y * scale;
+    f32 sx = (ic.bounds.width * scale) / 24.0;
+    f32 sy = (ic.bounds.height * scale) / 24.0;
+    f32 half_sw = math.max_f(0.55, ic.stroke_width * 0.5 * math.min_f(sx, sy));
+    f32 pad = half_sw + 1.5;
+
+    f32 bx0 = math.max_f(ox - pad, clip.x);
+    f32 by0 = math.max_f(math.max_f(oy - pad, clip.y), band_y0 as f32);
+    f32 bx1 = math.min_f(ox + ic.bounds.width * scale + pad, clip.right());
+    f32 by1 = math.min_f(math.min_f(oy + ic.bounds.height * scale + pad, clip.bottom()), band_y1 as f32);
+    if (bx1 <= bx0 || by1 <= by0) { return; }
+
+    u32 ix0 = math.max_f(bx0, 0.0) as u32;
+    u32 iy0 = math.max_f(by0, 0.0) as u32;
+    u32 ix1 = math.min_f(bx1, fb_w as f32) as u32;
+    u32 iy1 = by1 as u32;
+
+    for (py in iy0..iy1) {
+        f32 fy = (py as f32) + 0.5;
+        usize row_off = (py as usize) * (fb_w as usize) * 4;
+        for (px in ix0..ix1) {
+            f32 fx = (px as f32) + 0.5;
+            mut f32 best_d = 1000.0;
+            for (i in 0..ic.count) {
+                IconStroke st = ic.strokes[i];
+                mut f32 d = 1000.0;
+                if (st.kind == 0) {
+                    f32 ax = ox + st.a * sx;
+                    f32 ay = oy + st.b * sy;
+                    f32 bx = ox + st.c * sx;
+                    f32 by = oy + st.d * sy;
+                    f32 pax = fx - ax;
+                    f32 pay = fy - ay;
+                    f32 bax = bx - ax;
+                    f32 bay = by - ay;
+                    f32 denom = math.max_f(bax * bax + bay * bay, 0.0001);
+                    f32 h = math.clamp_f((pax * bax + pay * bay) / denom, 0.0, 1.0);
+                    f32 dx = pax - bax * h;
+                    f32 dy = pay - bay * h;
+                    d = math.sqrt(dx * dx + dy * dy) - half_sw;
+                } else {
+                    f32 dx = fx - (ox + st.a * sx);
+                    f32 dy = fy - (oy + st.b * sy);
+                    f32 rp = st.c * math.min_f(sx, sy);
+                    d = math.abs_f(math.sqrt(dx * dx + dy * dy) - rp) - half_sw;
+                }
+                if (d < best_d) { best_d = d; }
+            }
+            f32 cov = math.smoothstep(-0.6, 0.6, -best_d);
+            if (cov > 0.001) {
+                blend_pixel(pixels, row_off + (px as usize) * 4, ic.color.r, ic.color.g, ic.color.b, ic.color.a * cov);
+            }
+        }
+    }
+}
+
 /// Rasterize an entire `DrawList` into `self` using horizontal bands in parallel.
 pub void render(mut SoftwareSurface* self, DrawList* list) {
     u32 w = self.width;
@@ -375,6 +445,9 @@ pub void render(mut SoftwareSurface* self, DrawList* list) {
                 DrawCmd.Shader { shader } => {
                     raster_shader_band(fb, w, by0, by1, shader, cur_clip, scale);
                 },
+                DrawCmd.Icon { icon } => {
+                    raster_icon_band(fb, w, by0, by1, icon, cur_clip, scale);
+                },
                 DrawCmd.PushClip { clip } => {
                     Rect scaled = Rect.new(
                         clip.x * scale,
@@ -413,6 +486,7 @@ pub struct SoftwareBackend : Backend {
     f32 last_mouse_x;
     f32 last_mouse_y;
     Modifiers last_mods;
+    f32 ui_scale;
     List<UiEvent> queued;
 }
 
@@ -448,6 +522,12 @@ pub Result<SoftwareBackend, BackendError> SoftwareBackend.open(mut Allocator all
         return err(BackendError.InitFailed);
     }
 
+    mut f32 ui_scale = cfg.ui_scale;
+    if (ui_scale <= 0.0) {
+        if (cfg.headless) { ui_scale = 1.0; } else { ui_scale = 1.2; }
+    }
+    ui_scale = math.clamp_f(ui_scale, 0.5, 4.0);
+
     return ok(SoftwareBackend {
         open: true,
         surface: surf,
@@ -458,6 +538,7 @@ pub Result<SoftwareBackend, BackendError> SoftwareBackend.open(mut Allocator all
         presenter: presenter,
         last_frame: time.now(),
         dt: 1.0 / 60.0,
+        ui_scale: ui_scale,
         queued: list.create<UiEvent>(alloc),
     });
 }
@@ -563,7 +644,7 @@ void sw_sync_surface(mut SoftwareBackend* self) {
 
 void sw_translate_events(mut SoftwareBackend* self, window.Event[] raw, mut List<UiEvent>* out) {
     window.Extent2D sz = self.win.size();
-    f32 scale = math.max_f(self.win.scale_factor(), 1.0);
+    f32 scale = math.max_f(self.win.scale_factor(), 1.0) * self.ui_scale;
     mut f32 mx_scale = 1.0;
     mut f32 my_scale = 1.0;
     if (sz.width > 0) { mx_scale = ((self.surface.width as f32) / (sz.width as f32)) / scale; }
@@ -651,7 +732,7 @@ pub bool is_open(SoftwareBackend* self) {
 }
 
 pub FrameInfo frame_info(SoftwareBackend* self) {
-    f32 scale = math.max_f(self.win.scale_factor(), 1.0);
+    f32 scale = math.max_f(self.win.scale_factor(), 1.0) * self.ui_scale;
     return FrameInfo {
         width: (self.surface.width as f32) / scale,
         height: (self.surface.height as f32) / scale,

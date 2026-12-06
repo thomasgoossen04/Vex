@@ -1,0 +1,183 @@
+/// Documentation page building blocks (shadcn / MUI style): page titles, a live
+/// "Preview | Code" demo frame, and API reference tables.
+///
+/// Code samples live in `snippets.txt` as `### <id>` sections and are looked up by id, so the
+/// text shown on the Code tab is plain, unescaped Vex.
+module doc;
+
+import std.fmt;
+import std.string;
+import ui;
+import ui.cx;
+import ui.cx.Cx;
+import ui.element.Element;
+import ui.style.Align;
+import ui.style.Justify;
+import ui.theme.Theme;
+import uic;
+
+/// All code samples, `### id` header lines followed by the sample body.
+string SNIPPETS = @embed("snippets.txt");
+
+/// One row of an API reference table.
+pub struct Prop {
+    /// Parameter / field name.
+    string name;
+    /// Type as written in Vex.
+    string ty;
+    /// Default value, `""` renders as a dash, `"required"` for mandatory parameters.
+    string def;
+    /// Short description.
+    string desc;
+}
+
+/// Shorthand constructor for a `Prop` row.
+pub Prop p(string name, string ty, string def, string desc) {
+    return Prop { name: name, ty: ty, def: def, desc: desc };
+}
+
+/// Lines of the snippet `id` from `snippets.txt` (empty when missing), allocated in the frame arena.
+pub string[] snippet(string id) {
+    mut Cx* c = cx.current();
+    mut usize start = 0;
+    mut bool found = false;
+    mut usize pos = 0;
+    // Find "### <id>" at the start of a line.
+    while (pos < SNIPPETS.len) {
+        mut usize eol = pos;
+        while (eol < SNIPPETS.len && SNIPPETS[eol] != '\n') { eol += 1; }
+        string line = string.slice(SNIPPETS, pos, eol);
+        if (string.starts_with(line, "### ") && string.eq(string.trim(string.slice(line, 4, line.len)), id)) {
+            start = eol + 1;
+            found = true;
+            break;
+        }
+        pos = eol + 1;
+    }
+    if (!found || start >= SNIPPETS.len) {
+        mut string[] none = c.frame_arena.alloc_slice<string>(1);
+        none[0] = "// (no snippet)";
+        return none;
+    }
+    // Collect lines until the next header, dropping trailing blank lines.
+    mut usize n = 0;
+    mut usize last = 0;
+    mut usize p2 = start;
+    while (p2 < SNIPPETS.len) {
+        mut usize eol = p2;
+        while (eol < SNIPPETS.len && SNIPPETS[eol] != '\n') { eol += 1; }
+        string line = string.slice(SNIPPETS, p2, eol);
+        if (string.starts_with(line, "### ")) { break; }
+        n += 1;
+        if (line.len > 0) { last = n; }
+        p2 = eol + 1;
+    }
+    mut string[] out = c.frame_arena.alloc_slice<string>(last);
+    mut usize i = 0;
+    mut usize p3 = start;
+    while (i < last) {
+        mut usize eol = p3;
+        while (eol < SNIPPETS.len && SNIPPETS[eol] != '\n') { eol += 1; }
+        out[i] = string.slice(SNIPPETS, p3, eol);
+        i += 1;
+        p3 = eol + 1;
+    }
+    return out;
+}
+
+/// Page header: breadcrumb, large title and a lead paragraph.
+pub mut Element* page(string group, string title, string lead) {
+    return ui.column().full_width().gap(6.0).children([
+        uic.breadcrumb(["Docs", group, title]),
+        ui.div().height(4.0),
+        uic.heading(title, 1),
+        uic.lead(lead),
+    ]);
+}
+
+/// Section heading (`h2`) with a hairline underneath.
+pub mut Element* section(string title) {
+    return ui.column().full_width().gap(8.0).padding_xy(0.0, 6.0).children([
+        uic.heading(title, 2),
+        uic.separator(),
+    ]);
+}
+
+/// Section sub-heading with a short explanatory sentence.
+pub mut Element* sub(string title, string text) {
+    return ui.column().full_width().gap(2.0).children([
+        uic.heading(title, 3),
+        uic.muted(text),
+    ]);
+}
+
+/// A live demo frame with a `Preview | Code` toggle.
+///
+/// `tab` is persistent state (0 = preview, 1 = code), `id` selects the code sample in
+/// `snippets.txt` and namespaces the widget ids, `preview` is the real, interactive component.
+pub mut Element* demo(string id, mut usize* tab, mut Element* preview) {
+    mut Cx* c = cx.current();
+    Theme* t = c.theme();
+    string tab_id = c.fmt("{}-tab", [fmt.s(id)]);
+    mut Element* tb = uic.segmented(tab_id, ["Preview", "Code"], *tab);
+    if (tb.selected().is_some()) { *tab = tb.selected().unwrap(); }
+
+    mut Element* body = ui.column().full_width();
+    if (*tab == 0) {
+        body = ui.column()
+            .full_width()
+            .min_height(140.0)
+            .padding(24.0)
+            .gap(12.0)
+            .align(Align.Center)
+            .justify(Justify.Center)
+            .background(t.surface)
+            .child(preview);
+    } else {
+        body = ui.column().full_width().child(
+            uic.code_block_highlighted(c.fmt("{}-code", [fmt.s(id)]), "vex", snippet(id), false)
+        );
+    }
+
+    return ui.column()
+        .full_width()
+        .rounded(t.corner_radius + 2.0)
+        .border(1.0, t.border)
+        .clip()
+        .children([
+            ui.row()
+                .full_width()
+                .height(40.0)
+                .padding_xy(10.0, 0.0)
+                .align(Align.Center)
+                .justify(Justify.SpaceBetween)
+                .background(t.panel)
+                .children([tb, uic.muted(id)]),
+            ui.div().full_width().height(1.0).background(t.border),
+            body,
+        ]);
+}
+
+/// Static code sample (no preview), e.g. for installation steps.
+pub mut Element* code(string id, string lang) {
+    return uic.code_block_highlighted(id, lang, snippet(id), false);
+}
+
+/// API reference table: `Prop | Type | Default | Description`.
+pub mut Element* props_table(Prop[] rows) {
+    mut Cx* c = cx.current();
+    Theme* t = c.theme();
+    f32[4] w = [150.0, 190.0, 90.0, 0.0];
+    mut Element* col = ui.column()
+        .full_width()
+        .rounded(t.corner_radius + 2.0)
+        .border(1.0, t.border)
+        .clip()
+        .child(uic.table_header(["Prop", "Type", "Default", "Description"], w));
+    for (i, r in rows) {
+        mut string d = r.def;
+        if (d.len == 0) { d = "-"; }
+        col = col.child(uic.table_row([r.name, r.ty, d, r.desc], w, i % 2 == 1));
+    }
+    return col;
+}

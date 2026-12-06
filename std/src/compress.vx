@@ -21,7 +21,6 @@ import std.collections.list.List;
 import std.core.*;
 import std.hash;
 import std.io;
-import std.io.IoError;
 import std.mem;
 import std.mem.Allocator;
 

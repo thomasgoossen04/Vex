@@ -1,0 +1,160 @@
+/// Form and input component pages.
+module pages_input;
+
+import doc;
+import doc.p;
+import state.Demo;
+import std.fmt;
+import ui;
+import ui.cx.Cx;
+import ui.element.Element;
+import ui.style.Align;
+import uic;
+import uic.tokens.Tone;
+
+/// Checkbox page.
+pub mut Element* checkbox(mut Demo* d, mut Cx* cx) {
+    _ = cx;
+    return ui.column().full_width().gap(16.0).children([
+        doc.page("Components", "Checkbox", "A control that toggles a bool."),
+        doc.demo("checkbox-basic", &mut d.tabs[20], ui.column().gap(10.0).children([
+            uic.checkbox("Strict C23 warnings", &mut d.check_strict),
+            uic.checkbox("Treat warnings as errors", &mut d.check_b),
+        ])),
+        doc.section("API Reference"),
+        doc.props_table([
+            p("label", "string", "required", "Text beside the box."),
+            p("checked", "mut bool*", "required", "Bound state, flipped on click."),
+            p(".changed()", "bool", "", "True on the frame the value changed."),
+        ]),
+    ]);
+}
+
+/// Switch page.
+pub mut Element* switch_page(mut Demo* d, mut Cx* cx) {
+    _ = cx;
+    return ui.column().full_width().gap(16.0).children([
+        doc.page("Components", "Switch", "A spring-animated on/off toggle."),
+        doc.demo("switch-basic", &mut d.tabs[21], ui.column().gap(10.0).children([
+            uic.switch_toggle("Incremental rebuilds", &mut d.switch_a),
+            uic.switch_toggle("Telemetry", &mut d.switch_b),
+        ])),
+        doc.section("API Reference"),
+        doc.props_table([
+            p("label", "string", "required", "Text beside the switch."),
+            p("enabled", "mut bool*", "required", "Bound state."),
+            p(".changed()", "bool", "", "True on the frame the value changed."),
+        ]),
+    ]);
+}
+
+/// Slider and progress page.
+pub mut Element* slider(mut Demo* d, mut Cx* cx) {
+    string pct = cx.fmt("{:.0}%", [fmt.f(d.slider_val as f64)]);
+    return ui.column().full_width().gap(16.0).children([
+        doc.page("Components", "Slider", "Pick a value from a range, with a matching progress bar."),
+        doc.demo("slider-basic", &mut d.tabs[22], ui.column().width(420.0).gap(12.0).children([
+            ui.row().full_width().gap(12.0).align(Align.Center).children([
+                ui.label("Allocation").width(80.0).text_size(12.5),
+                uic.slider("docs-slider", &mut d.slider_val, 0.0, 100.0).grow(1.0),
+                ui.label(pct).width(42.0).text_size(12.5),
+            ]),
+            uic.progress_bar(d.slider_val / 100.0, Tone.Accent),
+        ])),
+        doc.section("API Reference"),
+        doc.props_table([
+            p("id_name", "string", "required", "Stable widget id."),
+            p("value", "mut f32*", "required", "Bound value."),
+            p("min_val / max_val", "f32", "required", "Range."),
+            p("progress_bar(fraction, tone)", "Element", "", "fraction is 0.0 to 1.0."),
+        ]),
+    ]);
+}
+
+/// Select page.
+pub mut Element* select(mut Demo* d, mut Cx* cx) {
+    _ = cx;
+    return ui.column().full_width().gap(16.0).children([
+        doc.page("Components", "Select", "A dropdown to pick one option."),
+        doc.demo("select-basic", &mut d.tabs[23], ui.column().width(280.0).child(
+            uic.field("Region", "", uic.select("docs-sel", ["us-east-1", "eu-west-1", "ap-northeast-1"], &mut d.select_idx, &mut d.select_open))
+        )),
+        doc.section("API Reference"),
+        doc.props_table([
+            p("id_name", "string", "required", "Stable widget id."),
+            p("options", "string[]", "required", "Choices."),
+            p("selected", "mut usize*", "required", "Selected index."),
+            p("open", "mut bool*", "required", "Whether the list is open."),
+            p("field(label, hint, control)", "Element", "", "Label and hint wrapper for any control."),
+        ]),
+    ]);
+}
+
+/// Radio group page.
+pub mut Element* radio(mut Demo* d, mut Cx* cx) {
+    _ = cx;
+    return ui.column().full_width().gap(16.0).children([
+        doc.page("Components", "Radio Group", "A set of mutually exclusive options."),
+        doc.demo("radio-basic", &mut d.tabs[24], uic.field("Renderer", "", uic.radio_group("docs-rad", ["Auto (iGPU)", "CPU Software", "WebAssembly"], &mut d.radio_idx))),
+        doc.section("API Reference"),
+        doc.props_table([
+            p("id_name", "string", "required", "Stable widget id."),
+            p("options", "string[]", "required", "Choices."),
+            p("selected", "mut usize*", "required", "Selected index."),
+        ]),
+    ]);
+}
+
+/// Number stepper page.
+pub mut Element* number(mut Demo* d, mut Cx* cx) {
+    _ = cx;
+    return ui.column().full_width().gap(16.0).children([
+        doc.page("Components", "Number Stepper", "An integer input with plus and minus buttons."),
+        doc.demo("number-basic", &mut d.tabs[25], ui.column().width(240.0).child(
+            uic.field("Workers", "Clamped 1..16", uic.number_stepper("docs-qty", &mut d.workers_qty, 1, 16, 1))
+        )),
+        doc.section("API Reference"),
+        doc.props_table([
+            p("value", "mut i64*", "required", "Bound value."),
+            p("min_val / max_val", "i64", "required", "Clamp range."),
+            p("step", "i64", "required", "Increment per click."),
+        ]),
+    ]);
+}
+
+/// Text field page (text_field, search_input).
+pub mut Element* text_field(mut Demo* d, mut Cx* cx) {
+    _ = cx;
+    return ui.column().full_width().gap(16.0).children([
+        doc.page("Components", "Text Field", "Single-line text input and a search variant with a shortcut hint."),
+        doc.demo("text-basic", &mut d.tabs[26], ui.column().width(320.0).child(
+            uic.field("Workspace", "Lowercase letters and dashes.", uic.text_field(&mut d.workspace_input))
+        )),
+        doc.sub("Search input", "Shows a keycap hint on the right."),
+        doc.demo("text-search", &mut d.tabs[27], ui.column().width(320.0).child(
+            uic.search_input("docs-search", &mut d.search_field, "Ctrl+K")
+        )),
+        doc.section("API Reference"),
+        doc.props_table([
+            p("state", "mut TextField*", "required", "Created with TextField.create(alloc, id)."),
+            p("shortcut_hint", "string", "required", "search_input: text of the right keycap."),
+            p(".changed()", "bool", "", "True when the text changed."),
+            p(".submitted()", "bool", "", "True when Enter was pressed."),
+        ]),
+    ]);
+}
+
+/// Toggle group page.
+pub mut Element* toggle_group(mut Demo* d, mut Cx* cx) {
+    _ = cx;
+    return ui.column().full_width().gap(16.0).children([
+        doc.page("Components", "Toggle Group", "A toolbar of independent toggle buttons."),
+        doc.demo("toggle-basic", &mut d.tabs[28], uic.toggle_group("docs-fmt", ["B", "I", "Code"], &mut d.toolbar_flags)),
+        doc.section("API Reference"),
+        doc.props_table([
+            p("id_name", "string", "required", "Stable widget id."),
+            p("labels", "string[]", "required", "One button per label."),
+            p("states", "mut bool[]", "required", "On/off state per button."),
+        ]),
+    ]);
+}

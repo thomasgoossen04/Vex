@@ -1323,9 +1323,47 @@ fn compute_build_fingerprint(out: &Output, c_code: &str, proj: &ResolvedProject,
     format!("{:016x}", fnv1a_64(&buf))
 }
 
+/// Exclusive advisory lock on `<project>/target/.vmm-build.lock`, held while a build writes to `target/`.
+///
+/// Two `vmm` processes building the same project (a second terminal, an editor's save hook, the test
+/// suite) would otherwise race on `target/*/build/obj/` and fail with "unable to rename temporary ...".
+/// The second one waits for the first instead. The OS releases the lock when the guard is dropped or the
+/// process exits, so a crashed build never leaves it stuck.
+pub struct BuildLock {
+    _file: std::fs::File,
+}
+
+/// Name of the lock file inside `target/` (kept by `vmm clean` while the lock is held).
+const BUILD_LOCK_FILE: &str = ".vmm-build.lock";
+
+impl BuildLock {
+    /// Take the build lock for the project at `root`, waiting if another build holds it.
+    pub fn acquire(root: &Path) -> Result<BuildLock, String> {
+        let dir = root.join("target");
+        std::fs::create_dir_all(&dir).map_err(|e| format!("cannot create `{}`: {e}", dir.display()))?;
+        let path = dir.join(BUILD_LOCK_FILE);
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&path)
+            .map_err(|e| format!("cannot open `{}`: {e}", path.display()))?;
+        match file.try_lock() {
+            Ok(()) => {}
+            Err(std::fs::TryLockError::WouldBlock) => {
+                eprintln!("    Blocking waiting for another build of `{}` to finish...", root.display());
+                file.lock().map_err(|e| format!("cannot lock `{}`: {e}", path.display()))?;
+            }
+            Err(std::fs::TryLockError::Error(e)) => return Err(format!("cannot lock `{}`: {e}", path.display())),
+        }
+        Ok(BuildLock { _file: file })
+    }
+}
+
 /// Builds the package into `target/[<triple>/]{debug,release}`: libraries via build_library, executables and test runners
 /// via build_executable, then copies applicable `[[runtime_libs]]` next to the executable (bundle_runtime_libs).
 pub fn build_project(proj: &ResolvedProject, release: bool, test_mode: bool) -> Result<BuildArtifact, String> {
+    let _lock = BuildLock::acquire(&proj.root)?;
     let tc = project_toolchain(proj)?;
     let proj = &ResolvedProject { toolchain: Some(tc.clone()), ..proj.clone() };
     if !test_mode && is_library(proj) {
@@ -1663,6 +1701,7 @@ fn build_incremental(proj: &ResolvedProject, tc: &Toolchain) -> Result<BuildArti
 /// Writes the C to `target/<profile>/<name>.c` (or stdout). `#embed` paths are relative to that
 /// directory (the current directory for stdout); `standalone` inlines embedded files as bytes instead.
 pub fn emit_project(proj: &ResolvedProject, release: bool, stdout: bool, standalone: bool) -> Result<Option<PathBuf>, String> {
+    let _lock = if stdout { None } else { Some(BuildLock::acquire(&proj.root)?) };
     let tc = project_toolchain(proj)?;
     let proj = &ResolvedProject { toolchain: Some(tc.clone()), ..proj.clone() };
     let profile_dir = profile_dir(proj, Some(&tc), release);
@@ -1708,7 +1747,18 @@ pub fn add_dependency_with_cache(project_root: &Path, name: &str, spec: Dependen
 pub fn clean_project(project_root: &Path) -> Result<(), String> {
     let target = project_root.join("target");
     if target.exists() {
-        std::fs::remove_dir_all(&target).map_err(|e| format!("cannot remove `{}`: {e}", target.display()))?;
+        {
+            // Wait for a running build; the lock file stays until the lock is released below.
+            let _lock = BuildLock::acquire(project_root)?;
+            for entry in std::fs::read_dir(&target).map_err(|e| format!("cannot read `{}`: {e}", target.display()))? {
+                let path = entry.map_err(|e| format!("cannot read `{}`: {e}", target.display()))?.path();
+                if path.file_name().is_some_and(|n| n == BUILD_LOCK_FILE) { continue; }
+                let res = if path.is_dir() { std::fs::remove_dir_all(&path) } else { std::fs::remove_file(&path) };
+                res.map_err(|e| format!("cannot remove `{}`: {e}", path.display()))?;
+            }
+        }
+        // Lock released: drop the lock file and the now-empty directory (a build that started meanwhile recreates both).
+        let _ = std::fs::remove_dir_all(&target);
     }
     Ok(())
 }
@@ -1763,10 +1813,10 @@ pub fn load_package_docs(proj: &ResolvedProject, options: crate::doc::DocOptions
 /// Writes the package's documentation page to `out` (default `target/doc/<name>.html`) and returns its path.
 /// When documenting `std` (`vex docs` / `vex doc --std`), also includes all compiler-bundled packages under `pkgs/`
 /// (such as `gpu`) so every first-party module appears under **Modules**.
-pub fn doc_project(proj: &ResolvedProject, private: bool, out: Option<PathBuf>) -> Result<PathBuf, String> {
+pub fn doc_project(proj: &ResolvedProject, private: bool, out: Option<PathBuf>, links: Vec<crate::doc::DocLink>) -> Result<PathBuf, String> {
     let name = proj.manifest.package.name.clone();
     let version = if name == "std" { crate::version::VERSION.to_string() } else { proj.manifest.package.version.clone() };
-    let options = crate::doc::DocOptions { title: name.clone(), version: Some(version), private };
+    let options = crate::doc::DocOptions { title: name.clone(), version: Some(version), private, links };
     let set = if name == "std" {
         let mut files: Vec<(PathBuf, String)> = crate::doc::collect_vx_files(&package_src_dir(proj))
             .into_iter()
@@ -1815,7 +1865,7 @@ pub fn write_doc_page(set: &crate::doc::DocSet, path: &Path) -> Result<(), Strin
 /// [`crate::doctest::DOCTEST_MODULE`] so only doc tests run.
 pub fn build_doc_tests(proj: &ResolvedProject, release: bool, filter: Option<&str>, out_dir: Option<PathBuf>) -> Result<Option<(PathBuf, usize)>, String> {
     let tc = project_toolchain(proj)?;
-    let set = load_package_docs(proj, crate::doc::DocOptions { title: proj.manifest.package.name.clone(), version: None, private: true });
+    let set = load_package_docs(proj, crate::doc::DocOptions { title: proj.manifest.package.name.clone(), version: None, private: true, links: Vec::new() });
     let mut snippets = crate::doctest::collect(&set);
     if let Some(f) = filter {
         snippets.retain(|s| s.item.contains(f));
@@ -1901,4 +1951,23 @@ pub fn run_doc_tests(proj: &ResolvedProject, release: bool, filter: Option<&str>
         .status()
         .map_err(|e| format!("could not run `{}`: {e}", exe.display()))?;
     Ok(status.code().unwrap_or(1))
+}
+
+#[cfg(test)]
+mod build_lock_tests {
+    use super::*;
+
+    #[test]
+    fn build_lock_excludes_a_second_builder_until_released() {
+        let dir = std::env::temp_dir().join(format!("vmm-lock-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let first = BuildLock::acquire(&dir).unwrap();
+        // A second handle on the same file must not get the lock while the first guard lives.
+        let other = std::fs::OpenOptions::new().write(true).open(dir.join("target").join(BUILD_LOCK_FILE)).unwrap();
+        assert!(matches!(other.try_lock(), Err(std::fs::TryLockError::WouldBlock)));
+        drop(first);
+        assert!(other.try_lock().is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

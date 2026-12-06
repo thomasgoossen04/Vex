@@ -1,7 +1,7 @@
 /* vx_web_wasm.h: WebAssembly reactor bridge for interactive static web bundles (`pkgs/ui`).
  *
  * Exports a minimal C ABI (`vx_web_alloc`, `vx_web_free`, `vx_web_start`, `vx_web_event`,
- * `vx_web_result_ptr`, `vx_web_result_len`) so the browser's `index.html` loader can mount
+ * `vx_web_result_ptr`, `vx_web_result_len`) and imports the `vx` storage functions so the browser's `index.html` loader can mount
  * and drive a compiled Vex `ui.View` directly in WebAssembly with zero server.
  */
 #ifndef VX_WEB_WASM_H
@@ -50,6 +50,18 @@ static inline void vx_wasm_set_result(const uint8_t* ptr, size_t len) {
 
 #if defined(__wasm__)
 extern int main(int argc, char** argv);
+
+/* Browser Web Storage bridge, implemented by the loader page (`vx` import namespace). `area` is 0 for
+ * localStorage and 1 for sessionStorage. Lengths are in bytes; `*_get` / `*_key` return the full length
+ * (which may exceed `cap`: call again with a larger buffer) or -1 when absent. */
+#define VX_JS_IMPORT(name) __attribute__((import_module("vx"), import_name(name)))
+VX_JS_IMPORT("storage_get") int vx_js_storage_get(int area, const uint8_t* key, size_t klen, uint8_t* out, size_t cap);
+VX_JS_IMPORT("storage_set") int vx_js_storage_set(int area, const uint8_t* key, size_t klen, const uint8_t* val, size_t vlen);
+VX_JS_IMPORT("storage_remove") void vx_js_storage_remove(int area, const uint8_t* key, size_t klen);
+VX_JS_IMPORT("storage_count") int vx_js_storage_count(int area, const uint8_t* prefix, size_t plen);
+VX_JS_IMPORT("storage_key") int vx_js_storage_key(int area, const uint8_t* prefix, size_t plen, int index, uint8_t* out, size_t cap);
+VX_JS_IMPORT("storage_clear") void vx_js_storage_clear(int area, const uint8_t* prefix, size_t plen);
+
 
 __attribute__((weak, export_name("vx_web_alloc")))
 uint8_t* vx_web_alloc(size_t n) {

@@ -6,6 +6,7 @@ import std.core.*;
 import std.collections.list;
 import std.collections.list.List;
 import std.math;
+import std.math.vec.Vec4;
 import std.math.vec.vec2;
 import std.math.vec.vec4;
 import std.mem;
@@ -21,6 +22,8 @@ import ui.backend.FrameInfo;
 import ui.backend.shaders;
 import ui.draw.DrawCmd;
 import ui.draw.DrawList;
+import ui.draw.IconCmd;
+import ui.draw.IconStroke;
 import ui.draw.QuadCmd;
 import ui.draw.ShaderCmd;
 import ui.draw.TextCmd;
@@ -74,6 +77,7 @@ pub struct DesktopGpuBackend : Backend {
     gpu.Buffer<shaders.UiVertex> vbuf;
     gpu.Buffer<shaders.UiShaderVertex> shader_vbuf;
     gpu.Texture atlas;
+    u64 atlas_gen;
     gpu.Sampler samp;
     ShaderPipeSlot[16] shader_pipes;
     List<shaders.UiVertex> verts;
@@ -87,6 +91,7 @@ pub struct DesktopGpuBackend : Backend {
     Modifiers last_mods;
     u32 fb_w;
     u32 fb_h;
+    f32 ui_scale;
     bool open;
 }
 
@@ -172,6 +177,12 @@ pub Result<DesktopGpuBackend, BackendError> DesktopGpuBackend.open(
         color_formats: [surface.format()],
     }) catch return err(BackendError.GpuFailed);
 
+    mut f32 ui_scale = cfg.ui_scale;
+    if (ui_scale <= 0.0) {
+        if (cfg.headless) { ui_scale = 1.0; } else { ui_scale = 1.2; }
+    }
+    ui_scale = math.clamp_f(ui_scale, 0.5, 4.0);
+
     return ok(DesktopGpuBackend {
         win: win,
         dev: dev,
@@ -180,6 +191,7 @@ pub Result<DesktopGpuBackend, BackendError> DesktopGpuBackend.open(
         vbuf: vbuf,
         shader_vbuf: shader_vbuf,
         atlas: atlas,
+        atlas_gen: font.generation(),
         samp: samp,
         verts: list.create<shaders.UiVertex>(alloc),
         shader_verts: list.create<shaders.UiShaderVertex>(alloc),
@@ -189,6 +201,7 @@ pub Result<DesktopGpuBackend, BackendError> DesktopGpuBackend.open(
         dt: 1.0 / 60.0,
         fb_w: fbw,
         fb_h: fbh,
+        ui_scale: ui_scale,
         open: true,
     });
 }
@@ -289,23 +302,28 @@ window.CursorIcon map_cursor(CursorIcon icon) {
     }
 }
 
+/// Combined OS HiDPI scale factor and user `ui_scale`.
+f32 effective_scale(DesktopGpuBackend* self) {
+    return math.max_f(self.win.scale_factor(), 1.0) * self.ui_scale;
+}
+
 /// Convert raw window mouse coordinates to logical UI pixels matching `frame_info()`.
 f32 mouse_scale_x(DesktopGpuBackend* self) {
     window.Extent2D sz = self.win.size();
-    f32 scale = math.max_f(self.win.scale_factor(), 1.0);
+    f32 scale = effective_scale(self);
     if (sz.width == 0) { return 1.0; }
     return ((self.fb_w as f32) / (sz.width as f32)) / scale;
 }
 
 f32 mouse_scale_y(DesktopGpuBackend* self) {
     window.Extent2D sz = self.win.size();
-    f32 scale = math.max_f(self.win.scale_factor(), 1.0);
+    f32 scale = effective_scale(self);
     if (sz.height == 0) { return 1.0; }
     return ((self.fb_h as f32) / (sz.height as f32)) / scale;
 }
 
 void translate_events(mut DesktopGpuBackend* self, window.Event[] raw, mut List<UiEvent>* out) {
-    f32 scale = math.max_f(self.win.scale_factor(), 1.0);
+    f32 scale = effective_scale(self);
     f32 mx_scale = mouse_scale_x(self);
     f32 my_scale = mouse_scale_y(self);
     for (ev in raw) {
@@ -478,7 +496,7 @@ pub bool is_open(DesktopGpuBackend* self) {
 }
 
 pub FrameInfo frame_info(DesktopGpuBackend* self) {
-    f32 scale = math.max_f(self.win.scale_factor(), 1.0);
+    f32 scale = effective_scale(self);
     return FrameInfo {
         width: (self.fb_w as f32) / scale,
         height: (self.fb_h as f32) / scale,
@@ -613,12 +631,89 @@ void queue_shader_cmd(
     });
 }
 
+void push_icon_verts(mut List<shaders.UiVertex>* verts, IconCmd ic, f32 scale) {
+    if (ic.count == 0 || ic.color.a <= 0.0 || ic.bounds.width <= 0.0 || ic.bounds.height <= 0.0) { return; }
+    f32 ox = ic.bounds.x * scale;
+    f32 oy = ic.bounds.y * scale;
+    f32 sx = (ic.bounds.width * scale) / 24.0;
+    f32 sy = (ic.bounds.height * scale) / 24.0;
+    f32 half_sw = math.max_f(0.55, ic.stroke_width * 0.5 * math.min_f(sx, sy));
+    f32 pad = half_sw + 1.5;
+    Vec4 col = vec4(ic.color.r, ic.color.g, ic.color.b, ic.color.a);
+
+    for (i in 0..ic.count) {
+        IconStroke st = ic.strokes[i];
+        mut f32 x0 = 0.0;
+        mut f32 y0 = 0.0;
+        mut f32 x1 = 0.0;
+        mut f32 y1 = 0.0;
+        mut Vec4 geom = vec4(0.0, 0.0, 0.0, 0.0);
+        mut f32 mode = -3.0;
+        if (st.kind == 0) {
+            f32 ax = ox + st.a * sx;
+            f32 ay = oy + st.b * sy;
+            f32 bx = ox + st.c * sx;
+            f32 by = oy + st.d * sy;
+            x0 = math.min_f(ax, bx) - pad;
+            y0 = math.min_f(ay, by) - pad;
+            x1 = math.max_f(ax, bx) + pad;
+            y1 = math.max_f(ay, by) + pad;
+            geom = vec4(ax, ay, bx, by);
+            mode = -3.0;
+        } else {
+            f32 cx_p = ox + st.a * sx;
+            f32 cy_p = oy + st.b * sy;
+            f32 rp = st.c * math.min_f(sx, sy);
+            x0 = cx_p - rp - pad;
+            y0 = cy_p - rp - pad;
+            x1 = cx_p + rp + pad;
+            y1 = cy_p + rp + pad;
+            geom = vec4(cx_p, cy_p, rp, 0.0);
+            mode = -4.0;
+        }
+        Vec4 prm = vec4(half_sw, 0.0, 0.0, mode);
+        shaders.UiVertex v0 = shaders.UiVertex { pos: vec2(x0, y0), uv: vec2(x0, y0), color: col, border_color: geom, params: prm };
+        shaders.UiVertex v1 = shaders.UiVertex { pos: vec2(x1, y0), uv: vec2(x1, y0), color: col, border_color: geom, params: prm };
+        shaders.UiVertex v2 = shaders.UiVertex { pos: vec2(x1, y1), uv: vec2(x1, y1), color: col, border_color: geom, params: prm };
+        shaders.UiVertex v3 = shaders.UiVertex { pos: vec2(x0, y1), uv: vec2(x0, y1), color: col, border_color: geom, params: prm };
+        if (verts.len() + 6 <= MAX_UI_VERTS) {
+            _ = verts.push(v0);
+            _ = verts.push(v1);
+            _ = verts.push(v2);
+            _ = verts.push(v0);
+            _ = verts.push(v2);
+            _ = verts.push(v3);
+        }
+    }
+}
+
 pub Status<BackendError> present(mut DesktopGpuBackend* self, DrawList* list) {
     sync_framebuffer(self);
     f32 scale = math.max_f(list.scale_factor, 1.0);
     u32 fbw = self.fb_w;
     u32 fbh = self.fb_h;
     if (fbw == 0 || fbh == 0) { return Status.Ok; }
+
+    u64 cur_gen = font.generation();
+    if (cur_gen != self.atlas_gen) {
+        usize atlas_bytes = (font.ATLAS_WIDTH as usize) * (font.ATLAS_HEIGHT as usize) * 4;
+        Result<mut u8[], mem.AllocError> abuf_res = mem.alloc_slice<u8>(ctx.allocator, atlas_bytes);
+        if (abuf_res.is_ok()) {
+            mut u8[] abuf = abuf_res.unwrap();
+            font.build_atlas_rgba8(abuf);
+            Result<gpu.Texture, gb.GpuError> new_tex = self.dev.create_texture_rgba8(
+                font.ATLAS_WIDTH,
+                font.ATLAS_HEIGHT,
+                abuf
+            );
+            mem.free_slice(ctx.allocator, abuf);
+            if (new_tex.is_ok()) {
+                self.atlas.destroy();
+                self.atlas = new_tex.unwrap();
+                self.atlas_gen = cur_gen;
+            }
+        }
+    }
 
     self.verts.clear();
     self.shader_verts.clear();
@@ -643,6 +738,9 @@ pub Status<BackendError> present(mut DesktopGpuBackend* self, DrawList* list) {
             },
             DrawCmd.Shader { shader } => {
                 queue_shader_cmd(self, shader, scale, cur_clip, &mut batch_start);
+            },
+            DrawCmd.Icon { icon } => {
+                push_icon_verts(&mut self.verts, icon, scale);
             },
             DrawCmd.PushClip { clip } => {
                 u32 cur_len = self.verts.len() as u32;

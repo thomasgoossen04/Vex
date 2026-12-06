@@ -62,7 +62,8 @@ pub enum Justify {
 /// Overflow clipping behavior.
 pub enum Overflow {
     Visible,
-    Clip
+    Clip,
+    Scroll
 }
 
 /// Positioning mode within the parent.
@@ -185,6 +186,8 @@ pub struct TextStyle {
     pub Option<Color> color;
     pub bool bold;
     pub bool truncate;
+    /// Use the theme's monospace font family (web backends; native backends render the built-in font).
+    pub bool mono;
 }
 
 /// Resolved text style after inheriting from ancestor elements and the active `Theme`.

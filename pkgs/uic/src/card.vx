@@ -1,0 +1,110 @@
+/// Surfaces, cards, callouts, stat cards, separators, and code blocks.
+module uic.card;
+
+import ui.color.Color;
+import ui.cx;
+import ui.cx.Cx;
+import ui.element.Element;
+import ui.style.Align;
+import ui.style.Justify;
+import ui.theme.Theme;
+import uic.tokens;
+import uic.tokens.Tone;
+
+/// Elevated Geist/Linear card container (`surface` fill, hairline border, `8px` radius, `16px` padding).
+pub mut Element* card() {
+    mut Cx* c = cx.current();
+    Theme* t = c.theme();
+    return cx.column()
+        .padding(16.0)
+        .gap(12.0)
+        .rounded(t.corner_radius + 2.0)
+        .background(t.surface)
+        .border(1.0, t.border);
+}
+
+/// Compact card title + muted subtitle header stack.
+pub mut Element* card_header(string title, string subtitle) {
+    mut Cx* c = cx.current();
+    Theme* t = c.theme();
+    mut Element* col = cx.column().gap(3.0).child(
+        cx.label(title).text_size(15.0).text_color(t.text)
+    );
+    if (subtitle.len > 0) {
+        col = col.child(cx.label(subtitle).text_size(12.5).text_color(t.text_muted));
+    }
+    return col;
+}
+
+/// Semantic callout / alert banner with a left accent stripe and subtle tinted background.
+pub mut Element* callout(string title, string body, Tone tone) {
+    mut Cx* c = cx.current();
+    Theme* t = c.theme();
+    Color fg = tokens.tone_color(t, tone);
+    Color bg = tokens.tone_surface(t, tone);
+    Color bd = tokens.tone_border(t, tone);
+
+    return cx.row()
+        .full_width()
+        .padding_xy(12.0, 10.0)
+        .gap(10.0)
+        .align(Align.Start)
+        .rounded(t.corner_radius)
+        .background(bg)
+        .border(1.0, bd)
+        .children([
+            cx.div().width(3.0).height(34.0).rounded(2.0).background(fg),
+            cx.column().grow(1.0).gap(3.0).children([
+                cx.label(title).text_size(13.0).text_color(fg),
+                cx.label(body).text_size(12.5).text_color(t.text_muted),
+            ]),
+        ]);
+}
+
+/// Compact KPI / metric card showing a label, prominent value, and semantic delta tag.
+pub mut Element* stat_card(string label, string value, string delta, Tone delta_tone) {
+    mut Cx* c = cx.current();
+    Theme* t = c.theme();
+    Color dc = tokens.tone_color(t, delta_tone);
+    return card()
+        .grow(1.0)
+        .gap(6.0)
+        .children([
+            cx.label(label).text_size(12.0).text_color(t.text_muted),
+            cx.row().justify(Justify.SpaceBetween).align(Align.End).children([
+                cx.label(value).text_size(22.0).text_color(t.text),
+                cx.label(delta).text_size(12.0).text_color(dc),
+            ]),
+        ]);
+}
+
+/// Full-width 1px horizontal hairline divider.
+pub mut Element* separator() {
+    mut Cx* c = cx.current();
+    Theme* t = c.theme();
+    return cx.div().full_width().height(1.0).background(t.border);
+}
+
+/// Inset dark code panel displaying selectable lines of Vex source code.
+pub mut Element* code_block(string[] lines) {
+    mut Cx* c = cx.current();
+    Theme* t = c.theme();
+    mut Color bg = Color.hex(0x0D0D10);
+    if (!t.dark) {
+        bg = Color.hex(0xF4F4F7);
+    }
+    mut Element* box = cx.column()
+        .full_width()
+        .padding_xy(14.0, 12.0)
+        .gap(3.0)
+        .rounded(t.corner_radius)
+        .background(bg)
+        .border(1.0, t.border);
+
+    for (line in lines) {
+        mut string display = line;
+        if (display.len == 0) { display = " "; }
+        box = box.child(cx.label(display).text_size(12.5).text_color(t.text));
+    }
+    return box;
+}

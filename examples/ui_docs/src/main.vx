@@ -1,0 +1,236 @@
+/// Self-hosted interactive documentation for `pkgs/ui` and `pkgs/uic`, in the style of
+/// shadcn/ui and MUI: one page per component, each with live previews that toggle to their
+/// source code, followed by an API reference table.
+///
+/// Runs natively on Desktop GPU / Software, as a live SSR server (`--web-ssr`), or exports a
+/// single self-contained interactive WebAssembly static web page (`--web-static dist/index.html`).
+module main;
+
+import pages_basic;
+import pages_data;
+import pages_input;
+import pages_nav;
+import state;
+import state.Demo;
+import std.core.*;
+import std.fmt;
+import std.os;
+import ui;
+import ui.AppConfig;
+import ui.Renderer;
+import ui.cx.Cx;
+import ui.element.Element;
+import ui.event.Action;
+import ui.style.Align;
+import ui.style.Justify;
+import ui.theme.Theme;
+import uic;
+import uic.tokens.Size;
+import uic.tokens.Tone;
+import uic.tokens.Variant;
+
+struct DocsApp : ui.View {
+    Demo d;
+}
+
+/// Sidebar entries: `NAV_TITLES[i]` is shown under the group heading `NAV_GROUPS[i]`.
+string[39] NAV_TITLES = ["Introduction", "Installation", "Theming", "Icons", "Typography", "Button", "Badge", "Avatar", "Card", "Alert", "Checkbox", "Switch", "Slider", "Select", "Radio Group", "Number Stepper", "Text Field", "Toggle Group", "Tabs", "Accordion", "Stepper", "Breadcrumb", "Tooltip", "Popover Menu", "Dialog", "Drawer", "Command Palette", "Table", "Tree View", "Timeline", "Skeleton", "Code Block", "Markdown", "Diff and Logs", "Sparkline and Color Picker", "Notification", "Layouts", "Shaders", "Storage"];
+string[39] NAV_GROUPS = ["Getting Started", "Getting Started", "Getting Started", "Foundations", "Foundations", "Components", "Components", "Components", "Components", "Components", "Components", "Components", "Components", "Components", "Components", "Components", "Components", "Components", "Components", "Components", "Components", "Components", "Components", "Components", "Components", "Components", "Components", "Components", "Components", "Components", "Components", "Components", "Components", "Components", "Components", "Components", "Layouts", "Rendering", "Platform"];
+
+mut Element* page_content(mut Demo* d, mut Cx* cx) {
+    if (d.page == 0) { return pages_basic.intro(d, cx); }
+    if (d.page == 1) { return pages_basic.install(d, cx); }
+    if (d.page == 2) { return pages_basic.theming(d, cx); }
+    if (d.page == 3) { return pages_basic.icons(d, cx); }
+    if (d.page == 4) { return pages_basic.typography(d, cx); }
+    if (d.page == 5) { return pages_basic.button(d, cx); }
+    if (d.page == 6) { return pages_basic.badge(d, cx); }
+    if (d.page == 7) { return pages_basic.avatar(d, cx); }
+    if (d.page == 8) { return pages_basic.card(d, cx); }
+    if (d.page == 9) { return pages_basic.alert(d, cx); }
+    if (d.page == 10) { return pages_input.checkbox(d, cx); }
+    if (d.page == 11) { return pages_input.switch_page(d, cx); }
+    if (d.page == 12) { return pages_input.slider(d, cx); }
+    if (d.page == 13) { return pages_input.select(d, cx); }
+    if (d.page == 14) { return pages_input.radio(d, cx); }
+    if (d.page == 15) { return pages_input.number(d, cx); }
+    if (d.page == 16) { return pages_input.text_field(d, cx); }
+    if (d.page == 17) { return pages_input.toggle_group(d, cx); }
+    if (d.page == 18) { return pages_nav.tabs(d, cx); }
+    if (d.page == 19) { return pages_nav.accordion(d, cx); }
+    if (d.page == 20) { return pages_nav.stepper(d, cx); }
+    if (d.page == 21) { return pages_nav.breadcrumb(d, cx); }
+    if (d.page == 22) { return pages_nav.tooltip(d, cx); }
+    if (d.page == 23) { return pages_nav.menu(d, cx); }
+    if (d.page == 24) { return pages_nav.dialog(d, cx); }
+    if (d.page == 25) { return pages_nav.drawer(d, cx); }
+    if (d.page == 26) { return pages_nav.palette(d, cx); }
+    if (d.page == 27) { return pages_data.table(d, cx); }
+    if (d.page == 28) { return pages_data.tree(d, cx); }
+    if (d.page == 29) { return pages_data.timeline(d, cx); }
+    if (d.page == 30) { return pages_data.skeleton(d, cx); }
+    if (d.page == 31) { return pages_data.code_block(d, cx); }
+    if (d.page == 32) { return pages_data.markdown(d, cx); }
+    if (d.page == 33) { return pages_data.diff_log(d, cx); }
+    if (d.page == 34) { return pages_data.widgets(d, cx); }
+    if (d.page == 35) { return pages_data.notification(d, cx); }
+    if (d.page == 36) { return pages_data.layouts(d, cx); }
+    if (d.page == 37) { return pages_data.shader(d, cx); }
+    if (d.page == 38) { return pages_data.storage(d, cx); }
+    return pages_basic.intro(d, cx);
+}
+
+/// Floating surface for the open modal / alert / drawer / palette, or null.
+mut Element? overlay_for(mut Demo* d, mut Cx* cx) {
+    Theme* t = cx.theme();
+    if (d.modal_open) {
+        return uic.modal_backdrop(uic.dialog_card(
+            "Modal Dialog",
+            "Rendered with uic.modal_backdrop + uic.dialog_card.",
+            ui.label("Works identically on every backend.").text_size(12.5).text_color(t.text_muted),
+            uic.btn_primary("Done").on_click_action(Action.of(state.ACT_CLOSE_MODAL))
+        ));
+    }
+    if (d.alert_open) {
+        return uic.alert_dialog("docs-alert", "Reset Workspace?", "This is the confirm / cancel alert_dialog preset.", "Reset", true, &mut d.alert_open);
+    }
+    if (d.drawer_open) {
+        return uic.drawer(
+            "Component Inspector",
+            "Slide-in side sheet from the right edge.",
+            true,
+            ui.column().gap(8.0).children([
+                uic.kv_text("Package", "pkgs/uic"),
+                uic.kv_text("Theme", "Vex Docs"),
+                uic.kv_row("WASM", uic.badge("Inline single file", Tone.Success)),
+            ]),
+            uic.btn_primary("Close").on_click_action(Action.of(state.ACT_CLOSE_DRAWER))
+        );
+    }
+    if (d.palette_open) {
+        mut Element* pal = uic.command_palette(
+            "docs-cmd",
+            &mut d.palette_query,
+            ["Go to Introduction", "Go to Theming", "Go to Button", "Go to Dialog", "Go to Shaders", "Toggle Dark / Light Theme"],
+            ["1", "2", "3", "4", "5", "T"],
+            &mut d.palette_open
+        );
+        if (pal.selected().is_some()) {
+            usize idx = pal.selected().unwrap();
+            if (idx == 0) { d.page = 0; }
+            else if (idx == 1) { d.page = 2; }
+            else if (idx == 2) { d.page = 5; }
+            else if (idx == 3) { d.page = 24; }
+            else if (idx == 4) { d.page = 37; }
+            else if (idx == 5) { cx.dispatch(Action.of(state.ACT_TOGGLE_THEME)); }
+        }
+        return pal;
+    }
+    return null;
+}
+
+mut Element* render(mut DocsApp* self, mut Cx* cx) {
+    mut Demo* d = &mut self.d;
+    if (!d.storage_loaded) { state.load_saved(d, cx); }
+    Theme* t = cx.theme();
+
+    mut Element* nav = ui.column().full_width().gap(2.0);
+    mut string last_group = "";
+    for (i, title in NAV_TITLES) {
+        string group = NAV_GROUPS[i];
+        if (group != last_group) {
+            nav = nav.child(ui.label(group).text_size(10.5).text_color(t.text_muted).padding_xy(8.0, 6.0));
+            last_group = group;
+        }
+        string nid = cx.fmt("nav-{}", [fmt.u(i as u64)]);
+        mut Element* item = uic.sidebar_item(nid, title, d.page == i, "");
+        if (item.clicked()) { d.page = i; }
+        nav = nav.child(item);
+    }
+
+    mut string theme_lbl = "Light";
+    if (!d.dark) { theme_lbl = "Dark"; }
+    mut Element* theme_btn = uic.btn(theme_lbl, Variant.Outline, Size.Sm).on_click_action(Action.of(state.ACT_TOGGLE_THEME));
+
+    mut Element* sidebar = ui.column()
+        .width(236.0)
+        .full_height()
+        .padding(14.0)
+        .gap(6.0)
+        .background(t.surface)
+        .children([
+            ui.row().full_width().justify(Justify.SpaceBetween).align(Align.Center).padding_xy(4.0, 4.0).children([
+                ui.row().gap(8.0).align(Align.Center).children([
+                    ui.label("Vex UI").text_size(15.0).text_color(t.text),
+                    uic.badge("v0.1", Tone.Accent),
+                ]),
+                theme_btn,
+            ]),
+            ui.scroll_y("docs-nav").grow(1.0).full_width().child(nav),
+        ]);
+
+    mut Element* content = page_content(d, cx);
+    mut Element* body_wrap = ui.column().full_width().padding(28.0).child(
+        ui.column().full_width().max_width(880.0).child(content)
+    );
+    mut Element? overlay = overlay_for(d, cx);
+    return uic.app_shell(sidebar, null, body_wrap, null, overlay)
+        .shortcut("Ctrl+K", Action.of(state.ACT_OPEN_PALETTE));
+}
+
+void on_action(mut DocsApp* self, Action act, mut Cx* cx) {
+    mut Demo* d = &mut self.d;
+    if (act.kind == state.ACT_TOGGLE_THEME) {
+        d.dark = !d.dark;
+        if (d.dark) { d.theme_preset = 0; } else { d.theme_preset = 1; }
+        cx.set_theme(state.build_theme(d));
+        state.save_theme(d);
+    } else if (act.kind == state.ACT_CLOSE_MODAL) {
+        d.modal_open = false;
+    } else if (act.kind == state.ACT_CLOSE_DRAWER) {
+        d.drawer_open = false;
+    } else if (act.kind == state.ACT_OPEN_PALETTE) {
+        d.palette_open = !d.palette_open;
+    }
+}
+
+int main() {
+    mut bool use_software = false;
+    mut bool use_web_static = false;
+    mut bool use_web_ssr = false;
+    mut string web_out = "dist";
+    mut bool headless = os.env("VEX_HEADLESS").is_some();
+
+    string[] args = os.args();
+    for (i, arg in args) {
+        if (arg == "--software") { use_software = true; }
+        if (arg == "--headless") { headless = true; }
+        if (arg == "--web-static") {
+            use_web_static = true;
+            if (i + 1 < args.len) { web_out = args[i + 1]; }
+        }
+        if (arg == "--web-ssr") { use_web_ssr = true; }
+    }
+
+    mut DocsApp app = DocsApp { d: Demo.create() };
+
+    mut AppConfig cfg = AppConfig.default("Vex UI — Documentation");
+    cfg.width = 1280;
+    cfg.height = 800;
+    cfg.theme = some(uic.vex_docs_dark());
+    cfg.storage_id = "vex-ui-docs";
+    if (use_web_static) {
+        cfg.renderer = Renderer.WebStatic;
+        cfg.web_out_path = web_out;
+    } else if (use_web_ssr) {
+        cfg.renderer = Renderer.WebSsr;
+        cfg.web_port = 8080;
+    } else if (use_software || headless) {
+        cfg.renderer = Renderer.Software;
+        cfg.headless = headless;
+    }
+    if (headless) { cfg.max_frames = 3; }
+
+    ui.run_app(app, cfg).expect("ui.run_app failed");
+    return 0;
+}
