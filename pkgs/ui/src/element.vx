@@ -1,0 +1,539 @@
+/// Arena-allocated UI element tree and fluent builder methods.
+module ui.element;
+
+import std.core.*;
+import std.math.vec.Vec4;
+import ui.color.Color;
+import ui.event.Action;
+import ui.event.CursorIcon;
+import ui.event.ElementId;
+import ui.event.Shortcut;
+import ui.event.parse_shortcut;
+import ui.geom.Edges;
+import ui.geom.Rect;
+import ui.geom.Size;
+import ui.shader.ShaderAA;
+import ui.shader.UiFragment;
+import ui.shader.UiShaderParams;
+import ui.style.Align;
+import ui.style.Direction;
+import ui.style.Justify;
+import ui.style.Length;
+import ui.style.Overflow;
+import ui.style.Position;
+import ui.style.SelectionStyle;
+import ui.style.Shadow;
+import ui.style.Style;
+import ui.style.TextStyle;
+import ui.style.Visual;
+
+/// Kind of UI node in the frame tree.
+pub enum ElementKind {
+    Container,
+    Text,
+    Shader
+}
+
+/// One node in the per-frame UI tree, allocated in the frame `Arena`.
+pub struct Element {
+    pub ElementKind kind;
+    pub Style style;
+    pub TextStyle text_style;
+    pub string text;
+
+    // Custom UI shader payload (valid when kind == ElementKind.Shader)
+    pub string shader_mod;
+    pub string shader_entry;
+    pub Option<fn(UiFragment, UiShaderParams*) -> Vec4> shader_fn;
+    pub f32[8] shader_params_buf;
+    pub Color shader_fallback;
+    pub bool shader_is_animated;
+    pub ShaderAA shader_aa_mode;
+
+    pub ElementId id;
+    pub Option<CursorIcon> cursor;
+    pub bool interactive;
+    pub bool focusable;
+    pub bool disabled;
+    /// Override text selectability for this element and descendants (`none()` = inherit; root defaults to `true`).
+    pub Option<bool> selectable_opt;
+    /// Override text copyability for this element and descendants (`none()` = inherit; root defaults to `true`).
+    pub Option<bool> copyable_opt;
+    /// Override text selection highlight style for this element and descendants (`none()` = inherit from `Theme`).
+    pub Option<SelectionStyle> selection_style_opt;
+
+    pub Option<Visual> hover_visual;
+    pub Option<Visual> active_visual;
+    pub Option<Visual> focused_visual;
+    pub Option<Visual> disabled_visual;
+
+    pub Option<Action> click_action;
+    pub Option<Shortcut> bound_shortcut;
+
+    // Interaction results resolved for this frame
+    pub bool was_clicked;
+    pub bool was_right_clicked;
+    pub bool is_hovered;
+    pub bool is_pressed;
+    pub bool is_focused;
+    pub bool was_changed;
+    pub bool was_submitted;
+    pub Option<usize> selected_index;
+
+    // Intrusive child list (allocated in frame Arena)
+    pub mut Element? first_child;
+    pub mut Element? last_child;
+    pub mut Element? next_sibling;
+    pub usize child_count;
+
+    // Computed layout outputs (logical pixels)
+    pub Size measured_size;
+    pub Rect layout_rect;
+}
+
+/// Initialize a new container `Element` with default style.
+pub Element Element.container() {
+    return Element {
+        kind: ElementKind.Container,
+        style: Style.default(),
+    };
+}
+
+/// Initialize a new text `Element` with default style.
+pub Element Element.text_node(string text) {
+    return Element {
+        kind: ElementKind.Text,
+        style: Style.default(),
+        text: text,
+    };
+}
+
+/// Initialize a new custom UI shader `Element` with default style.
+pub Element Element.shader_node(string mod_name, string entry_name, fn(UiFragment, UiShaderParams*) -> Vec4 func) {
+    return Element {
+        kind: ElementKind.Shader,
+        style: Style.default(),
+        shader_mod: mod_name,
+        shader_entry: entry_name,
+        shader_fn: some(func),
+        shader_fallback: Color.hex(0x181C26),
+        shader_is_animated: false,
+        shader_aa_mode: ShaderAA.Rgss4,
+    };
+}
+
+// --- Tree composition ---
+
+/// Append a single child element.
+pub mut Element* child(mut Element* self, mut Element* c) {
+    c.next_sibling = null;
+    if (mut Element* last = self.last_child) {
+        last.next_sibling = c;
+        self.last_child = c;
+    } else {
+        self.first_child = c;
+        self.last_child = c;
+    }
+    self.child_count += 1;
+    return self;
+}
+
+/// Append a slice of child elements in order.
+pub mut Element* children(mut Element* self, mut Element*[] list) {
+    for (c in list) {
+        _ = self.child(c);
+    }
+    return self;
+}
+
+// --- Layout fluent builders ---
+
+/// Set flex direction (`Direction.Row` or `Direction.Column`).
+pub mut Element* direction(mut Element* self, Direction dir) {
+    self.style.direction = dir;
+    return self;
+}
+
+/// Set fixed width in logical pixels.
+pub mut Element* width(mut Element* self, f32 px) {
+    self.style.width = Length.px(px);
+    return self;
+}
+
+/// Set width using a `Length` (`Auto`, `Px`, `Fraction`).
+pub mut Element* width_len(mut Element* self, Length l) {
+    self.style.width = l;
+    return self;
+}
+
+/// Set width to 100% of parent (`Length.full()`).
+pub mut Element* full_width(mut Element* self) {
+    self.style.width = Length.full();
+    return self;
+}
+
+/// Set fixed height in logical pixels.
+pub mut Element* height(mut Element* self, f32 px) {
+    self.style.height = Length.px(px);
+    return self;
+}
+
+/// Set height using a `Length`.
+pub mut Element* height_len(mut Element* self, Length l) {
+    self.style.height = l;
+    return self;
+}
+
+/// Set height to 100% of parent (`Length.full()`).
+pub mut Element* full_height(mut Element* self) {
+    self.style.height = Length.full();
+    return self;
+}
+
+/// Set both width and height to 100% of parent.
+pub mut Element* full_size(mut Element* self) {
+    self.style.width = Length.full();
+    self.style.height = Length.full();
+    return self;
+}
+
+/// Set both width and height to fixed logical pixels.
+pub mut Element* size(mut Element* self, f32 w, f32 h) {
+    self.style.width = Length.px(w);
+    self.style.height = Length.px(h);
+    return self;
+}
+
+/// Set minimum width in logical pixels.
+pub mut Element* min_width(mut Element* self, f32 px) {
+    self.style.min_width = Length.px(px);
+    return self;
+}
+
+/// Set minimum height in logical pixels.
+pub mut Element* min_height(mut Element* self, f32 px) {
+    self.style.min_height = Length.px(px);
+    return self;
+}
+
+/// Set maximum width in logical pixels.
+pub mut Element* max_width(mut Element* self, f32 px) {
+    self.style.max_width = Length.px(px);
+    return self;
+}
+
+/// Set maximum height in logical pixels.
+pub mut Element* max_height(mut Element* self, f32 px) {
+    self.style.max_height = Length.px(px);
+    return self;
+}
+
+/// Set uniform padding on all four sides.
+pub mut Element* padding(mut Element* self, f32 px) {
+    self.style.padding = Edges.all(px);
+    return self;
+}
+
+/// Set per-side padding.
+pub mut Element* padding_edges(mut Element* self, Edges e) {
+    self.style.padding = e;
+    return self;
+}
+
+/// Set horizontal and vertical padding.
+pub mut Element* padding_xy(mut Element* self, f32 h, f32 v) {
+    self.style.padding = Edges.symmetric(h, v);
+    return self;
+}
+
+/// Set uniform margin on all four sides.
+pub mut Element* margin(mut Element* self, f32 px) {
+    self.style.margin = Edges.all(px);
+    return self;
+}
+
+/// Set per-side margin.
+pub mut Element* margin_edges(mut Element* self, Edges e) {
+    self.style.margin = e;
+    return self;
+}
+
+/// Set gap between flex children in logical pixels.
+pub mut Element* gap(mut Element* self, f32 px) {
+    self.style.gap = px;
+    return self;
+}
+
+/// Set flex grow factor (default `0.0`).
+pub mut Element* grow(mut Element* self, f32 factor) {
+    self.style.grow = factor;
+    return self;
+}
+
+/// Set flex shrink factor (default `1.0`).
+pub mut Element* shrink(mut Element* self, f32 factor) {
+    self.style.shrink = factor;
+    return self;
+}
+
+/// Set cross-axis alignment for children.
+pub mut Element* align(mut Element* self, Align a) {
+    self.style.align_items = a;
+    return self;
+}
+
+/// Center children along the cross axis.
+pub mut Element* align_center(mut Element* self) {
+    self.style.align_items = Align.Center;
+    return self;
+}
+
+/// Override cross-axis alignment for this element only.
+pub mut Element* align_self(mut Element* self, Align a) {
+    self.style.align_self = some(a);
+    return self;
+}
+
+/// Set main-axis justification for children.
+pub mut Element* justify(mut Element* self, Justify j) {
+    self.style.justify = j;
+    return self;
+}
+
+/// Center children along the main axis.
+pub mut Element* justify_center(mut Element* self) {
+    self.style.justify = Justify.Center;
+    return self;
+}
+
+/// Distribute children with space between them.
+pub mut Element* justify_between(mut Element* self) {
+    self.style.justify = Justify.SpaceBetween;
+    return self;
+}
+
+/// Position this element absolutely relative to its parent's content box.
+pub mut Element* absolute(mut Element* self, f32 left, f32 top) {
+    self.style.position = Position.Absolute;
+    self.style.inset.left = some(left);
+    self.style.inset.top = some(top);
+    return self;
+}
+
+/// Clip child rendering to this element's bounds.
+pub mut Element* clip(mut Element* self) {
+    self.style.overflow = Overflow.Clip;
+    return self;
+}
+
+// --- Visual fluent builders ---
+
+/// Set background fill color.
+pub mut Element* background(mut Element* self, Color c) {
+    self.style.background = some(c);
+    return self;
+}
+
+/// Set border width and color.
+pub mut Element* border(mut Element* self, f32 width, Color color) {
+    self.style.border_width = width;
+    self.style.border_color = some(color);
+    return self;
+}
+
+/// Set corner radius in logical pixels.
+pub mut Element* rounded(mut Element* self, f32 radius) {
+    self.style.corner_radius = radius;
+    return self;
+}
+
+/// Set drop shadow.
+pub mut Element* shadow(mut Element* self, Shadow s) {
+    self.style.shadow = some(s);
+    return self;
+}
+
+/// Set element opacity (`0.0..=1.0`).
+pub mut Element* opacity(mut Element* self, f32 alpha) {
+    self.style.opacity = alpha;
+    return self;
+}
+
+/// Set text size in logical pixels (inherited by descendants).
+pub mut Element* text_size(mut Element* self, f32 px) {
+    self.text_style.size = some(px);
+    return self;
+}
+
+/// Set text color (inherited by descendants).
+pub mut Element* text_color(mut Element* self, Color c) {
+    self.text_style.color = some(c);
+    return self;
+}
+
+/// Truncate text that exceeds the element's width.
+pub mut Element* truncate(mut Element* self) {
+    self.text_style.truncate = true;
+    return self;
+}
+
+/// Set hover-state visual overrides (resolved during paint).
+pub mut Element* hover(mut Element* self, Visual v) {
+    self.hover_visual = some(v);
+    self.interactive = true;
+    return self;
+}
+
+/// Set pressed/active-state visual overrides (resolved during paint).
+pub mut Element* active(mut Element* self, Visual v) {
+    self.active_visual = some(v);
+    self.interactive = true;
+    return self;
+}
+
+/// Set focused-state visual overrides (resolved during paint).
+pub mut Element* focused_style(mut Element* self, Visual v) {
+    self.focused_visual = some(v);
+    return self;
+}
+
+/// Set disabled-state visual overrides.
+pub mut Element* disabled_style(mut Element* self, Visual v) {
+    self.disabled_visual = some(v);
+    return self;
+}
+
+// --- Identity, interaction & shortcuts ---
+
+/// Assign a stable string ID to this element.
+pub mut Element* id(mut Element* self, string name) {
+    self.id = ElementId.from_str(name);
+    return self;
+}
+
+/// Assign a precomputed `ElementId`.
+pub mut Element* element_id(mut Element* self, ElementId eid) {
+    self.id = eid;
+    return self;
+}
+
+/// Set the cursor icon shown while hovering this element.
+pub mut Element* cursor(mut Element* self, CursorIcon icon) {
+    self.cursor = some(icon);
+    self.interactive = true;
+    return self;
+}
+
+/// Allow this element to receive keyboard focus (Tab traversal & clicks).
+pub mut Element* focusable(mut Element* self) {
+    self.focusable = true;
+    self.interactive = true;
+    return self;
+}
+
+/// Disable interaction on this element.
+pub mut Element* disabled(mut Element* self, bool is_disabled) {
+    self.disabled = is_disabled;
+    return self;
+}
+
+/// Enable or disable text selection on this element and its descendants (default: `true`).
+pub mut Element* selectable(mut Element* self, bool enabled) {
+    self.selectable_opt = some(enabled);
+    return self;
+}
+
+/// Enable or disable clipboard copying (`Ctrl+C`) on this element and its descendants (default: `true`).
+pub mut Element* copyable(mut Element* self, bool enabled) {
+    self.copyable_opt = some(enabled);
+    return self;
+}
+
+/// Customize the text selection highlight color and corner radius (`0.0` = square) for this element and its descendants.
+pub mut Element* selection_style(mut Element* self, Color background, f32 corner_radius) {
+    self.selection_style_opt = some(SelectionStyle.new(background, corner_radius));
+    return self;
+}
+
+/// Set up to 8 float parameters passed to a `ui.shader(...)` element (`UiFragment.params`).
+pub mut Element* shader_params(mut Element* self, f32[] values) {
+    mut usize n = values.len;
+    if (n > 8) { n = 8; }
+    for (i in 0..n) {
+        self.shader_params_buf[i] = values[i];
+    }
+    return self;
+}
+
+/// Set a fallback color for a `ui.shader(...)` element.
+pub mut Element* shader_fallback_color(mut Element* self, Color c) {
+    self.shader_fallback = c;
+    return self;
+}
+
+/// Request continuous animation frames for a `ui.shader(...)` element (updates `UiFragment.time` every frame).
+pub mut Element* shader_animated(mut Element* self, bool animated) {
+    self.shader_is_animated = animated;
+    return self;
+}
+
+/// Set built-in anti-aliasing mode for a `ui.shader(...)` element (`ShaderAA.Rgss4` by default).
+pub mut Element* shader_aa(mut Element* self, ShaderAA mode) {
+    self.shader_aa_mode = mode;
+    return self;
+}
+
+/// Dispatch `act` to `View.on_action` when this element is clicked.
+pub mut Element* on_click_action(mut Element* self, Action act) {
+    self.click_action = some(act);
+    self.interactive = true;
+    return self;
+}
+
+/// Bind a keyboard shortcut (e.g. `"Ctrl+S"`) scoped to focus inside this element.
+pub mut Element* shortcut(mut Element* self, string spec, Action act) {
+    self.bound_shortcut = some(parse_shortcut(spec, act));
+    return self;
+}
+
+// --- Immediate interaction queries ---
+
+/// Whether this element was clicked with the primary mouse button on this frame.
+pub bool clicked(Element* self) {
+    return self.was_clicked && !self.disabled;
+}
+
+/// Whether this element was right-clicked on this frame.
+pub bool right_clicked(Element* self) {
+    return self.was_right_clicked && !self.disabled;
+}
+
+/// Whether the pointer is currently hovering this element.
+pub bool hovered(Element* self) {
+    return self.is_hovered;
+}
+
+/// Whether the primary mouse button is currently pressed on this element.
+pub bool pressed(Element* self) {
+    return self.is_pressed;
+}
+
+/// Whether this element currently holds keyboard focus.
+pub bool is_focused_now(Element* self) {
+    return self.is_focused;
+}
+
+/// Whether this control's value changed on this frame.
+pub bool changed(Element* self) {
+    return self.was_changed;
+}
+
+/// Whether a text input submitted (Enter pressed) on this frame.
+pub bool submitted(Element* self) {
+    return self.was_submitted;
+}
+
+/// Selected index emitted by `tabs` or `segmented` on this frame, if changed.
+pub Option<usize> selected(Element* self) {
+    return self.selected_index;
+}

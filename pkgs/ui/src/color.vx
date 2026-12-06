@@ -1,0 +1,96 @@
+/// RGBA color type and helpers for `ui`.
+module ui.color;
+
+import std.math;
+
+/// An RGBA color with floating-point channels in `[0.0, 1.0]`.
+pub struct Color {
+    pub f32 r;
+    pub f32 g;
+    pub f32 b;
+    pub f32 a;
+}
+
+/// Construct a color from RGBA channels in `[0.0, 1.0]`.
+pub Color Color.rgba(f32 r, f32 g, f32 b, f32 a) {
+    return Color { r: r, g: g, b: b, a: a };
+}
+
+/// Construct an opaque color from RGB channels in `[0.0, 1.0]`.
+pub Color Color.rgb(f32 r, f32 g, f32 b) {
+    return Color { r: r, g: g, b: b, a: 1.0 };
+}
+
+/// Construct an opaque color from a `0xRRGGBB` hex value.
+pub Color Color.hex(u32 rgb) {
+    f32 r = (((rgb >> 16) & 0xFF) as f32) / 255.0;
+    f32 g = (((rgb >> 8) & 0xFF) as f32) / 255.0;
+    f32 b = ((rgb & 0xFF) as f32) / 255.0;
+    return Color { r: r, g: g, b: b, a: 1.0 };
+}
+
+/// Construct a color from a `0xRRGGBBAA` hex value.
+pub Color Color.hexa(u32 rgba) {
+    f32 r = (((rgba >> 24) & 0xFF) as f32) / 255.0;
+    f32 g = (((rgba >> 16) & 0xFF) as f32) / 255.0;
+    f32 b = (((rgba >> 8) & 0xFF) as f32) / 255.0;
+    f32 a = ((rgba & 0xFF) as f32) / 255.0;
+    return Color { r: r, g: g, b: b, a: a };
+}
+
+/// Fully transparent black.
+pub Color Color.transparent() {
+    return Color { r: 0.0, g: 0.0, b: 0.0, a: 0.0 };
+}
+
+/// Opaque white.
+pub Color Color.white() {
+    return Color { r: 1.0, g: 1.0, b: 1.0, a: 1.0 };
+}
+
+/// Opaque black.
+pub Color Color.black() {
+    return Color { r: 0.0, g: 0.0, b: 0.0, a: 1.0 };
+}
+
+/// Return a copy of this color with a replaced alpha channel.
+pub Color with_alpha(Color self, f32 a) {
+    return Color { r: self.r, g: self.g, b: self.b, a: math.clamp_f(a, 0.0, 1.0) };
+}
+
+/// Linearly interpolate between `self` and `other` by `t` in `[0.0, 1.0]`.
+pub Color lerp(Color self, Color other, f32 t) {
+    f32 k = math.clamp_f(t, 0.0, 1.0);
+    return Color {
+        r: self.r + (other.r - self.r) * k,
+        g: self.g + (other.g - self.g) * k,
+        b: self.b + (other.b - self.b) * k,
+        a: self.a + (other.a - self.a) * k,
+    };
+}
+
+/// Convert a `[0.0, 1.0]` channel to an 8-bit unsigned byte.
+pub u8 to_u8(f32 c) {
+    f32 clamped = math.clamp_f(c, 0.0, 1.0);
+    return (clamped * 255.0 + 0.5) as u8;
+}
+
+/// Pack this color into four RGBA8 bytes.
+pub u8[4] to_rgba8(Color self) {
+    return [to_u8(self.r), to_u8(self.g), to_u8(self.b), to_u8(self.a)];
+}
+
+/// Construct a color from RGBA channels in `[0.0, 1.0]`.
+pub Color rgba(f32 r, f32 g, f32 b, f32 a) {
+    return Color.rgba(r, g, b, a);
+}
+
+/// Construct an opaque color from RGB channels in `[0.0, 1.0]`.
+pub Color rgb(f32 r, f32 g, f32 b) {
+    return Color.rgb(r, g, b);
+}
+
+/// Construct an opaque color from a `0xRRGGBB` hex value.
+pub Color hex(u32 v) {
+    return Color.hex(v);
+}

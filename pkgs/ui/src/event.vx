@@ -1,0 +1,208 @@
+/// Platform-agnostic input events, actions, and identity handles for `ui`.
+module ui.event;
+
+import std.hash;
+import std.string;
+
+/// Platform-agnostic keyboard keys.
+pub enum Key {
+    Unknown,
+    A, B, C, D, E, F, G, H, I, J, K, L, M,
+    N, O, P, Q, R, S, T, U, V, W, X, Y, Z,
+    Num0, Num1, Num2, Num3, Num4, Num5, Num6, Num7, Num8, Num9,
+    Escape, Enter, Space, Tab, Backspace, Delete, Home, End,
+    Left, Right, Up, Down,
+    LShift, RShift, LCtrl, RCtrl, LAlt, RAlt,
+    F1, F2, F3, F4, F5, F6, F7, F8, F9, F10, F11, F12
+}
+
+/// Mouse button identifiers.
+pub enum MouseButton {
+    Left,
+    Right,
+    Middle,
+    X1,
+    X2
+}
+
+/// Active keyboard modifiers.
+pub struct Modifiers {
+    pub bool shift;
+    pub bool ctrl;
+    pub bool alt;
+    pub bool super_key;
+}
+
+/// Standard cursor icons requested by hovered elements.
+pub enum CursorIcon {
+    Default,
+    Pointer,
+    Text,
+    Crosshair,
+    Move,
+    ResizeNS,
+    ResizeEW,
+    NotAllowed
+}
+
+/// Platform-agnostic UI input event delivered by any `ui.backend.Backend`.
+pub enum UiEvent {
+    CloseRequested,
+    Resized { u32 width, u32 height, f32 scale_factor },
+    Focused { bool focused },
+    MouseMove { f32 x, f32 y },
+    MouseDown { MouseButton button, f32 x, f32 y, Modifiers mods },
+    MouseUp { MouseButton button, f32 x, f32 y, Modifiers mods },
+    Scroll { f32 dx, f32 dy, f32 x, f32 y },
+    KeyDown { Key key, Modifiers mods, bool repeat },
+    KeyUp { Key key, Modifiers mods },
+    TextInput { u32 codepoint }
+}
+
+/// A value-compared UI command/action bound to shortcuts, menus, and buttons.
+pub struct Action {
+    pub u32 kind;
+    pub u64 data;
+}
+
+/// Create an `Action` with no payload data.
+pub Action Action.of(u32 kind) {
+    return Action { kind: kind, data: 0 };
+}
+
+/// Create an `Action` with an associated integer payload (e.g. item index).
+pub Action Action.with_data(u32 kind, u64 data) {
+    return Action { kind: kind, data: data };
+}
+
+/// Stable 64-bit element identifier (0 = unset).
+pub distinct ElementId u64;
+
+/// Hash a string label into a stable `ElementId`.
+pub ElementId ElementId.from_str(string s) {
+    u64 h = hash.hash_string(s);
+    if (h == 0) { return 1 as ElementId; }
+    return h as ElementId;
+}
+
+/// Combine an existing `ElementId` with a child index.
+pub ElementId child_index(ElementId self, usize index) {
+    u64 h = hash.combine(self as u64, hash.hash_u64(index as u64));
+    if (h == 0) { return 1 as ElementId; }
+    return h as ElementId;
+}
+
+/// Combine an existing `ElementId` with a child string key.
+pub ElementId child_str(ElementId self, string key) {
+    u64 h = hash.combine(self as u64, hash.hash_string(key));
+    if (h == 0) { return 1 as ElementId; }
+    return h as ElementId;
+}
+
+/// A keyboard shortcut binding (`key` + `mods` -> `Action`).
+pub struct Shortcut {
+    pub Key key;
+    pub Modifiers mods;
+    pub Action action;
+}
+
+/// Parse a simple shortcut string such as `"Ctrl+S"`, `"Ctrl+Shift+Z"`, `"Escape"`, `"Tab"`.
+pub Shortcut parse_shortcut(string spec, Action action) {
+    mut Modifiers mods = Modifiers {};
+    mut Key key = Key.Unknown;
+    mut usize start = 0;
+    for (i in 0..(spec.len + 1)) {
+        bool at_end = i == spec.len;
+        bool is_plus = !at_end && spec[i] == '+';
+        if (at_end || is_plus) {
+            usize len = i - start;
+            if (len > 0) {
+                string part = string.slice(spec, start, i);
+                if (part == "Ctrl" || part == "ctrl") {
+                    mods.ctrl = true;
+                } else if (part == "Shift" || part == "shift") {
+                    mods.shift = true;
+                } else if (part == "Alt" || part == "alt") {
+                    mods.alt = true;
+                } else if (part == "Super" || part == "Cmd" || part == "Meta") {
+                    mods.super_key = true;
+                } else {
+                    key = parse_key_name(part);
+                }
+            }
+            start = i + 1;
+        }
+    }
+    return Shortcut { key: key, mods: mods, action: action };
+}
+
+/// Parse a single key token name into a `Key`.
+pub Key parse_key_name(string name) {
+    if (name.len == 1) {
+        u8 c = name[0];
+        if (c == 'A' || c == 'a') return Key.A;
+        if (c == 'B' || c == 'b') return Key.B;
+        if (c == 'C' || c == 'c') return Key.C;
+        if (c == 'D' || c == 'd') return Key.D;
+        if (c == 'E' || c == 'e') return Key.E;
+        if (c == 'F' || c == 'f') return Key.F;
+        if (c == 'G' || c == 'g') return Key.G;
+        if (c == 'H' || c == 'h') return Key.H;
+        if (c == 'I' || c == 'i') return Key.I;
+        if (c == 'J' || c == 'j') return Key.J;
+        if (c == 'K' || c == 'k') return Key.K;
+        if (c == 'L' || c == 'l') return Key.L;
+        if (c == 'M' || c == 'm') return Key.M;
+        if (c == 'N' || c == 'n') return Key.N;
+        if (c == 'O' || c == 'o') return Key.O;
+        if (c == 'P' || c == 'p') return Key.P;
+        if (c == 'Q' || c == 'q') return Key.Q;
+        if (c == 'R' || c == 'r') return Key.R;
+        if (c == 'S' || c == 's') return Key.S;
+        if (c == 'T' || c == 't') return Key.T;
+        if (c == 'U' || c == 'u') return Key.U;
+        if (c == 'V' || c == 'v') return Key.V;
+        if (c == 'W' || c == 'w') return Key.W;
+        if (c == 'X' || c == 'x') return Key.X;
+        if (c == 'Y' || c == 'y') return Key.Y;
+        if (c == 'Z' || c == 'z') return Key.Z;
+        if (c == '0') return Key.Num0;
+        if (c == '1') return Key.Num1;
+        if (c == '2') return Key.Num2;
+        if (c == '3') return Key.Num3;
+        if (c == '4') return Key.Num4;
+        if (c == '5') return Key.Num5;
+        if (c == '6') return Key.Num6;
+        if (c == '7') return Key.Num7;
+        if (c == '8') return Key.Num8;
+        if (c == '9') return Key.Num9;
+    }
+    if (name == "Escape" || name == "Esc") return Key.Escape;
+    if (name == "Enter" || name == "Return") return Key.Enter;
+    if (name == "Space") return Key.Space;
+    if (name == "Tab") return Key.Tab;
+    if (name == "Backspace") return Key.Backspace;
+    if (name == "Delete" || name == "Del") return Key.Delete;
+    if (name == "Left") return Key.Left;
+    if (name == "Right") return Key.Right;
+    if (name == "Up") return Key.Up;
+    if (name == "Down") return Key.Down;
+    if (name == "Home") return Key.Home;
+    if (name == "End") return Key.End;
+    return Key.Unknown;
+}
+
+/// View-owned scroll offset state for a scrollable container.
+pub struct ScrollHandle {
+    pub f32 offset_x;
+    pub f32 offset_y;
+    pub f32 content_width;
+    pub f32 content_height;
+    pub f32 viewport_width;
+    pub f32 viewport_height;
+}
+
+/// Create a zeroed `ScrollHandle`.
+pub ScrollHandle ScrollHandle.new() {
+    return ScrollHandle {};
+}

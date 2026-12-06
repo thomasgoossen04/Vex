@@ -670,7 +670,7 @@ impl<'a> Emitter<'a> {
             self.out.push_str(concurrency::OS_INCLUDES);
         }
         if needs_fork {
-            self.out.push_str("#ifndef _WIN32\n#include <sys/wait.h>\n#include <unistd.h>\n#else\n#ifndef WIN32_LEAN_AND_MEAN\n#define WIN32_LEAN_AND_MEAN\n#endif\n#include <windows.h>\n#endif\n");
+            self.out.push_str("#if !defined(_WIN32) && !defined(__wasi__)\n#include <sys/wait.h>\n#include <unistd.h>\n#elif defined(_WIN32)\n#ifndef WIN32_LEAN_AND_MEAN\n#define WIN32_LEAN_AND_MEAN\n#endif\n#include <windows.h>\n#endif\n");
         }
         for h in &self.sema.c_includes {
             let _ = writeln!(self.out, "#include \"{h}\"");

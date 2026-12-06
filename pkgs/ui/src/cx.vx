@@ -1,0 +1,921 @@
+/// Frame context (`Cx`), implicit `ctx.active_cx`, input dispatch, animations, and painter.
+module ui.cx;
+
+import std.core.*;
+import std.collections.list;
+import std.collections.list.List;
+import std.fmt as sfmt;
+import std.hash;
+import std.io;
+import std.math;
+import std.math.vec.Vec4;
+import std.mem.Allocator;
+import std.string;
+import std.string.builder;
+import std.string.builder.StringBuilder;
+import ui.clipboard;
+import ui.color.Color;
+import ui.draw.DrawList;
+import ui.draw.QuadCmd;
+import ui.draw.ShaderCmd;
+import ui.draw.TextCmd;
+import ui.element.Element;
+import ui.event.Action;
+import ui.event.CursorIcon;
+import ui.event.ElementId;
+import ui.event.Key;
+import ui.event.Modifiers;
+import ui.event.MouseButton;
+import ui.event.Shortcut;
+import ui.event.UiEvent;
+import ui.font;
+import ui.geom.Point;
+import ui.geom.Rect;
+import ui.shader.UiFragment;
+import ui.shader.UiShaderParams;
+import ui.style.Direction;
+import ui.style.Overflow;
+import ui.style.ResolvedText;
+import ui.style.SelectionStyle;
+import ui.style.Visual;
+import ui.theme.Theme;
+
+/// Implicit thread-local UI frame context, bound automatically during `View.render`.
+pub context {
+    mut Cx? active_cx = null;
+}
+
+/// Animation curve or spring specification.
+pub enum Motion {
+    Spring { f32 stiffness, f32 damping },
+    Ease { f32 duration }
+}
+
+/// Default critically damped spring motion.
+pub Motion Motion.spring() {
+    return Motion.Spring { stiffness: 320.0, damping: 28.0 };
+}
+
+/// Smooth ease-out curve over `duration` seconds.
+pub Motion Motion.ease(f32 duration) {
+    return Motion.Ease { duration: duration };
+}
+
+/// Internal per-element animation state owned by `Cx`.
+struct AnimEntry {
+    ElementId id;
+    f32 value;
+    f32 velocity;
+    f32 target;
+    bool settled;
+}
+
+/// Recorded hit-test box from the previous frame's laid-out tree.
+pub struct HitEntry {
+    pub ElementId id;
+    pub Rect rect;
+    pub Rect clip;
+    pub bool focusable;
+    pub bool disabled;
+    pub Option<CursorIcon> cursor;
+    pub Option<Action> click_action;
+    pub Option<Shortcut> shortcut;
+    pub bool is_text;
+    pub bool text_copyable;
+    pub usize text_order;
+    pub f32 text_x;
+    pub f32 text_size;
+    pub usize text_offset;
+    pub usize text_len;
+}
+
+/// Key event buffered for the current frame.
+pub struct FrameKey {
+    pub Key key;
+    pub Modifiers mods;
+    pub bool repeat;
+}
+
+/// Per-window UI context owning the frame arena, theme, input state, hit table, and animations.
+pub struct Cx {
+    pub Arena frame_arena;
+    pub Theme theme;
+    pub f32 viewport_w;
+    pub f32 viewport_h;
+    pub f32 scale_factor;
+    pub f32 dt;
+    pub f32 elapsed_time;
+    pub bool needs_redraw;
+    pub bool animating;
+
+    // Pointer & interaction state
+    pub Point mouse_pos;
+    pub bool mouse_left_down;
+    pub Modifiers mouse_mods;
+    pub ElementId hovered_id;
+    pub ElementId pressed_id;
+    pub ElementId just_pressed_id;
+    pub ElementId clicked_id;
+    pub ElementId right_clicked_id;
+    pub ElementId focused_id;
+    pub CursorIcon active_cursor;
+
+    // Multi-label text selection state (active when dragging/selecting non-TextField text)
+    pub ElementId text_sel_anchor_id;
+    pub usize text_sel_anchor_off;
+    pub ElementId text_sel_focus_id;
+    pub usize text_sel_focus_off;
+    bool text_dragging;
+    usize text_paint_seq;
+    isize paint_sel_lo_ord;
+    usize paint_sel_lo_off;
+    isize paint_sel_hi_ord;
+    usize paint_sel_hi_off;
+
+    // Auto-id sequence counter (reset each frame)
+    u64 auto_seq;
+
+    // Previous frame's laid-out hit regions (in paint order; last = topmost)
+    List<HitEntry> hit_entries;
+    // Backing bytes for selectable text entries recorded in `hit_entries`
+    List<u8> hit_text_buf;
+    // Current frame's keyboard & text events
+    List<FrameKey> frame_keys;
+    List<u32> frame_chars;
+    // Pending actions to deliver to `View.on_action`
+    List<Action> pending_actions;
+    // Persistent animated values
+    List<AnimEntry> anims;
+}
+
+/// Create a `Cx` with the given `Theme` and allocator.
+pub Cx Cx.create(mut Allocator alloc, Theme theme) {
+    return Cx {
+        frame_arena: Arena.create(65536),
+        theme: theme,
+        scale_factor: 1.0,
+        dt: 1.0 / 60.0,
+        needs_redraw: true,
+        active_cursor: CursorIcon.Default,
+        hit_entries: list.create<HitEntry>(alloc),
+        hit_text_buf: list.create<u8>(alloc),
+        frame_keys: list.create<FrameKey>(alloc),
+        frame_chars: list.create<u32>(alloc),
+        pending_actions: list.create<Action>(alloc),
+        anims: list.create<AnimEntry>(alloc),
+    };
+}
+
+/// Release memory owned by `Cx`.
+pub void destroy(mut Cx* self) {
+    self.hit_entries.destroy();
+    self.hit_text_buf.destroy();
+    self.frame_keys.destroy();
+    self.frame_chars.destroy();
+    self.pending_actions.destroy();
+    self.anims.destroy();
+    self.frame_arena.destroy();
+}
+
+/// Return the currently active `Cx` from implicit `ctx.active_cx` (panics if outside `render`).
+pub mut Cx* current() {
+    if (mut Cx* cx = ctx.active_cx) {
+        return cx;
+    }
+    panic("ui element constructed outside View.render (ctx.active_cx is null)");
+}
+
+/// Read-only access to the active `Theme`.
+pub Theme* theme(Cx* self) {
+    return &self.theme;
+}
+
+/// Replace the active `Theme` and request a redraw.
+pub void set_theme(mut Cx* self, Theme t) {
+    self.theme = t;
+    self.needs_redraw = true;
+}
+
+/// Request another frame to be rendered.
+pub void request_redraw(mut Cx* self) {
+    self.needs_redraw = true;
+}
+
+/// Queue an `Action` to be delivered to `View.on_action`.
+pub void dispatch(mut Cx* self, Action act) {
+    _ = self.pending_actions.push(act);
+    self.needs_redraw = true;
+}
+
+/// Move keyboard focus to `id`.
+pub void focus(mut Cx* self, ElementId id) {
+    self.focused_id = id;
+    self.needs_redraw = true;
+}
+
+/// Clear keyboard focus.
+pub void blur(mut Cx* self) {
+    self.focused_id = 0 as ElementId;
+    self.needs_redraw = true;
+}
+
+/// Whether selectable labels currently have a non-empty text selection.
+pub bool has_text_selection(Cx* self) {
+    if ((self.text_sel_anchor_id as u64) == 0 || (self.text_sel_focus_id as u64) == 0) {
+        return false;
+    }
+    if ((self.text_sel_anchor_id as u64) == (self.text_sel_focus_id as u64)) {
+        return self.text_sel_anchor_off != self.text_sel_focus_off;
+    }
+    return true;
+}
+
+/// Clear any active label text selection.
+pub void clear_text_selection(mut Cx* self) {
+    self.text_sel_anchor_id = 0 as ElementId;
+    self.text_sel_anchor_off = 0;
+    self.text_sel_focus_id = 0 as ElementId;
+    self.text_sel_focus_off = 0;
+    self.text_dragging = false;
+}
+
+/// Format a string directly into the frame arena (`std.fmt` syntax).
+pub string fmt(mut Cx* self, string pattern, sfmt.Arg[] args) {
+    mut u8[] buf = self.frame_arena.alloc_slice<u8>(256);
+    mut io.BufferWriter bw = io.BufferWriter { buf: buf };
+    _ = sfmt.write(&mut bw, pattern, args);
+    return bw.text();
+}
+
+/// Allocate a fresh `Element` in the frame arena with a deterministic auto-ID.
+pub mut Element* alloc_element(mut Cx* self, Element init) {
+    mut Element* el = self.frame_arena.alloc<Element>();
+    *el = init;
+    self.auto_seq += 1;
+    if ((el.id as u64) == 0) {
+        el.id = hash.mix64(self.auto_seq) as ElementId;
+    }
+    return el;
+}
+
+/// Stamp interaction state onto `el` based on its `ElementId`.
+pub void apply_interaction(Cx* self, mut Element* el) {
+    u64 eid = el.id as u64;
+    if (eid == 0) { return; }
+    el.is_hovered = eid == (self.hovered_id as u64);
+    el.is_pressed = eid == (self.pressed_id as u64) && self.mouse_left_down;
+    el.was_clicked = eid == (self.clicked_id as u64);
+    el.was_right_clicked = eid == (self.right_clicked_id as u64);
+    el.is_focused = eid == (self.focused_id as u64);
+}
+
+/// Find the previous frame's laid-out rectangle for `id`, if any.
+pub Option<Rect> rect_of(Cx* self, ElementId id) {
+    HitEntry[] entries = self.hit_entries.items();
+    for (e in entries) {
+        if ((e.id as u64) == (id as u64)) {
+            return some(e.rect);
+        }
+    }
+    return none();
+}
+
+/// Framework-owned animated scalar value keyed by `name`.
+/// Starts settled at `target` on first call; smoothly approaches `target` on changes.
+pub f32 animate(mut Cx* self, string name, f32 target, Motion motion) {
+    ElementId key = ElementId.from_str(name);
+    f32 dt = math.clamp_f(self.dt, 0.001, 0.05);
+    mut bool found = false;
+    mut bool moving = false;
+    mut f32 result = target;
+
+    mut AnimEntry[] entries = self.anims.items_mut();
+    for (mut e* in entries) {
+        if ((e.id as u64) == (key as u64)) {
+            found = true;
+            e.target = target;
+            f32 diff = target - e.value;
+            if (math.abs_f(diff) < 0.001 && math.abs_f(e.velocity) < 0.001) {
+                e.value = target;
+                e.velocity = 0.0;
+                e.settled = true;
+                result = e.value;
+            } else {
+                e.settled = false;
+                moving = true;
+                match (motion) {
+                    Motion.Spring { stiffness, damping } => {
+                        f32 force = diff * stiffness - e.velocity * damping;
+                        e.velocity += force * dt;
+                        e.value += e.velocity * dt;
+                    },
+                    Motion.Ease { duration } => {
+                        f32 d = math.max_f(duration, 0.01);
+                        f32 step = math.clamp_f(dt / d * 4.0, 0.0, 1.0);
+                        e.value += diff * step;
+                        e.velocity = 0.0;
+                    },
+                }
+                result = e.value;
+            }
+            break;
+        }
+    }
+    if (found) {
+        if (moving) { self.animating = true; }
+        return result;
+    }
+    _ = self.anims.push(AnimEntry {
+        id: key,
+        value: target,
+        velocity: 0.0,
+        target: target,
+        settled: true,
+    });
+    return target;
+}
+
+/// Reset per-frame scratch state at the beginning of a frame.
+pub void begin_frame(mut Cx* self, f32 width, f32 height, f32 scale_factor, f32 dt) {
+    self.frame_arena.reset();
+    self.viewport_w = width;
+    self.viewport_h = height;
+    self.scale_factor = scale_factor;
+    self.dt = dt;
+    self.elapsed_time += dt;
+    self.auto_seq = 0;
+    self.animating = false;
+    self.needs_redraw = false;
+}
+
+/// Find the topmost hit entry containing point `p`.
+Option<usize> hit_test(Cx* self, Point p) {
+    HitEntry[] entries = self.hit_entries.items();
+    mut usize i = entries.len;
+    while (i > 0) {
+        i -= 1;
+        HitEntry e = entries[i];
+        if (!e.disabled && e.clip.contains(p) && e.rect.contains(p)) {
+            return some(i);
+        }
+    }
+    return none();
+}
+
+/// Cycle focus to the next or previous focusable element (Tab / Shift+Tab).
+void cycle_focus(mut Cx* self, bool reverse) {
+    HitEntry[] entries = self.hit_entries.items();
+    mut usize count = 0;
+    mut isize cur_idx = -1;
+    for (e in entries) {
+        if (e.focusable && !e.disabled) {
+            if ((e.id as u64) == (self.focused_id as u64)) {
+                cur_idx = count as isize;
+            }
+            count += 1;
+        }
+    }
+    if (count == 0) { return; }
+    mut usize target_idx = 0;
+    if (cur_idx < 0) {
+        if (reverse) { target_idx = count - 1; } else { target_idx = 0; }
+    } else if (reverse) {
+        if (cur_idx == 0) { target_idx = count - 1; } else { target_idx = (cur_idx - 1) as usize; }
+    } else {
+        target_idx = ((cur_idx as usize) + 1) % count;
+    }
+    mut usize seen = 0;
+    for (e in entries) {
+        if (e.focusable && !e.disabled) {
+            if (seen == target_idx) {
+                self.focused_id = e.id;
+                return;
+            }
+            seen += 1;
+        }
+    }
+}
+
+/// Distance from point `(x, y)` to a rectangle (`0.0` if inside).
+f32 rect_dist_sq(Rect r, f32 x, f32 y) {
+    mut f32 dx = 0.0;
+    if (x < r.x) { dx = r.x - x; } else if (x > r.right()) { dx = x - r.right(); }
+    mut f32 dy = 0.0;
+    if (y < r.y) { dy = r.y - y; } else if (y > r.bottom()) { dy = y - r.bottom(); }
+    // Weight vertical distance strongly so horizontal drags stay on the same line
+    return dx * dx + dy * dy * 64.0;
+}
+
+/// Find the closest selectable text entry in `hit_entries` to `(x, y)`.
+Option<usize> nearest_text_entry(Cx* self, f32 x, f32 y) {
+    HitEntry[] entries = self.hit_entries.items();
+    mut Option<usize> best = none();
+    mut f32 best_d = 1e30;
+    for (i, e in entries) {
+        if (!e.is_text || e.disabled) { continue; }
+        f32 d = rect_dist_sq(e.rect, x, y);
+        if (d < best_d) {
+            best_d = d;
+            best = some(i);
+        }
+    }
+    return best;
+}
+
+/// Look up the normalized `(lo_ord, lo_off, hi_ord, hi_off)` of the current multi-label selection.
+void resolve_selection_span(Cx* self, mut isize* lo_ord, mut usize* lo_off, mut isize* hi_ord, mut usize* hi_off) {
+    *lo_ord = -1;
+    *lo_off = 0;
+    *hi_ord = -1;
+    *hi_off = 0;
+    if (!self.has_text_selection()) { return; }
+
+    mut isize a_ord = -1;
+    mut isize f_ord = -1;
+    HitEntry[] entries = self.hit_entries.items();
+    for (e in entries) {
+        if (!e.is_text) { continue; }
+        if ((e.id as u64) == (self.text_sel_anchor_id as u64)) { a_ord = e.text_order as isize; }
+        if ((e.id as u64) == (self.text_sel_focus_id as u64)) { f_ord = e.text_order as isize; }
+    }
+    if (a_ord < 0 || f_ord < 0) { return; }
+
+    if (a_ord < f_ord || (a_ord == f_ord && self.text_sel_anchor_off <= self.text_sel_focus_off)) {
+        *lo_ord = a_ord;
+        *lo_off = self.text_sel_anchor_off;
+        *hi_ord = f_ord;
+        *hi_off = self.text_sel_focus_off;
+    } else {
+        *lo_ord = f_ord;
+        *lo_off = self.text_sel_focus_off;
+        *hi_ord = a_ord;
+        *hi_off = self.text_sel_anchor_off;
+    }
+}
+
+/// Process a batch of platform `UiEvent`s against the previous frame's hit table.
+pub void process_events(mut Cx* self, UiEvent[] events) {
+    self.just_pressed_id = 0 as ElementId;
+    self.clicked_id = 0 as ElementId;
+    self.right_clicked_id = 0 as ElementId;
+    self.frame_keys.clear();
+    self.frame_chars.clear();
+
+    for (ev in events) {
+        self.needs_redraw = true;
+        match (ev) {
+            UiEvent.MouseMove { x, y } => {
+                self.mouse_pos = Point.new(x, y);
+                if (self.text_dragging && self.mouse_left_down && (self.text_sel_anchor_id as u64) != 0) {
+                    Option<usize> target = nearest_text_entry(self, x, y);
+                    if (target.is_some()) {
+                        HitEntry e = self.hit_entries.items()[target.unwrap()];
+                        u8[] tbuf = self.hit_text_buf.items();
+                        string txt = string.from_bytes(tbuf[e.text_offset..(e.text_offset + e.text_len)]);
+                        usize new_off = font.hit_text_index(txt, e.text_size, x - e.text_x);
+                        ElementId new_id = e.id;
+                        self.text_sel_focus_id = new_id;
+                        self.text_sel_focus_off = new_off;
+                    }
+                    self.active_cursor = CursorIcon.Text;
+                } else {
+                    Option<usize> hit = hit_test(self, self.mouse_pos);
+                    if (hit.is_some()) {
+                        HitEntry e = self.hit_entries.items()[hit.unwrap()];
+                        self.hovered_id = e.id;
+                        self.active_cursor = e.cursor.unwrap_or(CursorIcon.Default);
+                    } else {
+                        self.hovered_id = 0 as ElementId;
+                        self.active_cursor = CursorIcon.Default;
+                    }
+                }
+            },
+            UiEvent.MouseDown { button, x, y, mods } => {
+                self.mouse_pos = Point.new(x, y);
+                self.mouse_mods = mods;
+                Option<usize> hit = hit_test(self, self.mouse_pos);
+                if (button == MouseButton.Left) {
+                    self.mouse_left_down = true;
+                    if (hit.is_some()) {
+                        HitEntry e = self.hit_entries.items()[hit.unwrap()];
+                        self.pressed_id = e.id;
+                        self.just_pressed_id = e.id;
+                        if (e.is_text) {
+                            u8[] tbuf = self.hit_text_buf.items();
+                            string txt = string.from_bytes(tbuf[e.text_offset..(e.text_offset + e.text_len)]);
+                            usize idx = font.hit_text_index(txt, e.text_size, x - e.text_x);
+                            ElementId eid = e.id;
+                            bool had_anchor = (self.text_sel_anchor_id as u64) != 0;
+                            self.text_sel_focus_id = eid;
+                            self.text_sel_focus_off = idx;
+                            if (!mods.shift || !had_anchor) {
+                                self.text_sel_anchor_id = eid;
+                                self.text_sel_anchor_off = idx;
+                            }
+                            self.text_dragging = true;
+                            self.focused_id = 0 as ElementId;
+                        } else {
+                            self.clear_text_selection();
+                            if (e.focusable) {
+                                self.focused_id = e.id;
+                            } else {
+                                self.focused_id = 0 as ElementId;
+                            }
+                        }
+                    } else {
+                        self.pressed_id = 0 as ElementId;
+                        self.focused_id = 0 as ElementId;
+                        self.clear_text_selection();
+                    }
+                } else if (button == MouseButton.Right) {
+                    if (hit.is_some()) {
+                        self.right_clicked_id = self.hit_entries.items()[hit.unwrap()].id;
+                    }
+                }
+            },
+            UiEvent.MouseUp { button, x, y, mods } => {
+                _ = mods;
+                self.mouse_pos = Point.new(x, y);
+                if (button == MouseButton.Left) {
+                    self.mouse_left_down = false;
+                    self.text_dragging = false;
+                    Option<usize> hit = hit_test(self, self.mouse_pos);
+                    if (hit.is_some()) {
+                        HitEntry e = self.hit_entries.items()[hit.unwrap()];
+                        if ((e.id as u64) == (self.pressed_id as u64) && (e.id as u64) != 0) {
+                            self.clicked_id = e.id;
+                            if (e.click_action.is_some()) {
+                                _ = self.pending_actions.push(e.click_action.unwrap());
+                            }
+                        }
+                    }
+                    self.pressed_id = 0 as ElementId;
+                }
+            },
+            UiEvent.KeyDown { key, mods, repeat } => {
+                if (key == Key.Tab) {
+                    cycle_focus(self, mods.shift);
+                } else if ((self.focused_id as u64) == 0 && (self.text_sel_anchor_id as u64) != 0 && (mods.ctrl || mods.super_key) && (key == Key.C || key == Key.A)) {
+                    if (key == Key.A) {
+                        mut ElementId first_id = 0 as ElementId;
+                        mut ElementId last_id = 0 as ElementId;
+                        mut usize last_len = 0;
+                        HitEntry[] entries = self.hit_entries.items();
+                        for (e in entries) {
+                            if (e.is_text) {
+                                if ((first_id as u64) == 0) { first_id = e.id; }
+                                last_id = e.id;
+                                last_len = e.text_len;
+                            }
+                        }
+                        if ((first_id as u64) != 0) {
+                            self.text_sel_anchor_id = first_id;
+                            self.text_sel_anchor_off = 0;
+                            self.text_sel_focus_id = last_id;
+                            self.text_sel_focus_off = last_len;
+                        }
+                    } else if (key == Key.C) {
+                        mut isize lo_ord = -1;
+                        mut usize lo_off = 0;
+                        mut isize hi_ord = -1;
+                        mut usize hi_off = 0;
+                        resolve_selection_span(self, &mut lo_ord, &mut lo_off, &mut hi_ord, &mut hi_off);
+                        if (lo_ord >= 0 && hi_ord >= 0) {
+                            mut StringBuilder sb = builder.create(ctx.allocator);
+                            defer sb.destroy();
+                            mut bool any_copied = false;
+                            HitEntry[] entries = self.hit_entries.items();
+                            u8[] tbuf = self.hit_text_buf.items();
+                            for (e in entries) {
+                                if (!e.is_text || !e.text_copyable) { continue; }
+                                isize ord = e.text_order as isize;
+                                if ((ord < lo_ord) || (ord > hi_ord)) { continue; }
+                                mut usize s0 = 0;
+                                mut usize s1 = e.text_len;
+                                if (ord == lo_ord) { s0 = lo_off; }
+                                if (ord == hi_ord) { s1 = hi_off; }
+                                if (s0 > e.text_len) { s0 = e.text_len; }
+                                if (s1 > e.text_len) { s1 = e.text_len; }
+                                if (s1 > s0) {
+                                    if (any_copied) { _ = sb.append_byte('\n'); }
+                                    _ = sb.append_bytes(tbuf[(e.text_offset + s0)..(e.text_offset + s1)]);
+                                    any_copied = true;
+                                }
+                            }
+                            if (any_copied) {
+                                clipboard.set_text(sb.view());
+                            }
+                        }
+                    }
+                } else {
+                    // Check registered shortcuts
+                    mut bool matched_shortcut = false;
+                    HitEntry[] entries = self.hit_entries.items();
+                    for (e in entries) {
+                        if (e.shortcut.is_some()) {
+                            Shortcut sc = e.shortcut.unwrap();
+                            if (sc.key == key
+                                && sc.mods.ctrl == mods.ctrl
+                                && sc.mods.shift == mods.shift
+                                && sc.mods.alt == mods.alt
+                                && sc.mods.super_key == mods.super_key) {
+                                _ = self.pending_actions.push(sc.action);
+                                matched_shortcut = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (!matched_shortcut) {
+                        _ = self.frame_keys.push(FrameKey { key: key, mods: mods, repeat: repeat });
+                    }
+                }
+            },
+            UiEvent.TextInput { codepoint } => {
+                _ = self.frame_chars.push(codepoint);
+            },
+            else => {},
+        }
+    }
+}
+
+/// Number of key presses received this frame.
+pub usize key_count(Cx* self) {
+    return self.frame_keys.len();
+}
+
+/// Key press at index `i`.
+pub FrameKey key_at(Cx* self, usize i) {
+    return self.frame_keys.items()[i];
+}
+
+/// Number of text codepoints typed this frame.
+pub usize text_input_count(Cx* self) {
+    return self.frame_chars.len();
+}
+
+/// Text codepoint at index `i`.
+pub u32 text_input_at(Cx* self, usize i) {
+    return self.frame_chars.items()[i];
+}
+
+/// Number of pending actions queued for `View.on_action`.
+pub usize action_count(Cx* self) {
+    return self.pending_actions.len();
+}
+
+/// Pending action at index `i`.
+pub Action action_at(Cx* self, usize i) {
+    return self.pending_actions.items()[i];
+}
+
+/// Clear pending actions after delivering them to `View.on_action`.
+pub void clear_actions(mut Cx* self) {
+    self.pending_actions.clear();
+}
+
+// --- Paint & Hit-Test Recording ---
+
+void paint_node(
+    mut Cx* self,
+    Element* el,
+    ResolvedText parent_text,
+    Rect cur_clip,
+    f32 parent_opacity,
+    bool inherited_selectable,
+    bool inherited_copyable,
+    SelectionStyle inherited_sel_style,
+    mut DrawList* out
+) {
+    f32 alpha = parent_opacity * math.clamp_f(el.style.opacity, 0.0, 1.0);
+    if (alpha <= 0.0) { return; }
+
+    bool cur_selectable = el.selectable_opt.unwrap_or(inherited_selectable);
+    bool cur_copyable = el.copyable_opt.unwrap_or(inherited_copyable);
+    SelectionStyle cur_sel_style = el.selection_style_opt.unwrap_or(inherited_sel_style);
+
+    // Resolve paint-time visual states (disabled > active > hover > focused)
+    mut Option<Color> bg = el.style.background;
+    mut Option<Color> bc = el.style.border_color;
+    mut ResolvedText text_cfg = el.text_style.resolve(parent_text);
+
+    // Record hit entry for interactive / focusable / shortcut-bearing elements
+    if (el.interactive || el.focusable || el.bound_shortcut.is_some()) {
+        _ = self.hit_entries.push(HitEntry {
+            id: el.id,
+            rect: el.layout_rect,
+            clip: cur_clip,
+            focusable: el.focusable,
+            disabled: el.disabled,
+            cursor: el.cursor,
+            click_action: el.click_action,
+            shortcut: el.bound_shortcut,
+        });
+    }
+
+    if (el.disabled && el.disabled_visual.is_some()) {
+        Visual v = el.disabled_visual.unwrap();
+        if (v.background.is_some()) { bg = v.background; }
+        if (v.border_color.is_some()) { bc = v.border_color; }
+        if (v.text_color.is_some()) { text_cfg.color = v.text_color.unwrap(); }
+    } else {
+        if (el.is_focused && el.focused_visual.is_some()) {
+            Visual v = el.focused_visual.unwrap();
+            if (v.background.is_some()) { bg = v.background; }
+            if (v.border_color.is_some()) { bc = v.border_color; }
+            if (v.text_color.is_some()) { text_cfg.color = v.text_color.unwrap(); }
+        }
+        if (el.is_hovered && el.hover_visual.is_some()) {
+            Visual v = el.hover_visual.unwrap();
+            if (v.background.is_some()) { bg = v.background; }
+            if (v.border_color.is_some()) { bc = v.border_color; }
+            if (v.text_color.is_some()) { text_cfg.color = v.text_color.unwrap(); }
+        }
+        if (el.is_pressed && el.active_visual.is_some()) {
+            Visual v = el.active_visual.unwrap();
+            if (v.background.is_some()) { bg = v.background; }
+            if (v.border_color.is_some()) { bc = v.border_color; }
+            if (v.text_color.is_some()) { text_cfg.color = v.text_color.unwrap(); }
+        }
+    }
+
+    // Emit quad if background or border is visible
+    bool has_bg = bg.is_some() && bg.unwrap().a > 0.0;
+    bool has_border = el.style.border_width > 0.0 && bc.is_some() && bc.unwrap().a > 0.0;
+    if (has_bg || has_border) {
+        Color fill = bg.unwrap_or(Color.transparent());
+        Color bcol = bc.unwrap_or(Color.transparent());
+        out.push_quad(QuadCmd {
+            bounds: el.layout_rect,
+            background: fill.with_alpha(fill.a * alpha),
+            border_color: bcol.with_alpha(bcol.a * alpha),
+            border_width: el.style.border_width,
+            corner_radius: el.style.corner_radius,
+        });
+    }
+
+    // Emit text (and selection hit entry + multi-label highlight if selectable)
+    match (el.kind) {
+        ElementKind.Text => {
+            if (el.text.len > 0) {
+                Rect inner = el.layout_rect.inset(el.style.padding);
+                if (cur_selectable && !el.disabled) {
+                    usize ord = self.text_paint_seq;
+                    self.text_paint_seq += 1;
+
+                    usize text_off = self.hit_text_buf.len();
+                    for (i in 0..el.text.len) {
+                        _ = self.hit_text_buf.push(el.text[i]);
+                    }
+                    _ = self.hit_entries.push(HitEntry {
+                        id: el.id,
+                        rect: el.layout_rect,
+                        clip: cur_clip,
+                        focusable: false,
+                        disabled: false,
+                        cursor: some(el.cursor.unwrap_or(CursorIcon.Text)),
+                        is_text: true,
+                        text_copyable: cur_copyable,
+                        text_order: ord,
+                        text_x: inner.x,
+                        text_size: text_cfg.size,
+                        text_offset: text_off,
+                        text_len: el.text.len,
+                    });
+
+                    isize iord = ord as isize;
+                    if (self.paint_sel_lo_ord >= 0 && iord >= self.paint_sel_lo_ord && iord <= self.paint_sel_hi_ord) {
+                        mut usize lo = 0;
+                        mut usize hi = el.text.len;
+                        if (iord == self.paint_sel_lo_ord) { lo = self.paint_sel_lo_off; }
+                        if (iord == self.paint_sel_hi_ord) { hi = self.paint_sel_hi_off; }
+                        if (lo > el.text.len) { lo = el.text.len; }
+                        if (hi > el.text.len) { hi = el.text.len; }
+                        if (hi > lo) {
+                            f32 x0 = font.measure_text(string.slice(el.text, 0, lo), text_cfg.size).width;
+                            f32 x1 = font.measure_text(string.slice(el.text, 0, hi), text_cfg.size).width;
+                            if (x1 > x0) {
+                                out.push_quad(QuadCmd {
+                                    bounds: Rect.new(inner.x + x0, inner.y, x1 - x0, text_cfg.line_height),
+                                    background: cur_sel_style.background.with_alpha(cur_sel_style.background.a * alpha),
+                                    border_color: Color.transparent(),
+                                    border_width: 0.0,
+                                    corner_radius: cur_sel_style.corner_radius,
+                                });
+                            }
+                        }
+                    }
+                }
+                out.push_text(TextCmd {
+                    x: inner.x,
+                    y: inner.y,
+                    max_width: inner.width,
+                    size: text_cfg.size,
+                    color: text_cfg.color.with_alpha(text_cfg.color.a * alpha),
+                    text: el.text,
+                    truncate: text_cfg.truncate,
+                });
+            }
+        },
+        ElementKind.Shader => {
+            if (el.shader_fn.is_some()) {
+                if (el.shader_is_animated) {
+                    self.animating = true;
+                }
+                out.push_shader(ShaderCmd {
+                    module_name: el.shader_mod,
+                    entry_name: el.shader_entry,
+                    bounds: el.layout_rect,
+                    corner_radius: el.style.corner_radius,
+                    opacity: alpha,
+                    time: self.elapsed_time,
+                    params: el.shader_params_buf,
+                    func: el.shader_fn.unwrap(),
+                    fallback: el.shader_fallback,
+                    aa: el.shader_aa_mode,
+                });
+            }
+        },
+        ElementKind.Container => {},
+    }
+
+    bool clipped = el.style.overflow == Overflow.Clip;
+    mut Rect child_clip = cur_clip;
+    if (clipped) {
+        child_clip = cur_clip.intersect(el.layout_rect);
+        out.push_clip(el.layout_rect);
+    }
+
+    mut Element? mut cur = el.first_child;
+    while (cur != null) {
+        if (Element* c = cur) {
+            paint_node(self, c, text_cfg, child_clip, alpha, cur_selectable, cur_copyable, cur_sel_style, out);
+            cur = c.next_sibling;
+        }
+    }
+
+    if (clipped) {
+        out.pop_clip();
+    }
+}
+
+/// Paint the laid-out `root` tree into `out` and record hit regions for the next frame.
+pub void paint_tree(mut Cx* self, Element* root, mut DrawList* out) {
+    // Resolve multi-label selection span against the previous frame's text order before rebuilding
+    mut isize lo_ord = -1;
+    mut usize lo_off = 0;
+    mut isize hi_ord = -1;
+    mut usize hi_off = 0;
+    resolve_selection_span(self, &mut lo_ord, &mut lo_off, &mut hi_ord, &mut hi_off);
+    self.paint_sel_lo_ord = lo_ord;
+    self.paint_sel_lo_off = lo_off;
+    self.paint_sel_hi_ord = hi_ord;
+    self.paint_sel_hi_off = hi_off;
+
+    self.hit_entries.clear();
+    self.hit_text_buf.clear();
+    self.text_paint_seq = 0;
+    Rect full = Rect.new(0.0, 0.0, self.viewport_w, self.viewport_h);
+    SelectionStyle default_sel = SelectionStyle.new(self.theme.selection_background, self.theme.selection_radius);
+    paint_node(self, root, self.theme.default_text(), full, 1.0, true, true, default_sel, out);
+}
+
+// --- Implicit-context Element Constructors ---
+
+/// Create an empty container element (`Column` by default) using `ctx.active_cx`.
+pub mut Element* div() {
+    mut Cx* cx = current();
+    mut Element* el = cx.alloc_element(Element.container());
+    cx.apply_interaction(el);
+    return el;
+}
+
+/// Create a horizontal flex container (`Direction.Row`) using `ctx.active_cx`.
+pub mut Element* row() {
+    mut Element* el = div();
+    el.style.direction = Direction.Row;
+    return el;
+}
+
+/// Create a vertical flex container (`Direction.Column`) using `ctx.active_cx`.
+pub mut Element* column() {
+    mut Element* el = div();
+    el.style.direction = Direction.Column;
+    return el;
+}
+
+/// Create a text label element using `ctx.active_cx`.
+pub mut Element* label(string text) {
+    mut Cx* cx = current();
+    return cx.alloc_element(Element.text_node(text));
+}
+
+/// Create a flexible empty spacer (`grow(1.0)`) using `ctx.active_cx`.
+pub mut Element* spacer() {
+    return div().grow(1.0);
+}
+
+/// Create a custom portable UI shader element (`@ui_shader.fragment pub Vec4 fn(UiFragment, UiShaderParams*)`).
+pub mut Element* shader(string mod_name, string entry_name, fn(UiFragment, UiShaderParams*) -> Vec4 func) {
+    mut Cx* cx = current();
+    return cx.alloc_element(Element.shader_node(mod_name, entry_name, func));
+}

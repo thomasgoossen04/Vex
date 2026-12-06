@@ -1,0 +1,711 @@
+/// Cross-platform desktop & multi-backend UI framework for Vex (`pkgs/ui`).
+///
+/// Build a view as a plain struct implementing `View`, compose an arena-allocated flexbox
+/// element tree each frame using implicit `ctx` builders (`ui.row()`, `ui.column()`,
+/// `ui.button(...)`, `ui.slider(...)`), and run it on any `ui.backend.Backend`
+/// (desktop GPU via `pkgs/gpu`, CPU software renderer, headless test backend, or future
+/// web/HTML backends).
+module ui;
+
+import std.core.*;
+import std.collections.list;
+import std.collections.list.List;
+import std.math.vec.Vec4;
+import std.mem;
+import std.string;
+import ui.backend.BackendError;
+import ui.backend.web;
+import ui.controls;
+import ui.controls.TextField;
+import ui.cx;
+import ui.cx.Cx;
+import ui.draw.DrawList;
+import ui.element.Element;
+import ui.event.Action;
+import ui.event.UiEvent;
+import ui.layout;
+import ui.shader.UiFragment;
+import ui.shader.UiShaderParams;
+import ui.theme.Theme;
+
+@if(target.arch != "wasm32") {
+    import std.encoding.base64;
+    import std.encoding.base64.Variant;
+    import std.fmt;
+    import std.fs;
+    import std.http;
+    import std.io;
+    import std.mem.Allocator;
+    import std.net;
+    import std.os;
+    import std.path;
+    import std.process;
+    import std.process.Command;
+    import std.process.ExitStatus;
+    import ui.backend.Backend;
+    import ui.backend.BackendConfig;
+    import ui.backend.FrameInfo;
+    import ui.backend.desktop_gpu.DesktopGpuBackend;
+    import ui.backend.software.SoftwareBackend;
+    import ui.hot_reload.HotReloader;
+}
+@if(target.arch == "wasm32") {
+    @c_import("vx_web_wasm.h") as wasm_bridge;
+}
+
+/// Application view interface: owns state, builds the per-frame element tree, and handles actions.
+pub interface View {
+    /// Build the root element tree for the current frame.
+    mut Element* render(mut self, mut Cx* cx);
+    /// Handle an `Action` dispatched by a shortcut, button, or `cx.dispatch`.
+    void on_action(mut self, Action act, mut Cx* cx);
+}
+
+/// Rendering backend selection for `ui.run`.
+pub enum Renderer {
+    /// Try desktop GPU first, falling back to the CPU software renderer if no GPU is available.
+    Auto,
+    /// Require the desktop-native GPU backend (`pkgs/gpu`).
+    Gpu,
+    /// Use the CPU software renderer (no graphics device required).
+    Software,
+    /// Export a self-contained static WASM web bundle (`index.html` + `<app>.wasm`) to `AppConfig.web_out_path`.
+    WebStatic,
+    /// Serve an interactive Server-Side Rendered (SSR) web app over HTTP (`AppConfig.web_port`).
+    WebSsr
+}
+
+/// Top-level application configuration passed to `ui.run`.
+pub struct AppConfig {
+    pub string title;
+    pub u32 width;
+    pub u32 height;
+    pub bool resizable;
+    pub bool high_dpi;
+    pub bool headless;
+    pub Renderer renderer;
+    /// Prefer a discrete high-performance GPU instead of an integrated low-power GPU (default: `false`, prefers iGPU).
+    pub bool high_performance_gpu;
+    pub Option<Theme> theme;
+    /// Enable live hot reload on file save (also enabled automatically by `vmm dev` via `VEX_HOT_RELOAD=1`).
+    pub bool hot_reload;
+    /// Output directory or `.html` path for `Renderer.WebStatic` (default: `"dist"`).
+    pub string web_out_path;
+    /// HTTP port for `Renderer.WebSsr` (default: `8080`).
+    pub u16 web_port;
+    /// Optional frame/request limit (0 = run until window closes; useful for smoke tests).
+    pub usize max_frames;
+}
+
+/// Default desktop `AppConfig` (`1280x820`, resizable, `Renderer.Auto`).
+pub AppConfig AppConfig.default(string title) {
+    return AppConfig {
+        title: title,
+        width: 1280,
+        height: 820,
+        resizable: true,
+        high_dpi: true,
+        headless: false,
+        renderer: Renderer.Auto,
+        theme: none(),
+        web_out_path: "dist",
+        web_port: 8080,
+        max_frames: 0,
+    };
+}
+
+// --- Element & Control convenience builders (implicit `ctx.active_cx`) ---
+
+/// Create an empty container element (`Column` by default).
+pub mut Element* div() { return cx.div(); }
+
+/// Create a horizontal flex container (`Direction.Row`).
+pub mut Element* row() { return cx.row(); }
+
+/// Create a vertical flex container (`Direction.Column`).
+pub mut Element* column() { return cx.column(); }
+
+/// Create a text label element.
+pub mut Element* label(string text) { return cx.label(text); }
+
+/// Create a flexible empty spacer (`grow(1.0)`).
+pub mut Element* spacer() { return cx.spacer(); }
+
+/// Create a custom portable UI shader element (`@ui_shader.fragment pub Vec4 fn(UiFragment, UiShaderParams*)`).
+pub mut Element* shader(string mod_name, string entry_name, fn(UiFragment, UiShaderParams*) -> Vec4 func) {
+    return cx.shader(mod_name, entry_name, func);
+}
+
+/// Secondary button styled from the active `Theme`.
+pub mut Element* button(string text) { return controls.button(text); }
+
+/// Primary accent button styled from the active `Theme`.
+pub mut Element* primary_button(string text) { return controls.primary_button(text); }
+
+/// Labeled checkbox that toggles `*checked` when clicked.
+pub mut Element* checkbox(string text, mut bool* checked) { return controls.checkbox(text, checked); }
+
+/// Labeled toggle switch that toggles `*enabled` when clicked.
+pub mut Element* switch_control(string text, mut bool* enabled) { return controls.switch_control(text, enabled); }
+
+/// Horizontal slider updating `*value` within `[min_val, max_val]`.
+pub mut Element* slider(string id_name, mut f32* value, f32 min_val, f32 max_val) {
+    return controls.slider(id_name, value, min_val, max_val);
+}
+
+/// Progress bar (`some(0.0..=1.0)` determinate, `none()` indeterminate).
+pub mut Element* progress(Option<f32> fraction) { return controls.progress(fraction); }
+
+/// Horizontal tab bar; check `.selected()` for tab changes.
+pub mut Element* tabs(string id_name, string[] labels, usize active_index) {
+    return controls.tabs(id_name, labels, active_index);
+}
+
+/// Segmented control; check `.selected()` for selection changes.
+pub mut Element* segmented(string id_name, string[] labels, usize active_index) {
+    return controls.segmented(id_name, labels, active_index);
+}
+
+/// Single-line editable text input bound to `field`.
+pub mut Element* text_input(mut TextField* field) { return controls.text_input(field); }
+
+// --- Frame & Event Loop ---
+
+@if(target.arch != "wasm32") {
+/// Execute one UI frame using a caller-supplied event buffer and optional `HotReloader`.
+Status<BackendError> step_frame_internal(
+    mut View view,
+    mut Cx* cx_ptr,
+    mut Backend backend,
+    mut DrawList* draw_list,
+    mut List<UiEvent>* ev_buf,
+    mut HotReloader? hr
+) {
+    FrameInfo info = backend.frame_info();
+    backend.poll_events(ev_buf);
+    cx_ptr.process_events(ev_buf.items());
+    ev_buf.clear();
+
+    // Deliver any actions triggered by input/shortcuts before building the frame tree
+    usize pre_n = cx_ptr.action_count();
+    for (i in 0..pre_n) {
+        view.on_action(cx_ptr.action_at(i), cx_ptr);
+    }
+    cx_ptr.clear_actions();
+
+    cx_ptr.begin_frame(info.width, info.height, info.scale_factor, info.dt);
+    with ctx.active_cx = cx_ptr;
+
+    mut Element* root = view.render(cx_ptr);
+
+    // Deliver any actions queued during render
+    usize post_n = cx_ptr.action_count();
+    for (i in 0..post_n) {
+        view.on_action(cx_ptr.action_at(i), cx_ptr);
+    }
+    cx_ptr.clear_actions();
+
+    if (mut HotReloader* reloader = hr) {
+        root = reloader.wrap_overlay(cx_ptr, root);
+    }
+
+    layout.compute(root, info.width, info.height, cx_ptr.theme.default_text());
+    draw_list.clear(info.width, info.height, info.scale_factor, cx_ptr.theme.background);
+    cx_ptr.paint_tree(root, draw_list);
+
+    backend.set_cursor(cx_ptr.active_cursor);
+    return backend.present(draw_list);
+}
+
+/// Execute one complete UI frame: poll events, dispatch actions, render tree, layout, paint, present.
+pub Status<BackendError> step_frame(
+    mut View view,
+    mut Cx* cx_ptr,
+    mut Backend backend,
+    mut DrawList* draw_list
+) {
+    mut List<UiEvent> ev_buf = list.create<UiEvent>(ctx.allocator);
+    defer ev_buf.destroy();
+    return step_frame_internal(view, cx_ptr, backend, draw_list, &mut ev_buf, null);
+}
+
+/// Run a `View` event loop on any custom `Backend` implementation with optional `HotReloader`.
+Status<BackendError> run_loop(
+    mut View view,
+    mut Backend backend,
+    Theme theme,
+    usize max_frames,
+    mut HotReloader? hr
+) {
+    mut Cx frame_cx = Cx.create(ctx.allocator, theme);
+    defer frame_cx.destroy();
+    mut DrawList draw_list = DrawList.create(ctx.allocator);
+    defer draw_list.destroy();
+    mut List<UiEvent> ev_buf = list.create<UiEvent>(ctx.allocator);
+    defer ev_buf.destroy();
+
+    mut usize frame_count = 0;
+    while (backend.is_open()) {
+        if (HotReloader* reloader = hr) {
+            if (reloader.should_restart()) {
+                break;
+            }
+        }
+        try step_frame_internal(view, &mut frame_cx, backend, &mut draw_list, &mut ev_buf, hr);
+        frame_count += 1;
+        if (max_frames > 0 && frame_count >= max_frames) {
+            break;
+        }
+        if (!frame_cx.animating && !frame_cx.needs_redraw) {
+            backend.wait_events(16, &mut ev_buf);
+        }
+    }
+    return Status.Ok;
+}
+
+/// Run a `View` event loop on any custom `Backend` implementation.
+pub Status<BackendError> run_with_backend(
+    mut View view,
+    mut Backend backend,
+    Theme theme,
+    usize max_frames
+) {
+    return run_loop(view, backend, theme, max_frames, null);
+}
+}
+
+/// Render a `View` once into a self-contained HTML5 + CSS document string, optionally wired to a WASM module.
+pub string render_static_html_with_wasm(
+    mut View view,
+    Theme theme,
+    string title,
+    f32 width,
+    f32 height,
+    bool interactive_ssr,
+    string wasm_url,
+    string wasm_base64
+) {
+    mut Cx frame_cx = Cx.create(ctx.allocator, theme);
+    defer frame_cx.destroy();
+    mut DrawList dl = DrawList.create(ctx.allocator);
+    defer dl.destroy();
+
+    frame_cx.begin_frame(width, height, 1.0, 1.0 / 60.0);
+    with ctx.active_cx = &mut frame_cx;
+    mut Element* root = view.render(&mut frame_cx);
+    layout.compute(root, width, height, frame_cx.theme.default_text());
+    dl.clear(width, height, 1.0, frame_cx.theme.background);
+    frame_cx.paint_tree(root, &mut dl);
+    return web.build_html_document_with_wasm(ctx.allocator, root, frame_cx.theme(), title, interactive_ssr, wasm_url, wasm_base64);
+}
+
+/// Render a `View` once into a self-contained static HTML5 + CSS document string.
+pub string render_static_html(
+    mut View view,
+    Theme theme,
+    string title,
+    f32 width,
+    f32 height,
+    bool interactive_ssr
+) {
+    return render_static_html_with_wasm(view, theme, title, width, height, interactive_ssr, "", "");
+}
+
+/// Apply one SSR event payload to `view` + `frame_cx` and return the updated inner HTML fragment.
+///
+/// Runs the event-handling render pass (mutating view state and dispatching actions) followed by
+/// a clean settle render pass so the returned HTML immediately reflects the final state on the
+/// first click (matching desktop's next frame).
+pub string handle_ssr_event(
+    mut View view,
+    mut Cx* frame_cx,
+    mut DrawList* dl,
+    f32 width,
+    f32 height,
+    string event_payload
+) {
+    mut List<UiEvent> evs = list.create<UiEvent>(ctx.allocator);
+    defer evs.destroy();
+    web.decode_ssr_event(frame_cx, event_payload, &mut evs);
+    frame_cx.process_events(evs.items());
+
+    usize pre_n = frame_cx.action_count();
+    for (i in 0..pre_n) {
+        view.on_action(frame_cx.action_at(i), frame_cx);
+    }
+    frame_cx.clear_actions();
+
+    // Pass 1: let controls and view react to the event
+    {
+        frame_cx.begin_frame(width, height, 1.0, 1.0 / 60.0);
+        with ctx.active_cx = frame_cx;
+        _ = view.render(frame_cx);
+        usize post_n = frame_cx.action_count();
+        for (i in 0..post_n) {
+            view.on_action(frame_cx.action_at(i), frame_cx);
+        }
+        frame_cx.clear_actions();
+    }
+
+    // Pass 2 (settle): render the final post-mutation tree with cleared click/key state
+    evs.clear();
+    frame_cx.process_events(evs.items());
+    frame_cx.begin_frame(width, height, 1.0, 1.0 / 60.0);
+    with ctx.active_cx = frame_cx;
+    mut Element* root = view.render(frame_cx);
+
+    layout.compute(root, width, height, frame_cx.theme.default_text());
+    dl.clear(width, height, 1.0, frame_cx.theme.background);
+    frame_cx.paint_tree(root, dl);
+    return web.build_html_fragment(ctx.allocator, root);
+}
+
+@if(target.arch != "wasm32") {
+/// Serve a live interactive SSR web application on `127.0.0.1:<port>`.
+pub Status<BackendError> serve_ssr(
+    mut View view,
+    Theme theme,
+    string title,
+    f32 width,
+    f32 height,
+    u16 port,
+    usize max_requests
+) {
+    mut net.TcpListener listener = net.listen(net.socket_addr(net.localhost_v4(), port))
+        catch return Status.Err { error: BackendError.InitFailed };
+    defer listener.close();
+
+    fmt.println("Vex UI SSR listening on http://127.0.0.1:{}", [fmt.u(port as u64)]);
+
+    mut Cx frame_cx = Cx.create(ctx.allocator, theme);
+    defer frame_cx.destroy();
+    mut DrawList dl = DrawList.create(ctx.allocator);
+    defer dl.destroy();
+
+    // Prime initial hit table so the first SSR event has valid rects
+    {
+        frame_cx.begin_frame(width, height, 1.0, 1.0 / 60.0);
+        with ctx.active_cx = &mut frame_cx;
+        mut Element* init_root = view.render(&mut frame_cx);
+        layout.compute(init_root, width, height, frame_cx.theme.default_text());
+        dl.clear(width, height, 1.0, frame_cx.theme.background);
+        frame_cx.paint_tree(init_root, &mut dl);
+    }
+
+    mut usize served = 0;
+    while (true) {
+        if (max_requests > 0 && served >= max_requests) { break; }
+        Result<net.TcpStream, io.IoError> acc = listener.accept();
+        if (acc.is_err()) { continue; }
+        mut net.TcpStream stream = acc.unwrap();
+        defer stream.close();
+        served += 1;
+
+        Result<http.Request, http.HttpError> rreq = http.read_request(ctx.allocator, &mut stream, http.default_limits());
+        if (rreq.is_err()) { continue; }
+        mut http.Request req = rreq.unwrap();
+        defer req.destroy(ctx.allocator);
+
+        mut http.Headers hdrs = http.headers_create(ctx.allocator);
+        defer hdrs.destroy();
+        _ = hdrs.set("Content-Type", "text/html; charset=utf-8");
+        _ = hdrs.set("Cache-Control", "no-store");
+
+        if (req.method == http.Method.Post && req.target == "/_ui/event") {
+            string payload = string.from_bytes(req.body);
+            string frag = handle_ssr_event(view, &mut frame_cx, &mut dl, width, height, payload);
+            mut u8[] frag_bytes = @slice(frag.ptr as mut u8*, frag.len);
+            http.Response resp = http.Response {
+                version: http.HTTP_1_1,
+                status: http.STATUS_OK,
+                headers: hdrs,
+                body: frag_bytes,
+            };
+            _ = http.write_response(&mut stream, &resp);
+            mem.free_slice(ctx.allocator, frag_bytes);
+        } else {
+            frame_cx.begin_frame(width, height, 1.0, 1.0 / 60.0);
+            with ctx.active_cx = &mut frame_cx;
+            mut Element* root = view.render(&mut frame_cx);
+            layout.compute(root, width, height, frame_cx.theme.default_text());
+            dl.clear(width, height, 1.0, frame_cx.theme.background);
+            frame_cx.paint_tree(root, &mut dl);
+            string html = web.build_html_document(ctx.allocator, root, frame_cx.theme(), title, true);
+            mut u8[] html_bytes = @slice(html.ptr as mut u8*, html.len);
+            http.Response resp = http.Response {
+                version: http.HTTP_1_1,
+                status: http.STATUS_OK,
+                headers: hdrs,
+                body: html_bytes,
+            };
+            _ = http.write_response(&mut stream, &resp);
+            mem.free_slice(ctx.allocator, html_bytes);
+        }
+    }
+    return Status.Ok;
+}
+}
+
+@if(target.arch == "wasm32") {
+struct WasmAppState {
+    mut View view;
+    Cx frame_cx;
+    DrawList dl;
+    f32 width;
+    f32 height;
+}
+
+mut WasmAppState? g_wasm_app = null;
+
+void wasm_on_init(f32 w, f32 h) {
+    if (mut WasmAppState* st = g_wasm_app) {
+        if (w > 0.0) { st.width = w; }
+        if (h > 0.0) { st.height = h; }
+        st.frame_cx.begin_frame(st.width, st.height, 1.0, 1.0 / 60.0);
+        with ctx.active_cx = &mut st.frame_cx;
+        mut Element* root = st.view.render(&mut st.frame_cx);
+        layout.compute(root, st.width, st.height, st.frame_cx.theme.default_text());
+        st.dl.clear(st.width, st.height, 1.0, st.frame_cx.theme.background);
+        st.frame_cx.paint_tree(root, &mut st.dl);
+        string frag = web.build_html_fragment(ctx.allocator, root);
+        wasm_bridge.vx_wasm_set_result(frag.ptr, frag.len);
+        mem.free_slice(ctx.allocator, @slice(frag.ptr as mut u8*, frag.len));
+    }
+}
+
+void wasm_on_event(u8* ptr, usize len) {
+    if (mut WasmAppState* st = g_wasm_app) {
+        string payload = string.from_bytes(@slice(ptr, len));
+        string frag = handle_ssr_event(st.view, &mut st.frame_cx, &mut st.dl, st.width, st.height, payload);
+        wasm_bridge.vx_wasm_set_result(frag.ptr, frag.len);
+        mem.free_slice(ctx.allocator, @slice(frag.ptr as mut u8*, frag.len));
+    }
+}
+}
+
+@if(target.arch != "wasm32") {
+/// Extract `name = "..."` from `vmm.toml` when `VEX_PKG_NAME` is not set (always returns an allocated string).
+string detect_pkg_name(mut Allocator alloc) {
+    Option<string> env_pkg = os.env("VEX_PKG_NAME");
+    if (env_pkg.is_some()) {
+        string s = env_pkg.unwrap();
+        if (s.len > 0) {
+            return fmt.format(alloc, "{}", [fmt.s(s)]).expect("oom");
+        }
+    }
+    Result<string, io.IoError> r = fs.read_string("vmm.toml", alloc);
+    if (r.is_ok()) {
+        string text = r.unwrap();
+        defer mem.free_slice(alloc, @slice(text.ptr as mut u8*, text.len));
+        mut usize pos = 0;
+        while (pos < text.len) {
+            mut usize nl = pos;
+            while (nl < text.len && text[nl] != '\n') { nl += 1; }
+            string line = string.trim(string.slice(text, pos, nl));
+            if (string.starts_with(line, "name")) {
+                Option<usize> q1 = string.find_byte(line, '"');
+                if (q1.is_some()) {
+                    usize start = q1.unwrap() + 1;
+                    string tail = string.slice(line, start, line.len);
+                    Option<usize> q2 = string.find_byte(tail, '"');
+                    if (q2.is_some()) {
+                        return fmt.format(alloc, "{}", [fmt.s(string.slice(tail, 0, q2.unwrap()))]).expect("oom");
+                    }
+                }
+            }
+            pos = nl + 1;
+        }
+    }
+    return fmt.format(alloc, "{}", [fmt.s("app")]).expect("oom");
+}
+
+/// Build an interactive static WASM web bundle (`index.html` + `<pkg>.wasm`) into `out_path`.
+Status<BackendError> export_web_static(
+    mut View view,
+    Theme theme,
+    string title,
+    f32 width,
+    f32 height,
+    string out_path_raw
+) {
+    mut string out_path = out_path_raw;
+    if (out_path.len == 0) { out_path = "dist"; }
+
+    mut string out_dir = ".";
+    mut string html_path = out_path;
+    mut bool owns_html_path = false;
+    if (string.ends_with(out_path, ".html") || string.ends_with(out_path, ".htm")) {
+        Option<string> p = path.parent(out_path);
+        if (p.is_some() && p.unwrap().len > 0) { out_dir = p.unwrap(); }
+    } else {
+        out_dir = out_path;
+        html_path = fmt.format(ctx.allocator, "{}/index.html", [fmt.s(out_dir)])
+            catch return Status.Err { error: BackendError.PresentFailed };
+        owns_html_path = true;
+    }
+    defer if (owns_html_path) { mem.free_slice(ctx.allocator, @slice(html_path.ptr as mut u8*, html_path.len)); }
+
+    if (out_dir != "." && out_dir.len > 0) {
+        fs.make_dir_all(out_dir) catch return Status.Err { error: BackendError.PresentFailed };
+    }
+
+    if (fs.exists("vmm.toml")) {
+        string pkg = detect_pkg_name(ctx.allocator);
+        defer mem.free_slice(ctx.allocator, @slice(pkg.ptr as mut u8*, pkg.len));
+
+        mut string vmm_bin = "vmm";
+        Option<string> env_vmm = os.env("VEX_VMM_BIN");
+        if (env_vmm.is_some()) {
+            string s = env_vmm.unwrap();
+            if (s.len > 0) { vmm_bin = s; }
+        }
+
+        mut Command cmd = process.command(ctx.allocator, vmm_bin);
+        defer cmd.destroy();
+        _ = cmd.arg("build");
+        _ = cmd.arg("--target");
+        _ = cmd.arg("wasm");
+        _ = cmd.arg("--release");
+        Result<ExitStatus, io.IoError> st_res = cmd.status();
+        if (st_res.is_err() || !st_res.unwrap().success()) {
+            fmt.println("Vex UI: failed to compile WASM module via `{} build --target wasm --release`", [fmt.s(vmm_bin)]);
+            return Status.Err { error: BackendError.InitFailed };
+        }
+
+        string wasm_src = fmt.format(ctx.allocator, "target/wasm32-wasi-musl/release/{}.wasm", [fmt.s(pkg)])
+            catch return Status.Err { error: BackendError.PresentFailed };
+        defer mem.free_slice(ctx.allocator, @slice(wasm_src.ptr as mut u8*, wasm_src.len));
+
+        mut u8[] wasm_bytes = fs.read_all(wasm_src, ctx.allocator)
+            catch return Status.Err { error: BackendError.PresentFailed };
+        defer mem.free_slice(ctx.allocator, wasm_bytes);
+
+        usize b64_len = base64.encoded_len(wasm_bytes.len, Variant.Standard);
+        mut u8[] b64_buf = mem.alloc_slice<u8>(ctx.allocator, b64_len)
+            catch return Status.Err { error: BackendError.PresentFailed };
+        defer mem.free_slice(ctx.allocator, b64_buf);
+        string wasm_b64 = base64.encode(wasm_bytes, b64_buf, Variant.Standard);
+
+        string html = render_static_html_with_wasm(view, theme, title, width, height, false, "", wasm_b64);
+        Status<BackendError> wst = web.write_static_file(html_path, html);
+        mem.free_slice(ctx.allocator, @slice(html.ptr as mut u8*, html.len));
+        if (wst.is_ok()) {
+            fmt.println("Vex UI self-contained WASM static page written to {} (open directly via file:// or HTTP)", [fmt.s(html_path)]);
+        }
+        return wst;
+    }
+
+    // Fallback when invoked outside a vmm project: write standalone static HTML
+    string html = render_static_html(view, theme, title, width, height, false);
+    Status<BackendError> st = web.write_static_file(html_path, html);
+    mem.free_slice(ctx.allocator, @slice(html.ptr as mut u8*, html.len));
+    return st;
+}
+}
+
+/// Run a `View` using the backend selected by `AppConfig`.
+///
+/// On WebAssembly (`--target wasm`), mounts `view` into the browser's WASM event bridge so
+/// clicks, keyboard input, and WebGL2 `ui_shader`s run client-side with zero server.
+/// Prefer `ui.run_app(app, cfg)` when compiling for WASM so the view state is heap-owned
+/// after `main()` returns.
+pub Status<BackendError> run(mut View view, AppConfig cfg) {
+    Theme initial_theme = cfg.theme.unwrap_or(Theme.dark());
+    mut f32 w = cfg.width as f32;
+    if (w <= 0.0) { w = 1280.0; }
+    mut f32 h = cfg.height as f32;
+    if (h <= 0.0) { h = 820.0; }
+
+    @if(target.arch == "wasm32") {
+        mut WasmAppState* st = mem.create<WasmAppState>(ctx.allocator)
+            catch return Status.Err { error: BackendError.InitFailed };
+        *st = WasmAppState {
+            view: view,
+            frame_cx: Cx.create(ctx.allocator, initial_theme),
+            dl: DrawList.create(ctx.allocator),
+            width: w,
+            height: h,
+        };
+        g_wasm_app = st;
+        wasm_bridge.vx_wasm_register(wasm_on_init, wasm_on_event);
+        return Status.Ok;
+    } @else {
+    match (cfg.renderer) {
+        Renderer.WebStatic => {
+            return export_web_static(view, initial_theme, cfg.title, w, h, cfg.web_out_path);
+        },
+        Renderer.WebSsr => {
+            mut u16 port = cfg.web_port;
+            if (port == 0) { port = 8080; }
+            return serve_ssr(view, initial_theme, cfg.title, w, h, port, cfg.max_frames);
+        },
+        else => {},
+    }
+
+    BackendConfig bcfg = BackendConfig {
+        title: cfg.title,
+        width: cfg.width,
+        height: cfg.height,
+        resizable: cfg.resizable,
+        high_dpi: cfg.high_dpi,
+        headless: cfg.headless,
+        high_performance_gpu: cfg.high_performance_gpu,
+    };
+
+    mut HotReloader reloader = HotReloader.inactive(ctx.allocator);
+    if (!cfg.headless) {
+        reloader = HotReloader.from_env(ctx.allocator, cfg.hot_reload);
+    }
+    defer reloader.destroy();
+
+    mut Status<BackendError> status = Status.Ok;
+    match (cfg.renderer) {
+        Renderer.Gpu => {
+            mut DesktopGpuBackend gpu_be = DesktopGpuBackend.open(ctx.allocator, bcfg)
+                catch (e) return Status.Err { error: e };
+            status = run_loop(view, &mut gpu_be, initial_theme, cfg.max_frames, &mut reloader);
+            gpu_be.destroy();
+        },
+        Renderer.Software => {
+            mut SoftwareBackend sw_be = SoftwareBackend.open(ctx.allocator, bcfg)
+                catch (e) return Status.Err { error: e };
+            status = run_loop(view, &mut sw_be, initial_theme, cfg.max_frames, &mut reloader);
+            sw_be.destroy();
+        },
+        Renderer.Auto => {
+            Result<DesktopGpuBackend, BackendError> gpu_res = DesktopGpuBackend.open(ctx.allocator, bcfg);
+            if (gpu_res.is_ok()) {
+                mut DesktopGpuBackend gpu_be = gpu_res.unwrap();
+                status = run_loop(view, &mut gpu_be, initial_theme, cfg.max_frames, &mut reloader);
+                gpu_be.destroy();
+            } else {
+                mut SoftwareBackend sw_be = SoftwareBackend.open(ctx.allocator, bcfg)
+                    catch (e) return Status.Err { error: e };
+                status = run_loop(view, &mut sw_be, initial_theme, cfg.max_frames, &mut reloader);
+                sw_be.destroy();
+            }
+        },
+        else => {},
+    }
+
+    if (reloader.should_restart()) {
+        reloader.restart_self();
+    }
+    return status;
+    }
+}
+
+/// Run an owned `View` value across both desktop and WebAssembly (`--target wasm`) targets.
+///
+/// On WebAssembly, moves `app` into a heap allocation so it outlives `main()` across browser events.
+pub Status<BackendError> run_app<T : View>(T app, AppConfig cfg) {
+    @if(target.arch == "wasm32") {
+        mut T* boxed = mem.create<T>(ctx.allocator)
+            catch return Status.Err { error: BackendError.InitFailed };
+        *boxed = app;
+        return run(boxed, cfg);
+    } @else {
+        mut T owned = app;
+        return run(&mut owned, cfg);
+    }
+}

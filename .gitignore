@@ -8,5 +8,7 @@
 /editors/vscode/out
 /editors/vscode/*.vsix
 /dist
+/examples/*/dist
+/pkgs/*/dist
 /CLAUDE.local.md
 /.claude/settings.local.json

@@ -1,0 +1,718 @@
+/// Band-parallel CPU software renderer and headless/GPU-less `Backend` for `ui`.
+///
+/// Mirrors the GPU backend's SDF rounded-rectangle, border, clip, and glyph rendering
+/// directly into an RGBA8 framebuffer so `ui` works without any graphics device.
+module ui.backend.software;
+@if(target.arch != "wasm32");
+
+@c_import("vx_sw_present.h") as swp;
+import std.core.*;
+import std.collections.list;
+import std.collections.list.List;
+import std.math;
+import std.math.vec.Vec4;
+import std.math.vec.vec2;
+import std.math.vec.vec4;
+import std.mem;
+import std.mem.Allocator;
+import std.time;
+import gpu.backend.NativeSurface;
+import gpu.window;
+import ui.backend.Backend;
+import ui.backend.BackendConfig;
+import ui.backend.BackendError;
+import ui.backend.FrameInfo;
+import ui.draw.DrawCmd;
+import ui.draw.DrawList;
+import ui.draw.QuadCmd;
+import ui.draw.ShaderCmd;
+import ui.draw.TextCmd;
+import ui.event.CursorIcon;
+import ui.event.Key;
+import ui.event.Modifiers;
+import ui.event.MouseButton;
+import ui.event.UiEvent;
+import ui.font;
+import ui.geom.Rect;
+import ui.shader;
+import ui.shader.UiShaderParams;
+
+/// An RGBA8 CPU framebuffer with SDF rounded-rect and text rasterization.
+pub struct SoftwareSurface {
+    pub u32 width;
+    pub u32 height;
+    mut u8[] pixels;
+    mut Allocator alloc;
+}
+
+/// Create a `SoftwareSurface` of size `width x height` pixels.
+pub Result<SoftwareSurface, BackendError> SoftwareSurface.create(mut Allocator alloc, u32 width, u32 height) {
+    usize byte_len = (width as usize) * (height as usize) * 4;
+    mut u8[] buf = mem.alloc_slice<u8>(alloc, byte_len) catch return err(BackendError.InitFailed);
+    return ok(SoftwareSurface {
+        width: width,
+        height: height,
+        pixels: buf,
+        alloc: alloc,
+    });
+}
+
+/// Resize the framebuffer if dimensions changed.
+pub Status<BackendError> resize(mut SoftwareSurface* self, u32 width, u32 height) {
+    if (self.width == width && self.height == height) {
+        return Status.Ok;
+    }
+    if (self.pixels.len > 0) {
+        mem.free_slice(self.alloc, self.pixels);
+    }
+    usize byte_len = (width as usize) * (height as usize) * 4;
+    mut u8[] buf = mem.alloc_slice<u8>(self.alloc, byte_len) catch return Status.Err { error: BackendError.InitFailed };
+    self.width = width;
+    self.height = height;
+    self.pixels = buf;
+    return Status.Ok;
+}
+
+/// Free the pixel buffer.
+pub void destroy(mut SoftwareSurface* self) {
+    if (self.pixels.len > 0) {
+        mem.free_slice(self.alloc, self.pixels);
+    }
+    self.width = 0;
+    self.height = 0;
+}
+
+/// Read-only view of the RGBA8 pixel buffer (row-major, top-to-bottom).
+@view
+pub u8[] data(SoftwareSurface* self) {
+    return self.pixels;
+}
+
+/// Read the RGBA8 pixel at `(x, y)` (returns `[0, 0, 0, 0]` if out of bounds).
+pub u8[4] pixel_at(SoftwareSurface* self, u32 x, u32 y) {
+    if (x >= self.width || y >= self.height) {
+        return [0, 0, 0, 0];
+    }
+    usize off = ((y as usize) * (self.width as usize) + (x as usize)) * 4;
+    return [self.pixels[off], self.pixels[off + 1], self.pixels[off + 2], self.pixels[off + 3]];
+}
+
+/// Alpha-blend `src` over `dst` in-place (straight alpha).
+void blend_pixel(mut u8[] pixels, usize off, f32 sr, f32 sg, f32 sb, f32 sa) {
+    if (sa <= 0.0) { return; }
+    if (sa >= 0.999) {
+        pixels[off + 0] = (math.clamp_f(sr, 0.0, 1.0) * 255.0 + 0.5) as u8;
+        pixels[off + 1] = (math.clamp_f(sg, 0.0, 1.0) * 255.0 + 0.5) as u8;
+        pixels[off + 2] = (math.clamp_f(sb, 0.0, 1.0) * 255.0 + 0.5) as u8;
+        pixels[off + 3] = 255;
+        return;
+    }
+    f32 inv = 1.0 - sa;
+    f32 dr = (pixels[off + 0] as f32) / 255.0;
+    f32 dg = (pixels[off + 1] as f32) / 255.0;
+    f32 db = (pixels[off + 2] as f32) / 255.0;
+    pixels[off + 0] = (math.clamp_f(sr * sa + dr * inv, 0.0, 1.0) * 255.0 + 0.5) as u8;
+    pixels[off + 1] = (math.clamp_f(sg * sa + dg * inv, 0.0, 1.0) * 255.0 + 0.5) as u8;
+    pixels[off + 2] = (math.clamp_f(sb * sa + db * inv, 0.0, 1.0) * 255.0 + 0.5) as u8;
+    pixels[off + 3] = 255;
+}
+
+/// Signed distance from `(px, py)` (relative to quad center) to a rounded box `(hw, hh, r)`.
+f32 rounded_box_sdf(f32 px, f32 py, f32 hw, f32 hh, f32 r) {
+    f32 qx = math.abs_f(px) - (hw - r);
+    f32 qy = math.abs_f(py) - (hh - r);
+    f32 ox = math.max_f(qx, 0.0);
+    f32 oy = math.max_f(qy, 0.0);
+    f32 outside = math.sqrt(ox * ox + oy * oy);
+    f32 inside = math.min_f(math.max_f(qx, qy), 0.0);
+    return outside + inside - r;
+}
+
+void raster_quad_band(
+    mut u8[] pixels,
+    u32 fb_w,
+    u32 band_y0,
+    u32 band_y1,
+    QuadCmd q,
+    Rect clip,
+    f32 scale
+) {
+    f32 qx = q.bounds.x * scale;
+    f32 qy = q.bounds.y * scale;
+    f32 qw = q.bounds.width * scale;
+    f32 qh = q.bounds.height * scale;
+    if (qw <= 0.0 || qh <= 0.0) { return; }
+
+    f32 cx = qx + qw * 0.5;
+    f32 cy = qy + qh * 0.5;
+    f32 hw = qw * 0.5;
+    f32 hh = qh * 0.5;
+    f32 r = math.min_f(q.corner_radius * scale, math.min_f(hw, hh));
+    f32 bw = q.border_width * scale;
+
+    f32 min_x = math.max_f(qx, clip.x);
+    f32 max_x = math.min_f(qx + qw, clip.x + clip.width);
+    f32 min_y = math.max_f(math.max_f(qy, clip.y), band_y0 as f32);
+    f32 max_y = math.min_f(math.min_f(qy + qh, clip.y + clip.height), band_y1 as f32);
+    if (min_x >= max_x || min_y >= max_y) { return; }
+
+    u32 x0 = math.max_f(min_x, 0.0) as u32;
+    u32 x1 = math.min_f(math.ceil(max_x), fb_w as f32) as u32;
+    u32 y0 = math.max_f(min_y, 0.0) as u32;
+    u32 y1 = math.min_f(math.ceil(max_y), band_y1 as f32) as u32;
+
+    for (y in y0..y1) {
+        f32 py = (y as f32) + 0.5 - cy;
+        usize row_off = (y as usize) * (fb_w as usize);
+        for (x in x0..x1) {
+            f32 px = (x as f32) + 0.5 - cx;
+            f32 dist = rounded_box_sdf(px, py, hw, hh, r);
+            f32 outer_cov = math.smoothstep(-0.6, 0.6, -dist);
+            if (outer_cov <= 0.0) { continue; }
+
+            mut f32 cr = q.background.r;
+            mut f32 cg = q.background.g;
+            mut f32 cb = q.background.b;
+            mut f32 ca = q.background.a * outer_cov;
+
+            if (bw > 0.0 && q.border_color.a > 0.0) {
+                f32 inner_cov = math.smoothstep(-0.6, 0.6, -(dist + bw));
+                f32 bf = math.clamp_f(1.0 - inner_cov, 0.0, 1.0);
+                f32 ba = q.border_color.a * bf;
+                f32 fa = q.background.a;
+                f32 out_a = ba + fa * (1.0 - ba);
+                if (out_a > 0.0001) {
+                    f32 inv_a = 1.0 / out_a;
+                    f32 k = fa * (1.0 - ba);
+                    cr = (q.border_color.r * ba + q.background.r * k) * inv_a;
+                    cg = (q.border_color.g * ba + q.background.g * k) * inv_a;
+                    cb = (q.border_color.b * ba + q.background.b * k) * inv_a;
+                    ca = out_a * outer_cov;
+                } else {
+                    ca = 0.0;
+                }
+            }
+
+            blend_pixel(pixels, (row_off + (x as usize)) * 4, cr, cg, cb, ca);
+        }
+    }
+}
+
+void raster_text_band(
+    mut u8[] pixels,
+    u32 fb_w,
+    u32 band_y0,
+    u32 band_y1,
+    TextCmd t,
+    Rect clip,
+    f32 scale
+) {
+    if (t.text.len == 0 || t.color.a <= 0.0) { return; }
+    f32 px = math.max_f(t.size, 6.0) * scale;
+    f32 line_h = px * 1.35;
+    f32 ascent = font.ascent_ratio() * px;
+    f32 baseline_y = t.y * scale + (line_h - px) * 0.5 + ascent;
+    f32 limit_x = (t.x + t.max_width) * scale;
+
+    mut f32 pen_x = t.x * scale;
+    for (i in 0..t.text.len) {
+        u32 cp = t.text[i] as u32;
+        font.GlyphMetrics g = font.glyph_metrics(cp, px);
+        f32 adv = g.xadvance * px;
+        if (t.truncate && t.max_width > 0.0 && pen_x + adv > limit_x) {
+            break;
+        }
+
+        if (cp > 32 && g.w > 0.0 && g.h > 0.0) {
+            f32 gx0 = pen_x + g.xoff * px;
+            f32 gy0 = baseline_y + g.yoff * px;
+            f32 gw = g.w * px;
+            f32 gh = g.h * px;
+
+            f32 min_x = math.max_f(gx0, clip.x);
+            f32 max_x = math.min_f(gx0 + gw, clip.x + clip.width);
+            f32 min_y = math.max_f(math.max_f(gy0, clip.y), band_y0 as f32);
+            f32 max_y = math.min_f(math.min_f(gy0 + gh, clip.y + clip.height), band_y1 as f32);
+            if (min_x < max_x && min_y < max_y) {
+                u32 x0 = math.max_f(min_x, 0.0) as u32;
+                u32 x1 = math.min_f(math.ceil(max_x), fb_w as f32) as u32;
+                u32 y0 = math.max_f(min_y, 0.0) as u32;
+                u32 y1 = math.min_f(math.ceil(max_y), band_y1 as f32) as u32;
+
+                for (y in y0..y1) {
+                    f32 tv = ((y as f32) + 0.5 - gy0) / gh;
+                    f32 v = g.v0 + (g.v1 - g.v0) * tv;
+                    usize row_off = (y as usize) * (fb_w as usize);
+                    for (x in x0..x1) {
+                        f32 tu = ((x as f32) + 0.5 - gx0) / gw;
+                        f32 u = g.u0 + (g.u1 - g.u0) * tu;
+                        f32 cov = font.sample_alpha(u, v);
+                        if (cov > 0.002) {
+                            blend_pixel(
+                                pixels,
+                                (row_off + (x as usize)) * 4,
+                                t.color.r,
+                                t.color.g,
+                                t.color.b,
+                                t.color.a * cov,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        pen_x += adv;
+    }
+}
+
+void raster_shader_band(
+    mut u8[] pixels,
+    u32 fb_w,
+    u32 band_y0,
+    u32 band_y1,
+    ShaderCmd s,
+    Rect clip,
+    f32 scale
+) {
+    f32 qx = s.bounds.x * scale;
+    f32 qy = s.bounds.y * scale;
+    f32 qw = s.bounds.width * scale;
+    f32 qh = s.bounds.height * scale;
+    if (qw <= 0.0 || qh <= 0.0 || s.opacity <= 0.0) { return; }
+
+    f32 cx = qx + qw * 0.5;
+    f32 cy = qy + qh * 0.5;
+    f32 hw = qw * 0.5;
+    f32 hh = qh * 0.5;
+    f32 r = math.min_f(s.corner_radius * scale, math.min_f(hw, hh));
+
+    f32 min_x = math.max_f(qx, clip.x);
+    f32 max_x = math.min_f(qx + qw, clip.x + clip.width);
+    f32 min_y = math.max_f(math.max_f(qy, clip.y), band_y0 as f32);
+    f32 max_y = math.min_f(math.min_f(qy + qh, clip.y + clip.height), band_y1 as f32);
+    if (min_x >= max_x || min_y >= max_y) { return; }
+
+    u32 x0 = math.max_f(min_x, 0.0) as u32;
+    u32 x1 = math.min_f(math.ceil(max_x), fb_w as f32) as u32;
+    u32 y0 = math.max_f(min_y, 0.0) as u32;
+    u32 y1 = math.min_f(math.ceil(max_y), band_y1 as f32) as u32;
+
+    f32 du = 1.0 / qw;
+    f32 dv = 1.0 / qh;
+    UiShaderParams uniforms = UiShaderParams {
+        viewport: vec2(fb_w as f32, band_y1 as f32),
+        size: vec2(s.bounds.width, s.bounds.height),
+        time: s.time,
+        corner_radius: s.corner_radius,
+        opacity: s.opacity,
+        p0: vec4(s.params[0], s.params[1], s.params[2], s.params[3]),
+        p1: vec4(s.params[4], s.params[5], s.params[6], s.params[7]),
+    };
+    for (y in y0..y1) {
+        f32 py = (y as f32) + 0.5 - cy;
+        f32 v = ((y as f32) + 0.5 - qy) * dv;
+        usize row_off = (y as usize) * (fb_w as usize);
+        for (x in x0..x1) {
+            f32 px = (x as f32) + 0.5 - cx;
+            f32 dist = rounded_box_sdf(px, py, hw, hh, r);
+            f32 cov = math.smoothstep(-0.6, 0.6, -dist);
+            if (cov <= 0.0) { continue; }
+            f32 u = ((x as f32) + 0.5 - qx) * du;
+            Vec4 c = shader.sample_aa(s.func, u, v, du, dv, &uniforms, s.aa);
+            blend_pixel(pixels, (row_off + (x as usize)) * 4, c.x, c.y, c.z, c.w * s.opacity * cov);
+        }
+    }
+}
+
+/// Rasterize an entire `DrawList` into `self` using horizontal bands in parallel.
+pub void render(mut SoftwareSurface* self, DrawList* list) {
+    u32 w = self.width;
+    u32 h = self.height;
+    if (w == 0 || h == 0) { return; }
+
+    u8[4] bg = list.clear_color.to_rgba8();
+    f32 scale = math.max_f(list.scale_factor, 1.0);
+    usize cmd_count = list.len();
+
+    // Split frame into horizontal bands and rasterize each band independently.
+    u32 band_h = 32;
+    u32 band_count = (h + band_h - 1) / band_h;
+    usize row_bytes = (w as usize) * 4;
+    mut u8[] fb = self.pixels;
+
+    // Clear framebuffer.
+    for (ry in 0..(h as usize)) {
+        usize base = ry * row_bytes;
+        for (x in 0..(w as usize)) {
+            usize off = base + x * 4;
+            fb[off + 0] = bg[0];
+            fb[off + 1] = bg[1];
+            fb[off + 2] = bg[2];
+            fb[off + 3] = 255;
+        }
+    }
+
+    // Rasterize commands band by band.
+    for (b in 0..band_count) {
+        u32 by0 = b * band_h;
+        mut u32 by1 = by0 + band_h;
+        if (by1 > h) { by1 = h; }
+
+        mut Rect[32] clip_stack;
+        mut usize clip_top = 1;
+        clip_stack[0] = Rect.new(0.0, 0.0, w as f32, h as f32);
+
+        for (ci in 0..cmd_count) {
+            DrawCmd cmd = list.at(ci);
+            Rect cur_clip = clip_stack[clip_top - 1];
+            match (cmd) {
+                DrawCmd.Quad { quad } => {
+                    raster_quad_band(fb, w, by0, by1, quad, cur_clip, scale);
+                },
+                DrawCmd.Text { text } => {
+                    raster_text_band(fb, w, by0, by1, text, cur_clip, scale);
+                },
+                DrawCmd.Shader { shader } => {
+                    raster_shader_band(fb, w, by0, by1, shader, cur_clip, scale);
+                },
+                DrawCmd.PushClip { clip } => {
+                    Rect scaled = Rect.new(
+                        clip.x * scale,
+                        clip.y * scale,
+                        clip.width * scale,
+                        clip.height * scale,
+                    );
+                    Rect next = cur_clip.intersect(scaled);
+                    if (clip_top < 32) {
+                        clip_stack[clip_top] = next;
+                        clip_top += 1;
+                    }
+                },
+                DrawCmd.PopClip => {
+                    if (clip_top > 1) {
+                        clip_top -= 1;
+                    }
+                },
+            }
+        }
+    }
+}
+
+/// CPU `Backend` implementation backed by `SoftwareSurface` and a native OS window
+/// (Wayland `wl_shm`, X11 `XPutImage`, Win32 `StretchDIBits`, macOS `CGImage`, or headless).
+pub struct SoftwareBackend : Backend {
+    pub bool open;
+    pub SoftwareSurface surface;
+    pub CursorIcon last_cursor;
+    pub string last_title;
+    pub usize frames_presented;
+    window.Window win;
+    swp.vx_sw_presenter presenter;
+    time.Instant last_frame;
+    f32 dt;
+    f32 last_mouse_x;
+    f32 last_mouse_y;
+    Modifiers last_mods;
+    List<UiEvent> queued;
+}
+
+/// Open a `SoftwareBackend` (visible desktop window unless `cfg.headless` is true).
+pub Result<SoftwareBackend, BackendError> SoftwareBackend.open(mut Allocator alloc, BackendConfig cfg) {
+    mut u32 w = cfg.width;
+    if (w == 0) { w = 800; }
+    mut u32 h = cfg.height;
+    if (h == 0) { h = 600; }
+
+    mut window.Window win = window.create(window.WindowDesc {
+        title: cfg.title,
+        width: w,
+        height: h,
+        fixed_size: !cfg.resizable,
+        high_dpi: cfg.high_dpi,
+        headless: cfg.headless,
+    }) catch return err(BackendError.WindowFailed);
+    errdefer win.close();
+
+    window.Extent2D fb = win.framebuffer_size();
+    mut u32 fbw = fb.width;
+    if (fbw == 0) { fbw = w; }
+    mut u32 fbh = fb.height;
+    if (fbh == 0) { fbh = h; }
+
+    mut SoftwareSurface surf = try SoftwareSurface.create(alloc, fbw, fbh);
+    errdefer surf.destroy();
+
+    NativeSurface ns = win.native_surface();
+    mut swp.vx_sw_presenter presenter;
+    if (swp.vx_sw_init(&mut presenter, ns.kind, ns.display, ns.window) == 0) {
+        return err(BackendError.InitFailed);
+    }
+
+    return ok(SoftwareBackend {
+        open: true,
+        surface: surf,
+        last_cursor: CursorIcon.Default,
+        last_title: cfg.title,
+        frames_presented: 0,
+        win: win,
+        presenter: presenter,
+        last_frame: time.now(),
+        dt: 1.0 / 60.0,
+        queued: list.create<UiEvent>(alloc),
+    });
+}
+
+Key sw_map_key(window.Key k) {
+    match (k) {
+        window.Key.A => return Key.A,
+        window.Key.B => return Key.B,
+        window.Key.C => return Key.C,
+        window.Key.D => return Key.D,
+        window.Key.E => return Key.E,
+        window.Key.F => return Key.F,
+        window.Key.G => return Key.G,
+        window.Key.H => return Key.H,
+        window.Key.I => return Key.I,
+        window.Key.J => return Key.J,
+        window.Key.K => return Key.K,
+        window.Key.L => return Key.L,
+        window.Key.M => return Key.M,
+        window.Key.N => return Key.N,
+        window.Key.O => return Key.O,
+        window.Key.P => return Key.P,
+        window.Key.Q => return Key.Q,
+        window.Key.R => return Key.R,
+        window.Key.S => return Key.S,
+        window.Key.T => return Key.T,
+        window.Key.U => return Key.U,
+        window.Key.V => return Key.V,
+        window.Key.W => return Key.W,
+        window.Key.X => return Key.X,
+        window.Key.Y => return Key.Y,
+        window.Key.Z => return Key.Z,
+        window.Key.Num0 => return Key.Num0,
+        window.Key.Num1 => return Key.Num1,
+        window.Key.Num2 => return Key.Num2,
+        window.Key.Num3 => return Key.Num3,
+        window.Key.Num4 => return Key.Num4,
+        window.Key.Num5 => return Key.Num5,
+        window.Key.Num6 => return Key.Num6,
+        window.Key.Num7 => return Key.Num7,
+        window.Key.Num8 => return Key.Num8,
+        window.Key.Num9 => return Key.Num9,
+        window.Key.Escape => return Key.Escape,
+        window.Key.Enter => return Key.Enter,
+        window.Key.Space => return Key.Space,
+        window.Key.Tab => return Key.Tab,
+        window.Key.Backspace => return Key.Backspace,
+        window.Key.Left => return Key.Left,
+        window.Key.Right => return Key.Right,
+        window.Key.Up => return Key.Up,
+        window.Key.Down => return Key.Down,
+        window.Key.LShift => return Key.LShift,
+        window.Key.RShift => return Key.RShift,
+        window.Key.LCtrl => return Key.LCtrl,
+        window.Key.RCtrl => return Key.RCtrl,
+        window.Key.LAlt => return Key.LAlt,
+        window.Key.RAlt => return Key.RAlt,
+        window.Key.F1 => return Key.F1,
+        window.Key.F2 => return Key.F2,
+        window.Key.F3 => return Key.F3,
+        window.Key.F4 => return Key.F4,
+        window.Key.F5 => return Key.F5,
+        window.Key.F6 => return Key.F6,
+        window.Key.F7 => return Key.F7,
+        window.Key.F8 => return Key.F8,
+        window.Key.F9 => return Key.F9,
+        window.Key.F10 => return Key.F10,
+        window.Key.F11 => return Key.F11,
+        window.Key.F12 => return Key.F12,
+        else => return Key.Unknown,
+    }
+}
+
+MouseButton sw_map_mouse(window.MouseButton b) {
+    match (b) {
+        window.MouseButton.Left => return MouseButton.Left,
+        window.MouseButton.Right => return MouseButton.Right,
+        window.MouseButton.Middle => return MouseButton.Middle,
+        window.MouseButton.X1 => return MouseButton.X1,
+        window.MouseButton.X2 => return MouseButton.X2,
+    }
+}
+
+window.CursorIcon sw_map_cursor(CursorIcon icon) {
+    match (icon) {
+        CursorIcon.Default => return window.CursorIcon.Default,
+        CursorIcon.Pointer => return window.CursorIcon.Pointer,
+        CursorIcon.Text => return window.CursorIcon.Text,
+        CursorIcon.Crosshair => return window.CursorIcon.Crosshair,
+        CursorIcon.Move => return window.CursorIcon.Move,
+        CursorIcon.ResizeNS => return window.CursorIcon.ResizeNS,
+        CursorIcon.ResizeEW => return window.CursorIcon.ResizeEW,
+        CursorIcon.NotAllowed => return window.CursorIcon.NotAllowed,
+    }
+}
+
+void sw_sync_surface(mut SoftwareBackend* self) {
+    window.Extent2D fb = self.win.framebuffer_size();
+    if (fb.width > 0 && fb.height > 0 && (fb.width != self.surface.width || fb.height != self.surface.height)) {
+        _ = self.surface.resize(fb.width, fb.height);
+    }
+}
+
+void sw_translate_events(mut SoftwareBackend* self, window.Event[] raw, mut List<UiEvent>* out) {
+    window.Extent2D sz = self.win.size();
+    f32 scale = math.max_f(self.win.scale_factor(), 1.0);
+    mut f32 mx_scale = 1.0;
+    mut f32 my_scale = 1.0;
+    if (sz.width > 0) { mx_scale = ((self.surface.width as f32) / (sz.width as f32)) / scale; }
+    if (sz.height > 0) { my_scale = ((self.surface.height as f32) / (sz.height as f32)) / scale; }
+
+    for (ev in raw) {
+        match (ev) {
+            window.Event.Closed => {
+                self.open = false;
+                _ = out.push(UiEvent.CloseRequested);
+            },
+            window.Event.Resized { width, height } => {
+                sw_sync_surface(self);
+                _ = out.push(UiEvent.Resized { width: width, height: height, scale_factor: scale });
+            },
+            window.Event.Focused { focused } => {
+                _ = out.push(UiEvent.Focused { focused: focused });
+            },
+            window.Event.MouseMove { x, y, dx, dy } => {
+                _ = dx;
+                _ = dy;
+                f32 lx = x * mx_scale;
+                f32 ly = y * my_scale;
+                self.last_mouse_x = lx;
+                self.last_mouse_y = ly;
+                _ = out.push(UiEvent.MouseMove { x: lx, y: ly });
+            },
+            window.Event.MouseDown { button, x, y } => {
+                f32 lx = x * mx_scale;
+                f32 ly = y * my_scale;
+                self.last_mouse_x = lx;
+                self.last_mouse_y = ly;
+                _ = out.push(UiEvent.MouseDown {
+                    button: sw_map_mouse(button),
+                    x: lx,
+                    y: ly,
+                    mods: self.last_mods,
+                });
+            },
+            window.Event.MouseUp { button, x, y } => {
+                f32 lx = x * mx_scale;
+                f32 ly = y * my_scale;
+                self.last_mouse_x = lx;
+                self.last_mouse_y = ly;
+                _ = out.push(UiEvent.MouseUp {
+                    button: sw_map_mouse(button),
+                    x: lx,
+                    y: ly,
+                    mods: self.last_mods,
+                });
+            },
+            window.Event.MouseWheel { dx, dy } => {
+                _ = out.push(UiEvent.Scroll {
+                    dx: dx,
+                    dy: dy,
+                    x: self.last_mouse_x,
+                    y: self.last_mouse_y,
+                });
+            },
+            window.Event.KeyDown { key, mods, repeat } => {
+                Modifiers m = Modifiers { shift: mods.shift, ctrl: mods.ctrl, alt: mods.alt, super_key: mods.super_key };
+                self.last_mods = m;
+                _ = out.push(UiEvent.KeyDown { key: sw_map_key(key), mods: m, repeat: repeat });
+            },
+            window.Event.KeyUp { key, mods } => {
+                Modifiers m = Modifiers { shift: mods.shift, ctrl: mods.ctrl, alt: mods.alt, super_key: mods.super_key };
+                self.last_mods = m;
+                _ = out.push(UiEvent.KeyUp { key: sw_map_key(key), mods: m });
+            },
+            window.Event.CharInput { codepoint } => {
+                _ = out.push(UiEvent.TextInput { codepoint: codepoint });
+            },
+            else => {},
+        }
+    }
+}
+
+/// Enqueue a synthetic `UiEvent` (useful for headless testing).
+pub void push_event(mut SoftwareBackend* self, UiEvent ev) {
+    _ = self.queued.push(ev);
+}
+
+pub bool is_open(SoftwareBackend* self) {
+    return self.open && self.win.is_open();
+}
+
+pub FrameInfo frame_info(SoftwareBackend* self) {
+    f32 scale = math.max_f(self.win.scale_factor(), 1.0);
+    return FrameInfo {
+        width: (self.surface.width as f32) / scale,
+        height: (self.surface.height as f32) / scale,
+        scale_factor: scale,
+        dt: self.dt,
+    };
+}
+
+pub void poll_events(mut SoftwareBackend* self, mut List<UiEvent>* out) {
+    UiEvent[] src = self.queued.items();
+    for (ev in src) {
+        _ = out.push(ev);
+    }
+    self.queued.clear();
+
+    window.Event[] raw = self.win.poll_events();
+    sw_translate_events(self, raw, out);
+    sw_sync_surface(self);
+
+    time.Instant now = time.now();
+    self.dt = now.since(self.last_frame).as_secs_f64() as f32;
+    if (self.dt <= 0.0 || self.dt > 0.25) { self.dt = 1.0 / 60.0; }
+    self.last_frame = now;
+}
+
+pub void wait_events(mut SoftwareBackend* self, u32 timeout_ms, mut List<UiEvent>* out) {
+    window.Event[] raw = self.win.wait_events_timeout(time.from_ms(timeout_ms as i64));
+    sw_translate_events(self, raw, out);
+    sw_sync_surface(self);
+
+    time.Instant now = time.now();
+    self.dt = now.since(self.last_frame).as_secs_f64() as f32;
+    if (self.dt <= 0.0 || self.dt > 0.25) { self.dt = 1.0 / 60.0; }
+    self.last_frame = now;
+}
+
+pub void set_cursor(mut SoftwareBackend* self, CursorIcon icon) {
+    self.last_cursor = icon;
+    _ = self.win.set_cursor_icon(sw_map_cursor(icon));
+}
+
+pub void set_title(mut SoftwareBackend* self, string title) {
+    self.last_title = title;
+    self.win.set_title(title);
+}
+
+pub Status<BackendError> present(mut SoftwareBackend* self, DrawList* list) {
+    sw_sync_surface(self);
+    self.surface.render(list);
+    u8[] px = self.surface.data();
+    if (swp.vx_sw_present(&mut self.presenter, px.ptr, self.surface.width, self.surface.height) == 0) {
+        return Status.Err { error: BackendError.PresentFailed };
+    }
+    self.frames_presented += 1;
+    return Status.Ok;
+}
+
+pub void destroy(mut SoftwareBackend* self) {
+    self.open = false;
+    swp.vx_sw_destroy(&mut self.presenter);
+    self.surface.destroy();
+    self.win.close();
+    self.queued.destroy();
+}

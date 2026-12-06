@@ -1,0 +1,131 @@
+/// Portable UI fragment shader prelude and registry (`ui.shader`).
+///
+/// Implicitly imported as `ui_shader` inside every `ui_shader module`.
+/// Shaders written in a `ui_shader module` are compiled directly to native GPU binaries
+/// (SPIR-V 1.6, GLSL 450, HLSL, MSL) for zero-CPU-overhead hardware execution on
+/// `DesktopGpuBackend`, WGSL + GLSL ES 3.00 for future web backends, AND C23 for
+/// `SoftwareBackend` and unit tests.
+module ui.shader;
+
+@c_import("vx_ui_shader_registry.h") as reg;
+import std.core.*;
+import std.math;
+import std.math.vec.Vec2;
+import std.math.vec.Vec4;
+import std.math.vec.vec2;
+import std.math.vec.vec4;
+import std.string;
+import gpu.shader as gpu;
+
+/// Marks a `pub Vec4 fn(UiFragment inp, UiShaderParams* u)` function as a portable UI shader.
+pub attribute fragment;
+
+/// Push-constant uniform block passed to every `@ui_shader.fragment` shader (64 bytes, 16-byte aligned).
+@gpu.push
+pub struct UiShaderParams {
+    /// Physical viewport size `(width, height)` in pixels.
+    pub Vec2 viewport;
+    /// Logical element size `(width, height)` in pixels.
+    pub Vec2 size;
+    /// Elapsed time in seconds since the application started.
+    pub f32 time;
+    /// Element corner radius in logical pixels.
+    pub f32 corner_radius;
+    /// Element opacity in `[0, 1]`.
+    pub f32 opacity;
+    /// Padding to 16-byte alignment.
+    pub f32 _pad;
+    /// Custom user float parameters `[0..3]`.
+    pub Vec4 p0;
+    /// Custom user float parameters `[4..7]`.
+    pub Vec4 p1;
+}
+
+/// Vertex-to-fragment input passed to every `@ui_shader.fragment` shader.
+pub struct UiFragment {
+    @gpu.builtin("position") pub Vec4 pos;
+    /// Normalized coordinates in `[0, 1] x [0, 1]` (top-left `(0, 0)` to bottom-right `(1, 1)`).
+    @gpu.location(0) pub Vec2 uv;
+}
+
+/// Built-in anti-aliasing mode for CPU software evaluation of `ui.shader(...)` elements.
+pub enum ShaderAA {
+    /// Adaptive 4x Rotated Grid Supersampling (default on software backend).
+    Rgss4,
+    /// 2x diagonal supersampling.
+    Msaa2,
+    /// Single sample per pixel.
+    None
+}
+
+/// Evaluate a portable UI fragment shader on the CPU with built-in subpixel anti-aliasing.
+pub Vec4 sample_aa(
+    fn(UiFragment, UiShaderParams*) -> Vec4 func,
+    f32 u,
+    f32 v,
+    f32 du,
+    f32 dv,
+    UiShaderParams* uniforms,
+    ShaderAA aa
+) {
+    var zero_pos = vec4(0.0, 0.0, 0.0, 1.0);
+    match (aa) {
+        ShaderAA.None => {
+            return func(UiFragment { pos: zero_pos, uv: vec2(u, v) }, uniforms);
+        },
+        ShaderAA.Msaa2 => {
+            Vec4 c0 = func(UiFragment { pos: zero_pos, uv: vec2(u - 0.25 * du, v - 0.25 * dv) }, uniforms);
+            Vec4 c1 = func(UiFragment { pos: zero_pos, uv: vec2(u + 0.25 * du, v + 0.25 * dv) }, uniforms);
+            return vec4((c0.x + c1.x) * 0.5, (c0.y + c1.y) * 0.5, (c0.z + c1.z) * 0.5, (c0.w + c1.w) * 0.5);
+        },
+        ShaderAA.Rgss4 => {
+            Vec4 c0 = func(UiFragment { pos: zero_pos, uv: vec2(u + 0.125 * du, v - 0.375 * dv) }, uniforms);
+            Vec4 c2 = func(UiFragment { pos: zero_pos, uv: vec2(u - 0.125 * du, v + 0.375 * dv) }, uniforms);
+            f32 diff = math.abs_f(c0.x - c2.x) + math.abs_f(c0.y - c2.y) + math.abs_f(c0.z - c2.z) + math.abs_f(c0.w - c2.w);
+            if (diff < 0.04) {
+                return vec4((c0.x + c2.x) * 0.5, (c0.y + c2.y) * 0.5, (c0.z + c2.z) * 0.5, (c0.w + c2.w) * 0.5);
+            }
+            Vec4 c1 = func(UiFragment { pos: zero_pos, uv: vec2(u + 0.375 * du, v + 0.125 * dv) }, uniforms);
+            Vec4 c3 = func(UiFragment { pos: zero_pos, uv: vec2(u - 0.375 * du, v - 0.125 * dv) }, uniforms);
+            return vec4(
+                (c0.x + c1.x + c2.x + c3.x) * 0.25,
+                (c0.y + c1.y + c2.y + c3.y) * 0.25,
+                (c0.z + c1.z + c2.z + c3.z) * 0.25,
+                (c0.w + c1.w + c2.w + c3.w) * 0.25,
+            );
+        },
+    }
+}
+
+/// Number of `ui_shader` entries registered in the embedded WGSL/GLSL-ES registry.
+pub usize registered_count() {
+    return reg.vx_ui_shader_count();
+}
+
+/// Look up the compiled WGSL source for `(module_name, entry_name)`, if registered.
+pub Option<string> find_wgsl(string mod_name, string entry_name) {
+    reg.vx_ui_shader_desc? d = reg.vx_ui_find_shader(
+        mod_name.ptr as char*, mod_name.len,
+        entry_name.ptr as char*, entry_name.len,
+    );
+    if (reg.vx_ui_shader_desc* desc = d) {
+        if (char* ptr = desc.wgsl_src) {
+            return some(string.from_bytes(@slice(ptr as u8*, desc.wgsl_len)));
+        }
+    }
+    return none();
+}
+
+/// Look up the compiled GLSL ES 3.00 source for `(module_name, entry_name)`, if registered.
+pub Option<string> find_glsl_es(string mod_name, string entry_name) {
+    reg.vx_ui_shader_desc? d = reg.vx_ui_find_shader(
+        mod_name.ptr as char*, mod_name.len,
+        entry_name.ptr as char*, entry_name.len,
+    );
+    if (reg.vx_ui_shader_desc* desc = d) {
+        if (char* ptr = desc.glsl_es_src) {
+            return some(string.from_bytes(@slice(ptr as u8*, desc.glsl_es_len)));
+        }
+    }
+    return none();
+}

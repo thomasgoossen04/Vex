@@ -214,14 +214,23 @@ fn with_implicit_std(config: &CompileConfig) -> Cow<'_, CompileConfig> {
     if need_std && let Some(dir) = std_package_dir() {
         cfg.package_roots.insert("std".to_string(), dir.join("src"));
     }
-    for pkg in &config.vex_packages {
-        if cfg.package_roots.contains_key(pkg) || cfg.package_name.as_deref() == Some(pkg.as_str()) {
+    let mut queue: Vec<String> = config.vex_packages.clone();
+    let mut idx = 0;
+    while idx < queue.len() {
+        let pkg = queue[idx].clone();
+        idx += 1;
+        if cfg.package_roots.contains_key(&pkg) || cfg.package_name.as_deref() == Some(pkg.as_str()) {
             continue;
         }
-        if let Some(pkg_dir) = bundled_package_dir(pkg) {
+        if let Some(pkg_dir) = bundled_package_dir(&pkg) {
             cfg.package_roots.insert(pkg.clone(), pkg_dir.join("src"));
             let manifest_path = pkg_dir.join("vmm.toml");
             if let Ok(m) = crate::vmm::Manifest::load(&manifest_path) {
+                for dep_pkg in &m.package.vex_packages {
+                    if !queue.contains(dep_pkg) {
+                        queue.push(dep_pkg.clone());
+                    }
+                }
                 for (kname, spec) in &m.module_kinds {
                     if !cfg.module_kinds.iter().any(|(n, _)| n == kname)
                         && let Some(p) = &spec.path

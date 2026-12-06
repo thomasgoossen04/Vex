@@ -1,0 +1,621 @@
+/// Built-in themed UI controls using implicit `ctx.active_cx`.
+module ui.controls;
+
+import std.core.*;
+import std.math;
+import std.mem.Allocator;
+import std.string;
+import std.string.builder;
+import std.string.builder.StringBuilder;
+import ui.clipboard;
+import ui.color.Color;
+import ui.cx;
+import ui.cx.Cx;
+import ui.cx.FrameKey;
+import ui.element.Element;
+import ui.event.CursorIcon;
+import ui.event.ElementId;
+import ui.event.Key;
+import ui.font;
+import ui.geom.Rect;
+import ui.style.Align;
+import ui.style.Justify;
+import ui.style.Length;
+import ui.style.Visual;
+import ui.theme.Theme;
+
+/// Secondary button styled from the active `Theme`.
+pub mut Element* button(string text) {
+    mut Cx* c = cx.current();
+    Theme* t = c.theme();
+    mut Element* el = cx.row()
+        .id(text)
+        .height(t.control_height)
+        .padding_xy(14.0, 0.0)
+        .align(Align.Center)
+        .justify(Justify.Center)
+        .rounded(t.corner_radius)
+        .background(t.control)
+        .border(1.0, t.border)
+        .cursor(CursorIcon.Pointer)
+        .focusable()
+        .selectable(false)
+        .hover(Visual.new().with_background(t.control_hover).with_border(t.border_strong))
+        .active(Visual.new().with_background(t.control_active))
+        .focused_style(Visual.new().with_border(t.accent))
+        .child(cx.label(text));
+    c.apply_interaction(el);
+    return el;
+}
+
+/// Primary accent button styled from the active `Theme`.
+pub mut Element* primary_button(string text) {
+    mut Cx* c = cx.current();
+    Theme* t = c.theme();
+    mut Element* el = cx.row()
+        .id(text)
+        .height(t.control_height)
+        .padding_xy(16.0, 0.0)
+        .align(Align.Center)
+        .justify(Justify.Center)
+        .rounded(t.corner_radius)
+        .background(t.accent)
+        .text_color(t.accent_text)
+        .cursor(CursorIcon.Pointer)
+        .focusable()
+        .selectable(false)
+        .hover(Visual.new().with_background(t.accent_hover))
+        .active(Visual.new().with_background(t.accent.lerp(Color.black(), 0.15)))
+        .child(cx.label(text));
+    c.apply_interaction(el);
+    return el;
+}
+
+/// Labeled checkbox that toggles `*checked` when clicked.
+pub mut Element* checkbox(string text, mut bool* checked) {
+    mut Cx* c = cx.current();
+    Theme* t = c.theme();
+
+    mut Element* el = cx.row()
+        .id(text)
+        .gap(10.0)
+        .align(Align.Center)
+        .cursor(CursorIcon.Pointer)
+        .focusable()
+        .selectable(false);
+    c.apply_interaction(el);
+
+    if (el.clicked()) {
+        *checked = !(*checked);
+        el.was_changed = true;
+    }
+
+    mut Color box_bg = t.control;
+    mut Color box_border = t.border_strong;
+    if (*checked) {
+        box_bg = t.accent;
+        box_border = t.accent;
+    }
+
+    mut Element* box_el = cx.div()
+        .size(18.0, 18.0)
+        .rounded(4.0)
+        .background(box_bg)
+        .border(1.0, box_border)
+        .align(Align.Center)
+        .justify(Justify.Center);
+    if (*checked) {
+        _ = box_el.child(cx.div().size(8.0, 8.0).rounded(2.0).background(t.accent_text));
+    }
+
+    return el.child(box_el).child(cx.label(text));
+}
+
+/// Labeled toggle switch that toggles `*enabled` when clicked.
+pub mut Element* switch_control(string text, mut bool* enabled) {
+    mut Cx* c = cx.current();
+    Theme* t = c.theme();
+
+    mut Element* el = cx.row()
+        .id(text)
+        .gap(10.0)
+        .align(Align.Center)
+        .cursor(CursorIcon.Pointer)
+        .focusable()
+        .selectable(false);
+    c.apply_interaction(el);
+
+    if (el.clicked()) {
+        *enabled = !(*enabled);
+        el.was_changed = true;
+    }
+
+    mut Color track_bg = t.control;
+    mut Justify knob_just = Justify.Start;
+    if (*enabled) {
+        track_bg = t.accent;
+        knob_just = Justify.End;
+    }
+
+    mut Element* track = cx.row()
+        .size(38.0, 22.0)
+        .padding(3.0)
+        .rounded(11.0)
+        .background(track_bg)
+        .align(Align.Center)
+        .justify(knob_just)
+        .child(cx.div().size(16.0, 16.0).rounded(8.0).background(Color.white()));
+
+    return el.child(track).child(cx.label(text));
+}
+
+/// Horizontal slider that updates `*value` within `[min_val, max_val]` on click/drag.
+pub mut Element* slider(string id_name, mut f32* value, f32 min_val, f32 max_val) {
+    mut Cx* c = cx.current();
+    Theme* t = c.theme();
+    ElementId eid = ElementId.from_str(id_name);
+
+    mut Element* el = cx.row()
+        .element_id(eid)
+        .height(24.0)
+        .align(Align.Center)
+        .cursor(CursorIcon.Pointer)
+        .focusable();
+    c.apply_interaction(el);
+
+    if ((el.is_pressed || el.was_clicked) && max_val > min_val) {
+        Option<Rect> prev = c.rect_of(eid);
+        if (prev.is_some()) {
+            Rect r = prev.unwrap();
+            if (r.width > 0.0) {
+                f32 ratio = math.clamp_f((c.mouse_pos.x - r.x) / r.width, 0.0, 1.0);
+                f32 next_val = min_val + ratio * (max_val - min_val);
+                if (math.abs_f(next_val - *value) > 0.0001) {
+                    *value = next_val;
+                    el.was_changed = true;
+                }
+            }
+        }
+    }
+
+    mut f32 frac = 0.0;
+    if (max_val > min_val) {
+        frac = math.clamp_f((*value - min_val) / (max_val - min_val), 0.0, 1.0);
+    }
+
+    mut Element* track = cx.row()
+        .full_width()
+        .height(6.0)
+        .rounded(3.0)
+        .background(t.control)
+        .clip()
+        .child(
+            cx.div()
+                .width_len(Length.fraction(frac))
+                .full_height()
+                .background(t.accent)
+        );
+
+    return el.child(track);
+}
+
+/// Progress bar (`some(0.0..=1.0)` determinate, `none()` indeterminate).
+pub mut Element* progress(Option<f32> fraction) {
+    mut Cx* c = cx.current();
+    Theme* t = c.theme();
+    f32 fill = math.clamp_f(fraction.unwrap_or(0.35), 0.0, 1.0);
+    return cx.row()
+        .full_width()
+        .height(6.0)
+        .rounded(3.0)
+        .background(t.control)
+        .clip()
+        .child(
+            cx.div()
+                .width_len(Length.fraction(fill))
+                .full_height()
+                .background(t.accent)
+        );
+}
+
+/// Horizontal tab bar; check `.selected()` for tab changes.
+pub mut Element* tabs(string id_name, string[] labels, usize active_index) {
+    mut Cx* c = cx.current();
+    Theme* t = c.theme();
+    ElementId base_id = ElementId.from_str(id_name);
+
+    mut Element* bar = cx.row()
+        .element_id(base_id)
+        .gap(4.0)
+        .padding(4.0)
+        .rounded(t.corner_radius)
+        .background(t.panel);
+
+    for (i, text in labels) {
+        ElementId item_id = base_id.child_index(i);
+        bool is_active = i == active_index;
+        mut Color bg = Color.transparent();
+        mut Color fg = t.text_muted;
+        if (is_active) {
+            bg = t.surface;
+            fg = t.text;
+        }
+        mut Element* tab_el = cx.row()
+            .element_id(item_id)
+            .height(28.0)
+            .padding_xy(12.0, 0.0)
+            .align(Align.Center)
+            .justify(Justify.Center)
+            .rounded(t.corner_radius - 2.0)
+            .background(bg)
+            .text_color(fg)
+            .cursor(CursorIcon.Pointer)
+            .focusable()
+            .selectable(false)
+            .hover(Visual.new().with_text(t.text))
+            .child(cx.label(text));
+        c.apply_interaction(tab_el);
+        if (tab_el.clicked() && !is_active) {
+            bar.selected_index = some(i);
+            bar.was_changed = true;
+        }
+        _ = bar.child(tab_el);
+    }
+
+    return bar;
+}
+
+/// Segmented control; check `.selected()` for selection changes.
+pub mut Element* segmented(string id_name, string[] labels, usize active_index) {
+    return tabs(id_name, labels, active_index);
+}
+
+/// View-owned mutable state for a single-line text input field.
+///
+/// Selection and clipboard copy (`Ctrl+C`/`Ctrl+X`) are enabled by default and can
+/// be toggled with `.selectable(false)` and `.copyable(false)`.
+pub struct TextField {
+    pub ElementId id;
+    pub string placeholder_text;
+    pub usize cursor;
+    pub usize selection_anchor;
+    pub bool allow_select;
+    pub bool allow_copy;
+    StringBuilder buf;
+}
+
+/// Create an empty `TextField` (selection and copy enabled by default).
+pub TextField TextField.create(mut Allocator alloc, string id_name) {
+    return TextField {
+        id: ElementId.from_str(id_name),
+        placeholder_text: "",
+        cursor: 0,
+        selection_anchor: 0,
+        allow_select: true,
+        allow_copy: true,
+        buf: builder.create(alloc),
+    };
+}
+
+/// Create a `TextField` initialized with `initial` text.
+pub TextField TextField.with_text(mut Allocator alloc, string id_name, string initial) {
+    mut TextField tf = TextField.create(alloc, id_name);
+    _ = tf.buf.append(initial);
+    tf.cursor = initial.len;
+    tf.selection_anchor = initial.len;
+    return tf;
+}
+
+/// Set placeholder text shown when empty.
+pub TextField placeholder(TextField self, string hint) {
+    mut TextField tf = self;
+    tf.placeholder_text = hint;
+    return tf;
+}
+
+/// Enable or disable text selection on this field (default: `true`).
+pub TextField selectable(TextField self, bool enabled) {
+    mut TextField tf = self;
+    tf.allow_select = enabled;
+    if (!enabled) {
+        tf.selection_anchor = tf.cursor;
+    }
+    return tf;
+}
+
+/// Enable or disable clipboard copy/cut (`Ctrl+C`/`Ctrl+X`) on this field (default: `true`).
+pub TextField copyable(TextField self, bool enabled) {
+    mut TextField tf = self;
+    tf.allow_copy = enabled;
+    return tf;
+}
+
+/// Whether this field currently has a non-empty text selection.
+pub bool has_selection(TextField* self) {
+    return self.allow_select && self.selection_anchor != self.cursor;
+}
+
+/// Select all text in this field (no-op if selection is disabled).
+pub void select_all(mut TextField* self) {
+    if (!self.allow_select) { return; }
+    self.selection_anchor = 0;
+    self.cursor = self.buf.len();
+}
+
+/// Collapse any active selection to the current cursor position.
+pub void clear_selection(mut TextField* self) {
+    self.selection_anchor = self.cursor;
+}
+
+/// Current text length in bytes.
+pub usize len(TextField* self) {
+    return self.buf.len();
+}
+
+/// Copy the current text into `out` and return the slice as a `string`.
+pub string copy_text(TextField* self, mut u8[] out) {
+    string s = self.buf.view();
+    mut usize n = s.len;
+    if (n > out.len) { n = out.len; }
+    for (i in 0..n) { out[i] = s[i]; }
+    return string.from_bytes(out[0..n]);
+}
+
+/// Compare the current text with `other`.
+pub bool equals(TextField* self, string other) {
+    return self.buf.view() == other;
+}
+
+/// Replace the text contents and move the cursor to the end.
+pub void set_text(mut TextField* self, string s) {
+    self.buf.clear();
+    _ = self.buf.append(s);
+    self.cursor = s.len;
+    self.selection_anchor = s.len;
+}
+
+/// Clear the text contents.
+pub void clear(mut TextField* self) {
+    self.buf.clear();
+    self.cursor = 0;
+    self.selection_anchor = 0;
+}
+
+/// Free memory owned by this `TextField`.
+pub void destroy(mut TextField* self) {
+    self.buf.destroy();
+}
+
+/// Clamp `cursor` and `selection_anchor` to `0..=len`.
+void clamp_field_cursors(mut TextField* field) {
+    usize n = field.buf.len();
+    if (field.cursor > n) { field.cursor = n; }
+    if (field.selection_anchor > n) { field.selection_anchor = n; }
+    if (!field.allow_select) { field.selection_anchor = field.cursor; }
+}
+
+/// Replace byte range `[lo..hi]` in `field` with `replacement` using `arena` as scratch.
+void replace_range(mut TextField* field, usize lo, usize hi, string replacement, mut Arena* arena) {
+    string cur = field.buf.view();
+    usize new_len = lo + replacement.len + (cur.len - hi);
+    mut u8[] tmp = arena.alloc_slice<u8>(new_len);
+    mut usize pos = 0;
+    for (i in 0..lo) {
+        tmp[pos] = cur[i];
+        pos += 1;
+    }
+    for (i in 0..replacement.len) {
+        tmp[pos] = replacement[i];
+        pos += 1;
+    }
+    for (i in hi..cur.len) {
+        tmp[pos] = cur[i];
+        pos += 1;
+    }
+    field.buf.clear();
+    _ = field.buf.append_bytes(tmp);
+    field.cursor = lo + replacement.len;
+    field.selection_anchor = field.cursor;
+}
+
+/// Single-line editable text input bound to `field` with visible caret, selection, and clipboard.
+pub mut Element* text_input(mut TextField* field) {
+    mut Cx* c = cx.current();
+    Theme* t = c.theme();
+    f32 pad_x = 10.0;
+    f32 font_size = t.text_size;
+
+    clamp_field_cursors(field);
+
+    mut Element* el = cx.row()
+        .element_id(field.id)
+        .height(t.control_height)
+        .padding_xy(pad_x, 0.0)
+        .align(Align.Center)
+        .rounded(t.corner_radius)
+        .background(t.surface)
+        .border(1.0, t.border)
+        .cursor(CursorIcon.Text)
+        .focusable()
+        .selectable(false)
+        .clip()
+        .focused_style(Visual.new().with_border(t.accent));
+    c.apply_interaction(el);
+
+    // Mouse click / drag caret & selection
+    bool just_pressed = (c.just_pressed_id as u64) == (field.id as u64);
+    if (just_pressed || el.is_pressed) {
+        Option<Rect> prev = c.rect_of(field.id);
+        if (prev.is_some()) {
+            f32 local_x = c.mouse_pos.x - (prev.unwrap().x + pad_x);
+            usize idx = font.hit_text_index(field.buf.view(), font_size, local_x);
+            if (just_pressed) {
+                field.cursor = idx;
+                if (!c.mouse_mods.shift || !field.allow_select) {
+                    field.selection_anchor = idx;
+                }
+            } else if (field.allow_select) {
+                field.cursor = idx;
+            }
+        }
+    }
+
+    if (el.is_focused) {
+        usize kcount = c.key_count();
+        for (ki in 0..kcount) {
+            FrameKey k = c.key_at(ki);
+            clamp_field_cursors(field);
+            usize n = field.buf.len();
+            mut usize sel_lo = field.cursor;
+            mut usize sel_hi = field.selection_anchor;
+            if (sel_lo > sel_hi) {
+                usize tmp = sel_lo;
+                sel_lo = sel_hi;
+                sel_hi = tmp;
+            }
+            bool has_sel = field.allow_select && sel_lo != sel_hi;
+
+            if (k.mods.ctrl || k.mods.super_key) {
+                if (k.key == Key.A && field.allow_select) {
+                    field.selection_anchor = 0;
+                    field.cursor = n;
+                } else if (k.key == Key.C && field.allow_copy && has_sel) {
+                    string sel = string.slice(field.buf.view(), sel_lo, sel_hi);
+                    clipboard.set_text(sel);
+                } else if (k.key == Key.X && field.allow_copy && has_sel) {
+                    string sel = string.slice(field.buf.view(), sel_lo, sel_hi);
+                    clipboard.set_text(sel);
+                    replace_range(field, sel_lo, sel_hi, "", &mut c.frame_arena);
+                    el.was_changed = true;
+                } else if (k.key == Key.V) {
+                    string pasted = clipboard.get_text(&mut c.frame_arena);
+                    if (pasted.len > 0) {
+                        replace_range(field, sel_lo, sel_hi, pasted, &mut c.frame_arena);
+                        el.was_changed = true;
+                    }
+                }
+            } else if (k.key == Key.Left) {
+                if (k.mods.shift && field.allow_select) {
+                    if (field.cursor > 0) { field.cursor -= 1; }
+                } else if (has_sel) {
+                    field.cursor = sel_lo;
+                    field.selection_anchor = sel_lo;
+                } else {
+                    if (field.cursor > 0) { field.cursor -= 1; }
+                    field.selection_anchor = field.cursor;
+                }
+            } else if (k.key == Key.Right) {
+                if (k.mods.shift && field.allow_select) {
+                    if (field.cursor < n) { field.cursor += 1; }
+                } else if (has_sel) {
+                    field.cursor = sel_hi;
+                    field.selection_anchor = sel_hi;
+                } else {
+                    if (field.cursor < n) { field.cursor += 1; }
+                    field.selection_anchor = field.cursor;
+                }
+            } else if (k.key == Key.Home) {
+                field.cursor = 0;
+                if (!k.mods.shift || !field.allow_select) {
+                    field.selection_anchor = 0;
+                }
+            } else if (k.key == Key.End) {
+                field.cursor = n;
+                if (!k.mods.shift || !field.allow_select) {
+                    field.selection_anchor = n;
+                }
+            } else if (k.key == Key.Backspace) {
+                if (has_sel) {
+                    replace_range(field, sel_lo, sel_hi, "", &mut c.frame_arena);
+                    el.was_changed = true;
+                } else if (field.cursor > 0) {
+                    replace_range(field, field.cursor - 1, field.cursor, "", &mut c.frame_arena);
+                    el.was_changed = true;
+                }
+            } else if (k.key == Key.Delete) {
+                if (has_sel) {
+                    replace_range(field, sel_lo, sel_hi, "", &mut c.frame_arena);
+                    el.was_changed = true;
+                } else if (field.cursor < n) {
+                    replace_range(field, field.cursor, field.cursor + 1, "", &mut c.frame_arena);
+                    el.was_changed = true;
+                }
+            }
+        }
+
+        usize char_count = c.text_input_count();
+        for (ci in 0..char_count) {
+            u32 cp = c.text_input_at(ci);
+            if (cp >= 32 && cp < 127) {
+                clamp_field_cursors(field);
+                mut usize sel_lo = field.cursor;
+                mut usize sel_hi = field.selection_anchor;
+                if (sel_lo > sel_hi) {
+                    usize tmp = sel_lo;
+                    sel_lo = sel_hi;
+                    sel_hi = tmp;
+                }
+                mut u8[1] ch_buf = [cp as u8];
+                replace_range(field, sel_lo, sel_hi, string.from_bytes(ch_buf), &mut c.frame_arena);
+                el.was_changed = true;
+            }
+        }
+
+        for (ki in 0..kcount) {
+            if (c.key_at(ki).key == Key.Enter) {
+                el.was_submitted = true;
+            }
+        }
+    }
+
+    clamp_field_cursors(field);
+    string cur_text = field.buf.view();
+    f32 text_h = font_size * 1.35;
+    f32 highlight_y = math.max_f(0.0, (t.control_height - text_h) * 0.5);
+
+    // Selection highlight behind text
+    if (el.is_focused && field.allow_select && field.selection_anchor != field.cursor) {
+        mut usize sel_lo = field.cursor;
+        mut usize sel_hi = field.selection_anchor;
+        if (sel_lo > sel_hi) {
+            usize tmp = sel_lo;
+            sel_lo = sel_hi;
+            sel_hi = tmp;
+        }
+        f32 x0 = font.measure_text(string.slice(cur_text, 0, sel_lo), font_size).width;
+        f32 x1 = font.measure_text(string.slice(cur_text, 0, sel_hi), font_size).width;
+        if (x1 > x0) {
+            _ = el.child(
+                cx.div()
+                    .absolute(x0, highlight_y)
+                    .size(x1 - x0, text_h)
+                    .rounded(t.selection_radius)
+                    .background(t.selection_background)
+            );
+        }
+    }
+
+    // Text content or placeholder
+    if (cur_text.len > 0) {
+        mut u8[] arena_copy = c.frame_arena.alloc_slice<u8>(cur_text.len);
+        for (i in 0..cur_text.len) { arena_copy[i] = cur_text[i]; }
+        _ = el.child(cx.label(string.from_bytes(arena_copy)));
+    } else if (field.placeholder_text.len > 0) {
+        _ = el.child(cx.label(field.placeholder_text).text_color(t.text_muted));
+    }
+
+    // Visible caret bar when focused
+    if (el.is_focused) {
+        f32 caret_x = font.measure_text(string.slice(cur_text, 0, field.cursor), font_size).width;
+        f32 caret_h = font_size * 1.15;
+        f32 caret_y = math.max_f(0.0, (t.control_height - caret_h) * 0.5);
+        _ = el.child(
+            cx.div()
+                .absolute(caret_x, caret_y)
+                .size(1.5, caret_h)
+                .background(t.text)
+        );
+    }
+
+    return el;
+}

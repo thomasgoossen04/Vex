@@ -1,0 +1,149 @@
+/// 2D SDF rounded-rectangle, border, and glyph-atlas shaders for `ui.backend.desktop_gpu`.
+gpu module ui.backend.shaders;
+@if(target.arch != "wasm32");
+
+import std.math;
+import std.math.vec.*;
+
+/// Per-frame push constants for the 2D UI pipeline.
+@gpu.push
+pub struct UiUniforms {
+    /// Viewport size in physical pixels `(width, height)`.
+    pub Vec2 viewport;
+    /// Built-in font glyph atlas texture.
+    pub gpu.TextureHandle atlas;
+    /// Nearest/linear sampler for the font atlas.
+    pub gpu.SamplerHandle samp;
+}
+
+/// Vertex layout for both rounded quads and glyph quads.
+///
+/// When `params.w < 0.0`, the quad is a glyph and `uv` holds atlas UVs.
+/// Otherwise `uv` holds local pixel offset from the quad center and
+/// `params` holds `(half_w, half_h, corner_radius, border_width)`.
+pub struct UiVertex {
+    @gpu.location(0) pub Vec2 pos;
+    @gpu.location(1) pub Vec2 uv;
+    @gpu.location(2) pub Vec4 color;
+    @gpu.location(3) pub Vec4 border_color;
+    @gpu.location(4) pub Vec4 params;
+}
+
+/// Interpolated vertex-to-fragment payload.
+pub struct UiVaryings {
+    @gpu.builtin("position") pub Vec4 pos;
+    @gpu.location(0) pub Vec2 uv;
+    @gpu.location(1) pub Vec4 color;
+    @gpu.location(2) pub Vec4 border_color;
+    @gpu.location(3) pub Vec4 params;
+}
+
+/// Push constants for `vs_ui_shader` (matches `ui.shader.UiShaderParams` layout).
+@gpu.push
+pub struct UiShaderPush {
+    pub Vec2 viewport;
+    pub Vec2 size;
+    pub f32 time;
+    pub f32 corner_radius;
+    pub f32 opacity;
+    pub f32 _pad;
+    pub Vec4 p0;
+    pub Vec4 p1;
+}
+
+/// Vertex layout for GPU-executed custom `ui_shader` quads.
+pub struct UiShaderVertex {
+    @gpu.location(0) pub Vec2 pos;
+    @gpu.location(1) pub Vec2 uv;
+}
+
+/// Output varyings of `vs_ui_shader` (matches `ui.shader.UiFragment` locations).
+pub struct UiShaderVaryings {
+    @gpu.builtin("position") pub Vec4 pos;
+    @gpu.location(0) pub Vec2 uv;
+}
+
+@gpu.vertex
+pub UiShaderVaryings vs_ui_shader(UiShaderVertex v, UiShaderPush* u) {
+    f32 nx = (v.pos.x / u.viewport.x) * 2.0 - 1.0;
+    f32 ny = 1.0 - (v.pos.y / u.viewport.y) * 2.0;
+    return UiShaderVaryings {
+        pos: vec4(nx, ny, 0.0, 1.0),
+        uv: v.uv,
+    };
+}
+
+@gpu.vertex
+pub UiVaryings vs_ui(UiVertex v, UiUniforms* u) {
+    f32 nx = (v.pos.x / u.viewport.x) * 2.0 - 1.0;
+    f32 ny = 1.0 - (v.pos.y / u.viewport.y) * 2.0;
+    return UiVaryings {
+        pos: vec4(nx, ny, 0.0, 1.0),
+        uv: v.uv,
+        color: v.color,
+        border_color: v.border_color,
+        params: v.params,
+    };
+}
+
+@gpu.fragment
+pub Vec4 fs_ui(UiVaryings inp, UiUniforms* u) {
+    if (inp.params.w < -1.5) {
+        // Textured rounded rectangle (custom ui_shader output)
+        f32 hw = inp.params.x;
+        f32 hh = inp.params.y;
+        f32 r = inp.params.z;
+        f32 lx = (inp.uv.x - 0.5) * (hw * 2.0);
+        f32 ly = (inp.uv.y - 0.5) * (hh * 2.0);
+        f32 qx = math.abs_f(lx) - (hw - r);
+        f32 qy = math.abs_f(ly) - (hh - r);
+        f32 ox = math.max_f(qx, 0.0);
+        f32 oy = math.max_f(qy, 0.0);
+        f32 dist = math.sqrt(ox * ox + oy * oy) + math.min_f(math.max_f(qx, qy), 0.0) - r;
+        f32 cov = math.smoothstep(-0.6, 0.6, -dist);
+        Vec4 tex = gpu.sample(u.atlas, u.samp, inp.uv);
+        return vec4(tex.x, tex.y, tex.z, tex.w * inp.color.w * cov);
+    }
+
+    if (inp.params.w < 0.0) {
+        Vec4 tex = gpu.sample(u.atlas, u.samp, inp.uv);
+        f32 alpha = inp.color.w * tex.w;
+        return vec4(inp.color.x, inp.color.y, inp.color.z, alpha);
+    }
+
+    f32 hw = inp.params.x;
+    f32 hh = inp.params.y;
+    f32 r = inp.params.z;
+    f32 bw = inp.params.w;
+
+    f32 qx = math.abs_f(inp.uv.x) - (hw - r);
+    f32 qy = math.abs_f(inp.uv.y) - (hh - r);
+    f32 ox = math.max_f(qx, 0.0);
+    f32 oy = math.max_f(qy, 0.0);
+    f32 dist = math.sqrt(ox * ox + oy * oy) + math.min_f(math.max_f(qx, qy), 0.0) - r;
+    f32 outer_cov = math.smoothstep(-0.6, 0.6, -dist);
+
+    mut Vec4 out_col = inp.color;
+    if (bw > 0.0 && inp.border_color.w > 0.0) {
+        f32 inner_cov = math.smoothstep(-0.6, 0.6, -(dist + bw));
+        f32 bf = math.clamp_f(1.0 - inner_cov, 0.0, 1.0);
+        // Composite translucent border OVER fill (Porter-Duff src-over)
+        f32 ba = inp.border_color.w * bf;
+        f32 fa = inp.color.w;
+        f32 out_a = ba + fa * (1.0 - ba);
+        if (out_a > 0.0001) {
+            f32 inv_a = 1.0 / out_a;
+            f32 k = fa * (1.0 - ba);
+            out_col = vec4(
+                (inp.border_color.x * ba + inp.color.x * k) * inv_a,
+                (inp.border_color.y * ba + inp.color.y * k) * inv_a,
+                (inp.border_color.z * ba + inp.color.z * k) * inv_a,
+                out_a,
+            );
+        } else {
+            out_col = vec4(0.0, 0.0, 0.0, 0.0);
+        }
+    }
+
+    return vec4(out_col.x, out_col.y, out_col.z, out_col.w * outer_cov);
+}

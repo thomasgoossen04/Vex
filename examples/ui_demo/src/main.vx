@@ -1,0 +1,216 @@
+/// Interactive demo of `pkgs/ui` (cross-platform desktop GPU + CPU software fallback).
+///
+/// Pass `--software` to use the CPU software renderer, or set `VEX_HEADLESS=1` for a headless smoke run.
+module main;
+
+import std.core.*;
+import std.fmt;
+import std.math.vec.vec2;
+import std.math.vec.vec4;
+import std.os;
+import ui;
+import ui.AppConfig;
+import ui.Renderer;
+import ui.controls.TextField;
+import ui.cx.Cx;
+import ui.element.Element;
+import ui.event.Action;
+import ui.shader;
+import ui.shader.UiFragment;
+import ui.shader.UiShaderParams;
+import ui.style.Align;
+import ui.style.Justify;
+import ui.theme.Theme;
+import vis;
+
+u32 ACT_RESET = 1;
+u32 ACT_TOGGLE_THEME = 2;
+
+struct DemoApp : ui.View {
+    usize tab;
+    bool dark;
+    bool autosave;
+    bool notifications;
+    f32 volume;
+    int clicks;
+    TextField project_name;
+    string status;
+}
+
+mut Element* render(mut DemoApp* self, mut Cx* cx) {
+    Theme* t = cx.theme();
+
+    mut Element* theme_btn = ui.button("Toggle Theme").on_click_action(Action.of(ACT_TOGGLE_THEME));
+    mut Element* tab_bar = ui.tabs("demo-tabs", ["General", "Audio", "Visuals", "About"], self.tab);
+    if (tab_bar.selected().is_some()) {
+        self.tab = tab_bar.selected().unwrap();
+    }
+
+    mut Element* body = ui.column().gap(12).min_height(140);
+    if (self.tab == 0) {
+        mut Element* create_btn = ui.primary_button("Create Project");
+        if (create_btn.clicked()) {
+            self.clicks += 1;
+            self.status = "Created project!";
+        }
+        _ = body.children([
+            ui.label("Project Name").text_color(t.text_muted),
+            ui.text_input(&mut self.project_name).width(280),
+            ui.switch_control("Autosave every 5 minutes", &mut self.autosave),
+            ui.checkbox("Enable desktop notifications", &mut self.notifications),
+            ui.row().gap(10).align(Align.Center).children([
+                create_btn,
+                ui.button("Reset (Ctrl+R)").on_click_action(Action.of(ACT_RESET)),
+            ]),
+        ]);
+    } else if (self.tab == 1) {
+        string vol_str = cx.fmt("{:.0}%", [fmt.f(self.volume as f64)]);
+        _ = body.children([
+            ui.row().gap(14).align(Align.Center).children([
+                ui.label("Master Volume").width(136),
+                ui.slider("master-vol", &mut self.volume, 0.0, 100.0).grow(1.0),
+                ui.label(vol_str).width(52),
+            ]),
+            ui.progress(some(self.volume / 100.0)),
+        ]);
+    } else if (self.tab == 2) {
+        f32 amp = self.volume / 100.0;
+        _ = body.children([
+            ui.row().gap(14).full_width().children([
+                ui.column().grow(1.0).gap(6).children([
+                    ui.label("Live Area Chart (ui_shader)").text_size(14).text_color(t.text_muted),
+                    ui.shader("vis", "area_chart", vis.area_chart)
+                        .shader_params([amp])
+                        .shader_animated(true)
+                        .full_width()
+                        .height(170)
+                        .rounded(10),
+                ]),
+                ui.column().grow(1.0).gap(6).children([
+                    ui.label("3D Raymarched Sphere (ui_shader)").text_size(14).text_color(t.text_muted),
+                    ui.shader("vis", "sphere_3d", vis.sphere_3d)
+                        .shader_animated(true)
+                        .full_width()
+                        .height(170)
+                        .rounded(10),
+                ]),
+            ]),
+        ]);
+    } else {
+        _ = body.children([
+            ui.label("Vex UI Framework").text_size(20),
+            ui.label("Cross-platform declarative UI with arena-allocated flexbox layout,")
+            .text_color(t.text_muted),
+            ui.label("desktop GPU rendering (pkgs/gpu), and a CPU software fallback.")
+            .text_color(t.text_muted),
+        ]);
+    }
+
+    string counter = cx.fmt("Clicks: {}   Status: {}", [fmt.i(self.clicks as i64), fmt.s(self.status)]);
+
+    return ui.column()
+    .full_size()
+    .background(t.background)
+    .padding(24)
+    .gap(16)
+    .shortcut("Ctrl+R", Action.of(ACT_RESET))
+    .children([
+        ui.row().justify(Justify.SpaceBetween).align(Align.Center).children([
+            ui.label("Vex UI Demo").text_size(24),
+            theme_btn,
+        ]),
+        tab_bar,
+        ui.column()
+        .padding(20)
+        .rounded(12)
+        .background(t.surface)
+        .border(1.0, t.border)
+        .child(body),
+        ui.spacer(),
+        ui.label(counter).text_color(t.text_muted),
+    ]);
+}
+
+void on_action(mut DemoApp* self, Action act, mut Cx* cx) {
+    if (act.kind == ACT_RESET) {
+        self.clicks = 0;
+        self.volume = 70.0;
+        self.status = "Reset";
+    } else if (act.kind == ACT_TOGGLE_THEME) {
+        self.dark = !self.dark;
+        mut Theme next = Theme.light();
+        if (self.dark) { next = Theme.dark(); }
+        next.text_size = 16.0;
+        cx.set_theme(next);
+    }
+}
+
+int main() {
+    mut bool use_software = false;
+    mut bool use_web_static = false;
+    mut bool use_web_ssr = false;
+    mut string web_out = "dist";
+    mut bool headless = os.env("VEX_HEADLESS").is_some();
+    string[] args = os.args();
+    for (i, arg in args) {
+        if (arg == "--software") { use_software = true; }
+        if (arg == "--headless") { headless = true; }
+        if (arg == "--web-static") {
+            use_web_static = true;
+            if (i + 1 < args.len) { web_out = args[i + 1]; }
+        }
+        if (arg == "--web-ssr") { use_web_ssr = true; }
+    }
+
+    mut DemoApp app = DemoApp {
+        dark: true,
+        autosave: true,
+        notifications: true,
+        volume: 70.0,
+        project_name: TextField.with_text(ctx.allocator, "demo-project", "Starfall")
+        .placeholder("Project name"),
+        status: "Ready",
+    };
+
+    mut Theme initial_theme = Theme.dark();
+    initial_theme.text_size = 16.0;
+
+    mut AppConfig cfg = AppConfig.default("Vex UI Demo");
+    cfg.width = 760;
+    cfg.height = 520;
+    cfg.theme = some(initial_theme);
+    if (use_web_static) {
+        cfg.renderer = Renderer.WebStatic;
+        cfg.web_out_path = web_out;
+    } else if (use_web_ssr) {
+        cfg.renderer = Renderer.WebSsr;
+        cfg.web_port = 8080;
+    } else if (use_software || headless) {
+        cfg.renderer = Renderer.Software;
+        cfg.headless = headless;
+    }
+    if (headless) {
+        cfg.max_frames = 3;
+    }
+
+    ui.run_app(app, cfg).expect("ui.run_app failed");
+    return 0;
+}
+
+test "ui_shader vis entries execute and register WGSL/GLSL-ES metadata" {
+    UiFragment f = UiFragment { pos: vec4(0.0, 0.0, 0.0, 1.0), uv: vec2(0.5, 0.5) };
+    UiShaderParams u = UiShaderParams {
+        viewport: vec2(760.0, 520.0),
+        size: vec2(300.0, 170.0),
+        time: 1.0,
+        corner_radius: 10.0,
+        opacity: 1.0,
+        p0: vec4(0.7, 0.0, 0.0, 0.0),
+    };
+    var c1 = vis.area_chart(f, &u);
+    var c2 = vis.sphere_3d(f, &u);
+    assert(c1.w > 0.99, "area_chart returns opaque color");
+    assert(c2.w > 0.99, "sphere_3d returns opaque color");
+    assert(shader.find_wgsl("vis", "area_chart").is_some(), "area_chart WGSL registered");
+    assert(shader.find_glsl_es("vis", "sphere_3d").is_some(), "sphere_3d GLSL ES registered");
+}

@@ -1,0 +1,666 @@
+/// Unit and end-to-end tests for `pkgs/ui` (layout, events, controls, animations, software renderer).
+module ui_test;
+
+import std.fmt;
+import std.math;
+import std.math.vec.Vec4;
+import std.math.vec.vec4;
+import std.mem;
+import std.string;
+import ui;
+import ui.backend.BackendConfig;
+import ui.backend.NullBackend;
+import ui.backend.software.SoftwareBackend;
+import ui.clipboard;
+import ui.color.Color;
+import ui.controls.TextField;
+import ui.cx.Cx;
+import ui.cx.Motion;
+import ui.draw.DrawCmd;
+import ui.draw.DrawList;
+import ui.element.Element;
+import ui.event.*;
+import ui.hot_reload.HotReloader;
+import ui.layout;
+import ui.shader.UiFragment;
+import ui.shader.UiShaderParams;
+import ui.style.*;
+import ui.theme.Theme;
+
+u32 ACT_SAVE = 1;
+u32 ACT_BOOM = 2;
+
+struct DemoView : ui.View {
+    int clicks;
+    int saves;
+    bool checked;
+    bool enabled;
+    f32 volume;
+    usize tab;
+    TextField name_field;
+    f32 animated_val;
+    f32 anim_target;
+    bool submitted_flag;
+}
+
+mut Element* render(mut DemoView* self, mut Cx* cx) {
+    mut Element* inc_btn = ui.button("Click Me").width(120).height(40);
+    if (inc_btn.clicked()) {
+        self.clicks += 1;
+    }
+
+    mut Element* cb = ui.checkbox("Enable feature", &mut self.checked).height(30);
+    mut Element* sw = ui.switch_control("Dark mode", &mut self.enabled).height(30);
+    mut Element* sl = ui.slider("vol-slider", &mut self.volume, 0.0, 100.0).width(200);
+    mut Element* tb = ui.tabs("main-tabs", ["One", "Two", "Three"], self.tab);
+    if (tb.selected().is_some()) {
+        self.tab = tb.selected().unwrap();
+    }
+
+    mut Element* tf = ui.text_input(&mut self.name_field).width(200);
+    if (tf.submitted()) {
+        self.submitted_flag = true;
+    }
+
+    self.animated_val = cx.animate("fade", self.anim_target, Motion.spring());
+
+    return ui.column()
+        .full_size()
+        .padding(10)
+        .gap(10)
+        .shortcut("Ctrl+S", Action.of(ACT_SAVE))
+        .children([
+            inc_btn,
+            cb,
+            sw,
+            sl,
+            tb,
+            tf,
+            ui.button("ActionBtn").width(120).height(30).on_click_action(Action.of(ACT_BOOM)),
+        ]);
+}
+
+void on_action(mut DemoView* self, Action act, mut Cx* cx) {
+    _ = cx;
+    if (act.kind == ACT_SAVE) {
+        self.saves += 1;
+    } else if (act.kind == ACT_BOOM) {
+        self.saves += 10;
+    }
+}
+
+test "flexbox row grow and gap layout" {
+    mut Cx cx = Cx.create(ctx.allocator, Theme.dark());
+    defer cx.destroy();
+    cx.begin_frame(400.0, 200.0, 1.0, 1.0 / 60.0);
+    with ctx.active_cx = &mut cx;
+
+    mut Element* a = ui.div().width(80).height(40);
+    mut Element* b = ui.div().grow(1.0).height(40);
+    mut Element* c = ui.div().grow(2.0).height(40);
+    mut Element* root = ui.row().full_size().padding(10).gap(10).children([a, b, c]);
+
+    layout.compute(root, 400.0, 200.0, cx.theme.default_text());
+
+    // Inner width = 400 - 20 = 380; minus a(80) and 2 gaps(20) = 280 -> b gets 280/3, c gets 560/3
+    assert(math.approx_eq(root.layout_rect.width, 400.0, 0.01), "root width");
+    assert(math.approx_eq(a.layout_rect.x, 10.0, 0.01), "a.x");
+    assert(math.approx_eq(a.layout_rect.width, 80.0, 0.01), "a.width");
+    assert(math.approx_eq(b.layout_rect.x, 100.0, 0.01), "b.x");
+    assert(math.approx_eq(b.layout_rect.width, 280.0 / 3.0, 0.1), "b.width");
+    assert(math.approx_eq(c.layout_rect.width, 560.0 / 3.0, 0.1), "c.width");
+}
+
+test "flexbox justify space-between and align center" {
+    mut Cx cx = Cx.create(ctx.allocator, Theme.dark());
+    defer cx.destroy();
+    cx.begin_frame(300.0, 100.0, 1.0, 1.0 / 60.0);
+    with ctx.active_cx = &mut cx;
+
+    mut Element* left = ui.div().size(50, 20);
+    mut Element* right = ui.div().size(50, 20);
+    mut Element* root = ui.row()
+        .full_size()
+        .justify(Justify.SpaceBetween)
+        .align(Align.Center)
+        .children([left, right]);
+
+    layout.compute(root, 300.0, 100.0, cx.theme.default_text());
+
+    assert(math.approx_eq(left.layout_rect.x, 0.0, 0.01), "left.x");
+    assert(math.approx_eq(left.layout_rect.y, 40.0, 0.01), "left.y centered");
+    assert(math.approx_eq(right.layout_rect.x, 250.0, 0.01), "right.x");
+    assert(math.approx_eq(right.layout_rect.y, 40.0, 0.01), "right.y centered");
+}
+
+test "slider with grow does not overlap sibling labels" {
+    mut Cx cx = Cx.create(ctx.allocator, Theme.dark());
+    defer cx.destroy();
+    cx.begin_frame(600.0, 100.0, 1.0, 1.0 / 60.0);
+    with ctx.active_cx = &mut cx;
+
+    mut f32 vol = 50.0;
+    mut Element* lbl = ui.label("Master Volume").width(136);
+    mut Element* sl = ui.slider("row-vol", &mut vol, 0.0, 100.0).grow(1.0);
+    mut Element* pct = ui.label("50%").width(52);
+    mut Element* root = ui.row().full_width().gap(14).align(Align.Center).children([lbl, sl, pct]);
+
+    layout.compute(root, 600.0, 100.0, cx.theme.default_text());
+
+    assert(math.approx_eq(lbl.layout_rect.width, 136.0, 0.01), "label keeps full 136px width");
+    assert(sl.layout_rect.x >= lbl.layout_rect.right() + 13.5, "slider starts after label + gap");
+    assert(pct.layout_rect.x >= sl.layout_rect.right() + 13.5, "value label starts after slider + gap");
+    assert(math.approx_eq(pct.layout_rect.width, 52.0, 0.01), "value label keeps full 52px width");
+    if (Element* track = sl.first_child) {
+        assert(math.approx_eq(track.layout_rect.width, sl.layout_rect.width, 0.5), "slider track fills full slider width");
+        if (Element* fill = track.first_child) {
+            assert(math.approx_eq(fill.layout_rect.width, sl.layout_rect.width * 0.5, 0.5), "slider fill matches 50% of track width");
+        }
+    }
+}
+
+test "full_width children inside split grow columns fit within their column" {
+    mut Cx cx = Cx.create(ctx.allocator, Theme.dark());
+    defer cx.destroy();
+    cx.begin_frame(600.0, 200.0, 1.0, 1.0 / 60.0);
+    with ctx.active_cx = &mut cx;
+
+    mut Element* left_box = ui.div().full_width().height(100);
+    mut Element* right_box = ui.div().full_width().height(100);
+    mut Element* root = ui.row().full_width().gap(20).children([
+        ui.column().grow(1.0).child(left_box),
+        ui.column().grow(1.0).child(right_box),
+    ]);
+
+    layout.compute(root, 600.0, 200.0, cx.theme.default_text());
+
+    // (600 - 20) / 2 = 290 each
+    assert(math.approx_eq(left_box.layout_rect.width, 290.0, 0.1), "left full_width child fits column");
+    assert(math.approx_eq(right_box.layout_rect.width, 290.0, 0.1), "right full_width child fits column");
+    assert(math.approx_eq(right_box.layout_rect.right(), 600.0, 0.1), "right child aligns with parent right edge");
+}
+
+test "button click, checkbox, switch, slider, shortcuts and text input" {
+    mut DemoView view = DemoView {
+        volume: 50.0,
+        name_field: TextField.with_text(ctx.allocator, "proj-name", "Hi"),
+        anim_target: 0.0,
+    };
+    defer view.name_field.destroy();
+
+    mut NullBackend be = NullBackend.create(ctx.allocator, 640, 480);
+    defer be.destroy();
+    mut Cx cx = Cx.create(ctx.allocator, Theme.dark());
+    defer cx.destroy();
+    mut DrawList dl = DrawList.create(ctx.allocator);
+    defer dl.destroy();
+
+    // Frame 1: initial layout + hit table population
+    ui.step_frame(&mut view, &mut cx, &mut be, &mut dl).unwrap();
+    assert_eq(be.frames_presented, 1);
+    assert(dl.len() > 0, "draw commands emitted");
+
+    // Click "Click Me" button (at x=10..130, y=10..50)
+    be.push_event(UiEvent.MouseDown { button: MouseButton.Left, x: 50.0, y: 25.0, mods: Modifiers {} });
+    be.push_event(UiEvent.MouseUp { button: MouseButton.Left, x: 50.0, y: 25.0, mods: Modifiers {} });
+    ui.step_frame(&mut view, &mut cx, &mut be, &mut dl).unwrap();
+    assert_eq(view.clicks, 1);
+
+    // Click checkbox (y=60..90)
+    be.push_event(UiEvent.MouseDown { button: MouseButton.Left, x: 30.0, y: 72.0, mods: Modifiers {} });
+    be.push_event(UiEvent.MouseUp { button: MouseButton.Left, x: 30.0, y: 72.0, mods: Modifiers {} });
+    ui.step_frame(&mut view, &mut cx, &mut be, &mut dl).unwrap();
+    assert(view.checked, "checkbox toggled");
+
+    // Click switch (y=100..130)
+    be.push_event(UiEvent.MouseDown { button: MouseButton.Left, x: 30.0, y: 112.0, mods: Modifiers {} });
+    be.push_event(UiEvent.MouseUp { button: MouseButton.Left, x: 30.0, y: 112.0, mods: Modifiers {} });
+    ui.step_frame(&mut view, &mut cx, &mut be, &mut dl).unwrap();
+    assert(view.enabled, "switch toggled");
+
+    // Click slider at 75% (x=10..210 -> x=160, y=140..164)
+    be.push_event(UiEvent.MouseDown { button: MouseButton.Left, x: 160.0, y: 150.0, mods: Modifiers {} });
+    be.push_event(UiEvent.MouseUp { button: MouseButton.Left, x: 160.0, y: 150.0, mods: Modifiers {} });
+    ui.step_frame(&mut view, &mut cx, &mut be, &mut dl).unwrap();
+    assert(math.approx_eq(view.volume, 75.0, 1.0), "slider updated to ~75");
+
+    // Ctrl+S shortcut dispatches ACT_SAVE
+    be.push_event(UiEvent.KeyDown {
+        key: Key.S,
+        mods: Modifiers { ctrl: true },
+        repeat: false,
+    });
+    ui.step_frame(&mut view, &mut cx, &mut be, &mut dl).unwrap();
+    assert_eq(view.saves, 1);
+
+    // Focus TextField and type '!' then Backspace then 'X' then Enter
+    cx.focus(view.name_field.id);
+    be.push_event(UiEvent.TextInput { codepoint: '!' as u32 });
+    ui.step_frame(&mut view, &mut cx, &mut be, &mut dl).unwrap();
+    assert(view.name_field.equals("Hi!"), "typed char appended");
+
+    be.push_event(UiEvent.KeyDown { key: Key.Backspace, mods: Modifiers {}, repeat: false });
+    be.push_event(UiEvent.TextInput { codepoint: 'X' as u32 });
+    be.push_event(UiEvent.KeyDown { key: Key.Enter, mods: Modifiers {}, repeat: false });
+    ui.step_frame(&mut view, &mut cx, &mut be, &mut dl).unwrap();
+    assert(view.name_field.equals("HiX"), "backspace and type worked");
+    assert(view.submitted_flag, "enter submitted text field");
+}
+
+test "spring animation moves toward target and settles" {
+    mut DemoView view = DemoView {
+        name_field: TextField.create(ctx.allocator, "anim-tf"),
+        anim_target: 0.0,
+    };
+    defer view.name_field.destroy();
+
+    mut NullBackend be = NullBackend.create(ctx.allocator, 320, 240);
+    defer be.destroy();
+    mut Cx cx = Cx.create(ctx.allocator, Theme.dark());
+    defer cx.destroy();
+    mut DrawList dl = DrawList.create(ctx.allocator);
+    defer dl.destroy();
+
+    ui.step_frame(&mut view, &mut cx, &mut be, &mut dl).unwrap();
+    assert(math.approx_eq(view.animated_val, 0.0, 0.001), "starts settled at 0");
+    assert(!cx.animating, "not animating initially");
+
+    view.anim_target = 1.0;
+    ui.step_frame(&mut view, &mut cx, &mut be, &mut dl).unwrap();
+    assert(cx.animating, "animating after target change");
+    assert(view.animated_val > 0.0 && view.animated_val < 1.0, "in-flight spring value");
+
+    for (_ in 0..120) {
+        ui.step_frame(&mut view, &mut cx, &mut be, &mut dl).unwrap();
+    }
+    assert(math.approx_eq(view.animated_val, 1.0, 0.01), "settled near target");
+    assert(!cx.animating, "stopped animating once settled");
+}
+
+struct SwTestView : ui.View {
+    int dummy;
+}
+
+mut Element* render(mut SwTestView* self, mut Cx* cx) {
+    _ = self;
+    _ = cx;
+    return ui.column()
+        .full_size()
+        .background(Color.hex(0x102030))
+        .padding(10)
+        .children([
+            ui.div()
+                .size(60, 40)
+                .background(Color.hex(0xFF0000))
+                .rounded(4)
+                .child(ui.label("A").text_color(Color.white())),
+        ]);
+}
+
+void on_action(mut SwTestView* self, Action act, mut Cx* cx) {
+    _ = self;
+    _ = act;
+    _ = cx;
+}
+
+test "software backend rasterizes background, quad, and text into RGBA8 framebuffer" {
+    mut SwTestView view = SwTestView {};
+    mut SoftwareBackend be = SoftwareBackend.open(ctx.allocator, BackendConfig {
+        title: "sw-test",
+        width: 120,
+        height: 80,
+        headless: true,
+    }).unwrap();
+    defer be.destroy();
+
+    mut Cx cx = Cx.create(ctx.allocator, Theme.dark());
+    defer cx.destroy();
+    mut DrawList dl = DrawList.create(ctx.allocator);
+    defer dl.destroy();
+
+    ui.step_frame(&mut view, &mut cx, &mut be, &mut dl).unwrap();
+    assert_eq(be.frames_presented, 1);
+
+    // Background pixel outside the red quad: (2, 2) should be 0x102030
+    u8[4] bg_px = be.surface.pixel_at(2, 2);
+    assert_eq(bg_px[0], 0x10 as u8);
+    assert_eq(bg_px[1], 0x20 as u8);
+    assert_eq(bg_px[2], 0x30 as u8);
+
+    // Inside red quad at (50, 30): should be pure red (0xFF, 0x00, 0x00)
+    u8[4] quad_px = be.surface.pixel_at(50, 30);
+    assert_eq(quad_px[0], 0xFF as u8);
+    assert_eq(quad_px[1], 0x00 as u8);
+    assert_eq(quad_px[2], 0x00 as u8);
+}
+
+test "text field selection, copy/cut/paste, and selectable/copyable toggles" {
+    clipboard.set_os_enabled(false);
+    clipboard.set_text("");
+
+    mut DemoView view = DemoView {
+        name_field: TextField.with_text(ctx.allocator, "sel-tf", "Hello"),
+    };
+    defer view.name_field.destroy();
+
+    mut NullBackend be = NullBackend.create(ctx.allocator, 640, 480);
+    defer be.destroy();
+    mut Cx cx = Cx.create(ctx.allocator, Theme.dark());
+    defer cx.destroy();
+    mut DrawList dl = DrawList.create(ctx.allocator);
+    defer dl.destroy();
+
+    ui.step_frame(&mut view, &mut cx, &mut be, &mut dl).unwrap();
+    cx.focus(view.name_field.id);
+
+    // Default: Ctrl+A selects all, Ctrl+C copies, Right collapses, Ctrl+V pastes
+    be.push_event(UiEvent.KeyDown { key: Key.A, mods: Modifiers { ctrl: true }, repeat: false });
+    ui.step_frame(&mut view, &mut cx, &mut be, &mut dl).unwrap();
+    assert(view.name_field.has_selection(), "Ctrl+A selects all by default");
+
+    be.push_event(UiEvent.KeyDown { key: Key.C, mods: Modifiers { ctrl: true }, repeat: false });
+    be.push_event(UiEvent.KeyDown { key: Key.Right, mods: Modifiers {}, repeat: false });
+    be.push_event(UiEvent.KeyDown { key: Key.V, mods: Modifiers { ctrl: true }, repeat: false });
+    ui.step_frame(&mut view, &mut cx, &mut be, &mut dl).unwrap();
+    assert(view.name_field.equals("HelloHello"), "Ctrl+C and Ctrl+V duplicated text");
+
+    // Disable copy: Ctrl+A + Ctrl+C must NOT overwrite clipboard
+    clipboard.set_text("KEEP");
+    view.name_field = view.name_field.copyable(false);
+    be.push_event(UiEvent.KeyDown { key: Key.A, mods: Modifiers { ctrl: true }, repeat: false });
+    be.push_event(UiEvent.KeyDown { key: Key.C, mods: Modifiers { ctrl: true }, repeat: false });
+    ui.step_frame(&mut view, &mut cx, &mut be, &mut dl).unwrap();
+    mut Arena a = Arena.create(16384);
+    defer a.destroy();
+    string clip_val = clipboard.get_text(&mut a);
+    assert(clip_val == "KEEP", "copyable(false) blocks Ctrl+C");
+
+    // Disable selection: Ctrl+A and Shift+Left must NOT select
+    view.name_field = view.name_field.selectable(false);
+    assert(!view.name_field.has_selection(), "selectable(false) clears selection");
+    be.push_event(UiEvent.KeyDown { key: Key.A, mods: Modifiers { ctrl: true }, repeat: false });
+    be.push_event(UiEvent.KeyDown { key: Key.Left, mods: Modifiers { shift: true }, repeat: false });
+    ui.step_frame(&mut view, &mut cx, &mut be, &mut dl).unwrap();
+    assert(!view.name_field.has_selection(), "selectable(false) prevents selection");
+}
+
+struct LabelSelView : ui.View {
+    int dummy;
+}
+
+mut Element* render(mut LabelSelView* self, mut Cx* cx) {
+    _ = self;
+    _ = cx;
+    return ui.column().full_size().padding(10).gap(10).children([
+        ui.label("Selectable").id("lbl-sel").height(30),
+        ui.label("Locked").id("lbl-lock").height(30).selectable(false),
+        ui.label("NoCopy").id("lbl-nocopy").height(30).copyable(false),
+    ]);
+}
+
+void on_action(mut LabelSelView* self, Action act, mut Cx* cx) {
+    _ = self;
+    _ = act;
+    _ = cx;
+}
+
+test "labels are selectable and copyable by default and respect selectable/copyable opt-out" {
+    clipboard.set_os_enabled(false);
+    clipboard.set_text("");
+
+    mut LabelSelView view = LabelSelView {};
+    mut NullBackend be = NullBackend.create(ctx.allocator, 400, 200);
+    defer be.destroy();
+    mut Cx cx = Cx.create(ctx.allocator, Theme.dark());
+    defer cx.destroy();
+    mut DrawList dl = DrawList.create(ctx.allocator);
+    defer dl.destroy();
+
+    // Frame 1: build hit table
+    ui.step_frame(&mut view, &mut cx, &mut be, &mut dl).unwrap();
+
+    // Drag across "Selectable" (at y=10..40, x=10..120) and press Ctrl+C
+    be.push_event(UiEvent.MouseDown { button: MouseButton.Left, x: 10.0, y: 20.0, mods: Modifiers {} });
+    be.push_event(UiEvent.MouseMove { x: 200.0, y: 20.0 });
+    be.push_event(UiEvent.MouseUp { button: MouseButton.Left, x: 200.0, y: 20.0, mods: Modifiers {} });
+    be.push_event(UiEvent.KeyDown { key: Key.C, mods: Modifiers { ctrl: true }, repeat: false });
+    ui.step_frame(&mut view, &mut cx, &mut be, &mut dl).unwrap();
+    assert(cx.has_text_selection(), "label is selected by default");
+
+    mut Arena a = Arena.create(16384);
+    defer a.destroy();
+    string copied = clipboard.get_text(&mut a);
+    assert(copied == "Selectable", "Ctrl+C copies selected label text");
+
+    // Drag across "Locked" (selectable(false), at y=50..80) -> must NOT select
+    be.push_event(UiEvent.MouseDown { button: MouseButton.Left, x: 10.0, y: 60.0, mods: Modifiers {} });
+    be.push_event(UiEvent.MouseMove { x: 200.0, y: 60.0 });
+    be.push_event(UiEvent.MouseUp { button: MouseButton.Left, x: 200.0, y: 60.0, mods: Modifiers {} });
+    ui.step_frame(&mut view, &mut cx, &mut be, &mut dl).unwrap();
+    assert(!cx.has_text_selection(), "selectable(false) label cannot be selected");
+
+    // Drag across "NoCopy" (copyable(false), at y=90..120) -> selects, but Ctrl+C does NOT copy
+    clipboard.set_text("KEEP");
+    be.push_event(UiEvent.MouseDown { button: MouseButton.Left, x: 10.0, y: 100.0, mods: Modifiers {} });
+    be.push_event(UiEvent.MouseMove { x: 200.0, y: 100.0 });
+    be.push_event(UiEvent.MouseUp { button: MouseButton.Left, x: 200.0, y: 100.0, mods: Modifiers {} });
+    be.push_event(UiEvent.KeyDown { key: Key.C, mods: Modifiers { ctrl: true }, repeat: false });
+    ui.step_frame(&mut view, &mut cx, &mut be, &mut dl).unwrap();
+    assert(cx.has_text_selection(), "copyable(false) label can still be selected");
+    string kept = clipboard.get_text(&mut a);
+    assert(kept == "KEEP", "copyable(false) label blocks Ctrl+C");
+}
+
+struct MultiLabelView : ui.View {
+    int dummy;
+}
+
+mut Element* render(mut MultiLabelView* self, mut Cx* cx) {
+    _ = self;
+    _ = cx;
+    return ui.column()
+        .full_size()
+        .padding(10)
+        .gap(10)
+        .selection_style(Color.hex(0xFF7A00).with_alpha(0.5), 0.0)
+        .children([
+            ui.label("First line").id("ml-1").height(30),
+            ui.label("Second line").id("ml-2").height(30),
+            ui.label("Third line").id("ml-3").height(30),
+        ]);
+}
+
+void on_action(mut MultiLabelView* self, Action act, mut Cx* cx) {
+    _ = self;
+    _ = act;
+    _ = cx;
+}
+
+test "dragging across multiple labels selects all spanned lines and uses custom selection_style" {
+    clipboard.set_os_enabled(false);
+    clipboard.set_text("");
+
+    mut MultiLabelView view = MultiLabelView {};
+    mut NullBackend be = NullBackend.create(ctx.allocator, 400, 200);
+    defer be.destroy();
+    mut Cx cx = Cx.create(ctx.allocator, Theme.dark());
+    defer cx.destroy();
+    mut DrawList dl = DrawList.create(ctx.allocator);
+    defer dl.destroy();
+
+    // Frame 1: build hit table
+    ui.step_frame(&mut view, &mut cx, &mut be, &mut dl).unwrap();
+
+    // Drag from start of "First line" (y=20) down to end of "Third line" (y=100)
+    be.push_event(UiEvent.MouseDown { button: MouseButton.Left, x: 10.0, y: 20.0, mods: Modifiers {} });
+    be.push_event(UiEvent.MouseMove { x: 250.0, y: 100.0 });
+    be.push_event(UiEvent.MouseUp { button: MouseButton.Left, x: 250.0, y: 100.0, mods: Modifiers {} });
+    be.push_event(UiEvent.KeyDown { key: Key.C, mods: Modifiers { ctrl: true }, repeat: false });
+    ui.step_frame(&mut view, &mut cx, &mut be, &mut dl).unwrap();
+
+    mut Arena a = Arena.create(16384);
+    defer a.destroy();
+    string copied = clipboard.get_text(&mut a);
+    assert(copied == "First line\nSecond line\nThird line", "multi-label drag + Ctrl+C copies all 3 lines");
+
+    // Verify custom square orange selection quads were emitted (3 highlight quads)
+    mut usize sel_quads = 0;
+    for (i in 0..dl.len()) {
+        DrawCmd cmd = dl.at(i);
+        match (cmd) {
+            DrawCmd.Quad { quad } => {
+                if (quad.background.r > 0.9 && quad.background.g > 0.4 && quad.background.g < 0.6 && quad.background.b < 0.1) {
+                    assert(math.approx_eq(quad.corner_radius, 0.0, 0.001), "square selection corners");
+                    sel_quads += 1;
+                }
+            },
+            else => {},
+        }
+    }
+    assert_eq(sel_quads, 3);
+}
+
+test "hot reload error overlay renders compiler diagnostics and dismisses cleanly" {
+    mut HotReloader hr = HotReloader.start(ctx.allocator, "/nonexistent_dir_for_test", "vmm", "");
+    defer hr.destroy();
+
+    assert(!hr.has_visible_error(), "no error initially");
+    hr.set_error_for_test("[E0308] Error: mismatched types\nexpected int, found string");
+    assert(hr.has_visible_error(), "error is visible after compile failure");
+
+    mut Cx cx = Cx.create(ctx.allocator, Theme.dark());
+    defer cx.destroy();
+    mut DrawList dl = DrawList.create(ctx.allocator);
+    defer dl.destroy();
+
+    cx.begin_frame(800.0, 600.0, 1.0, 1.0 / 60.0);
+    with ctx.active_cx = &mut cx;
+
+    mut Element* base = ui.div().full_size();
+    mut Element* wrapped = hr.wrap_overlay(&mut cx, base);
+    layout.compute(wrapped, 800.0, 600.0, cx.theme.default_text());
+    dl.clear(800.0, 600.0, 1.0, cx.theme.background);
+    cx.paint_tree(wrapped, &mut dl);
+
+    mut bool found_header = false;
+    mut bool found_diag = false;
+    for (i in 0..dl.len()) {
+        DrawCmd cmd = dl.at(i);
+        match (cmd) {
+            DrawCmd.Text { text } => {
+                if (text.text == "Compilation Failed") { found_header = true; }
+                if (text.text == "[E0308] Error: mismatched types") { found_diag = true; }
+            },
+            else => {},
+        }
+    }
+    assert(found_header, "overlay renders Compilation Failed header");
+    assert(found_diag, "overlay renders compiler diagnostic line");
+
+    hr.dismiss_error();
+    assert(!hr.has_visible_error(), "error overlay dismissed");
+}
+
+Vec4 test_gradient_shader(UiFragment inp, UiShaderParams* u) {
+    return vec4(inp.uv.x, u.p0.x, 0.25, 1.0);
+}
+
+struct ShaderTestView : ui.View {
+    int dummy;
+}
+
+mut Element* render(mut ShaderTestView* self, mut Cx* cx) {
+    _ = self;
+    _ = cx;
+    return ui.div().full_size().child(
+        ui.shader("test", "grad", test_gradient_shader)
+            .shader_params([0.5])
+            .full_size()
+    );
+}
+
+void on_action(mut ShaderTestView* self, Action act, mut Cx* cx) {
+    _ = self;
+    _ = act;
+    _ = cx;
+}
+
+test "custom ui.shader renders pixels into software framebuffer" {
+    mut ShaderTestView view = ShaderTestView {};
+    mut SoftwareBackend be = SoftwareBackend.open(ctx.allocator, BackendConfig {
+        title: "shader-test",
+        width: 100,
+        height: 40,
+        headless: true,
+    }).unwrap();
+    defer be.destroy();
+
+    mut Cx cx = Cx.create(ctx.allocator, Theme.dark());
+    defer cx.destroy();
+    mut DrawList dl = DrawList.create(ctx.allocator);
+    defer dl.destroy();
+
+    ui.step_frame(&mut view, &mut cx, &mut be, &mut dl).unwrap();
+    // At x=90 (u ~ 0.905), r ~ 231, g ~ 128, b ~ 64
+    u8[4] px = be.surface.pixel_at(90, 20);
+    assert(px[0] > 210 && px[0] < 245, "shader red channel matches uv.x");
+    assert(px[1] > 115 && px[1] < 140, "shader green channel matches params[0]");
+    assert(px[2] > 50 && px[2] < 80, "shader blue channel matches constant");
+}
+
+test "web backend static mode renders full HTML5 document with flexbox, selection, and shader canvas" {
+    mut DemoView view = DemoView {
+        volume: 50.0,
+        name_field: TextField.with_text(ctx.allocator, "web-tf", "Starfall"),
+    };
+    defer view.name_field.destroy();
+
+    string html = ui.render_static_html(&mut view, Theme.dark(), "Static Test", 800.0, 600.0, false);
+    defer mem.free_slice(ctx.allocator, @slice(html.ptr as mut u8*, html.len));
+
+    assert(string.starts_with(html, "<!DOCTYPE html>"), "starts with HTML5 doctype");
+    assert(string.contains(html, "<title>Static Test</title>"), "contains title");
+    assert(string.contains(html, "display:flex"), "contains flexbox CSS");
+    assert(string.contains(html, "::selection"), "contains selection styling");
+    assert(string.contains(html, "Click Me"), "contains button label");
+    assert(string.contains(html, "Starfall"), "contains text field content");
+    assert(!string.contains(html, "/_ui/event"), "static mode omits SSR client script");
+}
+
+test "web backend SSR mode includes hydration script and handles interactive click events" {
+    mut DemoView view = DemoView {
+        volume: 50.0,
+        name_field: TextField.with_text(ctx.allocator, "ssr-tf", "Hi"),
+    };
+    defer view.name_field.destroy();
+
+    string ssr_doc = ui.render_static_html(&mut view, Theme.dark(), "SSR App", 800.0, 600.0, true);
+    defer mem.free_slice(ctx.allocator, @slice(ssr_doc.ptr as mut u8*, ssr_doc.len));
+    assert(string.contains(ssr_doc, "/_ui/event"), "SSR mode includes event bridge script");
+
+    // Prime Cx hit table then dispatch a synthetic SSR click on "Click Me"
+    mut Cx cx = Cx.create(ctx.allocator, Theme.dark());
+    defer cx.destroy();
+    mut DrawList dl = DrawList.create(ctx.allocator);
+    defer dl.destroy();
+
+    string init_frag = ui.handle_ssr_event(&mut view, &mut cx, &mut dl, 800.0, 600.0, "");
+    mem.free_slice(ctx.allocator, @slice(init_frag.ptr as mut u8*, init_frag.len));
+    assert_eq(view.clicks, 0);
+
+    ElementId btn_id = ElementId.from_str("Click Me");
+    mut u8[64] ev_buf;
+    string click_ev = fmt.bufprint(&mut ev_buf, "click:{}:0.5", [fmt.u(btn_id as u64)]);
+    string next_frag = ui.handle_ssr_event(&mut view, &mut cx, &mut dl, 800.0, 600.0, click_ev);
+    defer mem.free_slice(ctx.allocator, @slice(next_frag.ptr as mut u8*, next_frag.len));
+
+    assert_eq(view.clicks, 1);
+    assert(string.contains(next_frag, "Click Me"), "SSR fragment re-rendered");
+
+    // Clicking tab index 1 ("Two") should immediately switch self.tab on the first click
+    ElementId tab1_id = ElementId.from_str("main-tabs").child_index(1);
+    string tab_ev = fmt.bufprint(&mut ev_buf, "click:{}:0.5", [fmt.u(tab1_id as u64)]);
+    string tab_frag = ui.handle_ssr_event(&mut view, &mut cx, &mut dl, 800.0, 600.0, tab_ev);
+    defer mem.free_slice(ctx.allocator, @slice(tab_frag.ptr as mut u8*, tab_frag.len));
+    assert_eq(view.tab, 1);
+}

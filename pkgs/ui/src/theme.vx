@@ -1,0 +1,115 @@
+/// Visual theme tokens (dark/light palettes, accent, typography, spacing) for `ui`.
+module ui.theme;
+
+import ui.color.Color;
+import ui.style.ResolvedText;
+
+/// Shared visual design tokens read by built-in controls and application views.
+pub struct Theme {
+    pub bool dark;
+    pub Color background;
+    pub Color surface;
+    pub Color panel;
+    pub Color control;
+    pub Color control_hover;
+    pub Color control_active;
+    pub Color border;
+    pub Color border_strong;
+    pub Color accent;
+    pub Color accent_hover;
+    pub Color accent_text;
+    pub Color selection_background;
+    pub f32 selection_radius;
+    pub Color text;
+    pub Color text_muted;
+    pub Color danger;
+    pub Color warning;
+    pub Color success;
+    pub f32 text_size;
+    pub f32 corner_radius;
+    pub f32 control_height;
+}
+
+/// Default dark theme (layered near-black neutral surfaces with a crisp accent).
+pub Theme Theme.dark() {
+    return Theme {
+        dark: true,
+        background: Color.hex(0x0E1015),
+        surface: Color.hex(0x151821),
+        panel: Color.hex(0x1C202B),
+        control: Color.hex(0x252A38),
+        control_hover: Color.hex(0x2F3647),
+        control_active: Color.hex(0x3A4256),
+        border: Color.rgba(1.0, 1.0, 1.0, 0.10),
+        border_strong: Color.rgba(1.0, 1.0, 1.0, 0.22),
+        accent: Color.hex(0x4F8CFF),
+        accent_hover: Color.hex(0x699FFF),
+        accent_text: Color.white(),
+        selection_background: Color.hex(0x4F8CFF).with_alpha(0.35),
+        selection_radius: 3.0,
+        text: Color.hex(0xF2F4F8),
+        text_muted: Color.rgba(0.95, 0.96, 0.98, 0.56),
+        danger: Color.hex(0xE05A5A),
+        warning: Color.hex(0xE2A545),
+        success: Color.hex(0x4EB87B),
+        text_size: 14.0,
+        corner_radius: 8.0,
+        control_height: 34.0,
+    };
+}
+
+/// Default light theme (layered off-white neutral surfaces).
+pub Theme Theme.light() {
+    return Theme {
+        dark: false,
+        background: Color.hex(0xF5F6F8),
+        surface: Color.hex(0xFFFFFF),
+        panel: Color.hex(0xEBEEF3),
+        control: Color.hex(0xE3E7EF),
+        control_hover: Color.hex(0xD6DCE8),
+        control_active: Color.hex(0xC6CFDF),
+        border: Color.rgba(0.0, 0.0, 0.0, 0.10),
+        border_strong: Color.rgba(0.0, 0.0, 0.0, 0.22),
+        accent: Color.hex(0x2B6EF2),
+        accent_hover: Color.hex(0x1F5DD9),
+        accent_text: Color.white(),
+        selection_background: Color.hex(0x2B6EF2).with_alpha(0.30),
+        selection_radius: 3.0,
+        text: Color.hex(0x12151C),
+        text_muted: Color.rgba(0.07, 0.08, 0.11, 0.56),
+        danger: Color.hex(0xC93E3E),
+        warning: Color.hex(0xC5821D),
+        success: Color.hex(0x2E945B),
+        text_size: 14.0,
+        corner_radius: 8.0,
+        control_height: 34.0,
+    };
+}
+
+/// Return a copy of this theme with a custom accent color.
+pub Theme with_accent(Theme self, Color accent) {
+    mut Theme t = self;
+    t.accent = accent;
+    t.accent_hover = accent.lerp(Color.white(), 0.15);
+    t.selection_background = accent.with_alpha(0.35);
+    return t;
+}
+
+/// Return a copy of this theme with custom text selection highlight color and corner radius.
+pub Theme with_selection(Theme self, Color background, f32 corner_radius) {
+    mut Theme t = self;
+    t.selection_background = background;
+    t.selection_radius = corner_radius;
+    return t;
+}
+
+/// Default root `ResolvedText` derived from this theme.
+pub ResolvedText default_text(Theme* self) {
+    return ResolvedText {
+        size: self.text_size,
+        line_height: self.text_size * 1.35,
+        color: self.text,
+        bold: false,
+        truncate: false,
+    };
+}

@@ -160,7 +160,7 @@ fn every_example_is_a_vmm_project_that_builds() {
         .map(|e| e.file_name().to_string_lossy().into_owned())
         .collect();
     names.sort();
-    assert_eq!(names, ["basics", "billion_rows", "clib", "ecs", "fractal", "gc", "gpu", "hello", "parallel", "raytracing", "savegame", "showcase", "systems", "triangle"]);
+    assert_eq!(names, ["basics", "billion_rows", "clib", "ecs", "fractal", "gc", "gpu", "hello", "parallel", "raytracing", "savegame", "showcase", "systems", "triangle", "ui_demo"]);
     for name in &names {
         let proj = resolve_project_with_cache(&examples.join(name), false, &cache_dir).unwrap();
         let art = build_project(&proj, false, false).unwrap_or_else(|e| panic!("{name}: {e}"));
@@ -189,7 +189,7 @@ fn every_example_is_a_vmm_project_that_builds() {
             assert!(art.exe_file.is_file(), "{name}: {}", art.exe_file.display());
         } else {
             let mut cmd = Command::new(&art.exe_file);
-            if name == "ecs" || name == "triangle" || name == "raytracing" {
+            if name == "ecs" || name == "triangle" || name == "raytracing" || name == "ui_demo" {
                 cmd.env("VEX_HEADLESS", "1");
             }
             let run = cmd.output().unwrap();

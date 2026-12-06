@@ -1,0 +1,210 @@
+/// Layout, visual, and text styling types for `ui`.
+module ui.style;
+
+import std.core.*;
+import ui.color.Color;
+import ui.geom.Edges;
+import ui.geom.Point;
+
+/// A layout dimension specification.
+pub enum Length {
+    /// Size to content (or flex grow).
+    Auto,
+    /// Fixed size in logical pixels.
+    Px { f32 value },
+    /// Fraction of the parent's available size (`0.0..=1.0`).
+    Fraction { f32 value }
+}
+
+/// Fixed logical-pixel length.
+pub Length Length.px(f32 v) {
+    return Length.Px { value: v };
+}
+
+/// Fractional length (`1.0` = 100% of parent).
+pub Length Length.fraction(f32 f) {
+    return Length.Fraction { value: f };
+}
+
+/// Full parent dimension (`Fraction(1.0)`).
+pub Length Length.full() {
+    return Length.Fraction { value: 1.0 };
+}
+
+/// Automatic content sizing.
+pub Length Length.auto() {
+    return Length.Auto;
+}
+
+/// Main axis direction for flex containers.
+pub enum Direction {
+    Column,
+    Row
+}
+
+/// Cross-axis alignment for flex children.
+pub enum Align {
+    Stretch,
+    Start,
+    Center,
+    End
+}
+
+/// Main-axis distribution for flex children.
+pub enum Justify {
+    Start,
+    Center,
+    End,
+    SpaceBetween,
+    SpaceAround
+}
+
+/// Overflow clipping behavior.
+pub enum Overflow {
+    Visible,
+    Clip
+}
+
+/// Positioning mode within the parent.
+pub enum Position {
+    Relative,
+    Absolute
+}
+
+/// Optional offsets for `Position.Absolute` elements.
+pub struct Inset {
+    pub Option<f32> top;
+    pub Option<f32> right;
+    pub Option<f32> bottom;
+    pub Option<f32> left;
+}
+
+/// Drop shadow specification.
+pub struct Shadow {
+    pub Point offset;
+    pub f32 blur;
+    pub f32 spread;
+    pub Color color;
+}
+
+/// Visual appearance of text selection highlights (background fill & corner radius).
+pub struct SelectionStyle {
+    pub Color background;
+    pub f32 corner_radius;
+}
+
+/// Create a `SelectionStyle` with `background` color and `corner_radius` (`0.0` = square).
+pub SelectionStyle SelectionStyle.new(Color background, f32 corner_radius) {
+    return SelectionStyle { background: background, corner_radius: corner_radius };
+}
+
+/// Paint-time visual overrides for interactive states (`hover`, `active`, `focused`, `disabled`).
+pub struct Visual {
+    pub Option<Color> background;
+    pub Option<Color> border_color;
+    pub Option<Color> text_color;
+}
+
+/// Create an empty `Visual` override.
+pub Visual Visual.new() {
+    return Visual {};
+}
+
+/// Set the background color override.
+pub Visual with_background(Visual self, Color c) {
+    mut Visual v = self;
+    v.background = some(c);
+    return v;
+}
+
+/// Set the border color override.
+pub Visual with_border(Visual self, Color c) {
+    mut Visual v = self;
+    v.border_color = some(c);
+    return v;
+}
+
+/// Set the text color override.
+pub Visual with_text(Visual self, Color c) {
+    mut Visual v = self;
+    v.text_color = some(c);
+    return v;
+}
+
+/// Complete layout and visual style for an `Element`.
+pub struct Style {
+    pub Direction direction;
+    pub Length width;
+    pub Length height;
+    pub Length min_width;
+    pub Length min_height;
+    pub Length max_width;
+    pub Length max_height;
+    pub Edges padding;
+    pub Edges margin;
+    pub f32 gap;
+    pub f32 grow;
+    pub f32 shrink;
+    pub Align align_items;
+    pub Option<Align> align_self;
+    pub Justify justify;
+    pub Position position;
+    pub Inset inset;
+    pub Overflow overflow;
+    pub Option<Color> background;
+    pub f32 border_width;
+    pub Option<Color> border_color;
+    pub f32 corner_radius;
+    pub Option<Shadow> shadow;
+    pub f32 opacity;
+}
+
+/// Default element style (`Column`, `Auto` sizing, `shrink = 1.0`, `opacity = 1.0`).
+pub Style Style.default() {
+    return Style {
+        direction: Direction.Column,
+        width: Length.Auto,
+        height: Length.Auto,
+        min_width: Length.Auto,
+        min_height: Length.Auto,
+        max_width: Length.Auto,
+        max_height: Length.Auto,
+        shrink: 1.0,
+        align_items: Align.Stretch,
+        justify: Justify.Start,
+        position: Position.Relative,
+        overflow: Overflow.Visible,
+        opacity: 1.0,
+    };
+}
+
+/// Inheritable text style overrides on an `Element`.
+pub struct TextStyle {
+    pub Option<f32> size;
+    pub Option<f32> line_height;
+    pub Option<Color> color;
+    pub bool bold;
+    pub bool truncate;
+}
+
+/// Resolved text style after inheriting from ancestor elements and the active `Theme`.
+pub struct ResolvedText {
+    pub f32 size;
+    pub f32 line_height;
+    pub Color color;
+    pub bool bold;
+    pub bool truncate;
+}
+
+/// Inherit unspecified fields of `self` from `parent`.
+pub ResolvedText resolve(TextStyle self, ResolvedText parent) {
+    f32 sz = self.size.unwrap_or(parent.size);
+    f32 lh = self.line_height.unwrap_or(sz * 1.35);
+    return ResolvedText {
+        size: sz,
+        line_height: lh,
+        color: self.color.unwrap_or(parent.color),
+        bold: self.bold || parent.bold,
+        truncate: self.truncate,
+    };
+}

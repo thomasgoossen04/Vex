@@ -110,6 +110,14 @@ enum Cmd {
         #[arg(last = true)]
         args: Vec<String>,
     },
+    /// Build and run the package with live hot reload and in-window compile error overlay
+    Dev {
+        #[command(flatten)]
+        tc: TcArgs,
+        /// Arguments passed to the executable
+        #[arg(last = true)]
+        args: Vec<String>,
+    },
     /// Compile and run all `test "..."` blocks in the package and `tests/*.vx`
     Test {
         /// Only run tests whose module or name contains this substring
@@ -286,8 +294,36 @@ fn run_cmd(command: Cmd, progress: &Progress) -> Result<ExitCode, String> {
             let rel_exe = art.exe_file.strip_prefix(&proj.root).unwrap_or(&art.exe_file);
             progress.status("Running", &format_run_line(rel_exe, &args));
             progress.clear();
+            let vmm_bin = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("vmm"));
             let status = Command::new(&art.exe_file)
                 .current_dir(&proj.root)
+                .env("VEX_VMM_BIN", &vmm_bin)
+                .env("VEX_PKG_NAME", &proj.manifest.package.name)
+                .args(&args)
+                .status()
+                .map_err(|e| format!("could not run `{}`: {e}", art.exe_file.display()))?;
+            Ok(exit_code_from_i32(status.code().unwrap_or(1)))
+        }
+        Cmd::Dev { tc, args } => {
+            let proj = load_project(&tc, true, progress)?;
+            if vex::vmm::is_library(&proj) {
+                return Err(format!(
+                    "package `{}` is a library (`src/lib.vx`) with no `src/main.vx` binary target",
+                    proj.manifest.package.name
+                ));
+            }
+            let art = build_project(&proj, false, false)?;
+            progress.status("Finished", &format_finished(&art, false, progress));
+            let rel_exe = art.exe_file.strip_prefix(&proj.root).unwrap_or(&art.exe_file);
+            progress.status("Hot Reload", &format_run_line(rel_exe, &args));
+            progress.clear();
+            let vmm_bin = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("vmm"));
+            let status = Command::new(&art.exe_file)
+                .current_dir(&proj.root)
+                .env("VEX_HOT_RELOAD", "1")
+                .env("VEX_HOT_RELOAD_DIR", &proj.root)
+                .env("VEX_HOT_RELOAD_EXE", &art.exe_file)
+                .env("VEX_VMM_BIN", &vmm_bin)
                 .args(&args)
                 .status()
                 .map_err(|e| format!("could not run `{}`: {e}", art.exe_file.display()))?;

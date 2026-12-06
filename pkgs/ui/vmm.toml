@@ -1,0 +1,8 @@
+[package]
+name = "ui"
+version = "0.1.0"
+entry = "src/lib.vx"
+vex_packages = ["gpu"]
+
+[module_kinds]
+ui_shader = { path = "../gpu/emitters/gpu/ui_shader.vx" }

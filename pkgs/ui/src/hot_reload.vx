@@ -1,0 +1,385 @@
+/// Live hot-reload watcher and in-window compile error overlay for `ui`.
+///
+/// Activated via `vmm dev` (which sets `VEX_HOT_RELOAD=1`) or `AppConfig.hot_reload = true`.
+/// Watches `src/**/*.vx` and `vmm.toml` on a background thread, runs `vmm build -q` on save,
+/// shows compiler diagnostics in an in-window overlay if the build fails, and seamlessly
+/// reloads into the freshly compiled binary once the build succeeds.
+module ui.hot_reload;
+@if(target.arch != "wasm32");
+
+@c_import("vx_hot_reload.h") as hr;
+import std.bytes;
+import std.core.*;
+import std.mem;
+import std.mem.Allocator;
+import std.os;
+import std.string;
+import std.thread;
+import std.thread.Thread;
+import std.time;
+import ui.color.Color;
+import ui.controls;
+import ui.cx;
+import ui.cx.Cx;
+import ui.element.Element;
+import ui.style.Align;
+import ui.style.Justify;
+import ui.theme.Theme;
+
+/// Maximum bytes stored for a compiler error overlay message.
+usize MAX_ERR_BYTES = 8192;
+
+/// Thread-shared hot-reload state protected by a `Mutex`.
+struct SharedState {
+    bool stop;
+    bool rebuilding;
+    bool has_error;
+    bool dismissed;
+    bool ready_to_restart;
+    u8[8192] err_buf;
+    usize err_len;
+}
+
+/// Heap-allocated context shared between the UI thread and the background watcher thread.
+struct WatcherCtx {
+    Mutex<SharedState> state;
+    u8[512] project_dir_c;
+    u8[512] vmm_bin_c;
+    u8[512] exe_path_c;
+}
+
+void copy_cstr(mut u8[] dst, string src) {
+    mut usize n = src.len;
+    if (n + 1 > dst.len) { n = dst.len - 1; }
+    for (i in 0..n) { dst[i] = src[i]; }
+    dst[n] = 0;
+}
+
+/// Background watcher thread entry point.
+void watcher_main(mut void* raw) {
+    WatcherCtx* w = raw as WatcherCtx*;
+    u64 mut last_fp = hr.vx_hr_scan_fingerprint(w.project_dir_c.ptr as char*);
+
+    while (true) {
+        thread.sleep(time.from_ms(200));
+
+        // Check stop flag
+        mut bool should_stop = false;
+        {
+            mut SharedState* st = w.state.lock();
+            defer w.state.unlock();
+            should_stop = st.stop;
+        }
+        if (should_stop) { break; }
+
+        u64 fp = hr.vx_hr_scan_fingerprint(w.project_dir_c.ptr as char*);
+        if (fp == last_fp) { continue; }
+        last_fp = fp;
+
+        // Mark rebuilding
+        {
+            mut SharedState* st = w.state.lock();
+            defer w.state.unlock();
+            st.rebuilding = true;
+            st.dismissed = false;
+        }
+
+        mut u8[8192] err_tmp;
+        mut usize err_len = 0;
+        i32 ok = hr.vx_hr_run_build(
+            w.vmm_bin_c.ptr as char*,
+            w.project_dir_c.ptr as char*,
+            &mut err_tmp[0],
+            MAX_ERR_BYTES,
+            &mut err_len,
+        );
+
+        {
+            mut SharedState* st = w.state.lock();
+            defer w.state.unlock();
+            st.rebuilding = false;
+            if (ok != 0) {
+                st.has_error = false;
+                st.err_len = 0;
+                st.ready_to_restart = true;
+            } else {
+                st.has_error = true;
+                st.dismissed = false;
+                mut usize n = err_len;
+                if (n > MAX_ERR_BYTES) { n = MAX_ERR_BYTES; }
+                for (i in 0..n) { st.err_buf[i] = err_tmp[i]; }
+                st.err_len = n;
+            }
+        }
+    }
+}
+
+/// Live hot-reload controller owned by `ui.run`.
+pub struct HotReloader {
+    pub bool active;
+    mut WatcherCtx? shared;
+    Option<Thread> worker;
+    mut Allocator alloc;
+}
+
+/// Create an inactive (no-op) `HotReloader`.
+pub HotReloader HotReloader.inactive(mut Allocator alloc) {
+    return HotReloader {
+        active: false,
+        shared: null,
+        worker: none(),
+        alloc: alloc,
+    };
+}
+
+/// Start a background file-watcher + rebuild thread for `project_dir`.
+pub HotReloader HotReloader.start(
+    mut Allocator alloc,
+    string project_dir,
+    string vmm_bin,
+    string exe_path
+) {
+    Result<mut WatcherCtx*, mem.AllocError> wres = mem.create<WatcherCtx>(alloc);
+    if (wres.is_err()) {
+        return HotReloader.inactive(alloc);
+    }
+    mut WatcherCtx* w = wres.unwrap();
+    bytes.fill(@slice(w as mut u8*, @sizeof(WatcherCtx)), 0);
+    copy_cstr(&mut w.project_dir_c, project_dir);
+    copy_cstr(&mut w.vmm_bin_c, vmm_bin);
+    copy_cstr(&mut w.exe_path_c, exe_path);
+
+    Result<Thread, thread.ThreadError> tres = thread.spawn(alloc, watcher_main, w as mut void*);
+    if (tres.is_err()) {
+        mem.destroy(alloc, w);
+        return HotReloader.inactive(alloc);
+    }
+
+    return HotReloader {
+        active: true,
+        shared: w,
+        worker: some(tres.unwrap()),
+        alloc: alloc,
+    };
+}
+
+/// Create a `HotReloader` from environment variables (`VEX_HOT_RELOAD=1`) or explicit `enabled`.
+pub HotReloader HotReloader.from_env(mut Allocator alloc, bool enabled) {
+    bool env_on = os.env("VEX_HOT_RELOAD").is_some();
+    if (!enabled && !env_on) {
+        return HotReloader.inactive(alloc);
+    }
+    string dir = os.env("VEX_HOT_RELOAD_DIR") ?? ".";
+    string vmm_bin = os.env("VEX_VMM_BIN") ?? "vmm";
+    string[] args = os.args();
+    mut string fallback_exe = "";
+    if (args.len > 0) { fallback_exe = args[0]; }
+    string exe_path = os.env("VEX_HOT_RELOAD_EXE") ?? fallback_exe;
+    return HotReloader.start(alloc, dir, vmm_bin, exe_path);
+}
+
+/// Whether a background rebuild is currently running.
+pub bool is_rebuilding(HotReloader* self) {
+    if (!self.active) { return false; }
+    if (WatcherCtx* w = self.shared) {
+        mut SharedState* st = w.state.lock();
+        defer w.state.unlock();
+        return st.rebuilding;
+    }
+    return false;
+}
+
+/// Whether a rebuild succeeded and the process should seamlessly restart.
+pub bool should_restart(HotReloader* self) {
+    if (!self.active) { return false; }
+    if (WatcherCtx* w = self.shared) {
+        mut SharedState* st = w.state.lock();
+        defer w.state.unlock();
+        return st.ready_to_restart;
+    }
+    return false;
+}
+
+/// Whether a non-dismissed compilation error is currently active.
+pub bool has_visible_error(HotReloader* self) {
+    if (!self.active) { return false; }
+    if (WatcherCtx* w = self.shared) {
+        mut SharedState* st = w.state.lock();
+        defer w.state.unlock();
+        return st.has_error && !st.dismissed;
+    }
+    return false;
+}
+
+/// Copy the current compiler error text into `arena` and return it as a `string`.
+pub string error_text(HotReloader* self, mut Arena* arena) {
+    if (!self.active) { return ""; }
+    if (WatcherCtx* w = self.shared) {
+        mut SharedState* st = w.state.lock();
+        defer w.state.unlock();
+        if (!st.has_error || st.err_len == 0) { return ""; }
+        mut u8[] out = arena.alloc_slice<u8>(st.err_len);
+        for (i in 0..st.err_len) { out[i] = st.err_buf[i]; }
+        return string.from_bytes(out);
+    }
+    return "";
+}
+
+/// Set a synthetic compile error (useful for testing the error overlay).
+pub void set_error_for_test(mut HotReloader* self, string msg) {
+    if (!self.active) { return; }
+    if (WatcherCtx* w = self.shared) {
+        mut SharedState* st = w.state.lock();
+        defer w.state.unlock();
+        mut usize n = msg.len;
+        if (n > MAX_ERR_BYTES) { n = MAX_ERR_BYTES; }
+        for (i in 0..n) { st.err_buf[i] = msg[i]; }
+        st.err_len = n;
+        st.has_error = n > 0;
+        st.dismissed = false;
+    }
+}
+
+/// Dismiss the error overlay until the next file save.
+pub void dismiss_error(mut HotReloader* self) {
+    if (!self.active) { return; }
+    if (WatcherCtx* w = self.shared) {
+        mut SharedState* st = w.state.lock();
+        defer w.state.unlock();
+        st.dismissed = true;
+    }
+}
+
+/// Stop the background watcher thread and release resources.
+pub void destroy(mut HotReloader* self) {
+    if (!self.active) { return; }
+    if (WatcherCtx* w = self.shared) {
+        {
+            mut SharedState* st = w.state.lock();
+            defer w.state.unlock();
+            st.stop = true;
+        }
+    }
+    if (self.worker.is_some()) {
+        mut Thread t = self.worker.unwrap();
+        t.join();
+        self.worker = none();
+    }
+    if (mut WatcherCtx* w = self.shared) {
+        mem.destroy(self.alloc, w);
+        self.shared = null;
+    }
+    self.active = false;
+}
+
+/// Replace the running process with the freshly built executable, preserving up to 2 CLI args.
+pub void restart_self(HotReloader* self) {
+    if (WatcherCtx* w = self.shared) {
+        string[] args = os.args();
+        mut u8[256] a1;
+        mut u8[256] a2;
+        a1[0] = 0;
+        a2[0] = 0;
+        if (args.len > 1) { copy_cstr(&mut a1, args[1]); }
+        if (args.len > 2) { copy_cstr(&mut a2, args[2]); }
+        hr.vx_hr_reexec(w.exe_path_c.ptr as char*, a1.ptr as char*, a2.ptr as char*);
+    }
+}
+
+/// Wrap `root` with the rebuilding badge or full compile-error overlay when active.
+pub mut Element* wrap_overlay(mut HotReloader* self, mut Cx* c, mut Element* root) {
+    bool rebuilding = self.is_rebuilding();
+    bool show_err = self.has_visible_error();
+    if (!rebuilding && !show_err) {
+        return root;
+    }
+
+    Theme* t = c.theme();
+    mut Element* wrapper = cx.div().full_size().child(root);
+
+    if (rebuilding) {
+        f32 badge_w = 132.0;
+        f32 badge_h = 30.0;
+        f32 bx = c.viewport_w - badge_w - 16.0;
+        f32 by = c.viewport_h - badge_h - 16.0;
+        _ = wrapper.child(
+            cx.row()
+                .absolute(bx, by)
+                .size(badge_w, badge_h)
+                .padding_xy(12.0, 0.0)
+                .align(Align.Center)
+                .justify(Justify.Center)
+                .rounded(8.0)
+                .background(t.panel)
+                .border(1.0, t.accent)
+                .selectable(false)
+                .child(cx.label("Rebuilding...").text_size(13.0).text_color(t.text))
+        );
+    }
+
+    if (show_err) {
+        string err_msg = self.error_text(&mut c.frame_arena);
+        mut Element* dismiss_btn = controls.button("Dismiss");
+        if (dismiss_btn.clicked()) {
+            self.dismiss_error();
+        }
+
+        mut Element* lines_col = cx.column().gap(4.0).full_width();
+        mut usize line_start = 0;
+        mut usize line_count = 0;
+        for (i in 0..(err_msg.len + 1)) {
+            bool at_end = i == err_msg.len;
+            bool is_nl = !at_end && err_msg[i] == '\n';
+            if (at_end || is_nl) {
+                if (line_count < 24) {
+                    string line = string.slice(err_msg, line_start, i);
+                    if (line.len > 0) {
+                        _ = lines_col.child(
+                            cx.label(line).text_size(13.0).text_color(t.text)
+                        );
+                    }
+                    line_count += 1;
+                }
+                line_start = i + 1;
+            }
+        }
+
+        mut Element* card = cx.column()
+            .width(c.viewport_w - 64.0)
+            .max_width(720.0)
+            .padding(20.0)
+            .gap(12.0)
+            .rounded(12.0)
+            .background(Color.hex(0x181318))
+            .border(1.5, t.danger)
+            .clip()
+            .children([
+                cx.row().justify(Justify.SpaceBetween).align(Align.Center).children([
+                    cx.label("Compilation Failed").text_size(18.0).text_color(t.danger),
+                    dismiss_btn,
+                ]),
+                cx.label("Fix the error and save to hot-reload automatically.")
+                    .text_size(13.0)
+                    .text_color(t.text_muted),
+                cx.column()
+                    .padding(12.0)
+                    .rounded(8.0)
+                    .background(Color.hex(0x0E0B0E))
+                    .border(1.0, Color.rgba(1.0, 1.0, 1.0, 0.08))
+                    .child(lines_col),
+            ]);
+
+        mut Element* scrim = cx.column()
+            .absolute(0.0, 0.0)
+            .size(c.viewport_w, c.viewport_h)
+            .background(Color.rgba(0.0, 0.0, 0.0, 0.72))
+            .align(Align.Center)
+            .justify(Justify.Center)
+            .padding(24.0)
+            .child(card);
+
+        _ = wrapper.child(scrim);
+    }
+
+    return wrapper;
+}

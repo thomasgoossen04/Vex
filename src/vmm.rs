@@ -892,16 +892,24 @@ fn resolve_project_inner(project_root: &Path, force_update: bool, cache_base: &P
             bundled_names.push(p.clone());
         }
     }
-    for pkg_name in &bundled_names {
-        if pkg_name == &manifest.package.name || package_roots.contains_key(pkg_name) {
+    let mut idx = 0;
+    while idx < bundled_names.len() {
+        let pkg_name = bundled_names[idx].clone();
+        idx += 1;
+        if pkg_name == manifest.package.name || package_roots.contains_key(&pkg_name) {
             continue;
         }
-        let pkg_dir = driver::bundled_package_dir(pkg_name)
+        let pkg_dir = driver::bundled_package_dir(&pkg_name)
             .ok_or_else(|| format!("unknown bundled Vex package `{pkg_name}` (not found in `pkgs/{pkg_name}`)"))?;
         package_roots.insert(pkg_name.clone(), pkg_dir.join("src"));
         let pkg_manifest_path = pkg_dir.join("vmm.toml");
         if pkg_manifest_path.is_file() {
             let pkg_manifest = Manifest::load(&pkg_manifest_path)?;
+            for dep_pkg in &pkg_manifest.package.vex_packages {
+                if !bundled_names.contains(dep_pkg) {
+                    bundled_names.push(dep_pkg.clone());
+                }
+            }
             for (name, implied) in &pkg_manifest.features {
                 let e = feature_defs.entry(name.clone()).or_default();
                 for f in implied {

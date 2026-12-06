@@ -1,0 +1,122 @@
+/// Anti-aliased TrueType font metrics and multi-size oversampled glyph atlas (Inter Medium) for `ui`.
+///
+/// Embeds `Inter-Medium.ttf` and packs 2x2-oversampled glyphs at 16px, 24px, 32px, and 48px
+/// into a single `1024x1024` alpha atlas shared by both the GPU and CPU software backends.
+module ui.font;
+
+@c_import("vx_font.h") as vf;
+import std.math;
+import std.string;
+import ui.geom.Size;
+
+/// Atlas texture width in pixels.
+pub u32 ATLAS_WIDTH = 1024;
+/// Atlas texture height in pixels.
+pub u32 ATLAS_HEIGHT = 1024;
+/// First printable ASCII codepoint in the baked atlas.
+pub u32 FIRST_CHAR = 32;
+/// Number of printable ASCII glyphs (`32..=126`).
+pub usize GLYPH_COUNT = 95;
+
+/// Embedded Inter Medium TrueType font bytes.
+u8[] INTER_TTF = @embed("assets/Inter-Medium.ttf");
+
+/// Global lazily-baked Inter font atlas.
+mut vf.vx_font_atlas g_atlas;
+
+/// Ensure the embedded Inter font atlas is baked and return a read-only pointer to it.
+vf.vx_font_atlas* ensure_atlas() {
+    if (g_atlas.ready == 0) {
+        _ = vf.vx_font_bake(INTER_TTF.ptr, &mut g_atlas);
+    }
+    return &g_atlas;
+}
+
+/// Normalized glyph metrics (multiply offsets/dimensions/advance by physical pixel `font_size`).
+pub struct GlyphMetrics {
+    pub f32 u0;
+    pub f32 v0;
+    pub f32 u1;
+    pub f32 v1;
+    pub f32 xoff;
+    pub f32 yoff;
+    pub f32 w;
+    pub f32 h;
+    pub f32 xadvance;
+}
+
+/// Ascent above the baseline as a fraction of `font_size`.
+pub f32 ascent_ratio() {
+    vf.vx_font_atlas* a = ensure_atlas();
+    return a.ascent;
+}
+
+/// Look up normalized Inter glyph metrics for ASCII codepoint `cp` at physical pixel height `pixel_size`.
+pub GlyphMetrics glyph_metrics(u32 cp, f32 pixel_size) {
+    vf.vx_font_atlas* a = ensure_atlas();
+    usize tier = vf.vx_font_pick_tier(pixel_size) as usize;
+    mut usize idx = 0;
+    if (cp >= FIRST_CHAR && cp < FIRST_CHAR + (GLYPH_COUNT as u32)) {
+        idx = (cp - FIRST_CHAR) as usize;
+    }
+    vf.vx_glyph_info g = a.glyphs[tier][idx];
+    return GlyphMetrics {
+        u0: g.u0,
+        v0: g.v0,
+        u1: g.u1,
+        v1: g.v1,
+        xoff: g.xoff,
+        yoff: g.yoff,
+        w: g.w,
+        h: g.h,
+        xadvance: g.xadvance,
+    };
+}
+
+/// Measure a single-line string using Inter's proportional glyph advances.
+pub Size measure_text(string text, f32 size) {
+    f32 s = math.max_f(size, 6.0);
+    f32 lh = s * 1.35;
+    if (text.len == 0) {
+        return Size.new(0.0, lh);
+    }
+    vf.vx_font_atlas* a = ensure_atlas();
+    usize tier = vf.vx_font_pick_tier(s) as usize;
+    mut f32 w = 0.0;
+    for (i in 0..text.len) {
+        u32 cp = text[i] as u32;
+        mut usize idx = 0;
+        if (cp >= FIRST_CHAR && cp < FIRST_CHAR + (GLYPH_COUNT as u32)) {
+            idx = (cp - FIRST_CHAR) as usize;
+        }
+        w += a.glyphs[tier][idx].xadvance * s;
+    }
+    return Size.new(w, lh);
+}
+
+/// Map a local X coordinate (relative to text start) to the nearest byte offset in `text`.
+pub usize hit_text_index(string text, f32 font_size, f32 local_x) {
+    if (local_x <= 0.0 || text.len == 0) { return 0; }
+    mut f32 prev_w = 0.0;
+    for (i in 0..text.len) {
+        f32 next_w = measure_text(string.slice(text, 0, i + 1), font_size).width;
+        f32 mid = (prev_w + next_w) * 0.5;
+        if (local_x < mid) {
+            return i;
+        }
+        prev_w = next_w;
+    }
+    return text.len;
+}
+
+/// Fill an RGBA8 buffer (`ATLAS_WIDTH * ATLAS_HEIGHT * 4` bytes) with the baked Inter atlas.
+pub void build_atlas_rgba8(mut u8[] out) {
+    vf.vx_font_atlas* a = ensure_atlas();
+    vf.vx_font_to_rgba8(a, out.ptr, out.len);
+}
+
+/// Bilinearly sample the baked Inter atlas alpha at UV `(u, v)` in `[0, 1]`.
+pub f32 sample_alpha(f32 u, f32 v) {
+    vf.vx_font_atlas* a = ensure_atlas();
+    return vf.vx_font_sample_alpha(a, u, v);
+}

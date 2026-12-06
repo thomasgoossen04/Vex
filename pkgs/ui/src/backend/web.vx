@@ -1,0 +1,749 @@
+/// Web backend (`ui.backend.web`) supporting Static Page generation and interactive SSR mode.
+///
+/// - **Static mode (`WebMode.Static`)**: renders a `ui.View` into a self-contained HTML5 + CSS
+///   document with semantic flexbox layout, theme tokens, Inter typography, `user-select` /
+///   `::selection` styling, and `<canvas>` elements for custom `ui_shader` visualizations.
+/// - **SSR mode (`WebMode.Ssr`)**: serves the live `ui.View` over HTTP (`std.net` + `std.http`),
+///   rendering full SSR HTML on `GET /` and applying browser interactions via `POST /_ui/event`.
+module ui.backend.web;
+
+import std.core.*;
+import std.collections.list.List;
+import std.fmt;
+import std.fs;
+import std.math;
+import std.mem.Allocator;
+import std.string;
+import std.string.builder;
+import std.string.builder.StringBuilder;
+import ui.backend.BackendError;
+import ui.color.Color;
+import ui.cx.Cx;
+import ui.element.Element;
+import ui.event.CursorIcon;
+import ui.event.ElementId;
+import ui.event.Key;
+import ui.event.Modifiers;
+import ui.event.MouseButton;
+import ui.event.UiEvent;
+import ui.event.parse_key_name;
+import ui.geom.Rect;
+import ui.shader;
+import ui.style.Direction;
+import ui.style.Length;
+import ui.style.Overflow;
+import ui.style.Position;
+import ui.style.SelectionStyle;
+import ui.theme.Theme;
+
+/// Web rendering mode.
+pub enum WebMode {
+    /// Generate a self-contained static HTML5 + CSS page.
+    Static,
+    /// Run a live interactive Server-Side Rendered (SSR) HTTP server.
+    Ssr
+}
+
+/// Configuration for the Web backend.
+pub struct WebConfig {
+    pub WebMode mode;
+    pub string title;
+    pub u32 width;
+    pub u32 height;
+    /// Output HTML file path for `WebMode.Static` (default: `"index.html"`).
+    pub string out_path;
+    /// TCP port for `WebMode.Ssr` (default: `8080`).
+    pub u16 port;
+    /// Maximum HTTP requests to serve in SSR mode (`0` = unlimited; useful for tests).
+    pub usize max_requests;
+}
+
+/// Default `WebConfig` for static HTML export.
+pub WebConfig WebConfig.static_page(string title, string out_path) {
+    return WebConfig {
+        mode: WebMode.Static,
+        title: title,
+        width: 1280,
+        height: 820,
+        out_path: out_path,
+        port: 8080,
+        max_requests: 0,
+    };
+}
+
+/// Default `WebConfig` for live SSR mode on `127.0.0.1:<port>`.
+pub WebConfig WebConfig.ssr(string title, u16 port) {
+    return WebConfig {
+        mode: WebMode.Ssr,
+        title: title,
+        width: 1280,
+        height: 820,
+        out_path: "index.html",
+        port: port,
+        max_requests: 0,
+    };
+}
+
+void append_html_escaped(mut StringBuilder* sb, string s) {
+    for (i in 0..s.len) {
+        u8 ch = s[i];
+        if (ch == '&') { _ = sb.append("&amp;"); }
+        else if (ch == '<') { _ = sb.append("&lt;"); }
+        else if (ch == '>') { _ = sb.append("&gt;"); }
+        else if (ch == '"') { _ = sb.append("&quot;"); }
+        else { _ = sb.append_byte(ch); }
+    }
+}
+
+void append_css_color(mut StringBuilder* sb, Color c) {
+    u8[4] rgba = c.to_rgba8();
+    mut u8[64] tmp;
+    if (rgba[3] == 255) {
+        string s = fmt.bufprint(&mut tmp, "rgb({},{},{})", [
+            fmt.u(rgba[0] as u64),
+            fmt.u(rgba[1] as u64),
+            fmt.u(rgba[2] as u64),
+        ]);
+        _ = sb.append(s);
+    } else {
+        string s = fmt.bufprint(&mut tmp, "rgba({},{},{},{:.3})", [
+            fmt.u(rgba[0] as u64),
+            fmt.u(rgba[1] as u64),
+            fmt.u(rgba[2] as u64),
+            fmt.f(c.a as f64),
+        ]);
+        _ = sb.append(s);
+    }
+}
+
+void append_f32(mut StringBuilder* sb, f32 v) {
+    mut u8[32] tmp;
+    string s = fmt.bufprint(&mut tmp, "{:.2}", [fmt.f(v as f64)]);
+    _ = sb.append(s);
+}
+
+void append_u64(mut StringBuilder* sb, u64 v) {
+    mut u8[32] tmp;
+    string s = fmt.bufprint(&mut tmp, "{}", [fmt.u(v)]);
+    _ = sb.append(s);
+}
+
+void append_length(mut StringBuilder* sb, string prop, Length l) {
+    match (l) {
+        Length.Auto => {},
+        Length.Px { value } => {
+            _ = sb.append(prop);
+            _ = sb.append(":");
+            append_f32(sb, value);
+            _ = sb.append("px;");
+        },
+        Length.Fraction { value } => {
+            _ = sb.append(prop);
+            _ = sb.append(":");
+            append_f32(sb, value * 100.0);
+            _ = sb.append("%;");
+        },
+    }
+}
+
+void append_cursor_css(mut StringBuilder* sb, CursorIcon icon) {
+    match (icon) {
+        CursorIcon.Default => { _ = sb.append("cursor:default;"); },
+        CursorIcon.Pointer => { _ = sb.append("cursor:pointer;"); },
+        CursorIcon.Text => { _ = sb.append("cursor:text;"); },
+        CursorIcon.Crosshair => { _ = sb.append("cursor:crosshair;"); },
+        CursorIcon.Move => { _ = sb.append("cursor:move;"); },
+        CursorIcon.ResizeNS => { _ = sb.append("cursor:ns-resize;"); },
+        CursorIcon.ResizeEW => { _ = sb.append("cursor:ew-resize;"); },
+        CursorIcon.NotAllowed => { _ = sb.append("cursor:not-allowed;"); },
+    }
+}
+
+/// Recursively serialize an `Element` tree to HTML + scoped dynamic CSS rules.
+void emit_element_html(
+    Element* el,
+    bool inherited_selectable,
+    mut usize* class_seq,
+    mut StringBuilder* css,
+    mut StringBuilder* html
+) {
+    usize cid = *class_seq;
+    *class_seq += 1;
+    bool cur_selectable = el.selectable_opt.unwrap_or(inherited_selectable);
+
+    // Optional hover/active/selection CSS rules for this node
+    if (el.hover_visual.is_some()) {
+        var v = el.hover_visual.unwrap();
+        _ = css.append(".vx-n");
+        append_u64(css, cid as u64);
+        _ = css.append(":hover{");
+        if (v.background.is_some()) { _ = css.append("background:"); append_css_color(css, v.background.unwrap()); _ = css.append(" !important;"); }
+        if (v.border_color.is_some()) { _ = css.append("border-color:"); append_css_color(css, v.border_color.unwrap()); _ = css.append(" !important;"); }
+        if (v.text_color.is_some()) { _ = css.append("color:"); append_css_color(css, v.text_color.unwrap()); _ = css.append(" !important;"); }
+        _ = css.append("}\n");
+    }
+    if (el.active_visual.is_some()) {
+        var v = el.active_visual.unwrap();
+        _ = css.append(".vx-n");
+        append_u64(css, cid as u64);
+        _ = css.append(":active{");
+        if (v.background.is_some()) { _ = css.append("background:"); append_css_color(css, v.background.unwrap()); _ = css.append(" !important;"); }
+        if (v.border_color.is_some()) { _ = css.append("border-color:"); append_css_color(css, v.border_color.unwrap()); _ = css.append(" !important;"); }
+        if (v.text_color.is_some()) { _ = css.append("color:"); append_css_color(css, v.text_color.unwrap()); _ = css.append(" !important;"); }
+        _ = css.append("}\n");
+    }
+    if (el.selection_style_opt.is_some()) {
+        SelectionStyle ss = el.selection_style_opt.unwrap();
+        _ = css.append(".vx-n");
+        append_u64(css, cid as u64);
+        _ = css.append(" ::selection,.vx-n");
+        append_u64(css, cid as u64);
+        _ = css.append("::selection{background:");
+        append_css_color(css, ss.background);
+        _ = css.append(";}\n");
+    }
+
+    match (el.kind) {
+        ElementKind.Text => {
+            _ = html.append("<span class=\"vx-text vx-n");
+            append_u64(html, cid as u64);
+            _ = html.append("\" style=\"");
+            append_length(html, "width", el.style.width);
+            append_length(html, "height", el.style.height);
+            if (el.text_style.size.is_some()) {
+                _ = html.append("font-size:");
+                append_f32(html, el.text_style.size.unwrap());
+                _ = html.append("px;");
+            }
+            if (el.text_style.color.is_some()) {
+                _ = html.append("color:");
+                append_css_color(html, el.text_style.color.unwrap());
+                _ = html.append(";");
+            }
+            if (!cur_selectable) {
+                _ = html.append("user-select:none;-webkit-user-select:none;");
+            } else {
+                _ = html.append("user-select:text;-webkit-user-select:text;");
+            }
+            if (el.text_style.truncate) {
+                _ = html.append("overflow:hidden;text-overflow:ellipsis;white-space:nowrap;");
+            }
+            _ = html.append("\">");
+            append_html_escaped(html, el.text);
+            _ = html.append("</span>");
+            return;
+        },
+        ElementKind.Shader => {
+            f32 cw = math.max_f(el.layout_rect.width, 1.0);
+            f32 ch = math.max_f(el.layout_rect.height, 1.0);
+            _ = html.append("<canvas class=\"vx-shader vx-n");
+            append_u64(html, cid as u64);
+            _ = html.append("\" data-vx-sh=\"vx-sh-");
+            append_u64(html, cid as u64);
+            _ = html.append("\" data-vx-w=\"");
+            append_f32(html, cw);
+            _ = html.append("\" data-vx-h=\"");
+            append_f32(html, ch);
+            _ = html.append("\" data-vx-r=\"");
+            append_f32(html, el.style.corner_radius);
+            _ = html.append("\" data-vx-op=\"");
+            append_f32(html, el.style.opacity);
+            _ = html.append("\" data-vx-anim=\"");
+            if (el.shader_is_animated) { _ = html.append("1"); } else { _ = html.append("0"); }
+            _ = html.append("\" data-vx-p=\"");
+            for (pi in 0..8) {
+                if (pi > 0) { _ = html.append(","); }
+                append_f32(html, el.shader_params_buf[pi]);
+            }
+            _ = html.append("\" width=\"");
+            append_u64(html, (cw * 2.0) as u64);
+            _ = html.append("\" height=\"");
+            append_u64(html, (ch * 2.0) as u64);
+            _ = html.append("\" style=\"display:block;");
+            append_length(html, "width", el.style.width);
+            append_length(html, "height", el.style.height);
+            if (el.style.corner_radius > 0.0) {
+                _ = html.append("border-radius:");
+                append_f32(html, el.style.corner_radius);
+                _ = html.append("px;");
+            }
+            _ = html.append("background:");
+            append_css_color(html, el.shader_fallback);
+            _ = html.append(";\"></canvas>");
+            Option<string> glsl_src = shader.find_glsl_es(el.shader_mod, el.shader_entry);
+            if (glsl_src.is_some()) {
+                _ = html.append("<script type=\"x-shader/x-fragment\" id=\"vx-sh-");
+                append_u64(html, cid as u64);
+                _ = html.append("\">");
+                _ = html.append(glsl_src.unwrap());
+                _ = html.append("</script>");
+            }
+            return;
+        },
+        ElementKind.Container => {},
+    }
+
+    _ = html.append("<div class=\"vx-box vx-n");
+    append_u64(html, cid as u64);
+    _ = html.append("\"");
+    if (el.interactive || el.focusable) {
+        _ = html.append(" data-vx-id=\"");
+        append_u64(html, el.id as u64);
+        _ = html.append("\"");
+    }
+    if (el.focusable) {
+        _ = html.append(" tabindex=\"0\"");
+    }
+    _ = html.append(" style=\"display:flex;box-sizing:border-box;");
+    if (el.style.direction == Direction.Row) {
+        _ = html.append("flex-direction:row;");
+    } else {
+        _ = html.append("flex-direction:column;");
+    }
+    append_length(html, "width", el.style.width);
+    append_length(html, "height", el.style.height);
+    append_length(html, "min-width", el.style.min_width);
+    append_length(html, "min-height", el.style.min_height);
+    append_length(html, "max-width", el.style.max_width);
+    append_length(html, "max-height", el.style.max_height);
+
+    if (el.style.grow > 0.0) {
+        _ = html.append("flex-grow:");
+        append_f32(html, el.style.grow);
+        _ = html.append(";flex-basis:0;");
+    }
+    if (el.style.gap > 0.0) {
+        _ = html.append("gap:");
+        append_f32(html, el.style.gap);
+        _ = html.append("px;");
+    }
+    if (el.style.padding.top != 0.0 || el.style.padding.right != 0.0 || el.style.padding.bottom != 0.0 || el.style.padding.left != 0.0) {
+        _ = html.append("padding:");
+        append_f32(html, el.style.padding.top); _ = html.append("px ");
+        append_f32(html, el.style.padding.right); _ = html.append("px ");
+        append_f32(html, el.style.padding.bottom); _ = html.append("px ");
+        append_f32(html, el.style.padding.left); _ = html.append("px;");
+    }
+    match (el.style.align_items) {
+        Align.Stretch => { _ = html.append("align-items:stretch;"); },
+        Align.Start => { _ = html.append("align-items:flex-start;"); },
+        Align.Center => { _ = html.append("align-items:center;"); },
+        Align.End => { _ = html.append("align-items:flex-end;"); },
+    }
+    match (el.style.justify) {
+        Justify.Start => {},
+        Justify.Center => { _ = html.append("justify-content:center;"); },
+        Justify.End => { _ = html.append("justify-content:flex-end;"); },
+        Justify.SpaceBetween => { _ = html.append("justify-content:space-between;"); },
+        Justify.SpaceAround => { _ = html.append("justify-content:space-around;"); },
+    }
+    if (el.style.position == Position.Absolute) {
+        _ = html.append("position:absolute;");
+        if (el.style.inset.left.is_some()) { _ = html.append("left:"); append_f32(html, el.style.inset.left.unwrap()); _ = html.append("px;"); }
+        if (el.style.inset.top.is_some()) { _ = html.append("top:"); append_f32(html, el.style.inset.top.unwrap()); _ = html.append("px;"); }
+    } else {
+        _ = html.append("position:relative;");
+    }
+    if (el.style.overflow == Overflow.Clip) {
+        _ = html.append("overflow:hidden;");
+    }
+    if (el.style.background.is_some()) {
+        _ = html.append("background:");
+        append_css_color(html, el.style.background.unwrap());
+        _ = html.append(";");
+    }
+    if (el.style.border_width > 0.0 && el.style.border_color.is_some()) {
+        _ = html.append("border:");
+        append_f32(html, el.style.border_width);
+        _ = html.append("px solid ");
+        append_css_color(html, el.style.border_color.unwrap());
+        _ = html.append(";");
+    }
+    if (el.style.corner_radius > 0.0) {
+        _ = html.append("border-radius:");
+        append_f32(html, el.style.corner_radius);
+        _ = html.append("px;");
+    }
+    if (el.style.opacity < 0.999) {
+        _ = html.append("opacity:");
+        append_f32(html, el.style.opacity);
+        _ = html.append(";");
+    }
+    if (el.text_style.size.is_some()) {
+        _ = html.append("font-size:");
+        append_f32(html, el.text_style.size.unwrap());
+        _ = html.append("px;");
+    }
+    if (el.text_style.color.is_some()) {
+        _ = html.append("color:");
+        append_css_color(html, el.text_style.color.unwrap());
+        _ = html.append(";");
+    }
+    if (el.cursor.is_some()) {
+        append_cursor_css(html, el.cursor.unwrap());
+    }
+    if (!cur_selectable) {
+        _ = html.append("user-select:none;-webkit-user-select:none;");
+    }
+    _ = html.append("\">");
+
+    mut Element? mut cur = el.first_child;
+    while (cur != null) {
+        if (Element* c = cur) {
+            emit_element_html(c, cur_selectable, class_seq, css, html);
+            cur = c.next_sibling;
+        }
+    }
+    _ = html.append("</div>");
+}
+
+/// Render an `Element` tree into a full self-contained HTML5 document.
+///
+/// When `wasm_base64` is non-empty, embeds the compiled WASM module inline so the single HTML file
+/// runs interactively directly via `file://` or HTTP with zero CORS issues or external files.
+/// Otherwise, when `wasm_url` is non-empty, fetches that `.wasm` file over HTTP.
+/// Otherwise, when `interactive_ssr` is `true`, embeds the lightweight SSR `fetch('/_ui/event')` runtime.
+pub string build_html_document_with_wasm(
+    mut Allocator alloc,
+    Element* root,
+    Theme* theme,
+    string title,
+    bool interactive_ssr,
+    string wasm_url,
+    string wasm_base64
+) {
+    mut StringBuilder css = builder.create(alloc);
+    defer css.destroy();
+    mut StringBuilder body = builder.create(alloc);
+    defer body.destroy();
+    mut usize seq = 0;
+    emit_element_html(root, true, &mut seq, &mut css, &mut body);
+
+    mut StringBuilder doc = builder.create(alloc);
+    _ = doc.append("<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n");
+    _ = doc.append("<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\n<title>");
+    append_html_escaped(&mut doc, title);
+    _ = doc.append("</title>\n<style>\n");
+    _ = doc.append("*{box-sizing:border-box;margin:0;padding:0;}\n");
+    _ = doc.append("html,body,#vx-root{width:100%;height:100%;font-family:'Inter',-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;font-weight:500;-webkit-font-smoothing:antialiased;}\n");
+    _ = doc.append("body{background:");
+    append_css_color(&mut doc, theme.background);
+    _ = doc.append(";color:");
+    append_css_color(&mut doc, theme.text);
+    _ = doc.append(";font-size:");
+    append_f32(&mut doc, theme.text_size);
+    _ = doc.append("px;line-height:1.35;}\n");
+    _ = doc.append("::selection{background:");
+    append_css_color(&mut doc, theme.selection_background);
+    _ = doc.append(";}\n");
+    _ = doc.append(css.view());
+    _ = doc.append("</style>\n</head>\n<body>\n<div id=\"vx-root\">");
+    _ = doc.append(body.view());
+    _ = doc.append("</div>\n");
+
+    // WebGL2 runtime for `ui_shader` <canvas> elements (runs in Static/WASM and SSR modes)
+    _ = doc.append("<script>\n");
+    _ = doc.append("window.__vxInitShaders = (function(){\n");
+    _ = doc.append("  const VS = `#version 300 es\nout vec2 _vx_out_uv;\nvoid main(){ vec2 p=vec2((gl_VertexID==1)?3.0:-1.0,(gl_VertexID==2)?3.0:-1.0); _vx_out_uv=vec2(p.x*0.5+0.5,0.5-p.y*0.5); gl_Position=vec4(p,0.0,1.0); }`;\n");
+    _ = doc.append("  let active = [], raf = 0, t0 = performance.now();\n");
+    _ = doc.append("  function compile(gl, type, src){ const s=gl.createShader(type); gl.shaderSource(s,src); gl.compileShader(s); if(!gl.getShaderParameter(s,gl.COMPILE_STATUS)){ console.error(gl.getShaderInfoLog(s)); return null; } return s; }\n");
+    _ = doc.append("  function syncSize(it){\n");
+    _ = doc.append("    const c = it.canvas, dpr = Math.min(window.devicePixelRatio || 1, 2);\n");
+    _ = doc.append("    const cw = c.clientWidth || parseFloat(c.dataset.vxW) || 300;\n");
+    _ = doc.append("    const ch = c.clientHeight || parseFloat(c.dataset.vxH) || 170;\n");
+    _ = doc.append("    const pw = Math.max(1, Math.round(cw * dpr)), ph = Math.max(1, Math.round(ch * dpr));\n");
+    _ = doc.append("    if(c.width !== pw || c.height !== ph){ c.width = pw; c.height = ph; }\n");
+    _ = doc.append("    it.u[0] = pw; it.u[1] = ph; it.u[2] = cw; it.u[3] = ch;\n");
+    _ = doc.append("  }\n");
+    _ = doc.append("  function tick(now){\n");
+    _ = doc.append("    const sec = (now - t0) * 0.001;\n");
+    _ = doc.append("    let anyAnim = false;\n");
+    _ = doc.append("    for(const it of active){\n");
+    _ = doc.append("      if(!it.canvas.isConnected) continue;\n");
+    _ = doc.append("      syncSize(it);\n");
+    _ = doc.append("      it.u[4] = sec;\n");
+    _ = doc.append("      const gl = it.gl;\n");
+    _ = doc.append("      gl.viewport(0,0,it.canvas.width,it.canvas.height);\n");
+    _ = doc.append("      gl.useProgram(it.prog);\n");
+    _ = doc.append("      gl.bindBufferBase(gl.UNIFORM_BUFFER, 0, it.ubo);\n");
+    _ = doc.append("      gl.bufferSubData(gl.UNIFORM_BUFFER, 0, it.u);\n");
+    _ = doc.append("      gl.drawArrays(gl.TRIANGLES, 0, 3);\n");
+    _ = doc.append("      if(it.anim) anyAnim = true;\n");
+    _ = doc.append("    }\n");
+    _ = doc.append("    raf = anyAnim ? requestAnimationFrame(tick) : 0;\n");
+    _ = doc.append("  }\n");
+    _ = doc.append("  window.addEventListener('resize', function(){ if(active.length && !raf) tick(performance.now()); });\n");
+    _ = doc.append("  return function init(){\n");
+    _ = doc.append("    if(raf){ cancelAnimationFrame(raf); raf = 0; }\n");
+    _ = doc.append("    active = [];\n");
+    _ = doc.append("    for(const c of document.querySelectorAll('canvas.vx-shader')){\n");
+    _ = doc.append("      const sc = document.getElementById(c.dataset.vxSh);\n");
+    _ = doc.append("      if(!sc) continue;\n");
+    _ = doc.append("      const gl = c.getContext('webgl2',{alpha:true,antialias:true,premultipliedAlpha:false});\n");
+    _ = doc.append("      if(!gl) continue;\n");
+    _ = doc.append("      const vs = compile(gl, gl.VERTEX_SHADER, VS);\n");
+    _ = doc.append("      const fs = compile(gl, gl.FRAGMENT_SHADER, sc.textContent);\n");
+    _ = doc.append("      if(!vs || !fs) continue;\n");
+    _ = doc.append("      const prog = gl.createProgram();\n");
+    _ = doc.append("      gl.attachShader(prog, vs); gl.attachShader(prog, fs); gl.linkProgram(prog);\n");
+    _ = doc.append("      if(!gl.getProgramParameter(prog, gl.LINK_STATUS)){ console.error(gl.getProgramInfoLog(prog)); continue; }\n");
+    _ = doc.append("      const blk = gl.getUniformBlockIndex(prog, '_vx_push_block');\n");
+    _ = doc.append("      if(blk !== gl.INVALID_INDEX) gl.uniformBlockBinding(prog, blk, 0);\n");
+    _ = doc.append("      const ubo = gl.createBuffer();\n");
+    _ = doc.append("      gl.bindBuffer(gl.UNIFORM_BUFFER, ubo);\n");
+    _ = doc.append("      const p = (c.dataset.vxP||'').split(',').map(Number);\n");
+    _ = doc.append("      const w = c.clientWidth || parseFloat(c.dataset.vxW) || 300, h = c.clientHeight || parseFloat(c.dataset.vxH) || 170;\n");
+    _ = doc.append("      const u = new Float32Array([c.width,c.height,w,h,0,parseFloat(c.dataset.vxR)||0,parseFloat(c.dataset.vxOp)||1,0,p[0]||0,p[1]||0,p[2]||0,p[3]||0,p[4]||0,p[5]||0,p[6]||0,p[7]||0]);\n");
+    _ = doc.append("      gl.bufferData(gl.UNIFORM_BUFFER, u, gl.DYNAMIC_DRAW);\n");
+    _ = doc.append("      const it = {canvas:c,gl,prog,ubo,u,anim:c.dataset.vxAnim==='1'};\n");
+    _ = doc.append("      syncSize(it);\n");
+    _ = doc.append("      active.push(it);\n");
+    _ = doc.append("    }\n");
+    _ = doc.append("    if(active.length) tick(performance.now());\n");
+    _ = doc.append("  };\n");
+    _ = doc.append("})();\n");
+    _ = doc.append("window.__vxInitShaders();\n");
+    _ = doc.append("</script>\n");
+
+    if (wasm_base64.len > 0 || wasm_url.len > 0) {
+        if (wasm_base64.len > 0) {
+            _ = doc.append("<script type=\"text/plain\" id=\"vx-wasm-b64\">");
+            _ = doc.append(wasm_base64);
+            _ = doc.append("</script>\n");
+        }
+        _ = doc.append("<script>\n");
+        _ = doc.append("(async function(){\n");
+        _ = doc.append("  const wasmUrl = '");
+        append_html_escaped(&mut doc, wasm_url);
+        _ = doc.append("';\n");
+        _ = doc.append("  let mem, ex;\n");
+        _ = doc.append("  const dec = new TextDecoder(), enc = new TextEncoder();\n");
+        _ = doc.append("  const wasi = {\n");
+        _ = doc.append("    proc_exit: (c) => { throw new Error('WASM exit ' + c); },\n");
+        _ = doc.append("    fd_write: (fd, iovs, n, nw) => { const dv = new DataView(mem.buffer); let t = 0; for(let i=0;i<n;i++) t += dv.getUint32(iovs+i*8+4,true); dv.setUint32(nw,t,true); return 0; },\n");
+        _ = doc.append("    fd_close: () => 0, fd_seek: () => 0, fd_read: () => 0, fd_fdstat_get: () => 0,\n");
+        _ = doc.append("    fd_prestat_get: () => 8, fd_prestat_dir_name: () => 8,\n");
+        _ = doc.append("    environ_sizes_get: (c,s) => { const dv=new DataView(mem.buffer); dv.setUint32(c,0,true); dv.setUint32(s,0,true); return 0; },\n");
+        _ = doc.append("    environ_get: () => 0,\n");
+        _ = doc.append("    args_sizes_get: (c,s) => { const dv=new DataView(mem.buffer); dv.setUint32(c,0,true); dv.setUint32(s,0,true); return 0; },\n");
+        _ = doc.append("    args_get: () => 0,\n");
+        _ = doc.append("    clock_time_get: (id,p,out) => { new DataView(mem.buffer).setBigUint64(out, BigInt(Date.now())*1000000n, true); return 0; },\n");
+        _ = doc.append("    random_get: (b,l) => { crypto.getRandomValues(new Uint8Array(mem.buffer,b,l)); return 0; }\n");
+        _ = doc.append("  };\n");
+        _ = doc.append("  try {\n");
+        _ = doc.append("    let inst;\n");
+        _ = doc.append("    const b64El = document.getElementById('vx-wasm-b64');\n");
+        _ = doc.append("    if(b64El){\n");
+        _ = doc.append("      const bin = atob(b64El.textContent.trim());\n");
+        _ = doc.append("      const bytes = new Uint8Array(bin.length);\n");
+        _ = doc.append("      for(let i=0;i<bin.length;i++) bytes[i] = bin.charCodeAt(i);\n");
+        _ = doc.append("      inst = (await WebAssembly.instantiate(bytes, {wasi_snapshot_preview1:wasi})).instance;\n");
+        _ = doc.append("    } else {\n");
+        _ = doc.append("      const resp = await fetch(wasmUrl);\n");
+        _ = doc.append("      if(WebAssembly.instantiateStreaming){\n");
+        _ = doc.append("        try { inst = (await WebAssembly.instantiateStreaming(resp.clone(), {wasi_snapshot_preview1:wasi})).instance; }\n");
+        _ = doc.append("        catch(_) { inst = (await WebAssembly.instantiate(await resp.arrayBuffer(), {wasi_snapshot_preview1:wasi})).instance; }\n");
+        _ = doc.append("      } else {\n");
+        _ = doc.append("        inst = (await WebAssembly.instantiate(await resp.arrayBuffer(), {wasi_snapshot_preview1:wasi})).instance;\n");
+        _ = doc.append("      }\n");
+        _ = doc.append("    }\n");
+        _ = doc.append("    ex = inst.exports; mem = ex.memory;\n");
+        _ = doc.append("    if(ex._initialize) ex._initialize();\n");
+        _ = doc.append("    function mount(){\n");
+        _ = doc.append("      const ptr = ex.vx_web_result_ptr(), len = ex.vx_web_result_len();\n");
+        _ = doc.append("      if(len > 0){ document.getElementById('vx-root').innerHTML = dec.decode(new Uint8Array(mem.buffer, ptr, len)); window.__vxInitShaders(); }\n");
+        _ = doc.append("    }\n");
+        _ = doc.append("    ex.vx_web_start(window.innerWidth || 1280, window.innerHeight || 820);\n");
+        _ = doc.append("    mount();\n");
+        _ = doc.append("    function send(ev){\n");
+        _ = doc.append("      const bytes = enc.encode(ev);\n");
+        _ = doc.append("      const p = ex.vx_web_alloc(bytes.length);\n");
+        _ = doc.append("      new Uint8Array(mem.buffer, p, bytes.length).set(bytes);\n");
+        _ = doc.append("      ex.vx_web_event(p, bytes.length);\n");
+        _ = doc.append("      ex.vx_web_free(p);\n");
+        _ = doc.append("      mount();\n");
+        _ = doc.append("    }\n");
+        _ = doc.append("    let dragId = null, dragRect = null, didDrag = false;\n");
+        _ = doc.append("    function rxFor(rect, x){ return rect.width > 0 ? Math.max(0, Math.min(1, (x - rect.left) / rect.width)) : 0.5; }\n");
+        _ = doc.append("    document.addEventListener('pointerdown', function(e){\n");
+        _ = doc.append("      if(e.button !== 0) return;\n");
+        _ = doc.append("      const el = e.target.closest('[data-vx-id]');\n");
+        _ = doc.append("      if(!el) return;\n");
+        _ = doc.append("      dragId = el.dataset.vxId; dragRect = el.getBoundingClientRect(); didDrag = false;\n");
+        _ = doc.append("    });\n");
+        _ = doc.append("    document.addEventListener('pointermove', function(e){\n");
+        _ = doc.append("      if(!dragId || !(e.buttons & 1)) return;\n");
+        _ = doc.append("      didDrag = true;\n");
+        _ = doc.append("      send('drag:' + dragId + ':' + rxFor(dragRect, e.clientX).toFixed(4));\n");
+        _ = doc.append("    });\n");
+        _ = doc.append("    window.addEventListener('pointerup', function(){ dragId = null; dragRect = null; });\n");
+        _ = doc.append("    document.addEventListener('click', function(e){\n");
+        _ = doc.append("      if(didDrag){ didDrag = false; return; }\n");
+        _ = doc.append("      const el = e.target.closest('[data-vx-id]');\n");
+        _ = doc.append("      if(!el) return;\n");
+        _ = doc.append("      send('click:' + el.dataset.vxId + ':' + rxFor(el.getBoundingClientRect(), e.clientX).toFixed(4));\n");
+        _ = doc.append("    });\n");
+        _ = doc.append("    document.addEventListener('keydown', function(e){\n");
+        _ = doc.append("      if(e.ctrlKey || e.metaKey){\n");
+        _ = doc.append("        if(e.key.length === 1 && e.key !== 'c' && e.key !== 'a' && e.key !== 'v'){\n");
+        _ = doc.append("          e.preventDefault(); send('key:' + e.key.toUpperCase() + ':1:' + (e.shiftKey?1:0));\n");
+        _ = doc.append("        }\n");
+        _ = doc.append("      } else if(e.key === 'Backspace' || e.key === 'Enter'){\n");
+        _ = doc.append("        send('key:' + e.key + ':0:0');\n");
+        _ = doc.append("      } else if(e.key.length === 1){\n");
+        _ = doc.append("        send('char:' + e.key.charCodeAt(0));\n");
+        _ = doc.append("      }\n");
+        _ = doc.append("    });\n");
+        _ = doc.append("  } catch(err) {\n");
+        _ = doc.append("    console.error('Vex UI WASM failed to load (serve over HTTP, not file://):', err);\n");
+        _ = doc.append("  }\n");
+        _ = doc.append("})();\n");
+        _ = doc.append("</script>\n");
+    } else if (interactive_ssr) {
+        _ = doc.append("<script>\n");
+        _ = doc.append("(function(){\n");
+        _ = doc.append("  let inFlight = false, pendingEv = null, dragId = null, dragRect = null, didDrag = false;\n");
+        _ = doc.append("  function rxFor(rect, x){ return rect.width > 0 ? Math.max(0, Math.min(1, (x - rect.left) / rect.width)) : 0.5; }\n");
+        _ = doc.append("  async function send(ev){\n");
+        _ = doc.append("    if(inFlight){ pendingEv = ev; return; }\n");
+        _ = doc.append("    inFlight = true;\n");
+        _ = doc.append("    try {\n");
+        _ = doc.append("      const r = await fetch('/_ui/event',{method:'POST',body:ev});\n");
+        _ = doc.append("      if(r.ok){ document.getElementById('vx-root').innerHTML = await r.text(); window.__vxInitShaders(); }\n");
+        _ = doc.append("    } finally {\n");
+        _ = doc.append("      inFlight = false;\n");
+        _ = doc.append("      if(pendingEv){ const next = pendingEv; pendingEv = null; send(next); }\n");
+        _ = doc.append("    }\n");
+        _ = doc.append("  }\n");
+        _ = doc.append("  document.addEventListener('pointerdown', function(e){\n");
+        _ = doc.append("    if(e.button !== 0) return;\n");
+        _ = doc.append("    const el = e.target.closest('[data-vx-id]');\n");
+        _ = doc.append("    if(!el) return;\n");
+        _ = doc.append("    dragId = el.dataset.vxId; dragRect = el.getBoundingClientRect(); didDrag = false;\n");
+        _ = doc.append("  });\n");
+        _ = doc.append("  document.addEventListener('pointermove', function(e){\n");
+        _ = doc.append("    if(!dragId || !(e.buttons & 1)) return;\n");
+        _ = doc.append("    didDrag = true;\n");
+        _ = doc.append("    send('drag:' + dragId + ':' + rxFor(dragRect, e.clientX).toFixed(4));\n");
+        _ = doc.append("  });\n");
+        _ = doc.append("  window.addEventListener('pointerup', function(){ dragId = null; dragRect = null; });\n");
+        _ = doc.append("  document.addEventListener('click', function(e){\n");
+        _ = doc.append("    if(didDrag){ didDrag = false; return; }\n");
+        _ = doc.append("    const el = e.target.closest('[data-vx-id]');\n");
+        _ = doc.append("    if(!el) return;\n");
+        _ = doc.append("    send('click:' + el.dataset.vxId + ':' + rxFor(el.getBoundingClientRect(), e.clientX).toFixed(4));\n");
+        _ = doc.append("  });\n");
+        _ = doc.append("  document.addEventListener('keydown', function(e){\n");
+        _ = doc.append("    if(e.ctrlKey || e.metaKey){\n");
+        _ = doc.append("      if(e.key.length === 1 && e.key !== 'c' && e.key !== 'a' && e.key !== 'v'){\n");
+        _ = doc.append("        e.preventDefault(); send('key:' + e.key.toUpperCase() + ':1:' + (e.shiftKey?1:0));\n");
+        _ = doc.append("      }\n");
+        _ = doc.append("    } else if(e.key === 'Backspace' || e.key === 'Enter'){\n");
+        _ = doc.append("      send('key:' + e.key + ':0:0');\n");
+        _ = doc.append("    } else if(e.key.length === 1){\n");
+        _ = doc.append("      send('char:' + e.key.charCodeAt(0));\n");
+        _ = doc.append("    }\n");
+        _ = doc.append("  });\n");
+        _ = doc.append("})();\n");
+        _ = doc.append("</script>\n");
+    }
+
+    _ = doc.append("</body>\n</html>\n");
+    return doc.finish();
+}
+
+/// Render an `Element` tree into a full self-contained HTML5 document.
+/// When `interactive_ssr` is `true`, includes the lightweight SSR event hydration script.
+pub string build_html_document(
+    mut Allocator alloc,
+    Element* root,
+    Theme* theme,
+    string title,
+    bool interactive_ssr
+) {
+    return build_html_document_with_wasm(alloc, root, theme, title, interactive_ssr, "", "");
+}
+
+/// Render only the inner `#vx-root` HTML fragment + `<style>` block (returned by `POST /_ui/event` in SSR mode).
+pub string build_html_fragment(mut Allocator alloc, Element* root) {
+    mut StringBuilder css = builder.create(alloc);
+    defer css.destroy();
+    mut StringBuilder body = builder.create(alloc);
+    defer body.destroy();
+    mut usize seq = 0;
+    emit_element_html(root, true, &mut seq, &mut css, &mut body);
+
+    mut StringBuilder out = builder.create(alloc);
+    if (css.len() > 0) {
+        _ = out.append("<style>");
+        _ = out.append(css.view());
+        _ = out.append("</style>");
+    }
+    _ = out.append(body.view());
+    return out.finish();
+}
+
+/// Parse an SSR event payload (`"click:<id>:<rx>"`, `"key:<name>:<ctrl>:<shift>"`, `"char:<cp>"`)
+/// into synthetic `UiEvent`s using `cx`'s previous-frame hit table.
+pub void decode_ssr_event(Cx* cx_ptr, string payload, mut List<UiEvent>* out) {
+    mut bool is_pointer = false;
+    mut usize prefix_len = 0;
+    if (string.starts_with(payload, "click:")) {
+        is_pointer = true;
+        prefix_len = 6;
+    } else if (string.starts_with(payload, "drag:")) {
+        is_pointer = true;
+        prefix_len = 5;
+    }
+    if (is_pointer) {
+        string rest = string.slice(payload, prefix_len, payload.len);
+        mut string id_str = rest;
+        mut f32 rx = 0.5;
+        Option<usize> colon = string.find_byte(rest, ':');
+        if (colon.is_some()) {
+            usize ci = colon.unwrap();
+            id_str = string.slice(rest, 0, ci);
+            string rx_str = string.slice(rest, ci + 1, rest.len);
+            Result<f64, string.ParseError> parsed_rx = string.parse_f64(rx_str);
+            if (parsed_rx.is_ok()) {
+                rx = math.clamp_f(parsed_rx.unwrap() as f32, 0.0, 1.0);
+            }
+        }
+        Result<u64, string.ParseError> parsed_id = string.parse_u64(id_str, 10);
+        if (parsed_id.is_ok()) {
+            ElementId eid = parsed_id.unwrap() as ElementId;
+            Option<Rect> r = cx_ptr.rect_of(eid);
+            if (r.is_some()) {
+                Rect rect = r.unwrap();
+                f32 x = rect.x + rect.width * rx;
+                f32 y = rect.y + rect.height * 0.5;
+                _ = out.push(UiEvent.MouseDown { button: MouseButton.Left, x: x, y: y, mods: Modifiers {} });
+                _ = out.push(UiEvent.MouseUp { button: MouseButton.Left, x: x, y: y, mods: Modifiers {} });
+            }
+        }
+    } else if (string.starts_with(payload, "char:")) {
+        string cp_str = string.slice(payload, 5, payload.len);
+        Result<u64, string.ParseError> cp = string.parse_u64(cp_str, 10);
+        if (cp.is_ok()) {
+            _ = out.push(UiEvent.TextInput { codepoint: cp.unwrap() as u32 });
+        }
+    } else if (string.starts_with(payload, "key:")) {
+        string rest = string.slice(payload, 4, payload.len);
+        Option<usize> c1 = string.find_byte(rest, ':');
+        if (c1.is_some()) {
+            string kname = string.slice(rest, 0, c1.unwrap());
+            Key k = parse_key_name(kname);
+            mut Modifiers mods = Modifiers {};
+            string tail = string.slice(rest, c1.unwrap() + 1, rest.len);
+            if (tail.len >= 1 && tail[0] == '1') { mods.ctrl = true; }
+            if (tail.len >= 3 && tail[2] == '1') { mods.shift = true; }
+            _ = out.push(UiEvent.KeyDown { key: k, mods: mods, repeat: false });
+        }
+    }
+}
+
+/// Write a static HTML file to `out_path`.
+pub Status<BackendError> write_static_file(string out_path, string html) {
+    fs.write_file(out_path, string.as_bytes(html)) catch return Status.Err { error: BackendError.PresentFailed };
+    return Status.Ok;
+}

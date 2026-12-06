@@ -1,0 +1,323 @@
+/// Flexbox layout engine for `ui` element trees (logical pixels).
+///
+/// Supports `Row` and `Column` containers, `Auto`/`Px`/`Fraction` lengths, `min`/`max`
+/// constraints, `grow`/`shrink`, `gap`, `padding`, `margin`, `align_items`/`align_self`,
+/// `justify`, `Position.Absolute` + `Inset`, and text measurement.
+module ui.layout;
+
+import std.core.*;
+import std.math;
+import ui.element.Element;
+import ui.font;
+import ui.geom.Rect;
+import ui.geom.Size;
+import ui.style.Align;
+import ui.style.Direction;
+import ui.style.Length;
+import ui.style.Position;
+import ui.style.ResolvedText;
+
+/// Resolve a `Length` against `available` (`-1.0` means unconstrained).
+Option<f32> resolve_len(Length l, f32 available) {
+    match (l) {
+        Length.Auto => return none(),
+        Length.Px { value } => return some(value),
+        Length.Fraction { value } => {
+            if (available >= 0.0) {
+                return some(available * value);
+            }
+            return none();
+        },
+    }
+}
+
+/// Whether `l` is `Length.Auto`.
+bool is_auto(Length l) {
+    match (l) {
+        Length.Auto => return true,
+        else => return false,
+    }
+}
+
+/// Clamp `v` by optional `min_l` and `max_l` constraints.
+f32 clamp_len(f32 v, Length min_l, Length max_l, f32 available) {
+    mut f32 out = v;
+    Option<f32> mn = resolve_len(min_l, available);
+    if (mn.is_some() && out < mn.unwrap()) {
+        out = mn.unwrap();
+    }
+    Option<f32> mx = resolve_len(max_l, available);
+    if (mx.is_some() && out > mx.unwrap()) {
+        out = mx.unwrap();
+    }
+    if (out < 0.0) { out = 0.0; }
+    return out;
+}
+
+/// Pass 1: measure intrinsic sizes bottom-up, storing `el.measured_size`.
+void measure_node(mut Element* el, f32 avail_w, f32 avail_h, ResolvedText parent_text) {
+    ResolvedText text_cfg = el.text_style.resolve(parent_text);
+
+    f32 pad_h = el.style.padding.horizontal_sum();
+    f32 pad_v = el.style.padding.vertical_sum();
+
+    Option<f32> fixed_w = resolve_len(el.style.width, avail_w);
+    Option<f32> fixed_h = resolve_len(el.style.height, avail_h);
+
+    mut f32 inner_avail_w = -1.0;
+    if (fixed_w.is_some()) {
+        inner_avail_w = math.max_f(0.0, fixed_w.unwrap() - pad_h);
+    } else if (avail_w >= 0.0) {
+        inner_avail_w = math.max_f(0.0, avail_w - pad_h);
+    }
+
+    mut f32 inner_avail_h = -1.0;
+    if (fixed_h.is_some()) {
+        inner_avail_h = math.max_f(0.0, fixed_h.unwrap() - pad_v);
+    } else if (avail_h >= 0.0) {
+        inner_avail_h = math.max_f(0.0, avail_h - pad_v);
+    }
+
+    match (el.kind) {
+        ElementKind.Text => {
+            Size ts = font.measure_text(el.text, text_cfg.size);
+            mut f32 w = ts.width + pad_h;
+            mut f32 h = ts.height + pad_v;
+            if (el.text_style.truncate) {
+                w = 0.0;
+            }
+            if (fixed_w.is_some()) { w = fixed_w.unwrap(); }
+            if (fixed_h.is_some()) { h = fixed_h.unwrap(); }
+            el.measured_size = Size.new(
+                clamp_len(w, el.style.min_width, el.style.max_width, avail_w),
+                clamp_len(h, el.style.min_height, el.style.max_height, avail_h),
+            );
+            return;
+        },
+        ElementKind.Container => {},
+        ElementKind.Shader => {},
+    }
+
+    bool is_row = el.style.direction == Direction.Row;
+    mut f32 main_sum = 0.0;
+    mut f32 cross_max = 0.0;
+    mut usize flow_count = 0;
+
+    mut Element? mut cur = el.first_child;
+    while (cur != null) {
+        if (mut Element* c = cur) {
+            measure_node(c, inner_avail_w, inner_avail_h, text_cfg);
+            if (c.style.position == Position.Relative) {
+                f32 cw = c.measured_size.width + c.style.margin.horizontal_sum();
+                f32 ch = c.measured_size.height + c.style.margin.vertical_sum();
+                if (is_row) {
+                    if (c.style.grow > 0.0 && is_auto(c.style.width)) {
+                        f32 min_w = resolve_len(c.style.min_width, inner_avail_w).unwrap_or(0.0);
+                        main_sum += min_w + c.style.margin.horizontal_sum();
+                    } else {
+                        main_sum += cw;
+                    }
+                    if (ch > cross_max) { cross_max = ch; }
+                } else {
+                    if (c.style.grow > 0.0 && is_auto(c.style.height)) {
+                        f32 min_h = resolve_len(c.style.min_height, inner_avail_h).unwrap_or(0.0);
+                        main_sum += min_h + c.style.margin.vertical_sum();
+                    } else {
+                        main_sum += ch;
+                    }
+                    if (cw > cross_max) { cross_max = cw; }
+                }
+                flow_count += 1;
+            }
+            cur = c.next_sibling;
+        }
+    }
+
+    if (flow_count > 1) {
+        main_sum += el.style.gap * ((flow_count - 1) as f32);
+    }
+
+    mut f32 content_w = cross_max;
+    mut f32 content_h = main_sum;
+    if (is_row) {
+        content_w = main_sum;
+        content_h = cross_max;
+    }
+    mut f32 w = content_w + pad_h;
+    mut f32 h = content_h + pad_v;
+    if (fixed_w.is_some()) { w = fixed_w.unwrap(); }
+    if (fixed_h.is_some()) { h = fixed_h.unwrap(); }
+
+    el.measured_size = Size.new(
+        clamp_len(w, el.style.min_width, el.style.max_width, avail_w),
+        clamp_len(h, el.style.min_height, el.style.max_height, avail_h),
+    );
+}
+
+/// Pass 2: assign final `layout_rect` top-down to `el` and all descendants.
+void place_node(mut Element* el, Rect rect) {
+    el.layout_rect = rect;
+
+    Rect content = rect.inset(el.style.padding);
+    bool is_row = el.style.direction == Direction.Row;
+    mut f32 avail_main = content.height;
+    mut f32 avail_cross = content.width;
+    if (is_row) {
+        avail_main = content.width;
+        avail_cross = content.height;
+    }
+
+    // Collect flow totals
+    mut f32 base_main = 0.0;
+    mut f32 total_grow = 0.0;
+    mut f32 total_shrink = 0.0;
+    mut usize flow_count = 0;
+
+    mut Element? mut cur = el.first_child;
+    while (cur != null) {
+        if (mut Element* c = cur) {
+            if (c.style.position == Position.Relative) {
+                f32 cm_w = c.style.margin.horizontal_sum();
+                f32 cm_h = c.style.margin.vertical_sum();
+                mut f32 c_main = c.measured_size.height + cm_h;
+                if (is_row) {
+                    if (c.style.grow > 0.0 && is_auto(c.style.width)) {
+                        c_main = cm_w;
+                    } else {
+                        c_main = resolve_len(c.style.width, content.width).unwrap_or(c.measured_size.width) + cm_w;
+                    }
+                } else if (c.style.grow > 0.0 && is_auto(c.style.height)) {
+                    c_main = cm_h;
+                } else {
+                    c_main = resolve_len(c.style.height, content.height).unwrap_or(c.measured_size.height) + cm_h;
+                }
+                base_main += c_main;
+                total_grow += c.style.grow;
+                total_shrink += c.style.shrink;
+                flow_count += 1;
+            }
+            cur = c.next_sibling;
+        }
+    }
+
+    mut f32 gaps = 0.0;
+    if (flow_count > 1) {
+        gaps = el.style.gap * ((flow_count - 1) as f32);
+    }
+    f32 free_space = avail_main - base_main - gaps;
+
+    // Extra spacing from justify when not consumed by grow
+    mut f32 lead_offset = 0.0;
+    mut f32 extra_gap = 0.0;
+    if (free_space > 0.0 && total_grow <= 0.0 && flow_count > 0) {
+        match (el.style.justify) {
+            Justify.Start => {},
+            Justify.Center => { lead_offset = free_space * 0.5; },
+            Justify.End => { lead_offset = free_space; },
+            Justify.SpaceBetween => {
+                if (flow_count > 1) {
+                    extra_gap = free_space / ((flow_count - 1) as f32);
+                }
+            },
+            Justify.SpaceAround => {
+                extra_gap = free_space / (flow_count as f32);
+                lead_offset = extra_gap * 0.5;
+            },
+        }
+    }
+
+    mut f32 cursor = lead_offset;
+    cur = el.first_child;
+    while (cur != null) {
+        if (mut Element* c = cur) {
+            if (c.style.position == Position.Absolute) {
+                f32 cw = resolve_len(c.style.width, content.width).unwrap_or(c.measured_size.width);
+                f32 ch = resolve_len(c.style.height, content.height).unwrap_or(c.measured_size.height);
+                mut f32 ax = content.x;
+                mut f32 ay = content.y;
+                if (c.style.inset.left.is_some()) {
+                    ax = content.x + c.style.inset.left.unwrap();
+                } else if (c.style.inset.right.is_some()) {
+                    ax = content.right() - cw - c.style.inset.right.unwrap();
+                }
+                if (c.style.inset.top.is_some()) {
+                    ay = content.y + c.style.inset.top.unwrap();
+                } else if (c.style.inset.bottom.is_some()) {
+                    ay = content.bottom() - ch - c.style.inset.bottom.unwrap();
+                }
+                place_node(c, Rect.new(ax, ay, cw, ch));
+            } else {
+                mut f32 child_main = c.measured_size.height;
+                if (is_row) {
+                    if (c.style.grow > 0.0 && is_auto(c.style.width)) {
+                        child_main = 0.0;
+                    } else {
+                        child_main = resolve_len(c.style.width, content.width).unwrap_or(c.measured_size.width);
+                    }
+                } else if (c.style.grow > 0.0 && is_auto(c.style.height)) {
+                    child_main = 0.0;
+                } else {
+                    child_main = resolve_len(c.style.height, content.height).unwrap_or(c.measured_size.height);
+                }
+                if (free_space > 0.0 && total_grow > 0.0 && c.style.grow > 0.0) {
+                    child_main += free_space * (c.style.grow / total_grow);
+                } else if (free_space < 0.0 && total_shrink > 0.0 && c.style.shrink > 0.0) {
+                    child_main += free_space * (c.style.shrink / total_shrink);
+                }
+                if (is_row) {
+                    child_main = clamp_len(child_main, c.style.min_width, c.style.max_width, content.width);
+                } else {
+                    child_main = clamp_len(child_main, c.style.min_height, c.style.max_height, content.height);
+                }
+
+                Align align_mode = c.style.align_self.unwrap_or(el.style.align_items);
+                mut f32 margin_cross = c.style.margin.horizontal_sum();
+                mut bool cross_auto = is_auto(c.style.width);
+                mut f32 child_cross = resolve_len(c.style.width, content.width).unwrap_or(c.measured_size.width);
+                if (is_row) {
+                    margin_cross = c.style.margin.vertical_sum();
+                    cross_auto = is_auto(c.style.height);
+                    child_cross = resolve_len(c.style.height, content.height).unwrap_or(c.measured_size.height);
+                }
+                if (align_mode == Align.Stretch && cross_auto) {
+                    child_cross = math.max_f(0.0, avail_cross - margin_cross);
+                }
+                if (is_row) {
+                    child_cross = clamp_len(child_cross, c.style.min_height, c.style.max_height, content.height);
+                } else {
+                    child_cross = clamp_len(child_cross, c.style.min_width, c.style.max_width, content.width);
+                }
+
+                mut f32 cross_offset = 0.0;
+                f32 free_cross = avail_cross - child_cross - margin_cross;
+                match (align_mode) {
+                    Align.Start => {},
+                    Align.Stretch => {},
+                    Align.Center => { cross_offset = free_cross * 0.5; },
+                    Align.End => { cross_offset = free_cross; },
+                }
+
+                if (is_row) {
+                    f32 cx = content.x + cursor + c.style.margin.left;
+                    f32 cy = content.y + cross_offset + c.style.margin.top;
+                    place_node(c, Rect.new(cx, cy, child_main, child_cross));
+                    cursor += child_main + c.style.margin.horizontal_sum() + el.style.gap + extra_gap;
+                } else {
+                    f32 cx = content.x + cross_offset + c.style.margin.left;
+                    f32 cy = content.y + cursor + c.style.margin.top;
+                    place_node(c, Rect.new(cx, cy, child_cross, child_main));
+                    cursor += child_main + c.style.margin.vertical_sum() + el.style.gap + extra_gap;
+                }
+            }
+            cur = c.next_sibling;
+        }
+    }
+}
+
+/// Compute layout for `root` inside a viewport of `(viewport_w, viewport_h)` logical pixels.
+pub void compute(mut Element* root, f32 viewport_w, f32 viewport_h, ResolvedText root_text) {
+    measure_node(root, viewport_w, viewport_h, root_text);
+    f32 rw = resolve_len(root.style.width, viewport_w).unwrap_or(root.measured_size.width);
+    f32 rh = resolve_len(root.style.height, viewport_h).unwrap_or(root.measured_size.height);
+    place_node(root, Rect.new(0.0, 0.0, rw, rh));
+}

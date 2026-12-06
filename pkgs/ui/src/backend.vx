@@ -1,0 +1,159 @@
+/// Platform backend interface (`ui.backend`) for cross-platform `ui` apps.
+///
+/// Any platform (desktop GPU, CPU software renderer, future Web/HTML/Canvas backend,
+/// or headless test harness) implements `Backend`. Application code never talks to a
+/// specific platform directly.
+module ui.backend;
+
+import std.core.*;
+import std.collections.list;
+import std.collections.list.List;
+import std.mem.Allocator;
+import ui.draw.DrawList;
+import ui.event.CursorIcon;
+import ui.event.UiEvent;
+
+/// Errors returned when initializing or presenting through a `Backend`.
+pub enum BackendError {
+    InitFailed,
+    WindowFailed,
+    GpuFailed,
+    PresentFailed,
+    Unsupported
+}
+
+/// Configuration passed when opening a `Backend`.
+pub struct BackendConfig {
+    pub string title;
+    pub u32 width;
+    pub u32 height;
+    pub bool resizable;
+    pub bool high_dpi;
+    pub bool headless;
+    /// Prefer a discrete high-performance GPU instead of an integrated low-power GPU (default: `false`, prefers iGPU).
+    pub bool high_performance_gpu;
+}
+
+/// Default desktop window configuration (`1280x820`, resizable).
+pub BackendConfig BackendConfig.default(string title) {
+    return BackendConfig {
+        title: title,
+        width: 1280,
+        height: 820,
+        resizable: true,
+        high_dpi: true,
+        headless: false,
+    };
+}
+
+/// Per-frame viewport dimensions and timing reported by a `Backend`.
+pub struct FrameInfo {
+    /// Logical width in density-independent pixels.
+    pub f32 width;
+    /// Logical height in density-independent pixels.
+    pub f32 height;
+    /// Physical pixels per logical pixel (`1.0` on standard displays, `2.0` on Retina/HiDPI).
+    pub f32 scale_factor;
+    /// Elapsed seconds since the previous frame.
+    pub f32 dt;
+}
+
+/// Platform backend interface: window lifecycle, input events, cursor, and 2D presentation.
+pub interface Backend {
+    /// Whether the host window/surface is still open.
+    bool is_open(self);
+    /// Current logical viewport size, display scale, and frame delta.
+    FrameInfo frame_info(self);
+    /// Drain all pending input events into `out` without blocking.
+    void poll_events(mut self, mut List<UiEvent>* out);
+    /// Wait up to `timeout_ms` milliseconds for input events into `out` (`0` = non-blocking).
+    void wait_events(mut self, u32 timeout_ms, mut List<UiEvent>* out);
+    /// Update the active mouse cursor icon.
+    void set_cursor(mut self, CursorIcon icon);
+    /// Update the window/tab title.
+    void set_title(mut self, string title);
+    /// Render and present a `DrawList` for the current frame.
+    Status<BackendError> present(mut self, DrawList* list);
+    /// Release all backend resources.
+    void destroy(mut self);
+}
+
+/// In-memory headless backend for unit tests and deterministic frame stepping.
+pub struct NullBackend : Backend {
+    pub bool open;
+    pub u32 width;
+    pub u32 height;
+    pub f32 scale_factor;
+    pub f32 dt;
+    pub CursorIcon last_cursor;
+    pub string last_title;
+    pub usize frames_presented;
+    pub usize last_cmd_count;
+    List<UiEvent> queued;
+}
+
+/// Create a `NullBackend` with logical size `(width, height)`.
+pub NullBackend NullBackend.create(mut Allocator alloc, u32 width, u32 height) {
+    return NullBackend {
+        open: true,
+        width: width,
+        height: height,
+        scale_factor: 1.0,
+        dt: 1.0 / 60.0,
+        last_cursor: CursorIcon.Default,
+        last_title: "",
+        frames_presented: 0,
+        last_cmd_count: 0,
+        queued: list.create<UiEvent>(alloc),
+    };
+}
+
+/// Enqueue a synthetic `UiEvent` to be delivered on the next `poll_events` call.
+pub void push_event(mut NullBackend* self, UiEvent ev) {
+    _ = self.queued.push(ev);
+}
+
+pub bool is_open(NullBackend* self) {
+    return self.open;
+}
+
+pub FrameInfo frame_info(NullBackend* self) {
+    return FrameInfo {
+        width: self.width as f32,
+        height: self.height as f32,
+        scale_factor: self.scale_factor,
+        dt: self.dt,
+    };
+}
+
+pub void poll_events(mut NullBackend* self, mut List<UiEvent>* out) {
+    UiEvent[] src = self.queued.items();
+    for (ev in src) {
+        _ = out.push(ev);
+    }
+    self.queued.clear();
+}
+
+pub void wait_events(mut NullBackend* self, u32 timeout_ms, mut List<UiEvent>* out) {
+    _ = timeout_ms;
+    self.poll_events(out);
+}
+
+pub void set_cursor(mut NullBackend* self, CursorIcon icon) {
+    self.last_cursor = icon;
+}
+
+pub void set_title(mut NullBackend* self, string title) {
+    self.last_title = title;
+}
+
+pub Status<BackendError> present(mut NullBackend* self, DrawList* list) {
+    self.frames_presented += 1;
+    self.last_cmd_count = list.len();
+    return Status.Ok;
+}
+
+pub void destroy(mut NullBackend* self) {
+    self.open = false;
+    self.queued.destroy();
+}

@@ -1,0 +1,288 @@
+/// The `ui_shader` module kind emitter: compiles `@ui_shader.fragment` functions to
+/// SPIR-V 1.6 (Vulkan), GLSL 450 (OpenGL), HLSL (DirectX 11/12), MSL (Metal),
+/// WGSL (WebGPU), GLSL ES 3.00 (WebGL2), AND keeps native C23 (`EmitMode.AlongsideC`)
+/// for the CPU software backend and unit tests.
+module main;
+
+import std.emit as em;
+import std.emit.*;
+import std.collections.list;
+import std.collections.list.List;
+import std.string;
+import std.string.builder;
+import std.string.builder.StringBuilder;
+import reflect;
+import glsl;
+import hlsl;
+import msl;
+import spirv;
+
+struct UiShaderEmitter : ModuleEmitter {}
+
+KindInfo info(UiShaderEmitter* self) {
+    _ = self;
+    mut SubsetPolicy p = em.permissive();
+    p.allow_pointer_casts = false;
+    p.allow_raw_slices = false;
+    p.allow_c_import = false;
+    p.allow_recursion = false;
+    p.allow_arena = false;
+    p.allow_ctx = false;
+    p.allow_ctx_writes = false;
+    p.allow_threads = false;
+    p.allow_tagged_unions = false;
+    p.allow_interfaces = false;
+    p.check_reachable = false;
+    return KindInfo {
+        mode: EmitMode.AlongsideC,
+        policy: p,
+        prelude: "ui.shader as ui_shader",
+    };
+}
+
+void check(mut UiShaderEmitter* self, ModuleIR* m, mut EmitCtx* ec) {
+    _ = self;
+    for (f in m.funcs) {
+        if (reflect.has_attr(f.attrs, "fragment")) {
+            if (!f.is_pub) {
+                ec.error(f.span, "`@ui_shader.fragment` entry point must be `pub`");
+            }
+            if (f.params.len != 2) {
+                ec.error(f.span, "`@ui_shader.fragment` entry point must take `(UiFragment inp, UiShaderParams* u)`");
+            }
+        }
+    }
+}
+
+void append_c_escaped(mut StringBuilder* sb, string s) {
+    _ = sb.append_byte('"');
+    for (i in 0..s.len) {
+        u8 ch = s[i];
+        if (ch == '\\') {
+            _ = sb.append("\\\\");
+        } else if (ch == '"') {
+            _ = sb.append("\\\"");
+        } else if (ch == '\n') {
+            _ = sb.append("\\n");
+        } else if (ch == '\r') {
+            // skip
+        } else {
+            _ = sb.append_byte(ch);
+        }
+    }
+    _ = sb.append_byte('"');
+}
+
+/// Find or add a primitive/vec `TypeIR` by `name` in `types`.
+u32 find_or_add_type(mut List<TypeIR>* types, TypeKind kind, string name) {
+    TypeIR[] cur = types.items();
+    for (i, t in cur) {
+        if (t.name == name) { return i as u32; }
+    }
+    u32 idx = types.len() as u32;
+    _ = types.push(TypeIR { kind: kind, name: name, local: -1 });
+    return idx;
+}
+
+/// Convert Vex's GLSL 450 fragment shader output into WebGL2-compatible GLSL ES 3.00.
+string glsl450_to_es300(string src) {
+    mut StringBuilder out = builder.create(ctx.allocator);
+    mut usize start = 0;
+    for (i in 0..(src.len + 1)) {
+        bool at_end = i == src.len;
+        bool is_nl = !at_end && src[i] == '\n';
+        if (at_end || is_nl) {
+            string line = string.slice(src, start, i);
+            if (line == "#version 450 core") {
+                _ = out.append("#version 300 es\nprecision highp float;\nprecision highp int;\n");
+            } else if (line == "layout(std140, binding = 0) uniform _vx_push_block {") {
+                _ = out.append("layout(std140) uniform _vx_push_block {\n");
+            } else if (line == "layout(location = 0) in vec2 _vx_out_uv;") {
+                _ = out.append("in vec2 _vx_out_uv;\n");
+            } else {
+                _ = out.append(line);
+                if (!at_end) { _ = out.append_byte('\n'); }
+            }
+            start = i + 1;
+        }
+    }
+    return out.finish();
+}
+
+void emit(mut UiShaderEmitter* self, ModuleIR* m, mut EmitCtx* ec) {
+    _ = self;
+    mut StringBuilder all_wgsl = builder.create(ctx.allocator);
+    mut StringBuilder all_glsl_es = builder.create(ctx.allocator);
+    mut bool any_entry = false;
+
+    // Synthesize `UiFragment` and `UiShaderParams` into a local copy of `m` so the
+    // SPIR-V/GLSL/HLSL/MSL emitters resolve them cleanly without user boilerplate.
+    mut List<TypeIR> types_list = list.create<TypeIR>(ctx.allocator);
+    defer types_list.destroy();
+    for (t in m.types) { _ = types_list.push(t); }
+
+    u32 ty_f32 = find_or_add_type(&mut types_list, TypeKind.Prim, "f32");
+    u32 ty_vec2 = find_or_add_type(&mut types_list, TypeKind.Struct, "Vec2");
+    u32 ty_vec4 = find_or_add_type(&mut types_list, TypeKind.Struct, "Vec4");
+
+    mut List<StructIR> structs_list = list.create<StructIR>(ctx.allocator);
+    defer structs_list.destroy();
+    for (s in m.structs) { _ = structs_list.push(s); }
+
+    AttrArg[1] pos_arg = [AttrArg { field: "name", value: "position" }];
+    AttrIR[1] pos_attr = [AttrIR { name: "builtin", args: pos_arg }];
+    AttrArg[1] loc0_arg = [AttrArg { field: "index", value: "0" }];
+    AttrIR[1] loc0_attr = [AttrIR { name: "location", args: loc0_arg }];
+    FieldIR[2] frag_fields = [
+        FieldIR { name: "pos", ty: ty_vec4, is_pub: true, attrs: pos_attr },
+        FieldIR { name: "uv", ty: ty_vec2, is_pub: true, attrs: loc0_attr },
+    ];
+    i64 frag_idx = structs_list.len() as i64;
+    _ = structs_list.push(StructIR {
+        name: "UiFragment",
+        c_name: "ui_shader_UiFragment",
+        is_pub: true,
+        fields: frag_fields,
+    });
+
+    AttrIR[1] push_attr = [AttrIR { name: "push" }];
+    FieldIR[8] param_fields = [
+        FieldIR { name: "viewport", ty: ty_vec2, is_pub: true },
+        FieldIR { name: "size", ty: ty_vec2, is_pub: true },
+        FieldIR { name: "time", ty: ty_f32, is_pub: true },
+        FieldIR { name: "corner_radius", ty: ty_f32, is_pub: true },
+        FieldIR { name: "opacity", ty: ty_f32, is_pub: true },
+        FieldIR { name: "_pad", ty: ty_f32, is_pub: true },
+        FieldIR { name: "p0", ty: ty_vec4, is_pub: true },
+        FieldIR { name: "p1", ty: ty_vec4, is_pub: true },
+    ];
+    i64 params_idx = structs_list.len() as i64;
+    _ = structs_list.push(StructIR {
+        name: "UiShaderParams",
+        c_name: "ui_shader_UiShaderParams",
+        is_pub: true,
+        fields: param_fields,
+        attrs: push_attr,
+    });
+
+    mut TypeIR[] mut_types = types_list.items_mut();
+    for (mut t* in mut_types) {
+        if (t.name == "UiFragment") { t.local = frag_idx; }
+        if (t.name == "UiShaderParams") { t.local = params_idx; }
+    }
+
+    ModuleIR m_aug = ModuleIR {
+        path: m.path,
+        kind: m.kind,
+        c_prefix: m.c_prefix,
+        file: m.file,
+        defines: m.defines,
+        types: types_list.items(),
+        exprs: m.exprs,
+        stmts: m.stmts,
+        structs: structs_list.items(),
+        enums: m.enums,
+        funcs: m.funcs,
+        globals: m.globals,
+    };
+
+    for (f in m_aug.funcs) {
+        if (!reflect.has_attr(f.attrs, "fragment")) { continue; }
+        any_entry = true;
+
+        // 1. Emit real desktop GPU shaders (SPIR-V, GLSL 450, HLSL, MSL) and register in vx_gpu_registry.h
+        glsl.GlslOutput go = glsl.emit_entry(&m_aug, &f, reflect.STAGE_FRAGMENT);
+        hlsl.HlslOutput ho = hlsl.emit_entry(&m_aug, &f, reflect.STAGE_FRAGMENT, go.local_x, go.local_y, go.local_z, go.bindings);
+        msl.MslOutput mo = msl.emit_entry(&m_aug, &f, reflect.STAGE_FRAGMENT, go.local_x, go.local_y, go.local_z, go.bindings);
+        spirv.SpirvOutput so = spirv.emit_entry(&m_aug, &f, reflect.STAGE_FRAGMENT, go.local_x, go.local_y, go.local_z, ec);
+
+        string gpu_reg_c = reflect.emit_c_registration(
+            m.path,
+            m.c_prefix,
+            f.name,
+            reflect.STAGE_FRAGMENT,
+            go.local_x,
+            go.local_y,
+            go.local_z,
+            go.push_size,
+            so.words,
+            go.source,
+            ho.source,
+            mo.source,
+            go.bindings,
+            go.vattrs,
+            go.vertex_stride,
+        );
+        ec.add_c(gpu_reg_c);
+
+        // 2. Register WebGPU (WGSL) and WebGL2 (GLSL ES 3.00) metadata in vx_ui_shader_registry.h
+        mut StringBuilder wgsl = builder.create(ctx.allocator);
+        _ = wgsl.append("// ui_shader entry: ");
+        _ = wgsl.append(m.path);
+        _ = wgsl.append(".");
+        _ = wgsl.append(f.name);
+        _ = wgsl.append("\nstruct UiShaderParams {\n    viewport: vec2<f32>,\n    size: vec2<f32>,\n    time: f32,\n    corner_radius: f32,\n    opacity: f32,\n    _pad: f32,\n    p0: vec4<f32>,\n    p1: vec4<f32>,\n};\n");
+        string wgsl_src = wgsl.finish();
+
+        string glsl_es_src = glsl450_to_es300(go.source);
+
+        _ = all_wgsl.append(wgsl_src);
+        _ = all_wgsl.append("\n");
+        _ = all_glsl_es.append(glsl_es_src);
+        _ = all_glsl_es.append("\n");
+
+        mut StringBuilder c = builder.create(ctx.allocator);
+        _ = c.append("#include \"vx_ui_shader_registry.h\"\n");
+        _ = c.append("static const char vx_uis_wgsl_");
+        _ = c.append(m.c_prefix);
+        _ = c.append("_");
+        _ = c.append(f.name);
+        _ = c.append("[] = ");
+        append_c_escaped(&mut c, wgsl_src);
+        _ = c.append(";\nstatic const char vx_uis_glsl_");
+        _ = c.append(m.c_prefix);
+        _ = c.append("_");
+        _ = c.append(f.name);
+        _ = c.append("[] = ");
+        append_c_escaped(&mut c, glsl_es_src);
+        _ = c.append(";\nstatic void __attribute__((constructor)) vx_uis_reg_");
+        _ = c.append(m.c_prefix);
+        _ = c.append("_");
+        _ = c.append(f.name);
+        _ = c.append("(void) {\n    vx_ui_shader_desc d;\n    d.module_name = ");
+        append_c_escaped(&mut c, m.path);
+        _ = c.append(";\n    d.entry_name = ");
+        append_c_escaped(&mut c, f.name);
+        _ = c.append(";\n    d.wgsl_src = vx_uis_wgsl_");
+        _ = c.append(m.c_prefix);
+        _ = c.append("_");
+        _ = c.append(f.name);
+        _ = c.append(";\n    d.wgsl_len = ");
+        reflect.append_u64(&mut c, wgsl_src.len as u64);
+        _ = c.append(";\n    d.glsl_es_src = vx_uis_glsl_");
+        _ = c.append(m.c_prefix);
+        _ = c.append("_");
+        _ = c.append(f.name);
+        _ = c.append(";\n    d.glsl_es_len = ");
+        reflect.append_u64(&mut c, glsl_es_src.len as u64);
+        _ = c.append(";\n    vx_ui_register_shader(&d);\n}\n");
+        ec.add_c(c.finish());
+    }
+
+    if (any_entry) {
+        mut StringBuilder wf = builder.create(ctx.allocator);
+        _ = wf.append(m.c_prefix);
+        _ = wf.append(".wgsl");
+        ec.add_file(wf.finish(), all_wgsl.finish());
+
+        mut StringBuilder gf = builder.create(ctx.allocator);
+        _ = gf.append(m.c_prefix);
+        _ = gf.append(".glsl");
+        ec.add_file(gf.finish(), all_glsl_es.finish());
+    }
+}
+
+int main() {
+    mut UiShaderEmitter e = UiShaderEmitter {};
+    return em.run(&mut e);
+}

@@ -38,6 +38,7 @@ const PRESETS: &[(&str, Option<&str>, &str, &str)] = &[
     ("windows-arm64", Some("aarch64"), "windows-gnu", "aarch64 Windows (.exe, MinGW ABI)"),
     ("macos", Some("aarch64"), "macos", "Apple Silicon macOS (system libraries need an SDK)"),
     ("macos-x64", Some("x86_64"), "macos", "Intel macOS (system libraries need an SDK)"),
+    ("wasm", Some("wasm32"), "wasi-musl", "WebAssembly (WASI reactor, .wasm)"),
 ];
 
 /// Kind of C compiler driving builds and header import.
@@ -291,14 +292,26 @@ impl Toolchain {
         }
     }
 
-    /// `long` is 32 bits on Windows (LLP64) and 64 bits elsewhere.
-    pub fn long_is_32(&self) -> bool {
-        self.is_windows()
+    pub fn is_wasm(&self) -> bool {
+        self.target.as_deref().is_some_and(|t| triple_parts(t).0 == "wasm32")
     }
 
-    /// Executable file name for `stem` on this target (`.exe` on Windows).
+    /// `long` is 32 bits on Windows (LLP64) and 32-bit targets (ILP32, including wasm32).
+    pub fn long_is_32(&self) -> bool {
+        self.is_windows() || pointer_width(self.target_arch_os().0) == 32
+    }
+
+    /// Executable file name for `stem` on this target (`.exe` on Windows, `.wasm` on WebAssembly).
     pub fn exe_name(&self, stem: &Path) -> PathBuf {
-        if self.is_windows() && stem.extension().is_none() { stem.with_extension("exe") } else { stem.to_path_buf() }
+        if stem.extension().is_none() {
+            if self.is_windows() {
+                return stem.with_extension("exe");
+            }
+            if self.is_wasm() {
+                return stem.with_extension("wasm");
+            }
+        }
+        stem.to_path_buf()
     }
 
     /// Human-readable description, e.g. `zig cc (/usr/bin/zig) -> x86_64-linux-musl`.
@@ -463,6 +476,9 @@ impl Toolchain {
         g.set_note(format!("{profile}, {cc_label}"));
         let mut cmd = self.command();
         self.base_flags(&mut cmd, job.release, &job.include_dirs, &job.cflags);
+        if self.is_wasm() {
+            cmd.arg("-mexec-model=reactor");
+        }
         cmd.arg("-MMD").arg("-MF").arg(dep_file(job.c_file)).arg(job.c_file).arg("-o").arg(job.exe);
         for d in &job.lib_dirs {
             cmd.arg("-L").arg(crate::driver::clean_path(d.clone()));
@@ -781,6 +797,9 @@ impl Toolchain {
             if self.needs_pthread_flag() {
                 cmd.arg("-pthread");
             }
+            if self.is_wasm() {
+                cmd.arg("-mexec-model=reactor");
+            }
             cmd.args(&objects).arg("-o").arg(job.exe);
             for d in &job.lib_dirs {
                 cmd.arg("-L").arg(crate::driver::clean_path(d.clone()));
@@ -1082,6 +1101,7 @@ mod tests {
         assert_eq!(resolve_target("linux").unwrap(), Some(format!("{arch}-linux-gnu.2.28")));
         assert_eq!(resolve_target("linux-static").unwrap(), Some(format!("{arch}-linux-musl")));
         assert_eq!(resolve_target("windows").unwrap().as_deref(), Some("x86_64-windows-gnu"));
+        assert_eq!(resolve_target("wasm").unwrap().as_deref(), Some("wasm32-wasi-musl"));
         assert_eq!(resolve_target("riscv64-linux-musl").unwrap().as_deref(), Some("riscv64-linux-musl"));
         assert!(resolve_target("bogus").is_err());
     }
@@ -1092,6 +1112,9 @@ mod tests {
         let win = tc("windows");
         assert!(win.is_windows() && win.long_is_32());
         assert_eq!(win.exe_name(Path::new("out/game")), PathBuf::from("out/game.exe"));
+        let wasm = tc("wasm");
+        assert!(wasm.is_wasm() && wasm.long_is_32() && !wasm.is_windows());
+        assert_eq!(wasm.exe_name(Path::new("out/app")), PathBuf::from("out/app.wasm"));
         let musl = tc("linux-static");
         assert!(!musl.long_is_32());
         assert_eq!(musl.exe_name(Path::new("game")), PathBuf::from("game"));

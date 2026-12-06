@@ -1,0 +1,122 @@
+/// Platform-agnostic 2D draw list consumed by every `ui` rendering backend.
+module ui.draw;
+
+import std.collections.list;
+import std.collections.list.List;
+import std.mem.Allocator;
+import std.math.vec.Vec4;
+import ui.color.Color;
+import ui.geom.Rect;
+import ui.shader.ShaderAA;
+import ui.shader.UiFragment;
+import ui.shader.UiShaderParams;
+
+/// A rounded rectangle with optional border.
+pub struct QuadCmd {
+    pub Rect bounds;
+    pub Color background;
+    pub Color border_color;
+    pub f32 border_width;
+    pub f32 corner_radius;
+}
+
+/// A single-line text draw command in logical pixels.
+pub struct TextCmd {
+    pub f32 x;
+    pub f32 y;
+    pub f32 max_width;
+    pub f32 size;
+    pub Color color;
+    pub string text;
+    pub bool truncate;
+}
+
+/// A custom portable UI fragment shader draw command.
+pub struct ShaderCmd {
+    pub string module_name;
+    pub string entry_name;
+    pub Rect bounds;
+    pub f32 corner_radius;
+    pub f32 opacity;
+    pub f32 time;
+    pub f32[8] params;
+    pub fn(UiFragment, UiShaderParams*) -> Vec4 func;
+    pub Color fallback;
+    pub ShaderAA aa;
+}
+
+/// A single 2D drawing primitive emitted by the UI painter.
+pub enum DrawCmd {
+    Quad { QuadCmd quad },
+    Text { TextCmd text },
+    Shader { ShaderCmd shader },
+    PushClip { Rect clip },
+    PopClip
+}
+
+/// Flat ordered list of 2D draw commands for one frame.
+pub struct DrawList {
+    pub Color clear_color;
+    pub f32 width;
+    pub f32 height;
+    pub f32 scale_factor;
+    List<DrawCmd> cmds;
+}
+
+/// Create an empty `DrawList` backed by `alloc`.
+pub DrawList DrawList.create(mut Allocator alloc) {
+    return DrawList {
+        clear_color: Color.hex(0x111318),
+        scale_factor: 1.0,
+        cmds: list.create<DrawCmd>(alloc),
+    };
+}
+
+/// Release memory owned by this `DrawList`.
+pub void destroy(mut DrawList* self) {
+    self.cmds.destroy();
+}
+
+/// Reset commands for a new frame while retaining buffer capacity.
+pub void clear(mut DrawList* self, f32 width, f32 height, f32 scale_factor, Color clear_color) {
+    self.cmds.clear();
+    self.width = width;
+    self.height = height;
+    self.scale_factor = scale_factor;
+    self.clear_color = clear_color;
+}
+
+/// Append a rounded quad command.
+pub void push_quad(mut DrawList* self, QuadCmd q) {
+    _ = self.cmds.push(DrawCmd.Quad { quad: q });
+}
+
+/// Append a text command.
+pub void push_text(mut DrawList* self, TextCmd t) {
+    _ = self.cmds.push(DrawCmd.Text { text: t });
+}
+
+/// Append a custom UI shader command.
+pub void push_shader(mut DrawList* self, ShaderCmd s) {
+    _ = self.cmds.push(DrawCmd.Shader { shader: s });
+}
+
+/// Push a rectangular clip region (intersected with any active clip).
+pub void push_clip(mut DrawList* self, Rect clip) {
+    _ = self.cmds.push(DrawCmd.PushClip { clip: clip });
+}
+
+/// Pop the most recently pushed clip region.
+pub void pop_clip(mut DrawList* self) {
+    _ = self.cmds.push(DrawCmd.PopClip);
+}
+
+/// Number of commands recorded in this frame.
+pub usize len(DrawList* self) {
+    return self.cmds.len();
+}
+
+/// Read the draw command at index `i`.
+pub DrawCmd at(DrawList* self, usize i) {
+    return self.cmds.items()[i];
+}

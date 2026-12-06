@@ -1,0 +1,29 @@
+/// Cross-platform clipboard helpers for `ui` (OS clipboard with in-process fallback).
+module ui.clipboard;
+
+@c_import("vx_clipboard.h") as cb;
+import std.string;
+
+/// Whether clipboard operations talk to the OS clipboard (false in headless/test runs).
+mut bool g_use_os_clipboard = true;
+
+/// Enable or disable OS clipboard integration (when false, uses an in-process buffer).
+pub void set_os_enabled(bool enabled) {
+    g_use_os_clipboard = enabled;
+}
+
+/// Write `text` to the clipboard.
+pub void set_text(string text) {
+    mut i32 use_os = 0;
+    if (g_use_os_clipboard) { use_os = 1; }
+    cb.vx_clipboard_set(text.ptr, text.len, use_os);
+}
+
+/// Read clipboard text into `arena` and return it as a `string`.
+pub string get_text(mut Arena* arena) {
+    mut i32 use_os = 0;
+    if (g_use_os_clipboard) { use_os = 1; }
+    mut u8[] buf = arena.alloc_slice<u8>(4096);
+    usize n = cb.vx_clipboard_get(buf.ptr, buf.len, use_os);
+    return string.from_bytes(buf[0..n]);
+}

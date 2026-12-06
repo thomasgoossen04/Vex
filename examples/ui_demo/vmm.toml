@@ -1,0 +1,5 @@
+[package]
+name = "ui_demo"
+version = "0.1.0"
+entry = "src/main.vx"
+vex_packages = ["ui"]

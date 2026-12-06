@@ -1,0 +1,772 @@
+/// Desktop-native GPU `Backend` built on `pkgs/gpu` (`gpu` + `gpu.window`).
+module ui.backend.desktop_gpu;
+@if(target.arch != "wasm32");
+
+import std.core.*;
+import std.collections.list;
+import std.collections.list.List;
+import std.math;
+import std.math.vec.vec2;
+import std.math.vec.vec4;
+import std.mem;
+import std.mem.Allocator;
+import std.time;
+import gpu;
+import gpu.backend as gb;
+import gpu.window;
+import ui.backend.Backend;
+import ui.backend.BackendConfig;
+import ui.backend.BackendError;
+import ui.backend.FrameInfo;
+import ui.backend.shaders;
+import ui.draw.DrawCmd;
+import ui.draw.DrawList;
+import ui.draw.QuadCmd;
+import ui.draw.ShaderCmd;
+import ui.draw.TextCmd;
+import ui.event.CursorIcon;
+import ui.event.Key;
+import ui.event.Modifiers;
+import ui.event.MouseButton;
+import ui.event.UiEvent;
+import ui.font;
+import ui.geom.Rect;
+import ui.shader.UiShaderParams;
+
+/// Maximum number of vertices uploaded per frame in the 2D batch buffer.
+usize MAX_UI_VERTS = 65536;
+
+/// Maximum cached custom `ui_shader` GPU pipelines.
+usize MAX_SHADER_PIPES = 16;
+/// Maximum vertices for custom `ui_shader` quads per frame.
+usize MAX_SHADER_VERTS = 512;
+
+/// Cached GPU raster pipeline for a `(module_name, entry_name)` `ui_shader`.
+struct ShaderPipeSlot {
+    bool valid;
+    string mod_name;
+    string entry_name;
+    gpu.Pipeline pipe;
+}
+
+/// One queued GPU draw call for a custom `ui_shader` element.
+struct ShaderDrawItem {
+    usize pipe_idx;
+    u32 first_vertex;
+    Rect clip;
+    UiShaderParams uniforms;
+}
+
+/// One scissor-clipped draw range in the batched vertex buffer.
+struct DrawBatch {
+    u32 first_vertex;
+    u32 vertex_count;
+    Rect clip;
+    Option<usize> shader_item;
+}
+
+/// Cross-platform desktop GPU backend (`gpu.window` + `gpu.Device` + `gpu.Surface`).
+pub struct DesktopGpuBackend : Backend {
+    window.Window win;
+    gpu.Device dev;
+    gpu.Surface surface;
+    gpu.Pipeline pipe;
+    gpu.Buffer<shaders.UiVertex> vbuf;
+    gpu.Buffer<shaders.UiShaderVertex> shader_vbuf;
+    gpu.Texture atlas;
+    gpu.Sampler samp;
+    ShaderPipeSlot[16] shader_pipes;
+    List<shaders.UiVertex> verts;
+    List<shaders.UiShaderVertex> shader_verts;
+    List<ShaderDrawItem> shader_draws;
+    List<DrawBatch> batches;
+    time.Instant last_frame;
+    f32 dt;
+    f32 last_mouse_x;
+    f32 last_mouse_y;
+    Modifiers last_mods;
+    u32 fb_w;
+    u32 fb_h;
+    bool open;
+}
+
+/// Open a desktop-native GPU window and initialize the 2D UI rendering pipeline.
+pub Result<DesktopGpuBackend, BackendError> DesktopGpuBackend.open(
+    mut Allocator alloc,
+    BackendConfig cfg
+) {
+    mut u32 w = cfg.width;
+    if (w == 0) { w = 1280; }
+    mut u32 h = cfg.height;
+    if (h == 0) { h = 820; }
+
+    mut window.Window win = window.create(window.WindowDesc {
+        title: cfg.title,
+        width: w,
+        height: h,
+        fixed_size: !cfg.resizable,
+        high_dpi: cfg.high_dpi,
+        headless: cfg.headless,
+    }) catch return err(BackendError.WindowFailed);
+    errdefer win.close();
+
+    mut gb.PowerPreference power = gb.PowerPreference.LowPower;
+    if (cfg.high_performance_gpu) {
+        power = gb.PowerPreference.HighPerformance;
+    }
+    mut gpu.Device dev = gpu.create_device(gb.DeviceDesc {
+        backend: gb.BackendKind.Auto,
+        power: power,
+    }) catch return err(BackendError.GpuFailed);
+    errdefer dev.destroy();
+
+    window.Extent2D fb = win.framebuffer_size();
+    mut u32 fbw = fb.width;
+    if (fbw == 0) { fbw = w; }
+    mut u32 fbh = fb.height;
+    if (fbh == 0) { fbh = h; }
+
+    mut gpu.Surface surface = dev.create_surface(
+        win.native_surface(),
+        gb.SurfaceConfig { width: fbw, height: fbh, present_mode: gb.PresentMode.Fifo }
+    ) catch return err(BackendError.GpuFailed);
+    errdefer surface.destroy();
+
+    usize atlas_bytes = (font.ATLAS_WIDTH as usize) * (font.ATLAS_HEIGHT as usize) * 4;
+    mut u8[] atlas_rgba = mem.alloc_slice<u8>(alloc, atlas_bytes) catch return err(BackendError.InitFailed);
+    defer mem.free_slice(alloc, atlas_rgba);
+    font.build_atlas_rgba8(atlas_rgba);
+    mut gpu.Texture atlas = dev.create_texture_rgba8(
+        font.ATLAS_WIDTH,
+        font.ATLAS_HEIGHT,
+        atlas_rgba
+    ) catch return err(BackendError.GpuFailed);
+    errdefer atlas.destroy();
+
+    mut gpu.Sampler samp = dev.create_sampler(gb.SamplerDesc {
+        min_filter: gb.Filter.Linear,
+        mag_filter: gb.Filter.Linear,
+        address_u: gb.AddressMode.ClampToEdge,
+        address_v: gb.AddressMode.ClampToEdge,
+    }) catch return err(BackendError.GpuFailed);
+    errdefer samp.destroy();
+
+    mut gpu.Buffer<shaders.UiVertex> vbuf = dev.create_buffer<shaders.UiVertex>(
+        MAX_UI_VERTS,
+        gb.USAGE_VERTEX,
+        gb.MemoryLocation.CpuToGpu
+    ) catch return err(BackendError.GpuFailed);
+    errdefer vbuf.destroy();
+
+    mut gpu.Buffer<shaders.UiShaderVertex> shader_vbuf = dev.create_buffer<shaders.UiShaderVertex>(
+        MAX_SHADER_VERTS,
+        gb.USAGE_VERTEX,
+        gb.MemoryLocation.CpuToGpu
+    ) catch return err(BackendError.GpuFailed);
+    errdefer shader_vbuf.destroy();
+
+    mut gpu.Pipeline pipe = dev.create_raster_pipeline(gb.RasterPipelineDesc {
+        vertex: gpu.shader("ui.backend.shaders", "vs_ui"),
+        fragment: gpu.shader("ui.backend.shaders", "fs_ui"),
+        blend: gb.BlendState { mode: gb.BlendMode.AlphaBlend },
+        color_formats: [surface.format()],
+    }) catch return err(BackendError.GpuFailed);
+
+    return ok(DesktopGpuBackend {
+        win: win,
+        dev: dev,
+        surface: surface,
+        pipe: pipe,
+        vbuf: vbuf,
+        shader_vbuf: shader_vbuf,
+        atlas: atlas,
+        samp: samp,
+        verts: list.create<shaders.UiVertex>(alloc),
+        shader_verts: list.create<shaders.UiShaderVertex>(alloc),
+        shader_draws: list.create<ShaderDrawItem>(alloc),
+        batches: list.create<DrawBatch>(alloc),
+        last_frame: time.now(),
+        dt: 1.0 / 60.0,
+        fb_w: fbw,
+        fb_h: fbh,
+        open: true,
+    });
+}
+
+Key map_key(window.Key k) {
+    match (k) {
+        window.Key.A => return Key.A,
+        window.Key.B => return Key.B,
+        window.Key.C => return Key.C,
+        window.Key.D => return Key.D,
+        window.Key.E => return Key.E,
+        window.Key.F => return Key.F,
+        window.Key.G => return Key.G,
+        window.Key.H => return Key.H,
+        window.Key.I => return Key.I,
+        window.Key.J => return Key.J,
+        window.Key.K => return Key.K,
+        window.Key.L => return Key.L,
+        window.Key.M => return Key.M,
+        window.Key.N => return Key.N,
+        window.Key.O => return Key.O,
+        window.Key.P => return Key.P,
+        window.Key.Q => return Key.Q,
+        window.Key.R => return Key.R,
+        window.Key.S => return Key.S,
+        window.Key.T => return Key.T,
+        window.Key.U => return Key.U,
+        window.Key.V => return Key.V,
+        window.Key.W => return Key.W,
+        window.Key.X => return Key.X,
+        window.Key.Y => return Key.Y,
+        window.Key.Z => return Key.Z,
+        window.Key.Num0 => return Key.Num0,
+        window.Key.Num1 => return Key.Num1,
+        window.Key.Num2 => return Key.Num2,
+        window.Key.Num3 => return Key.Num3,
+        window.Key.Num4 => return Key.Num4,
+        window.Key.Num5 => return Key.Num5,
+        window.Key.Num6 => return Key.Num6,
+        window.Key.Num7 => return Key.Num7,
+        window.Key.Num8 => return Key.Num8,
+        window.Key.Num9 => return Key.Num9,
+        window.Key.Escape => return Key.Escape,
+        window.Key.Enter => return Key.Enter,
+        window.Key.Space => return Key.Space,
+        window.Key.Tab => return Key.Tab,
+        window.Key.Backspace => return Key.Backspace,
+        window.Key.Left => return Key.Left,
+        window.Key.Right => return Key.Right,
+        window.Key.Up => return Key.Up,
+        window.Key.Down => return Key.Down,
+        window.Key.LShift => return Key.LShift,
+        window.Key.RShift => return Key.RShift,
+        window.Key.LCtrl => return Key.LCtrl,
+        window.Key.RCtrl => return Key.RCtrl,
+        window.Key.LAlt => return Key.LAlt,
+        window.Key.RAlt => return Key.RAlt,
+        window.Key.F1 => return Key.F1,
+        window.Key.F2 => return Key.F2,
+        window.Key.F3 => return Key.F3,
+        window.Key.F4 => return Key.F4,
+        window.Key.F5 => return Key.F5,
+        window.Key.F6 => return Key.F6,
+        window.Key.F7 => return Key.F7,
+        window.Key.F8 => return Key.F8,
+        window.Key.F9 => return Key.F9,
+        window.Key.F10 => return Key.F10,
+        window.Key.F11 => return Key.F11,
+        window.Key.F12 => return Key.F12,
+        else => return Key.Unknown,
+    }
+}
+
+MouseButton map_mouse(window.MouseButton b) {
+    match (b) {
+        window.MouseButton.Left => return MouseButton.Left,
+        window.MouseButton.Right => return MouseButton.Right,
+        window.MouseButton.Middle => return MouseButton.Middle,
+        window.MouseButton.X1 => return MouseButton.X1,
+        window.MouseButton.X2 => return MouseButton.X2,
+    }
+}
+
+Modifiers map_mods(window.Modifiers m) {
+    return Modifiers { shift: m.shift, ctrl: m.ctrl, alt: m.alt, super_key: m.super_key };
+}
+
+window.CursorIcon map_cursor(CursorIcon icon) {
+    match (icon) {
+        CursorIcon.Default => return window.CursorIcon.Default,
+        CursorIcon.Pointer => return window.CursorIcon.Pointer,
+        CursorIcon.Text => return window.CursorIcon.Text,
+        CursorIcon.Crosshair => return window.CursorIcon.Crosshair,
+        CursorIcon.Move => return window.CursorIcon.Move,
+        CursorIcon.ResizeNS => return window.CursorIcon.ResizeNS,
+        CursorIcon.ResizeEW => return window.CursorIcon.ResizeEW,
+        CursorIcon.NotAllowed => return window.CursorIcon.NotAllowed,
+    }
+}
+
+/// Convert raw window mouse coordinates to logical UI pixels matching `frame_info()`.
+f32 mouse_scale_x(DesktopGpuBackend* self) {
+    window.Extent2D sz = self.win.size();
+    f32 scale = math.max_f(self.win.scale_factor(), 1.0);
+    if (sz.width == 0) { return 1.0; }
+    return ((self.fb_w as f32) / (sz.width as f32)) / scale;
+}
+
+f32 mouse_scale_y(DesktopGpuBackend* self) {
+    window.Extent2D sz = self.win.size();
+    f32 scale = math.max_f(self.win.scale_factor(), 1.0);
+    if (sz.height == 0) { return 1.0; }
+    return ((self.fb_h as f32) / (sz.height as f32)) / scale;
+}
+
+void translate_events(mut DesktopGpuBackend* self, window.Event[] raw, mut List<UiEvent>* out) {
+    f32 scale = math.max_f(self.win.scale_factor(), 1.0);
+    f32 mx_scale = mouse_scale_x(self);
+    f32 my_scale = mouse_scale_y(self);
+    for (ev in raw) {
+        match (ev) {
+            window.Event.Closed => {
+                self.open = false;
+                _ = out.push(UiEvent.CloseRequested);
+            },
+            window.Event.Resized { width, height } => {
+                window.Extent2D fb = self.win.framebuffer_size();
+                mut u32 fbw = fb.width;
+                if (fbw == 0) { fbw = width; }
+                mut u32 fbh = fb.height;
+                if (fbh == 0) { fbh = height; }
+                if (fbw > 0 && fbh > 0 && (fbw != self.fb_w || fbh != self.fb_h)) {
+                    self.fb_w = fbw;
+                    self.fb_h = fbh;
+                    _ = self.surface.resize(fbw, fbh);
+                }
+                _ = out.push(UiEvent.Resized { width: width, height: height, scale_factor: scale });
+            },
+            window.Event.Focused { focused } => {
+                _ = out.push(UiEvent.Focused { focused: focused });
+            },
+            window.Event.MouseMove { x, y, dx, dy } => {
+                _ = dx;
+                _ = dy;
+                f32 lx = x * mx_scale;
+                f32 ly = y * my_scale;
+                self.last_mouse_x = lx;
+                self.last_mouse_y = ly;
+                _ = out.push(UiEvent.MouseMove { x: lx, y: ly });
+            },
+            window.Event.MouseDown { button, x, y } => {
+                f32 lx = x * mx_scale;
+                f32 ly = y * my_scale;
+                self.last_mouse_x = lx;
+                self.last_mouse_y = ly;
+                _ = out.push(UiEvent.MouseDown {
+                    button: map_mouse(button),
+                    x: lx,
+                    y: ly,
+                    mods: self.last_mods,
+                });
+            },
+            window.Event.MouseUp { button, x, y } => {
+                f32 lx = x * mx_scale;
+                f32 ly = y * my_scale;
+                self.last_mouse_x = lx;
+                self.last_mouse_y = ly;
+                _ = out.push(UiEvent.MouseUp {
+                    button: map_mouse(button),
+                    x: lx,
+                    y: ly,
+                    mods: self.last_mods,
+                });
+            },
+            window.Event.MouseWheel { dx, dy } => {
+                _ = out.push(UiEvent.Scroll {
+                    dx: dx,
+                    dy: dy,
+                    x: self.last_mouse_x,
+                    y: self.last_mouse_y,
+                });
+            },
+            window.Event.KeyDown { key, mods, repeat } => {
+                Modifiers m = map_mods(mods);
+                self.last_mods = m;
+                _ = out.push(UiEvent.KeyDown { key: map_key(key), mods: m, repeat: repeat });
+            },
+            window.Event.KeyUp { key, mods } => {
+                Modifiers m = map_mods(mods);
+                self.last_mods = m;
+                _ = out.push(UiEvent.KeyUp { key: map_key(key), mods: m });
+            },
+            window.Event.CharInput { codepoint } => {
+                _ = out.push(UiEvent.TextInput { codepoint: codepoint });
+            },
+            else => {},
+        }
+    }
+}
+
+void sync_framebuffer(mut DesktopGpuBackend* self) {
+    window.Extent2D fb = self.win.framebuffer_size();
+    if (fb.width > 0 && fb.height > 0 && (fb.width != self.fb_w || fb.height != self.fb_h)) {
+        self.fb_w = fb.width;
+        self.fb_h = fb.height;
+        _ = self.surface.resize(fb.width, fb.height);
+    }
+}
+
+void push_quad_verts(mut List<shaders.UiVertex>* verts, QuadCmd q, f32 scale) {
+    if (verts.len() + 6 > MAX_UI_VERTS) { return; }
+    f32 x0 = math.round(q.bounds.x * scale);
+    f32 y0 = math.round(q.bounds.y * scale);
+    f32 x1 = math.round((q.bounds.x + q.bounds.width) * scale);
+    f32 y1 = math.round((q.bounds.y + q.bounds.height) * scale);
+    f32 w = x1 - x0;
+    f32 h = y1 - y0;
+    if (w <= 0.0 || h <= 0.0) { return; }
+    f32 hw = w * 0.5;
+    f32 hh = h * 0.5;
+    f32 r = math.min_f(q.corner_radius * scale, math.min_f(hw, hh));
+    f32 bw = math.round(q.border_width * scale);
+
+    var col = vec4(q.background.r, q.background.g, q.background.b, q.background.a);
+    var bcol = vec4(q.border_color.r, q.border_color.g, q.border_color.b, q.border_color.a);
+    var params = vec4(hw, hh, r, bw);
+
+    // Expand quad by 1px outward so the outer SDF anti-aliasing fringe is never clipped.
+    f32 pad = 1.0;
+    shaders.UiVertex v0 = shaders.UiVertex { pos: vec2(x0 - pad, y0 - pad), uv: vec2(-hw - pad, -hh - pad), color: col, border_color: bcol, params: params };
+    shaders.UiVertex v1 = shaders.UiVertex { pos: vec2(x1 + pad, y0 - pad), uv: vec2( hw + pad, -hh - pad), color: col, border_color: bcol, params: params };
+    shaders.UiVertex v2 = shaders.UiVertex { pos: vec2(x1 + pad, y1 + pad), uv: vec2( hw + pad,  hh + pad), color: col, border_color: bcol, params: params };
+    shaders.UiVertex v3 = shaders.UiVertex { pos: vec2(x0 - pad, y1 + pad), uv: vec2(-hw - pad,  hh + pad), color: col, border_color: bcol, params: params };
+
+    _ = verts.push(v0);
+    _ = verts.push(v1);
+    _ = verts.push(v2);
+    _ = verts.push(v0);
+    _ = verts.push(v2);
+    _ = verts.push(v3);
+}
+
+void push_text_verts(mut List<shaders.UiVertex>* verts, TextCmd t, f32 scale) {
+    if (t.text.len == 0 || t.color.a <= 0.0) { return; }
+    f32 px = math.max_f(t.size, 6.0) * scale;
+    f32 line_h = px * 1.35;
+    f32 ascent = font.ascent_ratio() * px;
+    f32 baseline_y = math.round(t.y * scale + (line_h - px) * 0.5 + ascent);
+    f32 limit_x = (t.x + t.max_width) * scale;
+
+    var col = vec4(t.color.r, t.color.g, t.color.b, t.color.a);
+    var bcol = vec4(0.0, 0.0, 0.0, 0.0);
+    var params = vec4(0.0, 0.0, 0.0, -1.0); // negative w selects glyph atlas mode
+
+    mut f32 pen_x = math.round(t.x * scale);
+    for (i in 0..t.text.len) {
+        if (verts.len() + 6 > MAX_UI_VERTS) { break; }
+        u32 cp = t.text[i] as u32;
+        font.GlyphMetrics g = font.glyph_metrics(cp, px);
+        f32 adv = g.xadvance * px;
+        if (t.truncate && t.max_width > 0.0 && pen_x + adv > limit_x) { break; }
+
+        if (cp > 32 && g.w > 0.0 && g.h > 0.0) {
+            f32 x0 = pen_x + g.xoff * px;
+            f32 y0 = baseline_y + g.yoff * px;
+            f32 x1 = x0 + g.w * px;
+            f32 y1 = y0 + g.h * px;
+
+            shaders.UiVertex v0 = shaders.UiVertex { pos: vec2(x0, y0), uv: vec2(g.u0, g.v0), color: col, border_color: bcol, params: params };
+            shaders.UiVertex v1 = shaders.UiVertex { pos: vec2(x1, y0), uv: vec2(g.u1, g.v0), color: col, border_color: bcol, params: params };
+            shaders.UiVertex v2 = shaders.UiVertex { pos: vec2(x1, y1), uv: vec2(g.u1, g.v1), color: col, border_color: bcol, params: params };
+            shaders.UiVertex v3 = shaders.UiVertex { pos: vec2(x0, y1), uv: vec2(g.u0, g.v1), color: col, border_color: bcol, params: params };
+
+            _ = verts.push(v0);
+            _ = verts.push(v1);
+            _ = verts.push(v2);
+            _ = verts.push(v0);
+            _ = verts.push(v2);
+            _ = verts.push(v3);
+        }
+        pen_x += adv;
+    }
+}
+
+pub bool is_open(DesktopGpuBackend* self) {
+    return self.open && self.win.is_open();
+}
+
+pub FrameInfo frame_info(DesktopGpuBackend* self) {
+    f32 scale = math.max_f(self.win.scale_factor(), 1.0);
+    return FrameInfo {
+        width: (self.fb_w as f32) / scale,
+        height: (self.fb_h as f32) / scale,
+        scale_factor: scale,
+        dt: self.dt,
+    };
+}
+
+pub void poll_events(mut DesktopGpuBackend* self, mut List<UiEvent>* out) {
+    time.Instant now = time.now();
+    self.dt = now.since(self.last_frame).as_secs_f64() as f32;
+    if (self.dt <= 0.0 || self.dt > 0.25) { self.dt = 1.0 / 60.0; }
+    self.last_frame = now;
+
+    window.Event[] raw = self.win.poll_events();
+    translate_events(self, raw, out);
+    sync_framebuffer(self);
+}
+
+pub void wait_events(mut DesktopGpuBackend* self, u32 timeout_ms, mut List<UiEvent>* out) {
+    window.Event[] raw = self.win.wait_events_timeout(time.from_ms(timeout_ms as i64));
+    translate_events(self, raw, out);
+    sync_framebuffer(self);
+    time.Instant now = time.now();
+    self.dt = now.since(self.last_frame).as_secs_f64() as f32;
+    if (self.dt <= 0.0 || self.dt > 0.25) { self.dt = 1.0 / 60.0; }
+    self.last_frame = now;
+}
+
+pub void set_cursor(mut DesktopGpuBackend* self, CursorIcon icon) {
+    _ = self.win.set_cursor_icon(map_cursor(icon));
+}
+
+pub void set_title(mut DesktopGpuBackend* self, string title) {
+    self.win.set_title(title);
+}
+
+/// Look up or lazily create a cached GPU pipeline for `(mod_name, entry_name)`.
+Option<usize> get_or_create_shader_pipe(mut DesktopGpuBackend* self, string mod_name, string entry_name) {
+    if (mod_name.len == 0 || entry_name.len == 0) { return none(); }
+    for (i in 0..MAX_SHADER_PIPES) {
+        if (self.shader_pipes[i].valid
+            && self.shader_pipes[i].mod_name == mod_name
+            && self.shader_pipes[i].entry_name == entry_name) {
+            return some(i);
+        }
+    }
+    for (i in 0..MAX_SHADER_PIPES) {
+        if (!self.shader_pipes[i].valid) {
+            Result<gpu.Pipeline, gb.GpuError> pres = self.dev.create_raster_pipeline(gb.RasterPipelineDesc {
+                vertex: gpu.shader("ui.backend.shaders", "vs_ui_shader"),
+                fragment: gpu.shader(mod_name, entry_name),
+                blend: gb.BlendState { mode: gb.BlendMode.AlphaBlend },
+                color_formats: [self.surface.format()],
+            });
+            if (pres.is_err()) { return none(); }
+            self.shader_pipes[i] = ShaderPipeSlot {
+                valid: true,
+                mod_name: mod_name,
+                entry_name: entry_name,
+                pipe: pres.unwrap(),
+            };
+            return some(i);
+        }
+    }
+    return none();
+}
+
+/// Queue a GPU-native draw call for a custom `ui_shader` element (zero CPU pixel work).
+void queue_shader_cmd(
+    mut DesktopGpuBackend* self,
+    ShaderCmd s,
+    f32 scale,
+    Rect cur_clip,
+    mut u32* batch_start
+) {
+    if (self.shader_verts.len() + 6 > MAX_SHADER_VERTS) { return; }
+    f32 x0 = math.round(s.bounds.x * scale);
+    f32 y0 = math.round(s.bounds.y * scale);
+    f32 x1 = math.round((s.bounds.x + s.bounds.width) * scale);
+    f32 y1 = math.round((s.bounds.y + s.bounds.height) * scale);
+    if (x1 <= x0 || y1 <= y0 || s.opacity <= 0.0) { return; }
+
+    Option<usize> pidx = get_or_create_shader_pipe(self, s.module_name, s.entry_name);
+    if (pidx.is_none()) { return; }
+
+    // Flush any pending regular UI vertices before this custom shader draw
+    u32 cur_len = self.verts.len() as u32;
+    if (cur_len > *batch_start) {
+        _ = self.batches.push(DrawBatch {
+            first_vertex: *batch_start,
+            vertex_count: cur_len - *batch_start,
+            clip: cur_clip,
+            shader_item: none(),
+        });
+        *batch_start = cur_len;
+    }
+
+    u32 first_v = self.shader_verts.len() as u32;
+    shaders.UiShaderVertex v0 = shaders.UiShaderVertex { pos: vec2(x0, y0), uv: vec2(0.0, 0.0) };
+    shaders.UiShaderVertex v1 = shaders.UiShaderVertex { pos: vec2(x1, y0), uv: vec2(1.0, 0.0) };
+    shaders.UiShaderVertex v2 = shaders.UiShaderVertex { pos: vec2(x1, y1), uv: vec2(1.0, 1.0) };
+    shaders.UiShaderVertex v3 = shaders.UiShaderVertex { pos: vec2(x0, y1), uv: vec2(0.0, 1.0) };
+    _ = self.shader_verts.push(v0);
+    _ = self.shader_verts.push(v1);
+    _ = self.shader_verts.push(v2);
+    _ = self.shader_verts.push(v0);
+    _ = self.shader_verts.push(v2);
+    _ = self.shader_verts.push(v3);
+
+    usize draw_idx = self.shader_draws.len();
+    _ = self.shader_draws.push(ShaderDrawItem {
+        pipe_idx: pidx.unwrap(),
+        first_vertex: first_v,
+        clip: cur_clip,
+        uniforms: UiShaderParams {
+            viewport: vec2(self.fb_w as f32, self.fb_h as f32),
+            size: vec2(s.bounds.width, s.bounds.height),
+            time: s.time,
+            corner_radius: s.corner_radius,
+            opacity: s.opacity,
+            p0: vec4(s.params[0], s.params[1], s.params[2], s.params[3]),
+            p1: vec4(s.params[4], s.params[5], s.params[6], s.params[7]),
+        },
+    });
+
+    _ = self.batches.push(DrawBatch {
+        first_vertex: 0,
+        vertex_count: 6,
+        clip: cur_clip,
+        shader_item: some(draw_idx),
+    });
+}
+
+pub Status<BackendError> present(mut DesktopGpuBackend* self, DrawList* list) {
+    sync_framebuffer(self);
+    f32 scale = math.max_f(list.scale_factor, 1.0);
+    u32 fbw = self.fb_w;
+    u32 fbh = self.fb_h;
+    if (fbw == 0 || fbh == 0) { return Status.Ok; }
+
+    self.verts.clear();
+    self.shader_verts.clear();
+    self.shader_draws.clear();
+    self.batches.clear();
+
+    mut Rect[32] clip_stack;
+    mut usize clip_top = 1;
+    clip_stack[0] = Rect.new(0.0, 0.0, fbw as f32, fbh as f32);
+
+    mut u32 batch_start = 0;
+    usize cmd_count = list.len();
+    for (ci in 0..cmd_count) {
+        DrawCmd cmd = list.at(ci);
+        Rect cur_clip = clip_stack[clip_top - 1];
+        match (cmd) {
+            DrawCmd.Quad { quad } => {
+                push_quad_verts(&mut self.verts, quad, scale);
+            },
+            DrawCmd.Text { text } => {
+                push_text_verts(&mut self.verts, text, scale);
+            },
+            DrawCmd.Shader { shader } => {
+                queue_shader_cmd(self, shader, scale, cur_clip, &mut batch_start);
+            },
+            DrawCmd.PushClip { clip } => {
+                u32 cur_len = self.verts.len() as u32;
+                if (cur_len > batch_start) {
+                    _ = self.batches.push(DrawBatch {
+                        first_vertex: batch_start,
+                        vertex_count: cur_len - batch_start,
+                        clip: cur_clip,
+                        shader_item: none(),
+                    });
+                    batch_start = cur_len;
+                }
+                Rect scaled = Rect.new(
+                    clip.x * scale,
+                    clip.y * scale,
+                    clip.width * scale,
+                    clip.height * scale,
+                );
+                Rect next = cur_clip.intersect(scaled);
+                if (clip_top < 32) {
+                    clip_stack[clip_top] = next;
+                    clip_top += 1;
+                }
+            },
+            DrawCmd.PopClip => {
+                u32 cur_len = self.verts.len() as u32;
+                if (cur_len > batch_start) {
+                    _ = self.batches.push(DrawBatch {
+                        first_vertex: batch_start,
+                        vertex_count: cur_len - batch_start,
+                        clip: cur_clip,
+                        shader_item: none(),
+                    });
+                    batch_start = cur_len;
+                }
+                if (clip_top > 1) {
+                    clip_top -= 1;
+                }
+            },
+        }
+    }
+    u32 total_verts = self.verts.len() as u32;
+    if (total_verts > batch_start) {
+        _ = self.batches.push(DrawBatch {
+            first_vertex: batch_start,
+            vertex_count: total_verts - batch_start,
+            clip: clip_stack[clip_top - 1],
+            shader_item: none(),
+        });
+    }
+
+    if (total_verts > 0) {
+        self.vbuf.write(self.verts.items()) catch return Status.Err { error: BackendError.PresentFailed };
+    }
+    if (self.shader_verts.len() > 0) {
+        self.shader_vbuf.write(self.shader_verts.items()) catch return Status.Err { error: BackendError.PresentFailed };
+    }
+
+    gpu.Frame frame = self.surface.acquire_frame() catch return Status.Err { error: BackendError.PresentFailed };
+    mut gpu.CommandList cmd = self.dev.begin_commands();
+
+    gb.ColorAttachment[1] colors = [gb.ColorAttachment {
+        texture: frame.texture,
+        load: gb.LoadOp.Clear,
+        store: gb.StoreOp.Store,
+        clear_color: vec4(list.clear_color.r, list.clear_color.g, list.clear_color.b, list.clear_color.a),
+    }];
+    cmd.begin_render_pass(gb.RenderPassDesc { color_attachments: colors });
+
+    shaders.UiUniforms ui_uniforms = shaders.UiUniforms {
+        viewport: vec2(fbw as f32, fbh as f32),
+        atlas: self.atlas.handle(),
+        samp: self.samp.handle(),
+    };
+
+    DrawBatch[] bs = self.batches.items();
+    ShaderDrawItem[] sdraws = self.shader_draws.items();
+    for (b in bs) {
+        if (b.vertex_count == 0 || b.clip.is_empty()) { continue; }
+        i32 sx = math.max_f(b.clip.x, 0.0) as i32;
+        i32 sy = math.max_f(b.clip.y, 0.0) as i32;
+        u32 sw = math.max_f(b.clip.width, 0.0) as u32;
+        u32 sh = math.max_f(b.clip.height, 0.0) as u32;
+        cmd.set_scissor(sx, sy, sw, sh);
+
+        if (b.shader_item.is_some()) {
+            ShaderDrawItem item = sdraws[b.shader_item.unwrap()];
+            cmd.bind_raster_pipeline(&self.shader_pipes[item.pipe_idx].pipe);
+            cmd.push_constants(&item.uniforms);
+            cmd.bind_vertex_buffer(self.shader_vbuf.handle());
+            cmd.draw(6, 1, item.first_vertex, 0);
+        } else {
+            cmd.bind_raster_pipeline(&self.pipe);
+            cmd.push_constants(&ui_uniforms);
+            cmd.bind_vertex_buffer(self.vbuf.handle());
+            cmd.draw(b.vertex_count, 1, b.first_vertex, 0);
+        }
+    }
+
+    cmd.end_render_pass();
+    self.dev.submit_and_wait(&mut cmd) catch return Status.Err { error: BackendError.PresentFailed };
+    self.surface.present(frame) catch return Status.Err { error: BackendError.PresentFailed };
+    return Status.Ok;
+}
+
+pub void destroy(mut DesktopGpuBackend* self) {
+    self.open = false;
+    self.dev.wait_idle();
+    for (i in 0..MAX_SHADER_PIPES) {
+        if (self.shader_pipes[i].valid) {
+            self.shader_pipes[i].pipe.destroy();
+            self.shader_pipes[i].valid = false;
+        }
+    }
+    self.pipe.destroy();
+    self.shader_vbuf.destroy();
+    self.vbuf.destroy();
+    self.samp.destroy();
+    self.atlas.destroy();
+    self.surface.destroy();
+    self.dev.destroy();
+    self.win.close();
+    self.verts.destroy();
+    self.shader_verts.destroy();
+    self.shader_draws.destroy();
+    self.batches.destroy();
+}

@@ -1,0 +1,134 @@
+/// Portable UI custom shaders (`ui_shader module`) for `ui_demo`.
+///
+/// Compiled directly to native GPU binaries (SPIR-V, GLSL 450, HLSL, MSL) for <1% CPU
+/// hardware execution on `DesktopGpuBackend`, WGSL / GLSL ES 3.00 for future web backends,
+/// AND native C23 for `SoftwareBackend` and unit tests.
+ui_shader module vis;
+
+import std.math;
+import std.math.vec.*;
+import ui.shader.UiFragment;
+import ui.shader.UiShaderParams;
+
+/// Anti-aliased rounded-rectangle mask in logical pixels.
+f32 rounded_mask(Vec2 uv, Vec2 size, f32 radius) {
+    f32 hw = size.x * 0.5;
+    f32 hh = size.y * 0.5;
+    f32 r = math.min_f(radius, math.min_f(hw, hh));
+    f32 lx = (uv.x - 0.5) * size.x;
+    f32 ly = (uv.y - 0.5) * size.y;
+    f32 qx = math.abs_f(lx) - (hw - r);
+    f32 qy = math.abs_f(ly) - (hh - r);
+    f32 ox = math.max_f(qx, 0.0);
+    f32 oy = math.max_f(qy, 0.0);
+    f32 dist = math.sqrt(ox * ox + oy * oy) + math.min_f(math.max_f(qx, qy), 0.0) - r;
+    return math.smoothstep(-0.6, 0.6, -dist);
+}
+
+/// Animated glowing area/line chart shader (`u.p0.x` = amplitude in `[0, 1]`).
+@ui_shader.fragment
+pub Vec4 area_chart(UiFragment inp, UiShaderParams* u) {
+    f32 x = inp.uv.x;
+    f32 y = 1.0 - inp.uv.y;
+    f32 amp = math.clamp_f(u.p0.x, 0.1, 1.0);
+    f32 t = u.time;
+
+    // Subtle dark chart background + grid lines
+    mut Vec3 col = vec3(0.07, 0.09, 0.13);
+    f32 gx = math.abs_f(math.fmod(x * 8.0, 1.0) - 0.5);
+    f32 gy = math.abs_f(math.fmod(y * 4.0, 1.0) - 0.5);
+    if (gx > 0.48 || gy > 0.475) {
+        col = vec3(0.11, 0.14, 0.20);
+    }
+
+    // Multi-harmonic signal curve
+    f32 s1 = math.sin(x * 7.0 - t * 2.2) * 0.55;
+    f32 s2 = math.sin(x * 15.0 + t * 3.1) * 0.25;
+    f32 s3 = math.cos(x * 3.5 - t * 1.1) * 0.20;
+    f32 curve = 0.5 + (s1 + s2 + s3) * 0.36 * amp;
+
+    // Gradient fill under the curve
+    if (y < curve) {
+        f32 fill_k = math.clamp_f(y / math.max_f(curve, 0.01), 0.0, 1.0);
+        Vec3 fill_col = vec3(0.16, 0.42, 0.85).scale(0.15 + 0.35 * fill_k);
+        col = col.add(fill_col);
+    }
+
+    // Bright anti-aliased curve stroke
+    f32 dist = math.abs_f(y - curve);
+    f32 line = 1.0 - math.smoothstep(0.004, 0.025, dist);
+    Vec3 accent = vec3(0.38, 0.68, 1.0);
+    col = col.lerp(accent, line);
+
+    f32 mask = rounded_mask(inp.uv, u.size, u.corner_radius);
+    return vec4(col.x, col.y, col.z, u.opacity * mask);
+}
+
+/// Evaluate one 3D raymarched sphere + floor sample at normalized `uv`.
+Vec3 trace_sphere(Vec2 uv, Vec2 size, f32 t) {
+    f32 aspect = size.x / math.max_f(size.y, 1.0);
+    Vec2 p = vec2((uv.x * 2.0 - 1.0) * aspect, 1.0 - uv.y * 2.0);
+
+    Vec3 ro = vec3(0.0, 0.35, 2.7);
+    Vec3 rd = vec3(p.x, p.y, -1.7).normalize();
+    Vec3 light_dir = vec3(math.cos(t * 1.1), 0.85, math.sin(t * 1.1)).normalize();
+
+    f32 sky_k = math.clamp_f(0.5 + 0.5 * rd.y, 0.0, 1.0);
+    mut Vec3 col = vec3(0.06, 0.08, 0.12).lerp(vec3(0.14, 0.20, 0.32), sky_k);
+
+    // Floor plane at y = -0.68
+    if (rd.y < -0.001) {
+        f32 ft = (-0.68 - ro.y) / rd.y;
+        if (ft > 0.0) {
+            Vec3 fp = ro.add(rd.scale(ft));
+            f32 fade = math.exp(-ft * 0.18);
+            f32 fx = math.sin(fp.x * 4.712389);
+            f32 fz = math.sin(fp.z * 4.712389);
+            f32 checker = math.smoothstep(-0.08, 0.08, fx * fz);
+            Vec3 tile = vec3(0.10, 0.12, 0.16).lerp(vec3(0.16, 0.19, 0.25), checker);
+            f32 sd = math.sqrt(fp.x * fp.x + fp.z * fp.z);
+            f32 shadow = math.smoothstep(0.35, 1.15, sd);
+            col = col.lerp(tile.scale(0.35 + 0.65 * shadow), fade);
+        }
+    }
+
+    // Sphere with smooth analytical silhouette edge AA
+    Vec3 center = vec3(0.0, 0.15 + 0.08 * math.sin(t * 2.0), 0.0);
+    f32 radius = 0.72;
+    Vec3 oc = ro.sub(center);
+    f32 b = oc.dot(rd);
+    f32 c = oc.dot(oc) - radius * radius;
+    f32 disc = b * b - c;
+
+    if (disc > -0.02) {
+        f32 d_clamped = math.max_f(disc, 0.0);
+        f32 hit_t = -b - math.sqrt(d_clamped);
+        if (hit_t > 0.0) {
+            Vec3 hit_p = ro.add(rd.scale(hit_t));
+            Vec3 n = hit_p.sub(center).normalize();
+            f32 diff = math.max_f(n.dot(light_dir), 0.0);
+            Vec3 half_v = light_dir.sub(rd).normalize();
+            f32 spec = math.pow(math.max_f(n.dot(half_v), 0.0), 36.0);
+            f32 fresnel = math.pow(1.0 - math.max_f(n.dot(rd.neg()), 0.0), 3.0);
+            Vec3 base = vec3(0.24, 0.54, 0.96);
+            Vec3 sphere_col = base.scale(0.18 + 0.82 * diff)
+                .add(vec3(1.0, 1.0, 1.0).scale(spec * 0.65))
+                .add(vec3(0.4, 0.75, 1.0).scale(fresnel * 0.35));
+            f32 edge_aa = math.smoothstep(0.0, 0.025, disc);
+            col = col.lerp(sphere_col, edge_aa);
+        }
+    }
+    return col;
+}
+
+/// Real-time GPU-executed 3D raymarched sphere with 2x rotated AA and rounded corners.
+@ui_shader.fragment
+pub Vec4 sphere_3d(UiFragment inp, UiShaderParams* u) {
+    f32 du = 0.35 / math.max_f(u.size.x, 1.0);
+    f32 dv = 0.35 / math.max_f(u.size.y, 1.0);
+    Vec3 c0 = trace_sphere(vec2(inp.uv.x - du, inp.uv.y - dv), u.size, u.time);
+    Vec3 c1 = trace_sphere(vec2(inp.uv.x + du, inp.uv.y + dv), u.size, u.time);
+    Vec3 col = c0.add(c1).scale(0.5);
+    f32 mask = rounded_mask(inp.uv, u.size, u.corner_radius);
+    return vec4(col.x, col.y, col.z, u.opacity * mask);
+}
