@@ -1,0 +1,1187 @@
+/// A JMAP client (RFC 8620 core, RFC 8621 mail): session discovery, batched method calls with result
+/// references, typed helpers for mailboxes, emails, threads, identities and submission, and blob
+/// upload / download, over HTTPS with `std.json`.
+///
+/// Results are allocated in the `mut Allocator` each call takes (pass an arena).
+///
+/// ```vex no_run
+/// import std.mem.arena_allocator.ArenaAllocator;
+/// import std.mem.heap_allocator.HeapAllocator;
+/// import mail;
+///
+/// mut HeapAllocator heap = HeapAllocator {};
+/// mut ArenaAllocator arena = ArenaAllocator { child: &mut heap };
+/// defer arena.destroy();
+/// jmap.Options opts = jmap.Options {
+///     session_url: "https://api.fastmail.com/jmap/session",
+///     auth: mail.Auth.OAuth2 { user: "ada@example.com", token: "fmu1-..." },
+/// };
+/// mut jmap.Client c = jmap.Client.connect(&mut heap, &opts).unwrap();
+/// defer c.close();
+/// jmap.Mailbox[] boxes = c.mailboxes(&mut arena).unwrap();
+/// jmap.Query q = jmap.Query { filter_json: "{\"inMailbox\":\"inbox-id\"}", limit: 50 };
+/// jmap.QueryResult page = c.query_emails(&mut arena, &q).unwrap();
+/// jmap.Email[] emails = c.get_emails(&mut arena, page.ids, jmap.DEFAULT_PROPERTIES, false).unwrap();
+/// ```
+module mail.jmap;
+
+import std.core.*;
+import std.collections.list as lists;
+import std.collections.list.List;
+import std.encoding.url;
+import std.fmt;
+import std.json;
+import std.mem;
+import std.mem.Allocator;
+import std.mem.arena_allocator.ArenaAllocator;
+import std.string;
+import std.string.builder;
+import std.string.builder.StringBuilder;
+import std.time;
+import std.time.Duration;
+import mail;
+import mail.Address;
+import mail.Auth;
+import mail.Endpoint;
+import mail.MailError;
+import mail.Security;
+import mail.TlsOptions;
+import mail.mime;
+import mail.transport;
+import mail.transport.Conn;
+
+/// Capability URIs.
+pub string CORE = "urn:ietf:params:jmap:core";
+pub string MAIL = "urn:ietf:params:jmap:mail";
+pub string SUBMISSION = "urn:ietf:params:jmap:submission";
+
+/// Email properties `get_emails` asks for when the caller passes `DEFAULT_PROPERTIES`.
+pub string[13] DEFAULT_PROPERTIES = [
+    "id", "blobId", "threadId", "mailboxIds", "keywords", "from", "to", "cc", "subject",
+    "receivedAt", "size", "preview", "hasAttachment",
+];
+
+/// Largest HTTP response body the client accepts.
+pub usize MAX_BODY = 64 * 1024 * 1024;
+/// Bytes of error text a `Client` keeps for `error_text`.
+pub usize ERROR_CAP = 2048;
+
+/// How to reach a JMAP server.
+pub struct Options {
+    /// The session resource: `https://host/.well-known/jmap` or a provider's session URL.
+    pub string session_url;
+    /// HTTP Basic (`Auth.Password`) or Bearer (`Auth.OAuth2`) credentials.
+    pub Auth auth;
+    /// Certificate checking for `https://`.
+    pub TlsOptions tls;
+    /// Socket timeout; zero means 60 seconds.
+    pub Duration timeout;
+}
+
+/// The JMAP session (RFC 8620 section 2), with the primary mail account picked out.
+pub struct Session {
+    pub string username;
+    pub string api_url;
+    pub string download_url;
+    pub string upload_url;
+    pub string event_source_url;
+    /// Session state; when a response's `sessionState` differs, call `refresh_session`.
+    pub string state;
+    /// Primary account for `urn:ietf:params:jmap:mail`.
+    pub string account_id;
+    /// Primary account for `urn:ietf:params:jmap:submission` (empty without submission).
+    pub string submission_account_id;
+    pub u64 max_size_upload;
+    pub u64 max_calls_in_request;
+    pub u64 max_objects_in_get;
+}
+
+/// A mailbox (RFC 8621 section 2).
+pub struct Mailbox {
+    pub string id;
+    pub string name;
+    /// Parent mailbox id, empty at the top level.
+    pub string parent_id;
+    /// Role (`"inbox"`, `"sent"`, `"drafts"`, `"trash"`, `"junk"`, `"archive"`, ...), empty for none.
+    pub string role;
+    pub u64 sort_order;
+    pub u64 total_emails;
+    pub u64 unread_emails;
+    pub u64 total_threads;
+    pub u64 unread_threads;
+}
+
+/// An email (RFC 8621 section 4); properties not requested stay empty.
+pub struct Email {
+    pub string id;
+    pub string blob_id;
+    pub string thread_id;
+    /// Ids of the mailboxes holding the email.
+    pub string[] mailbox_ids;
+    /// Keywords set on it (`$seen`, `$flagged`, `$draft`, `$answered`, custom ones).
+    pub string[] keywords;
+    pub Address[] from;
+    pub Address[] to;
+    pub Address[] cc;
+    pub Address[] bcc;
+    pub Address[] reply_to;
+    pub string subject;
+    /// `receivedAt` as Unix seconds.
+    pub i64 received_at;
+    /// `sentAt` as Unix seconds (0 when absent).
+    pub i64 sent_at;
+    pub u64 size;
+    pub string preview;
+    pub bool has_attachment;
+    /// The text body when requested with `fetch_text` (parts joined by blank lines).
+    pub string text;
+}
+
+/// True when the email has `keyword` (e.g. `"$seen"`).
+pub bool has_keyword(Email* self, string keyword) {
+    for (k in self.keywords) {
+        if (string.eq_ignore_ascii_case(k, keyword)) return true;
+    }
+    return false;
+}
+
+/// An `Email/query` request.
+pub struct Query {
+    /// The `filter` as a JSON object (`{"inMailbox":"id","text":"invoice"}`); empty for none.
+    pub string filter_json;
+    /// The `sort` as a JSON array; empty sorts by `receivedAt`, newest first.
+    pub string sort_json;
+    pub i64 position;
+    /// Most ids to return; 0 lets the server choose.
+    pub u64 limit;
+    /// One email per thread.
+    pub bool collapse_threads;
+}
+
+/// The result of an `Email/query`.
+pub struct QueryResult {
+    pub string[] ids;
+    pub string query_state;
+    pub i64 position;
+    /// Total matches when the server computed it, else 0.
+    pub u64 total;
+}
+
+/// The result of a `Foo/changes` call.
+pub struct Changes {
+    pub string old_state;
+    pub string new_state;
+    /// More changes are waiting: call again with `new_state`.
+    pub bool has_more;
+    pub string[] created;
+    pub string[] updated;
+    pub string[] destroyed;
+}
+
+/// A thread: the ids of its emails, oldest first.
+pub struct Thread {
+    pub string id;
+    pub string[] email_ids;
+}
+
+/// A sending identity (RFC 8621 section 6).
+pub struct Identity {
+    pub string id;
+    pub string name;
+    pub string email;
+}
+
+/// An uploaded blob.
+pub struct Blob {
+    pub string blob_id;
+    pub string content_type;
+    pub u64 size;
+}
+
+/// A connected JMAP client. Create it with `Client.connect`, release it with `close`.
+pub struct Client {
+    mut Allocator alloc;
+    ArenaAllocator owned;
+    /// The current session.
+    pub Session session;
+    string auth_header;
+    string session_url;
+    TlsOptions tls;
+    Duration timeout;
+    Conn conn;
+    bool connected;
+    string conn_host;
+    u16 conn_port;
+    bool conn_tls;
+    mut u8[] error;
+    usize error_len;
+    u16 last_status;
+}
+
+// ----- HTTP -----
+
+/// Writes `n` in decimal into `buf`.
+string num_text(u64 n, mut u8[] buf) {
+    return fmt.bufprint(buf, "{}", [fmt.u(n)]);
+}
+
+/// The parts of an absolute `http(s)://` URL that a request needs.
+struct Target {
+    bool tls;
+    string host;
+    u16 port;
+    /// Path and query (`/jmap/api?x=1`), `/` when empty.
+    string path;
+}
+
+Result<Target, MailError> target_of(string text) {
+    url.Url u = url.parse(text) catch return err(MailError.Parse);
+    mut bool tls = false;
+    if (string.eq_ignore_ascii_case(u.scheme, "https")) {
+        tls = true;
+    } else if (!string.eq_ignore_ascii_case(u.scheme, "http")) {
+        return err(MailError.Parse);
+    }
+    if (u.host.len == 0) return err(MailError.Parse);
+    mut u16 port = 80;
+    if (tls) port = 443;
+    if (u.port.is_some()) port = u.port.unwrap();
+    // Path and query are one contiguous view of the input.
+    mut string path = u.path;
+    if (u.query.len > 0) {
+        usize start = (u.path.ptr as usize) - (text.ptr as usize);
+        usize qend = (u.query.ptr as usize) - (text.ptr as usize) + u.query.len;
+        if (u.path.len == 0) {
+            path = string.slice(text, start - 1, qend);
+        } else {
+            path = string.slice(text, start, qend);
+        }
+    }
+    if (path.len == 0) path = "/";
+    return ok(Target { tls: tls, host: u.host, port: port, path: path });
+}
+
+/// A received HTTP response; strings live in the allocator passed to `http`.
+struct HttpResponse {
+    u16 status;
+    string location;
+    string content_type;
+    string body;
+}
+
+/// Makes sure the connection goes to `t`'s host, reconnecting when needed.
+Status<MailError> ensure_conn(mut Client* self, Target* t) {
+    if (self.connected && self.conn.is_open() && self.conn_tls == t.tls && self.conn_port == t.port && self.conn_host == t.host) {
+        return Status.Ok;
+    }
+    self.drop_conn();
+    mut Security sec = Security.Plain;
+    if (t.tls) sec = Security.Tls;
+    Endpoint ep = Endpoint { host: t.host, port: t.port, security: sec, tls: self.tls, timeout: self.timeout };
+    self.conn = try Conn.open(self.alloc, &ep, t.port, t.port);
+    self.connected = true;
+    self.conn_host = try mail.dup(&mut self.owned, t.host);
+    self.conn_port = t.port;
+    self.conn_tls = t.tls;
+    return Status.Ok;
+}
+
+void drop_conn(mut Client* self) {
+    if (self.connected) self.conn.close();
+    self.connected = false;
+}
+
+/// Sends one request and reads the response, following up to 5 redirects. A request on a reused
+/// connection that the server had closed is retried once on a new connection.
+Result<HttpResponse, MailError> http(mut Client* self, mut Allocator alloc, string method, string target_url, string content_type, u8[] body) {
+    mut string current = target_url;
+    for (_ in 0..6) {
+        Target t = try target_of(current);
+        bool reused = self.connected && self.conn.is_open();
+        try self.ensure_conn(&t);
+        mut Result<HttpResponse, MailError> r = self.round_trip(alloc, method, &t, content_type, body);
+        if (r.is_err() && reused && is_stale(r.unwrap_err())) {
+            self.drop_conn();
+            try self.ensure_conn(&t);
+            r = self.round_trip(alloc, method, &t, content_type, body);
+        }
+        HttpResponse resp = try r;
+        bool redirect = resp.status == 301 || resp.status == 302 || resp.status == 303 || resp.status == 307 || resp.status == 308;
+        if (!redirect || resp.location.len == 0) return ok(resp);
+        current = try resolve_location(alloc, &t, resp.location);
+        // Never downgrade from HTTPS to HTTP.
+        Target next = try target_of(current);
+        if (t.tls && !next.tls) return err(MailError.Protocol);
+    }
+    return err(MailError.Protocol);
+}
+
+bool is_stale(MailError e) {
+    match (e) {
+        MailError.Closed => return true,
+        MailError.Io => return true,
+        else => return false,
+    }
+}
+
+/// Turns a `Location` value into an absolute URL.
+Result<string, MailError> resolve_location(mut Allocator alloc, Target* base, string loc) {
+    if (string.starts_with(loc, "http://") || string.starts_with(loc, "https://")) return ok(loc);
+    if (!string.starts_with(loc, "/")) return err(MailError.Protocol);
+    mut StringBuilder sb = builder.create(alloc);
+    if (base.tls) {
+        sb.append("https://") catch return err(MailError.OutOfMemory);
+    } else {
+        sb.append("http://") catch return err(MailError.OutOfMemory);
+    }
+    sb.append(base.host) catch return err(MailError.OutOfMemory);
+    mut u8[32] num = [];
+    sb.append(":") catch return err(MailError.OutOfMemory);
+    sb.append(num_text(base.port as u64, &mut num)) catch return err(MailError.OutOfMemory);
+    sb.append(loc) catch return err(MailError.OutOfMemory);
+    return ok(sb.finish());
+}
+
+/// Writes the request and reads the response on the current connection.
+Result<HttpResponse, MailError> round_trip(mut Client* self, mut Allocator alloc, string method, Target* t, string content_type, u8[] body) {
+    mut u8[32] num = [];
+    try self.conn.send(method);
+    try self.conn.send(" ");
+    try self.conn.send(t.path);
+    try self.conn.send(" HTTP/1.1\r\nHost: ");
+    try self.conn.send(t.host);
+    if ((t.tls && t.port != 443) || (!t.tls && t.port != 80)) {
+        try self.conn.send(":");
+        try self.conn.send(num_text(t.port as u64, &mut num));
+    }
+    try self.conn.send("\r\nAuthorization: ");
+    try self.conn.send(self.auth_header);
+    try self.conn.send("\r\nAccept: application/json\r\nUser-Agent: vex-mail/0.1\r\n");
+    if (body.len > 0 || method == "POST") {
+        try self.conn.send("Content-Type: ");
+        try self.conn.send(content_type);
+        try self.conn.send("\r\nContent-Length: ");
+        try self.conn.send(num_text(body.len as u64, &mut num));
+        try self.conn.send("\r\n");
+    }
+    try self.conn.send("\r\n");
+    try self.conn.send_bytes(body);
+    try self.conn.flush();
+    return read_http_response(&mut self.conn, alloc, method == "HEAD");
+}
+
+/// Reads a status line, headers and body (by `Content-Length`, chunked, or to the end).
+Result<HttpResponse, MailError> read_http_response(mut Conn* conn, mut Allocator alloc, bool head) {
+    mut HttpResponse resp = HttpResponse {};
+    mut i64 length = -1;
+    mut bool chunked = false;
+    mut bool close_after = false;
+    string status_line = try conn.read_line();
+    if (!string.starts_with(status_line, "HTTP/1.") || status_line.len < 12) return err(MailError.Protocol);
+    resp.status = (string.parse_u64(string.slice(status_line, 9, 12), 10) catch return err(MailError.Protocol)) as u16;
+    for (_ in 0..256) {
+        string line = try conn.read_line();
+        if (line.len == 0) break;
+        usize colon = string.find_byte(line, ':') catch continue;
+        string name = string.trim(string.slice(line, 0, colon));
+        string value = string.trim(string.slice(line, colon + 1, line.len));
+        if (string.eq_ignore_ascii_case(name, "Content-Length")) {
+            length = (string.parse_u64(value, 10) catch return err(MailError.Protocol)) as i64;
+        } else if (string.eq_ignore_ascii_case(name, "Transfer-Encoding")) {
+            chunked = string.contains(value, "chunked") || string.contains(value, "Chunked");
+        } else if (string.eq_ignore_ascii_case(name, "Connection")) {
+            close_after = string.eq_ignore_ascii_case(value, "close");
+        } else if (string.eq_ignore_ascii_case(name, "Location")) {
+            resp.location = try mail.dup(alloc, value);
+        } else if (string.eq_ignore_ascii_case(name, "Content-Type")) {
+            resp.content_type = try mail.dup(alloc, value);
+        }
+    }
+    mut StringBuilder body = builder.create(alloc);
+    bool no_body = head || resp.status == 204 || resp.status == 304 || resp.status < 200;
+    if (!no_body) {
+        if (chunked) {
+            try read_chunked(conn, &mut body);
+        } else if (length >= 0) {
+            if (length as usize > MAX_BODY) return err(MailError.TooLarge);
+            try conn.read_exact(&mut body, length as usize);
+        } else {
+            // Until the server closes the connection.
+            for (_ in 0..USIZE_MAX) {
+                var r = conn.read_exact(&mut body, 1);
+                if (r.is_err()) break;
+                if (body.len() > MAX_BODY) return err(MailError.TooLarge);
+            }
+            close_after = true;
+        }
+    }
+    resp.body = body.finish();
+    if (close_after) conn.close();
+    return ok(resp);
+}
+
+Status<MailError> read_chunked(mut Conn* conn, mut StringBuilder* body) {
+    for (_ in 0..USIZE_MAX) {
+        string size_line = try conn.read_line();
+        usize semi = string.find_byte(size_line, ';') ?? size_line.len;
+        u64 n = string.parse_u64(string.trim(string.slice(size_line, 0, semi)), 16) catch return Status.Err { error: MailError.Protocol };
+        if (n == 0) {
+            // Trailers up to the blank line.
+            for (_ in 0..256) {
+                string t = try conn.read_line();
+                if (t.len == 0) break;
+            }
+            return Status.Ok;
+        }
+        if (body.len() + n as usize > MAX_BODY) return Status.Err { error: MailError.TooLarge };
+        try conn.read_exact(body, n as usize);
+        _ = try conn.read_line();
+    }
+    return Status.Ok;
+}
+
+// ----- session -----
+
+/// Connects: fetches the session resource (following redirects such as `/.well-known/jmap`) and picks
+/// the primary mail account. `MailError.AuthFailed` on HTTP 401/403, `MailError.Unsupported` when the
+/// account has no mail capability.
+pub Result<Client, MailError> Client.connect(mut Allocator alloc, Options* opts) {
+    mut Duration timeout = opts.timeout;
+    if (timeout.as_ns() <= 0) timeout = time.from_secs(60);
+    mut u8[] error = mem.alloc_slice<u8>(alloc, ERROR_CAP) catch return err(MailError.OutOfMemory);
+    mut Client c = Client {
+        alloc: alloc,
+        owned: ArenaAllocator { child: alloc },
+        tls: opts.tls,
+        timeout: timeout,
+        error: error,
+    };
+    c.auth_header = c.make_auth(opts.auth) catch (e) {
+        c.close();
+        return err(e);
+    };
+    string url_copy = mail.dup(&mut c.owned, opts.session_url) catch (e) {
+        c.close();
+        return err(e);
+    };
+    c.session_url = url_copy;
+    c.load_session(url_copy) catch (e) {
+        c.close();
+        return err(e);
+    };
+    return ok(c);
+}
+
+Result<string, MailError> make_auth(mut Client* self, Auth auth) {
+    mut StringBuilder sb = builder.create(&mut self.owned);
+    match (auth) {
+        Auth.Password { user, password } => {
+            mut StringBuilder raw = builder.create(ctx.allocator);
+            defer raw.destroy();
+            raw.append(user) catch return err(MailError.OutOfMemory);
+            raw.append(":") catch return err(MailError.OutOfMemory);
+            raw.append(password) catch return err(MailError.OutOfMemory);
+            sb.append("Basic ") catch return err(MailError.OutOfMemory);
+            try transport.append_base64(&mut sb, string.as_bytes(raw.view()));
+        }
+        Auth.OAuth2 { token } => {
+            sb.append("Bearer ") catch return err(MailError.OutOfMemory);
+            sb.append(token) catch return err(MailError.OutOfMemory);
+        }
+    }
+    return ok(sb.finish());
+}
+
+/// Fetches the session again (after a response reported a new `sessionState`).
+pub Status<MailError> refresh_session(mut Client* self) {
+    return self.load_session(self.session_url);
+}
+
+Status<MailError> load_session(mut Client* self, string session_url) {
+    mut ArenaAllocator tmp = ArenaAllocator { child: self.alloc };
+    defer tmp.destroy();
+    u8[] empty = string.as_bytes("");
+    HttpResponse resp = try self.http(&mut tmp, "GET", session_url, "", empty);
+    try self.check_status(&resp);
+    json.Value root = json.parse(&mut tmp, resp.body) catch return Status.Err { error: MailError.Protocol };
+    mut Session s = Session {};
+    s.username = try self.keep(&root, "username");
+    s.api_url = try self.keep(&root, "apiUrl");
+    s.download_url = try self.keep(&root, "downloadUrl");
+    s.upload_url = try self.keep(&root, "uploadUrl");
+    s.event_source_url = try self.keep(&root, "eventSourceUrl");
+    s.state = try self.keep(&root, "state");
+    json.Value* primary = root.get("primaryAccounts");
+    s.account_id = try mail.dup(&mut self.owned, primary.get(MAIL).as_str() ?? "");
+    s.submission_account_id = try mail.dup(&mut self.owned, primary.get(SUBMISSION).as_str() ?? "");
+    json.Value* core_caps = root.get("capabilities").get(CORE);
+    s.max_size_upload = (core_caps.get("maxSizeUpload").as_i64() ?? 0) as u64;
+    s.max_calls_in_request = (core_caps.get("maxCallsInRequest").as_i64() ?? 0) as u64;
+    s.max_objects_in_get = (core_caps.get("maxObjectsInGet").as_i64() ?? 0) as u64;
+    if (s.api_url.len == 0) return Status.Err { error: MailError.Protocol };
+    if (s.account_id.len == 0) return Status.Err { error: MailError.Unsupported };
+    self.session = s;
+    return Status.Ok;
+}
+
+/// Copies string member `key` of `obj` into the client's own memory.
+Result<string, MailError> keep(mut Client* self, json.Value* obj, string key) {
+    return mail.dup(&mut self.owned, obj.get(key).as_str() ?? "");
+}
+
+/// Maps an HTTP error status to a `MailError`, keeping the problem details for `error_text`.
+Status<MailError> check_status(mut Client* self, HttpResponse* resp) {
+    self.last_status = resp.status;
+    if (resp.status >= 200 && resp.status < 300) return Status.Ok;
+    self.keep_error(resp.body);
+    if (resp.status == 401 || resp.status == 403) return Status.Err { error: MailError.AuthFailed };
+    if (resp.status == 413) return Status.Err { error: MailError.TooLarge };
+    return Status.Err { error: MailError.Rejected };
+}
+
+void keep_error(mut Client* self, string text) {
+    usize n = min(text.len, self.error.len);
+    for (i in 0..n) { self.error[i] = text[i]; }
+    self.error_len = n;
+}
+
+/// Why the last call failed: the method error type (`"stateMismatch"`, `"notFound"`, ...) or the HTTP
+/// problem details.
+pub string error_text(Client* self) {
+    return string.from_bytes(self.error[0..self.error_len]);
+}
+
+/// Closes the connection and frees the session. Safe to call twice.
+pub void close(mut Client* self) {
+    if (self.error.len == 0) return;
+    self.drop_conn();
+    self.owned.destroy();
+    mem.free_slice(self.alloc, self.error);
+    self.error = @slice(self.error.ptr, 0);
+}
+
+// ----- method calls -----
+
+/// A batch of method calls for one request. Call `i` (from 0) gets the id `"c<i>"`, which later calls
+/// in the batch can reference (`{"#ids":{"resultOf":"c0","name":"Email/query","path":"/ids"}}`).
+pub struct Batch {
+    StringBuilder calls;
+    usize count;
+    bool submission;
+}
+
+/// An empty batch using `alloc` for its text.
+pub Batch Batch.create(mut Allocator alloc) {
+    return Batch { calls: builder.create(alloc) };
+}
+
+/// Frees the batch.
+pub void destroy(mut Batch* self) {
+    self.calls.destroy();
+}
+
+/// Adds the call `method` with arguments `args_json` (a JSON object; `accountId` must be included)
+/// and returns its index. Methods of `EmailSubmission` / `Identity` add the submission capability.
+pub Result<usize, MailError> add(mut Batch* self, string method, string args_json) {
+    if (string.starts_with(method, "EmailSubmission/") || string.starts_with(method, "Identity/")) self.submission = true;
+    mut u8[32] num = [];
+    if (self.count > 0) self.calls.append(",") catch return err(MailError.OutOfMemory);
+    self.calls.append("[") catch return err(MailError.OutOfMemory);
+    try append_json_string(&mut self.calls, method);
+    self.calls.append(",") catch return err(MailError.OutOfMemory);
+    self.calls.append(args_json) catch return err(MailError.OutOfMemory);
+    self.calls.append(",\"c") catch return err(MailError.OutOfMemory);
+    self.calls.append(num_text(self.count as u64, &mut num)) catch return err(MailError.OutOfMemory);
+    self.calls.append("\"]") catch return err(MailError.OutOfMemory);
+    self.count += 1;
+    return ok(self.count - 1);
+}
+
+/// Appends `s` as a JSON string literal.
+pub Status<MailError> append_json_string(mut StringBuilder* out, string s) {
+    mut json.Writer w = json.writer(out, 0);
+    w.write_string(s);
+    w.status() catch return Status.Err { error: MailError.OutOfMemory };
+    return Status.Ok;
+}
+
+/// Sends `batch` and returns the `methodResponses` array (allocated in `alloc`). Fails with
+/// `MailError.Rejected` when any call returned an `error` response (its `type` is kept for
+/// `error_text`).
+pub Result<json.Value, MailError> send(mut Client* self, mut Allocator alloc, Batch* batch) {
+    mut StringBuilder req = builder.create(alloc);
+    req.append("{\"using\":[\"urn:ietf:params:jmap:core\",\"urn:ietf:params:jmap:mail\"") catch return err(MailError.OutOfMemory);
+    if (batch.submission) req.append(",\"urn:ietf:params:jmap:submission\"") catch return err(MailError.OutOfMemory);
+    req.append("],\"methodCalls\":[") catch return err(MailError.OutOfMemory);
+    req.append(batch.calls.view()) catch return err(MailError.OutOfMemory);
+    req.append("]}") catch return err(MailError.OutOfMemory);
+    HttpResponse resp = try self.http(alloc, "POST", self.session.api_url, "application/json", string.as_bytes(req.view()));
+    try self.check_status(&resp);
+    json.Value root = json.parse(alloc, resp.body) catch return err(MailError.Protocol);
+    json.Value* responses = root.get("methodResponses");
+    for (r in responses.items()) {
+        if ((r.at(0).as_str() ?? "") == "error") {
+            self.keep_error(r.at(1).get("type").as_str() ?? "error");
+            return err(MailError.Rejected);
+        }
+    }
+    return ok(*responses);
+}
+
+/// Returns the arguments of the response to call `index` of a batch (a JSON null when missing).
+pub json.Value* response_args(json.Value* responses, usize index) {
+    mut u8[32] num = [];
+    mut u8[40] id_buf = [];
+    id_buf[0] = 'c';
+    string digits = num_text(index as u64, &mut num);
+    for (i, d in digits) { id_buf[i + 1] = d; }
+    string id = string.from_bytes(id_buf[0..digits.len + 1]);
+    for (i in 0..responses.len()) {
+        json.Value* r = responses.at(i);
+        if ((r.at(2).as_str() ?? "") == id) return r.at(1);
+    }
+    return responses.at(responses.len());
+}
+
+/// Runs a single call and returns its response arguments.
+Result<json.Value*, MailError> call_one(mut Client* self, mut Allocator alloc, string method, string args) {
+    mut Batch b = Batch.create(alloc);
+    _ = try b.add(method, args);
+    json.Value responses = try self.send(alloc, &b);
+    mut json.Value* holder = mem.create<json.Value>(alloc) catch return err(MailError.OutOfMemory);
+    *holder = responses;
+    return ok(response_args(holder, 0));
+}
+
+/// Starts a JSON arguments object with `accountId`.
+Status<MailError> begin_args(Client* self, mut StringBuilder* sb, bool submission) {
+    sb.append("{\"accountId\":") catch return Status.Err { error: MailError.OutOfMemory };
+    if (submission && self.session.submission_account_id.len > 0) {
+        return append_json_string(sb, self.session.submission_account_id);
+    }
+    return append_json_string(sb, self.session.account_id);
+}
+
+Status<MailError> append_string_array(mut StringBuilder* sb, string[] items) {
+    sb.append("[") catch return Status.Err { error: MailError.OutOfMemory };
+    for (i, s in items) {
+        if (i > 0) sb.append(",") catch return Status.Err { error: MailError.OutOfMemory };
+        try append_json_string(sb, s);
+    }
+    sb.append("]") catch return Status.Err { error: MailError.OutOfMemory };
+    return Status.Ok;
+}
+
+Status<MailError> raw(mut StringBuilder* sb, string s) {
+    sb.append(s) catch return Status.Err { error: MailError.OutOfMemory };
+    return Status.Ok;
+}
+
+// ----- JSON to typed values -----
+
+string str_of(json.Value* v, string key) {
+    return v.get(key).as_str() ?? "";
+}
+
+u64 u64_of(json.Value* v, string key) {
+    i64 n = v.get(key).as_i64() ?? 0;
+    if (n < 0) return 0;
+    return n as u64;
+}
+
+Result<string[], MailError> string_list(mut Allocator alloc, json.Value* arr) {
+    mut List<string> out = lists.create<string>(alloc);
+    for (it in arr.items()) {
+        out.push(it.as_str() ?? "") catch return err(MailError.OutOfMemory);
+    }
+    string[] items = out.take_items() catch return err(MailError.OutOfMemory);
+    return ok(items);
+}
+
+/// The keys of an object whose values are `true` (`mailboxIds`, `keywords`).
+Result<string[], MailError> true_keys(mut Allocator alloc, json.Value* obj) {
+    mut List<string> out = lists.create<string>(alloc);
+    for (m in obj.members()) {
+        if (m.value.as_bool() ?? false) out.push(m.key) catch return err(MailError.OutOfMemory);
+    }
+    string[] items = out.take_items() catch return err(MailError.OutOfMemory);
+    return ok(items);
+}
+
+Result<Address[], MailError> addresses(mut Allocator alloc, json.Value* arr) {
+    mut List<Address> out = lists.create<Address>(alloc);
+    for (it in arr.items()) {
+        out.push(Address { name: str_of(&it, "name"), addr: str_of(&it, "email") }) catch return err(MailError.OutOfMemory);
+    }
+    Address[] items = out.take_items() catch return err(MailError.OutOfMemory);
+    return ok(items);
+}
+
+/// Parses an RFC 3339 date-time (`2014-10-30T14:12:00Z`, `2014-10-30T06:12:00-08:00`, optional
+/// fraction) into Unix seconds.
+pub Option<i64> parse_utc_date(string s) {
+    if (s.len < 19 || s[4] != '-' || s[7] != '-' || (s[10] != 'T' && s[10] != 't') || s[13] != ':' || s[16] != ':') return none();
+    i64 y = string.parse_i64(string.slice(s, 0, 4), 10) catch return none();
+    i64 mo = string.parse_i64(string.slice(s, 5, 7), 10) catch return none();
+    i64 d = string.parse_i64(string.slice(s, 8, 10), 10) catch return none();
+    i64 h = string.parse_i64(string.slice(s, 11, 13), 10) catch return none();
+    i64 mi = string.parse_i64(string.slice(s, 14, 16), 10) catch return none();
+    i64 se = string.parse_i64(string.slice(s, 17, 19), 10) catch return none();
+    if (mo < 1 || mo > 12 || d < 1 || d > 31 || h > 23 || mi > 59 || se > 60) return none();
+    mut usize i = 19;
+    if (i < s.len && s[i] == '.') {
+        i += 1;
+        while (i < s.len && s[i] >= '0' && s[i] <= '9') { i += 1; }
+    }
+    mut i64 offset = 0;
+    if (i < s.len && (s[i] == '+' || s[i] == '-') && i + 6 <= s.len) {
+        i64 oh = string.parse_i64(string.slice(s, i + 1, i + 3), 10) catch return none();
+        i64 om = string.parse_i64(string.slice(s, i + 4, i + 6), 10) catch return none();
+        offset = oh * 3600 + om * 60;
+        if (s[i] == '-') offset = 0 - offset;
+    }
+    return some(mime.days_from_civil(y, mo, d) * 86400 + h * 3600 + mi * 60 + se - offset);
+}
+
+Result<Email, MailError> email_of(mut Allocator alloc, json.Value* v, bool fetch_text) {
+    mut Email e = Email {
+        id: str_of(v, "id"),
+        blob_id: str_of(v, "blobId"),
+        thread_id: str_of(v, "threadId"),
+        mailbox_ids: try true_keys(alloc, v.get("mailboxIds")),
+        keywords: try true_keys(alloc, v.get("keywords")),
+        from: try addresses(alloc, v.get("from")),
+        to: try addresses(alloc, v.get("to")),
+        cc: try addresses(alloc, v.get("cc")),
+        bcc: try addresses(alloc, v.get("bcc")),
+        reply_to: try addresses(alloc, v.get("replyTo")),
+        subject: str_of(v, "subject"),
+        received_at: parse_utc_date(str_of(v, "receivedAt")) ?? 0,
+        sent_at: parse_utc_date(str_of(v, "sentAt")) ?? 0,
+        size: u64_of(v, "size"),
+        preview: str_of(v, "preview"),
+        has_attachment: v.get("hasAttachment").as_bool() ?? false,
+    };
+    if (fetch_text) {
+        mut StringBuilder sb = builder.create(alloc);
+        json.Value* values = v.get("bodyValues");
+        for (part in v.get("textBody").items()) {
+            string pid = str_of(&part, "partId");
+            if (pid.len == 0) continue;
+            if (sb.len() > 0) sb.append("\n\n") catch return err(MailError.OutOfMemory);
+            sb.append(str_of(values.get(pid), "value")) catch return err(MailError.OutOfMemory);
+        }
+        e.text = sb.finish();
+    }
+    return ok(e);
+}
+
+// ----- typed helpers -----
+
+/// All mailboxes of the account (`Mailbox/get`).
+pub Result<Mailbox[], MailError> mailboxes(mut Client* self, mut Allocator alloc) {
+    mut StringBuilder args = builder.create(alloc);
+    try self.begin_args(&mut args, false);
+    try raw(&mut args, ",\"ids\":null}");
+    json.Value* res = try self.call_one(alloc, "Mailbox/get", args.view());
+    mut List<Mailbox> out = lists.create<Mailbox>(alloc);
+    for (m in res.get("list").items()) {
+        out.push(Mailbox {
+            id: str_of(&m, "id"),
+            name: str_of(&m, "name"),
+            parent_id: str_of(&m, "parentId"),
+            role: str_of(&m, "role"),
+            sort_order: u64_of(&m, "sortOrder"),
+            total_emails: u64_of(&m, "totalEmails"),
+            unread_emails: u64_of(&m, "unreadEmails"),
+            total_threads: u64_of(&m, "totalThreads"),
+            unread_threads: u64_of(&m, "unreadThreads"),
+        }) catch return err(MailError.OutOfMemory);
+    }
+    Mailbox[] items = out.take_items() catch return err(MailError.OutOfMemory);
+    return ok(items);
+}
+
+/// Appends the `Email/query` arguments of `q` (without the closing brace).
+Status<MailError> query_args(Client* self, mut StringBuilder* args, Query* q) {
+    try self.begin_args(args, false);
+    if (q.filter_json.len > 0) {
+        try raw(args, ",\"filter\":");
+        try raw(args, q.filter_json);
+    }
+    try raw(args, ",\"sort\":");
+    if (q.sort_json.len > 0) {
+        try raw(args, q.sort_json);
+    } else {
+        try raw(args, "[{\"property\":\"receivedAt\",\"isAscending\":false}]");
+    }
+    mut u8[32] num = [];
+    if (q.position != 0) {
+        try raw(args, ",\"position\":");
+        if (q.position < 0) try raw(args, "-");
+        mut i64 p = q.position;
+        if (p < 0) p = 0 - p;
+        try raw(args, num_text(p as u64, &mut num));
+    }
+    if (q.limit > 0) {
+        try raw(args, ",\"limit\":");
+        try raw(args, num_text(q.limit, &mut num));
+    }
+    if (q.collapse_threads) try raw(args, ",\"collapseThreads\":true");
+    return raw(args, ",\"calculateTotal\":true");
+}
+
+Result<QueryResult, MailError> query_result(mut Allocator alloc, json.Value* res) {
+    return ok(QueryResult {
+        ids: try string_list(alloc, res.get("ids")),
+        query_state: str_of(res, "queryState"),
+        position: res.get("position").as_i64() ?? 0,
+        total: u64_of(res, "total"),
+    });
+}
+
+/// Finds email ids (`Email/query`).
+pub Result<QueryResult, MailError> query_emails(mut Client* self, mut Allocator alloc, Query* q) {
+    mut StringBuilder args = builder.create(alloc);
+    try self.query_args(&mut args, q);
+    try raw(&mut args, "}");
+    json.Value* res = try self.call_one(alloc, "Email/query", args.view());
+    return query_result(alloc, res);
+}
+
+/// Appends `Email/get` options: properties and, with `fetch_text`, the text body values.
+Status<MailError> get_options(mut StringBuilder* args, string[] properties, bool fetch_text) {
+    try raw(args, ",\"properties\":");
+    try raw(args, "[");
+    for (i, p in properties) {
+        if (i > 0) try raw(args, ",");
+        try append_json_string(args, p);
+    }
+    if (fetch_text) try raw(args, ",\"textBody\",\"bodyValues\"],\"fetchTextBodyValues\":true}");
+    if (!fetch_text) try raw(args, "]}");
+    return Status.Ok;
+}
+
+/// Loads emails by id (`Email/get`) with the given `properties` (see `DEFAULT_PROPERTIES`); with
+/// `fetch_text` each email's `text` holds its plain-text body.
+pub Result<Email[], MailError> get_emails(mut Client* self, mut Allocator alloc, string[] ids, string[] properties, bool fetch_text) {
+    mut StringBuilder args = builder.create(alloc);
+    try self.begin_args(&mut args, false);
+    try raw(&mut args, ",\"ids\":");
+    try append_string_array(&mut args, ids);
+    try get_options(&mut args, properties, fetch_text);
+    json.Value* res = try self.call_one(alloc, "Email/get", args.view());
+    return emails_of(alloc, res, fetch_text);
+}
+
+Result<Email[], MailError> emails_of(mut Allocator alloc, json.Value* res, bool fetch_text) {
+    mut List<Email> out = lists.create<Email>(alloc);
+    for (v in res.get("list").items()) {
+        Email e = try email_of(alloc, &v, fetch_text);
+        out.push(e) catch return err(MailError.OutOfMemory);
+    }
+    Email[] items = out.take_items() catch return err(MailError.OutOfMemory);
+    return ok(items);
+}
+
+/// A page of emails: `Email/query` and `Email/get` in one request (the get references the query's ids).
+pub struct Page {
+    pub QueryResult query;
+    pub Email[] emails;
+}
+
+/// Runs `q` and loads the matching emails in one round trip.
+pub Result<Page, MailError> query_and_get(mut Client* self, mut Allocator alloc, Query* q, string[] properties, bool fetch_text) {
+    mut Batch b = Batch.create(alloc);
+    mut StringBuilder qa = builder.create(alloc);
+    try self.query_args(&mut qa, q);
+    try raw(&mut qa, "}");
+    _ = try b.add("Email/query", qa.view());
+    mut StringBuilder ga = builder.create(alloc);
+    try self.begin_args(&mut ga, false);
+    try raw(&mut ga, ",\"#ids\":{\"resultOf\":\"c0\",\"name\":\"Email/query\",\"path\":\"/ids\"}");
+    try get_options(&mut ga, properties, fetch_text);
+    _ = try b.add("Email/get", ga.view());
+    json.Value responses = try self.send(alloc, &b);
+    QueryResult qr = try query_result(alloc, response_args(&responses, 0));
+    Email[] emails = try emails_of(alloc, response_args(&responses, 1), fetch_text);
+    return ok(Page { query: qr, emails: emails });
+}
+
+/// What changed since `since_state` for `type_name` (`"Email"`, `"Mailbox"`, `"Thread"`), at most
+/// `max_changes` ids (0 = server default).
+pub Result<Changes, MailError> changes(mut Client* self, mut Allocator alloc, string type_name, string since_state, u64 max_changes) {
+    mut StringBuilder args = builder.create(alloc);
+    try self.begin_args(&mut args, false);
+    try raw(&mut args, ",\"sinceState\":");
+    try append_json_string(&mut args, since_state);
+    if (max_changes > 0) {
+        mut u8[32] num = [];
+        try raw(&mut args, ",\"maxChanges\":");
+        try raw(&mut args, num_text(max_changes, &mut num));
+    }
+    try raw(&mut args, "}");
+    mut StringBuilder method = builder.create(alloc);
+    try raw(&mut method, type_name);
+    try raw(&mut method, "/changes");
+    json.Value* res = try self.call_one(alloc, method.view(), args.view());
+    return ok(Changes {
+        old_state: str_of(res, "oldState"),
+        new_state: str_of(res, "newState"),
+        has_more: res.get("hasMoreChanges").as_bool() ?? false,
+        created: try string_list(alloc, res.get("created")),
+        updated: try string_list(alloc, res.get("updated")),
+        destroyed: try string_list(alloc, res.get("destroyed")),
+    });
+}
+
+/// Applies a JSON `update` patch (`{"keywords/$seen":true}`) to each email in `ids` (`Email/set`).
+/// `MailError.Rejected` when the server refuses any of them.
+pub Status<MailError> update_emails(mut Client* self, mut Allocator alloc, string[] ids, string patch_json) {
+    mut StringBuilder args = builder.create(alloc);
+    try self.begin_args(&mut args, false);
+    try raw(&mut args, ",\"update\":{");
+    for (i, id in ids) {
+        if (i > 0) try raw(&mut args, ",");
+        try append_json_string(&mut args, id);
+        try raw(&mut args, ":");
+        try raw(&mut args, patch_json);
+    }
+    try raw(&mut args, "}}");
+    json.Value* res = try self.call_one(alloc, "Email/set", args.view());
+    return self.check_set(res, "notUpdated");
+}
+
+/// Fails with `MailError.Rejected` when the `Foo/set` response lists failures under `key`.
+Status<MailError> check_set(mut Client* self, json.Value* res, string key) {
+    json.Value* failed = res.get(key);
+    if (failed.len() == 0) return Status.Ok;
+    Member0 first = Member0 { m: failed.members()[0] };
+    self.keep_error(str_of(&first.m.value, "type"));
+    return Status.Err { error: MailError.Rejected };
+}
+
+struct Member0 {
+    json.Member m;
+}
+
+/// Sets (`on`) or clears keyword `keyword` (`"$seen"`, `"$flagged"`) on the emails `ids`.
+pub Status<MailError> set_keyword(mut Client* self, mut Allocator alloc, string[] ids, string keyword, bool on) {
+    mut StringBuilder patch = builder.create(alloc);
+    try raw(&mut patch, "{");
+    mut StringBuilder path = builder.create(alloc);
+    try raw(&mut path, "keywords/");
+    try raw(&mut path, keyword);
+    try append_json_string(&mut patch, path.view());
+    if (on) {
+        try raw(&mut patch, ":true}");
+    } else {
+        try raw(&mut patch, ":null}");
+    }
+    return self.update_emails(alloc, ids, patch.view());
+}
+
+/// Moves the emails `ids` from mailbox `from_id` to `to_id`.
+pub Status<MailError> move_emails(mut Client* self, mut Allocator alloc, string[] ids, string from_id, string to_id) {
+    mut StringBuilder patch = builder.create(alloc);
+    mut StringBuilder p1 = builder.create(alloc);
+    try raw(&mut p1, "mailboxIds/");
+    try raw(&mut p1, from_id);
+    mut StringBuilder p2 = builder.create(alloc);
+    try raw(&mut p2, "mailboxIds/");
+    try raw(&mut p2, to_id);
+    try raw(&mut patch, "{");
+    try append_json_string(&mut patch, p1.view());
+    try raw(&mut patch, ":null,");
+    try append_json_string(&mut patch, p2.view());
+    try raw(&mut patch, ":true}");
+    return self.update_emails(alloc, ids, patch.view());
+}
+
+/// Permanently deletes the emails `ids`.
+pub Status<MailError> destroy_emails(mut Client* self, mut Allocator alloc, string[] ids) {
+    mut StringBuilder args = builder.create(alloc);
+    try self.begin_args(&mut args, false);
+    try raw(&mut args, ",\"destroy\":");
+    try append_string_array(&mut args, ids);
+    try raw(&mut args, "}");
+    json.Value* res = try self.call_one(alloc, "Email/set", args.view());
+    return self.check_set(res, "notDestroyed");
+}
+
+/// Loads threads by id (`Thread/get`).
+pub Result<Thread[], MailError> threads(mut Client* self, mut Allocator alloc, string[] ids) {
+    mut StringBuilder args = builder.create(alloc);
+    try self.begin_args(&mut args, false);
+    try raw(&mut args, ",\"ids\":");
+    try append_string_array(&mut args, ids);
+    try raw(&mut args, "}");
+    json.Value* res = try self.call_one(alloc, "Thread/get", args.view());
+    mut List<Thread> out = lists.create<Thread>(alloc);
+    for (t in res.get("list").items()) {
+        out.push(Thread { id: str_of(&t, "id"), email_ids: try string_list(alloc, t.get("emailIds")) }) catch return err(MailError.OutOfMemory);
+    }
+    Thread[] items = out.take_items() catch return err(MailError.OutOfMemory);
+    return ok(items);
+}
+
+/// The sending identities (`Identity/get`, needs the submission capability).
+pub Result<Identity[], MailError> identities(mut Client* self, mut Allocator alloc) {
+    mut StringBuilder args = builder.create(alloc);
+    try self.begin_args(&mut args, true);
+    try raw(&mut args, ",\"ids\":null}");
+    json.Value* res = try self.call_one(alloc, "Identity/get", args.view());
+    mut List<Identity> out = lists.create<Identity>(alloc);
+    for (it in res.get("list").items()) {
+        out.push(Identity { id: str_of(&it, "id"), name: str_of(&it, "name"), email: str_of(&it, "email") }) catch return err(MailError.OutOfMemory);
+    }
+    Identity[] items = out.take_items() catch return err(MailError.OutOfMemory);
+    return ok(items);
+}
+
+/// Replaces `{name}` in a URL template with `value`, percent-encoded.
+Status<MailError> expand(mut StringBuilder* out, string template, string[] names, string[] values) {
+    mut usize i = 0;
+    while (i < template.len) {
+        if (template[i] == '{') {
+            usize close = string.find_byte(string.slice(template, i, template.len), '}') ?? 0;
+            if (close > 0) {
+                string name = string.slice(template, i + 1, i + close);
+                mut bool done = false;
+                for (k, n in names) {
+                    if (!done && n == name) {
+                        url.append_encoded(out, values[k]) catch return Status.Err { error: MailError.OutOfMemory };
+                        done = true;
+                    }
+                }
+                if (done) {
+                    i += close + 1;
+                    continue;
+                }
+            }
+        }
+        out.append_byte(template[i]) catch return Status.Err { error: MailError.OutOfMemory };
+        i += 1;
+    }
+    return Status.Ok;
+}
+
+/// Uploads `data` as a blob (RFC 8620 section 6.1).
+pub Result<Blob, MailError> upload(mut Client* self, mut Allocator alloc, string content_type, u8[] data) {
+    if (self.session.max_size_upload > 0 && data.len as u64 > self.session.max_size_upload) return err(MailError.TooLarge);
+    mut StringBuilder target = builder.create(alloc);
+    string[1] names = ["accountId"];
+    string[1] values = [self.session.account_id];
+    try expand(&mut target, self.session.upload_url, &names, &values);
+    HttpResponse resp = try self.http(alloc, "POST", target.view(), content_type, data);
+    try self.check_status(&resp);
+    json.Value root = json.parse(alloc, resp.body) catch return err(MailError.Protocol);
+    return ok(Blob { blob_id: str_of(&root, "blobId"), content_type: str_of(&root, "type"), size: u64_of(&root, "size") });
+}
+
+/// Downloads blob `blob_id` (RFC 8620 section 6.2); `name` and `content_type` fill the URL template.
+pub Result<string, MailError> download(mut Client* self, mut Allocator alloc, string blob_id, string name, string content_type) {
+    mut StringBuilder target = builder.create(alloc);
+    string[4] names = ["accountId", "blobId", "name", "type"];
+    string[4] values = [self.session.account_id, blob_id, name, content_type];
+    try expand(&mut target, self.session.download_url, &names, &values);
+    u8[] empty = string.as_bytes("");
+    HttpResponse resp = try self.http(alloc, "GET", target.view(), "", empty);
+    try self.check_status(&resp);
+    return ok(resp.body);
+}
+
+/// Imports an uploaded RFC 5322 message (`Email/import`) into `mailbox_ids` with `keywords` and
+/// returns the new email id.
+pub Result<string, MailError> import_email(mut Client* self, mut Allocator alloc, string blob_id, string[] mailbox_ids, string[] keywords) {
+    mut StringBuilder args = builder.create(alloc);
+    try self.begin_args(&mut args, false);
+    try raw(&mut args, ",\"emails\":{\"e0\":{\"blobId\":");
+    try append_json_string(&mut args, blob_id);
+    try raw(&mut args, ",\"mailboxIds\":{");
+    for (i, m in mailbox_ids) {
+        if (i > 0) try raw(&mut args, ",");
+        try append_json_string(&mut args, m);
+        try raw(&mut args, ":true");
+    }
+    try raw(&mut args, "},\"keywords\":{");
+    for (i, k in keywords) {
+        if (i > 0) try raw(&mut args, ",");
+        try append_json_string(&mut args, k);
+        try raw(&mut args, ":true");
+    }
+    try raw(&mut args, "}}}}");
+    json.Value* res = try self.call_one(alloc, "Email/import", args.view());
+    try self.check_set(res, "notCreated");
+    string id = str_of(res.get("created").get("e0"), "id");
+    if (id.len == 0) return err(MailError.Protocol);
+    return ok(id);
+}
+
+/// Sends `draft`: renders it, uploads and imports it into `mailbox_id` (usually the Sent or Drafts
+/// mailbox) as `$seen`, and submits it with identity `identity_id` (`EmailSubmission/set`) in the
+/// same request. Envelope recipients are `to`, `cc` and `bcc`. Returns the submission id.
+pub Result<string, MailError> submit(mut Client* self, mut Allocator alloc, mime.Draft* draft, string identity_id, string mailbox_id) {
+    mut StringBuilder msg = builder.create(alloc);
+    try mime.render(draft, &mut msg);
+    Blob blob = try self.upload(alloc, "message/rfc822", string.as_bytes(msg.view()));
+    string[1] boxes = [mailbox_id];
+    string[1] kws = ["$seen"];
+    string email_id = try self.import_email(alloc, blob.blob_id, &boxes, &kws);
+    mut StringBuilder args = builder.create(alloc);
+    try self.begin_args(&mut args, true);
+    try raw(&mut args, ",\"create\":{\"s0\":{\"identityId\":");
+    try append_json_string(&mut args, identity_id);
+    try raw(&mut args, ",\"emailId\":");
+    try append_json_string(&mut args, email_id);
+    try raw(&mut args, ",\"envelope\":{\"mailFrom\":{\"email\":");
+    try append_json_string(&mut args, draft.from.addr);
+    try raw(&mut args, "},\"rcptTo\":[");
+    mut bool first = true;
+    Address[][3] groups = [draft.to, draft.cc, draft.bcc];
+    for (g in groups) {
+        for (a in g) {
+            if (!first) try raw(&mut args, ",");
+            try raw(&mut args, "{\"email\":");
+            try append_json_string(&mut args, a.addr);
+            try raw(&mut args, "}");
+            first = false;
+        }
+    }
+    try raw(&mut args, "]}}}}");
+    json.Value* res = try self.call_one(alloc, "EmailSubmission/set", args.view());
+    try self.check_set(res, "notCreated");
+    string id = str_of(res.get("created").get("s0"), "id");
+    if (id.len == 0) return err(MailError.Protocol);
+    return ok(id);
+}
+
+test "UTCDate parsing" {
+    assert_eq(parse_utc_date("1970-01-01T00:00:00Z").unwrap(), 0 as i64);
+    assert_eq(parse_utc_date("2014-10-30T14:12:00Z").unwrap(), 1414678320 as i64);
+    assert_eq(parse_utc_date("2014-10-30T06:12:00.123-08:00").unwrap(), 1414678320 as i64);
+    assert(parse_utc_date("2014-13-30T06:12:00Z").is_none());
+    assert(parse_utc_date("yesterday").is_none());
+}
+
+test "URL targets keep path and query" {
+    Target t = target_of("https://jmap.example.com/download/a/b?accept=x").unwrap();
+    assert(t.tls);
+    assert_eq(t.port, 443 as u16);
+    assert_eq(t.path, "/download/a/b?accept=x");
+    Target p = target_of("http://127.0.0.1:8080").unwrap();
+    assert(!p.tls);
+    assert_eq(p.port, 8080 as u16);
+    assert_eq(p.path, "/");
+    var bad = target_of("ftp://x/");
+    assert(bad.is_err());
+}
+
+test "URL templates are expanded with percent-encoding" {
+    mut StringBuilder sb = builder.create(ctx.allocator);
+    defer sb.destroy();
+    string[3] names = ["accountId", "blobId", "name"];
+    string[3] values = ["u1", "B 2", "a/b.pdf"];
+    expand(&mut sb, "https://x/d/{accountId}/{blobId}/{name}?type={type}", &names, &values).unwrap();
+    assert_eq(sb.view(), "https://x/d/u1/B%202/a%2Fb.pdf?type={type}");
+}

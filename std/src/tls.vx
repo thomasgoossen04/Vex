@@ -6,7 +6,11 @@
 module std.tls;
 
 import std.core.*;
+import std.encoding.base64;
+import std.fs;
 import std.io.IoError;
+import std.mem.Allocator;
+import std.os;
 import std.io.Reader;
 import std.io.Writer;
 import std.net;
@@ -15,6 +19,9 @@ import std.net.TcpListener;
 import std.net.TcpStream;
 import std.rand;
 import std.string;
+import std.time.Duration;
+import std.string.builder;
+import std.string.builder.StringBuilder;
 
 @c_import("vx_tls.h") as br;
 
@@ -113,6 +120,66 @@ pub Status<TlsError> validate(ServerConfig* self) {
         return Status.Err { error: TlsError.InvalidConfig };
     }
     return Status.Ok;
+}
+
+/// CA bundle files of the common Unix-like systems, in the order `system_roots_pem` tries them.
+string[7] SYSTEM_CA_FILES = [
+    "/etc/ssl/certs/ca-certificates.crt",
+    "/etc/pki/tls/certs/ca-bundle.crt",
+    "/etc/ssl/ca-bundle.pem",
+    "/etc/pki/tls/cacert.pem",
+    "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem",
+    "/etc/ssl/cert.pem",
+    "/usr/local/share/certs/ca-root-nss.crt",
+];
+
+/// State `system_roots_pem` hands to the Windows certificate store walk.
+struct RootCollector {
+    StringBuilder pem;
+    bool failed;
+}
+
+void collect_root(mut void? raw, u8? der, usize len) {
+    if (mut void* p = raw) {
+        if (u8* d = der) {
+            mut RootCollector* c = p as mut RootCollector*;
+            append_pem_cert(c, @slice(d, len));
+        }
+    }
+}
+
+void append_pem_cert(mut RootCollector* c, u8[] der) {
+    if (c.pem.append("-----BEGIN CERTIFICATE-----\n").is_err()) c.failed = true;
+    mut u8[80] line = [];
+    mut usize i = 0;
+    while (i < der.len) {
+        usize n = min(48 as usize, der.len - i);
+        if (c.pem.append(base64.encode(der[i..i + n], &mut line, base64.Variant.Standard)).is_err()) c.failed = true;
+        if (c.pem.append_byte('\n').is_err()) c.failed = true;
+        i += n;
+    }
+    if (c.pem.append("-----END CERTIFICATE-----\n").is_err()) c.failed = true;
+}
+
+/// Returns the operating system's trusted root certificates as one PEM bundle allocated in `alloc`,
+/// for `ClientConfig.ca_cert_pem`. Uses the file named by the `SSL_CERT_FILE` environment variable when
+/// set, else the system bundle file on Linux, the BSDs and macOS (`/etc/ssl/cert.pem`), and the
+/// certificate store's `ROOT` certificates on Windows. Fails with `IoError.NotFound` when there is none.
+pub Result<string, IoError> system_roots_pem(mut Allocator alloc) {
+    Option<string> env_file = os.env("SSL_CERT_FILE");
+    if (env_file.is_some() && env_file.unwrap().len > 0) {
+        return fs.read_string(env_file.unwrap(), alloc);
+    }
+    mut RootCollector c = RootCollector { pem: builder.create(alloc) };
+    i64 n = br.vx_tls_windows_roots((&mut c) as mut void*, collect_root);
+    if (n > 0 && !c.failed) return ok(c.pem.finish());
+    c.pem.destroy();
+    for (path in SYSTEM_CA_FILES) {
+        if (!fs.is_file(path)) continue;
+        Result<string, IoError> r = fs.read_string(path, alloc);
+        if (r.is_ok()) return r;
+    }
+    return err(IoError.NotFound);
 }
 
 /// Returns `true` if a compiled TLS backend is available in this build.
@@ -348,6 +415,17 @@ pub Result<usize, IoError> read(mut TlsStream* self, mut u8[] buf) {
         return ok(n as usize);
     }
     return err(IoError.NotConnected);
+}
+
+/// Waits until a `read` would not block, for at most `timeout`: returns `true` at once when decrypted
+/// data is already buffered, else waits for the socket (`net.TcpStream.wait_readable`). A readable
+/// socket may hold only part of a TLS record, so the next `read` can still wait briefly for the rest.
+pub Result<bool, IoError> wait_readable(TlsStream* self, Duration timeout) {
+    if (!self.open) return err(IoError.NotConnected);
+    if (br.vx_tls_conn* c = self.conn) {
+        if (br.vx_tls_has_buffered(c)) return ok(true);
+    }
+    return self.tcp.wait_readable(timeout);
 }
 
 /// Encrypts and writes `data` (implements `io.Writer`).

@@ -1,0 +1,799 @@
+/// Text encodings used inside mail: quoted-printable, lenient base64, RFC 2047 encoded words in
+/// headers, RFC 2231 extended parameter values, legacy charsets and IMAP's modified UTF-7.
+///
+/// Every function appends to a `StringBuilder` and produces UTF-8 when it decodes. Decoders are
+/// tolerant of the malformed input real mail contains: a broken escape or an unknown charset never
+/// loses the rest of the text.
+///
+/// ```vex
+/// import std.string.builder;
+/// import std.string.builder.StringBuilder;
+///
+/// test "decode a header with encoded words" {
+///     mut StringBuilder sb = builder.create(ctx.allocator);
+///     defer sb.destroy();
+///     encoding.decode_header(&mut sb, "=?UTF-8?B?SGVsbG8=?= =?ISO-8859-1?Q?w=F6rld?=").unwrap();
+///     assert_eq(sb.view(), "Hellowörld");
+/// }
+/// ```
+module mail.encoding;
+
+import std.core.*;
+import std.encoding.base64;
+import std.string;
+import std.string.builder;
+import std.string.builder.StringBuilder;
+import mail.MailError;
+
+/// Transfer encodings a MIME part body can use (`Content-Transfer-Encoding`).
+pub enum TransferEncoding {
+    /// `7bit`, `8bit` or `binary`: the body is stored as is.
+    Identity,
+    /// `quoted-printable`.
+    QuotedPrintable,
+    /// `base64`.
+    Base64,
+}
+
+/// Parses a `Content-Transfer-Encoding` value (case-insensitive; unknown values are `Identity`).
+pub TransferEncoding parse_transfer_encoding(string value) {
+    string v = string.trim(value);
+    if (string.eq_ignore_ascii_case(v, "base64")) return TransferEncoding.Base64;
+    if (string.eq_ignore_ascii_case(v, "quoted-printable")) return TransferEncoding.QuotedPrintable;
+    return TransferEncoding.Identity;
+}
+
+Status<MailError> put(mut StringBuilder* sb, string s) {
+    sb.append(s) catch return Status.Err { error: MailError.OutOfMemory };
+    return Status.Ok;
+}
+
+Status<MailError> put_byte(mut StringBuilder* sb, u8 b) {
+    sb.append_byte(b) catch return Status.Err { error: MailError.OutOfMemory };
+    return Status.Ok;
+}
+
+Status<MailError> put_cp(mut StringBuilder* sb, u32 cp) {
+    sb.append_codepoint(cp) catch return Status.Err { error: MailError.OutOfMemory };
+    return Status.Ok;
+}
+
+u8 hex_value(u8 c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    return 255;
+}
+
+string HEX_UPPER = "0123456789ABCDEF";
+
+// ----- quoted-printable -----
+
+/// Decodes quoted-printable `src` (RFC 2045 6.7) as raw bytes: `=XY` escapes, soft line breaks
+/// (`=` at the end of a line) and trailing whitespace on lines are handled; a malformed `=` is kept.
+pub Status<MailError> qp_decode(mut StringBuilder* out, string src) {
+    mut usize i = 0;
+    while (i < src.len) {
+        u8 c = src[i];
+        if (c == '=') {
+            if (i + 1 < src.len && src[i + 1] == '\n') {
+                i += 2;
+                continue;
+            }
+            if (i + 2 < src.len && src[i + 1] == '\r' && src[i + 2] == '\n') {
+                i += 3;
+                continue;
+            }
+            if (i + 2 < src.len) {
+                u8 hi = hex_value(src[i + 1]);
+                u8 lo = hex_value(src[i + 2]);
+                if (hi != 255 && lo != 255) {
+                    try put_byte(out, hi * 16 + lo);
+                    i += 3;
+                    continue;
+                }
+            }
+            // `=` followed only by whitespace up to the line end is a soft break with padding.
+            mut usize j = i + 1;
+            while (j < src.len && (src[j] == ' ' || src[j] == '\t')) { j += 1; }
+            if (j >= src.len) return Status.Ok;
+            if (src[j] == '\n' || src[j] == '\r') {
+                i = j;
+                if (src[i] == '\r') i += 1;
+                if (i < src.len && src[i] == '\n') i += 1;
+                continue;
+            }
+            try put_byte(out, c);
+            i += 1;
+            continue;
+        }
+        if (c == ' ' || c == '\t') {
+            // Whitespace at the end of a line is transport padding (RFC 2045): drop it.
+            mut usize j = i;
+            while (j < src.len && (src[j] == ' ' || src[j] == '\t')) { j += 1; }
+            if (j < src.len && src[j] != '\r' && src[j] != '\n') {
+                for (k in i..j) { try put_byte(out, src[k]); }
+            } else if (j >= src.len) {
+                for (k in i..j) { try put_byte(out, src[k]); }
+            }
+            i = j;
+            continue;
+        }
+        try put_byte(out, c);
+        i += 1;
+    }
+    return Status.Ok;
+}
+
+/// Encodes `src` as quoted-printable text with lines of at most 76 characters. Line breaks
+/// (`\n` or `\r\n`) in `src` become `\r\n`; `=`, control bytes, non-ASCII bytes and whitespace before
+/// a line break are escaped.
+pub Status<MailError> qp_encode(mut StringBuilder* out, u8[] src) {
+    mut usize col = 0;
+    mut usize i = 0;
+    while (i < src.len) {
+        u8 c = src[i];
+        if (c == '\r' && i + 1 < src.len && src[i + 1] == '\n') {
+            try put(out, "\r\n");
+            col = 0;
+            i += 2;
+            continue;
+        }
+        if (c == '\n') {
+            try put(out, "\r\n");
+            col = 0;
+            i += 1;
+            continue;
+        }
+        bool at_line_end = i + 1 >= src.len || src[i + 1] == '\n' || src[i + 1] == '\r';
+        bool literal = (c >= 33 && c <= 126 && c != '=') || ((c == ' ' || c == '\t') && !at_line_end);
+        usize width = 1;
+        if (!literal) {
+            if (col + 3 > 75) {
+                try put(out, "=\r\n");
+                col = 0;
+            }
+            try put_byte(out, '=');
+            try put_byte(out, HEX_UPPER[(c >> 4) as usize]);
+            try put_byte(out, HEX_UPPER[(c & 15) as usize]);
+            col += 3;
+        } else {
+            if (col + width > 75) {
+                try put(out, "=\r\n");
+                col = 0;
+            }
+            try put_byte(out, c);
+            col += 1;
+        }
+        i += 1;
+    }
+    return Status.Ok;
+}
+
+// ----- base64 -----
+
+u8 b64_value(u8 c) {
+    if (c >= 'A' && c <= 'Z') return c - 'A';
+    if (c >= 'a' && c <= 'z') return c - 'a' + 26;
+    if (c >= '0' && c <= '9') return c - '0' + 52;
+    if (c == '+' || c == '-') return 62;
+    if (c == '/' || c == '_') return 63;
+    return 255;
+}
+
+/// Decodes base64 `src` leniently: line breaks, whitespace and other stray characters are skipped,
+/// decoding stops at the first `=`, and a truncated final group keeps its complete bytes.
+pub Status<MailError> base64_decode(mut StringBuilder* out, string src) {
+    mut u32 acc = 0;
+    mut u32 bits = 0;
+    for (c in src) {
+        if (c == '=') break;
+        u8 v = b64_value(c);
+        if (v == 255) continue;
+        acc = (acc << 6) | (v as u32);
+        bits += 6;
+        if (bits >= 8) {
+            bits -= 8;
+            try put_byte(out, ((acc >> bits) & 255) as u8);
+        }
+    }
+    return Status.Ok;
+}
+
+/// Encodes `src` as base64 in lines of 76 characters separated by `\r\n` (the MIME body form).
+pub Status<MailError> base64_encode_lines(mut StringBuilder* out, u8[] src) {
+    mut usize i = 0;
+    mut u8[80] line = [];
+    while (i < src.len) {
+        usize n = min(57 as usize, src.len - i);
+        string enc = base64.encode(src[i..i + n], &mut line, base64.Variant.Standard);
+        try put(out, enc);
+        try put(out, "\r\n");
+        i += n;
+    }
+    return Status.Ok;
+}
+
+/// Decodes `body` according to `enc` (raw bytes, charset untouched).
+pub Status<MailError> decode_transfer(mut StringBuilder* out, string body, TransferEncoding enc) {
+    match (enc) {
+        TransferEncoding.Identity => return put(out, body),
+        TransferEncoding.QuotedPrintable => return qp_decode(out, body),
+        TransferEncoding.Base64 => return base64_decode(out, body),
+    }
+}
+
+// ----- charsets -----
+
+/// Character sets `append_charset` converts to UTF-8.
+pub enum Charset {
+    /// UTF-8 and US-ASCII (invalid sequences become U+FFFD).
+    Utf8,
+    /// ISO-8859-1 (Latin-1).
+    Latin1,
+    /// Windows-1252 (Latin-1 with typographic characters in 0x80-0x9F).
+    Windows1252,
+    /// ISO-8859-15 (Latin-9: Latin-1 with the euro sign).
+    Latin9,
+    /// Any other label: treated as UTF-8 when the bytes are valid UTF-8, else as Windows-1252.
+    Unknown,
+}
+
+/// Maps a charset label (`"utf-8"`, `"ISO-8859-1"`, `"cp1252"`, ...) to a `Charset`. An empty label
+/// is US-ASCII, so `Utf8`.
+pub Charset parse_charset(string label) {
+    string l = string.trim(label);
+    if (l.len == 0) return Charset.Utf8;
+    if (string.eq_ignore_ascii_case(l, "utf-8") || string.eq_ignore_ascii_case(l, "utf8")) return Charset.Utf8;
+    if (string.eq_ignore_ascii_case(l, "us-ascii") || string.eq_ignore_ascii_case(l, "ascii")) return Charset.Utf8;
+    if (string.eq_ignore_ascii_case(l, "iso-8859-1") || string.eq_ignore_ascii_case(l, "latin1")
+        || string.eq_ignore_ascii_case(l, "iso8859-1") || string.eq_ignore_ascii_case(l, "latin-1")
+        || string.eq_ignore_ascii_case(l, "iso_8859-1")) {
+        return Charset.Latin1;
+    }
+    if (string.eq_ignore_ascii_case(l, "windows-1252") || string.eq_ignore_ascii_case(l, "cp1252")
+        || string.eq_ignore_ascii_case(l, "x-cp1252")) {
+        return Charset.Windows1252;
+    }
+    if (string.eq_ignore_ascii_case(l, "iso-8859-15") || string.eq_ignore_ascii_case(l, "latin9")
+        || string.eq_ignore_ascii_case(l, "iso8859-15")) {
+        return Charset.Latin9;
+    }
+    return Charset.Unknown;
+}
+
+/// Unicode code points of Windows-1252 bytes 0x80-0x9F (0 = undefined, kept as the C1 control).
+u16[32] CP1252_HIGH = [
+    0x20AC, 0, 0x201A, 0x0192, 0x201E, 0x2026, 0x2020, 0x2021,
+    0x02C6, 0x2030, 0x0160, 0x2039, 0x0152, 0, 0x017D, 0,
+    0, 0x2018, 0x2019, 0x201C, 0x201D, 0x2022, 0x2013, 0x2014,
+    0x02DC, 0x2122, 0x0161, 0x203A, 0x0153, 0, 0x017E, 0x0178,
+];
+
+u32 latin9_cp(u8 b) {
+    if (b == 0xA4) return 0x20AC;
+    if (b == 0xA6) return 0x0160;
+    if (b == 0xA8) return 0x0161;
+    if (b == 0xB4) return 0x017D;
+    if (b == 0xB8) return 0x017E;
+    if (b == 0xBC) return 0x0152;
+    if (b == 0xBD) return 0x0153;
+    if (b == 0xBE) return 0x0178;
+    return b as u32;
+}
+
+/// Appends `bytes` in charset `cs` as UTF-8.
+pub Status<MailError> append_charset(mut StringBuilder* out, Charset cs, u8[] bytes) {
+    match (cs) {
+        Charset.Utf8 => return append_utf8_lossy(out, bytes),
+        Charset.Latin1 => {
+            for (b in bytes) { try put_cp(out, b as u32); }
+            return Status.Ok;
+        }
+        Charset.Windows1252 => {
+            for (b in bytes) {
+                mut u32 cp = b as u32;
+                if (b >= 0x80 && b < 0xA0 && CP1252_HIGH[(b - 0x80) as usize] != 0) {
+                    cp = CP1252_HIGH[(b - 0x80) as usize] as u32;
+                }
+                try put_cp(out, cp);
+            }
+            return Status.Ok;
+        }
+        Charset.Latin9 => {
+            for (b in bytes) { try put_cp(out, latin9_cp(b)); }
+            return Status.Ok;
+        }
+        Charset.Unknown => {
+            if (string.utf8_valid(string.from_bytes(bytes))) return put(out, string.from_bytes(bytes));
+            return append_charset(out, Charset.Windows1252, bytes);
+        }
+    }
+}
+
+/// Appends `bytes` as UTF-8, replacing each invalid sequence with U+FFFD.
+pub Status<MailError> append_utf8_lossy(mut StringBuilder* out, u8[] bytes) {
+    string s = string.from_bytes(bytes);
+    if (string.utf8_valid(s)) return put(out, s);
+    mut usize i = 0;
+    while (i < bytes.len) {
+        u8 b = bytes[i];
+        if (b < 0x80) {
+            try put_byte(out, b);
+            i += 1;
+            continue;
+        }
+        usize n = utf8_seq_len(bytes, i);
+        if (n == 0) {
+            try put_cp(out, string.UTF8_REPLACEMENT);
+            i += 1;
+            continue;
+        }
+        for (k in i..i + n) { try put_byte(out, bytes[k]); }
+        i += n;
+    }
+    return Status.Ok;
+}
+
+/// Length of the valid UTF-8 sequence starting at `bytes[i]`, or 0 when it is invalid.
+usize utf8_seq_len(u8[] bytes, usize i) {
+    u8 b = bytes[i];
+    mut usize n = 0;
+    if (b >= 0xC2 && b <= 0xDF) {
+        n = 2;
+    } else if (b >= 0xE0 && b <= 0xEF) {
+        n = 3;
+    } else if (b >= 0xF0 && b <= 0xF4) {
+        n = 4;
+    } else {
+        return 0;
+    }
+    if (i + n > bytes.len) return 0;
+    if (!string.utf8_valid(string.from_bytes(bytes[i..i + n]))) return 0;
+    return n;
+}
+
+// ----- RFC 2047 encoded words -----
+
+/// One `=?charset?enc?text?=` word found at `[start, end)` of a header value.
+struct EncodedWord {
+    usize start;
+    usize end;
+    string charset;
+    u8 enc;
+    string text;
+}
+
+/// Finds the encoded word starting exactly at `i`, if there is one.
+Option<EncodedWord> encoded_word_at(string s, usize i) {
+    if (i + 1 >= s.len || s[i] != '=' || s[i + 1] != '?') return none();
+    mut usize j = i + 2;
+    while (j < s.len && s[j] != '?' && s[j] != ' ' && s[j] != '\t' && s[j] != '\r' && s[j] != '\n') { j += 1; }
+    if (j + 3 >= s.len || s[j] != '?' || s[j + 2] != '?') return none();
+    mut string charset = string.slice(s, i + 2, j);
+    // RFC 2231 section 5: `charset*language`.
+    usize star = string.find_byte(charset, '*') ?? charset.len;
+    charset = string.slice(charset, 0, star);
+    u8 enc = string.ascii_upper(s[j + 1]);
+    if (enc != 'B' && enc != 'Q') return none();
+    usize text_start = j + 3;
+    mut usize k = text_start;
+    while (k + 1 < s.len && !(s[k] == '?' && s[k + 1] == '=')) {
+        if (s[k] == '\r' || s[k] == '\n') return none();
+        k += 1;
+    }
+    if (k + 1 >= s.len) return none();
+    return some(EncodedWord {
+        start: i,
+        end: k + 2,
+        charset: charset,
+        enc: enc,
+        text: string.slice(s, text_start, k),
+    });
+}
+
+/// Decodes the payload of one encoded word and appends it as UTF-8.
+Status<MailError> append_encoded_word(mut StringBuilder* out, EncodedWord* w) {
+    mut StringBuilder raw = builder.create(ctx.allocator);
+    defer raw.destroy();
+    if (w.enc == 'B') {
+        try base64_decode(&mut raw, w.text);
+    } else {
+        mut usize i = 0;
+        while (i < w.text.len) {
+            u8 c = w.text[i];
+            if (c == '_') {
+                try put_byte(&mut raw, ' ');
+            } else if (c == '=' && i + 2 < w.text.len && hex_value(w.text[i + 1]) != 255 && hex_value(w.text[i + 2]) != 255) {
+                try put_byte(&mut raw, hex_value(w.text[i + 1]) * 16 + hex_value(w.text[i + 2]));
+                i += 2;
+            } else {
+                try put_byte(&mut raw, c);
+            }
+            i += 1;
+        }
+    }
+    return append_charset(out, parse_charset(w.charset), string.as_bytes(raw.view()));
+}
+
+/// Decodes a raw header value for display: unfolds it, decodes RFC 2047 encoded words (whitespace
+/// between two adjacent encoded words is dropped) and converts 8-bit text to UTF-8.
+pub Status<MailError> decode_header(mut StringBuilder* out, string raw) {
+    mut usize i = 0;
+    mut bool last_was_word = false;
+    while (i < raw.len) {
+        u8 c = raw[i];
+        if (c == '\r' || c == '\n') {
+            i += 1;
+            continue;
+        }
+        if (c == ' ' || c == '\t') {
+            mut usize j = i;
+            while (j < raw.len && (raw[j] == ' ' || raw[j] == '\t' || raw[j] == '\r' || raw[j] == '\n')) { j += 1; }
+            if (last_was_word && encoded_word_at(raw, j).is_some()) {
+                i = j;
+                continue;
+            }
+            for (k in i..j) {
+                if (raw[k] == ' ' || raw[k] == '\t') try put_byte(out, raw[k]);
+            }
+            i = j;
+            last_was_word = false;
+            continue;
+        }
+        Option<EncodedWord> w = encoded_word_at(raw, i);
+        if (w.is_some()) {
+            EncodedWord word = w.unwrap();
+            try append_encoded_word(out, &word);
+            i = word.end;
+            last_was_word = true;
+            continue;
+        }
+        // A run of ordinary text up to the next whitespace.
+        mut usize j = i;
+        while (j < raw.len && raw[j] != ' ' && raw[j] != '\t' && raw[j] != '\r' && raw[j] != '\n') {
+            if (j > i && raw[j] == '=' && j + 1 < raw.len && raw[j + 1] == '?' && encoded_word_at(raw, j).is_some()) break;
+            j += 1;
+        }
+        try append_charset(out, Charset.Unknown, string.as_bytes(string.slice(raw, i, j)));
+        i = j;
+        last_was_word = false;
+    }
+    return Status.Ok;
+}
+
+/// True when `text` can go into a header unencoded: printable ASCII and tabs only, no `=?`.
+pub bool is_header_safe(string text) {
+    for (i in 0..text.len) {
+        u8 c = text[i];
+        if (c != '\t' && (c < 32 || c > 126)) return false;
+        if (c == '=' && i + 1 < text.len && text[i + 1] == '?') return false;
+    }
+    return true;
+}
+
+/// Appends `text` (UTF-8) as RFC 2047 `B` encoded words of at most 75 characters each, separated by
+/// a folding `\r\n `. UTF-8 sequences are never split across words.
+pub Status<MailError> encode_words(mut StringBuilder* out, string text) {
+    // 45 input bytes -> 60 base64 chars; plus `=?UTF-8?B?` and `?=` stays within 75.
+    usize max_chunk = 45;
+    mut usize i = 0;
+    mut bool first = true;
+    mut u8[64] enc = [];
+    while (i < text.len) {
+        mut usize end = min(i + max_chunk, text.len);
+        while (end < text.len && end > i && (text[end] & 0xC0) == 0x80) { end -= 1; }
+        if (end == i) end = min(i + max_chunk, text.len);
+        if (!first) try put(out, "\r\n ");
+        try put(out, "=?UTF-8?B?");
+        try put(out, base64.encode(string.as_bytes(string.slice(text, i, end)), &mut enc, base64.Variant.Standard));
+        try put(out, "?=");
+        first = false;
+        i = end;
+    }
+    return Status.Ok;
+}
+
+/// Appends `text` as a header value: as is when `is_header_safe`, else as encoded words.
+pub Status<MailError> encode_header_text(mut StringBuilder* out, string text) {
+    if (is_header_safe(text)) return put(out, text);
+    return encode_words(out, text);
+}
+
+// ----- RFC 2231 parameter values -----
+
+/// Decodes an RFC 2231 extended value (`charset'language'percent%20encoded`) to UTF-8. Values without
+/// the two `'` delimiters are taken as percent-encoded UTF-8.
+pub Status<MailError> decode_ext_value(mut StringBuilder* out, string value) {
+    mut Charset cs = Charset.Utf8;
+    mut string text = value;
+    Option<usize> q1 = string.find_byte(value, '\'');
+    if (q1.is_some()) {
+        usize a = q1.unwrap();
+        string rest = string.slice(value, a + 1, value.len);
+        Option<usize> q2 = string.find_byte(rest, '\'');
+        if (q2.is_some()) {
+            cs = parse_charset(string.slice(value, 0, a));
+            text = string.slice(rest, q2.unwrap() + 1, rest.len);
+        }
+    }
+    return append_percent(out, cs, text);
+}
+
+/// Percent-decodes `text` and appends it in charset `cs` as UTF-8.
+pub Status<MailError> append_percent(mut StringBuilder* out, Charset cs, string text) {
+    mut StringBuilder raw = builder.create(ctx.allocator);
+    defer raw.destroy();
+    mut usize i = 0;
+    while (i < text.len) {
+        u8 c = text[i];
+        if (c == '%' && i + 2 < text.len && hex_value(text[i + 1]) != 255 && hex_value(text[i + 2]) != 255) {
+            try put_byte(&mut raw, hex_value(text[i + 1]) * 16 + hex_value(text[i + 2]));
+            i += 3;
+            continue;
+        }
+        try put_byte(&mut raw, c);
+        i += 1;
+    }
+    return append_charset(out, cs, string.as_bytes(raw.view()));
+}
+
+/// Appends `value` as an RFC 2231 extended value `UTF-8''percent-encoded`.
+pub Status<MailError> encode_ext_value(mut StringBuilder* out, string value) {
+    try put(out, "UTF-8''");
+    for (c in value) {
+        bool plain = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+            || c == '-' || c == '.' || c == '_' || c == '~';
+        if (plain) {
+            try put_byte(out, c);
+        } else {
+            try put_byte(out, '%');
+            try put_byte(out, HEX_UPPER[(c >> 4) as usize]);
+            try put_byte(out, HEX_UPPER[(c & 15) as usize]);
+        }
+    }
+    return Status.Ok;
+}
+
+// ----- IMAP modified UTF-7 (RFC 3501 5.1.3) -----
+
+string UTF7_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+,";
+
+u8 utf7_value(u8 c) {
+    if (c == ',') return 63;
+    if (c == '/') return 255;
+    return b64_value(c);
+}
+
+/// Encodes a UTF-8 mailbox name in IMAP modified UTF-7 (`&` becomes `&-`; non-ASCII runs become
+/// `&<base64 of UTF-16BE>-`).
+pub Status<MailError> utf7_imap_encode(mut StringBuilder* out, string name) {
+    mut string.Utf8Iter it = string.utf8_chars(name);
+    mut u32 acc = 0;
+    mut u32 bits = 0;
+    mut bool in_b64 = false;
+    for (_ in 0..name.len + 1) {
+        Option<u32> next = it.next();
+        if (next.is_none()) break;
+        u32 cp = next.unwrap();
+        bool direct = cp >= 0x20 && cp <= 0x7E;
+        if (direct) {
+            if (in_b64) {
+                if (bits > 0) try put_byte(out, UTF7_ALPHABET[((acc << (6 - bits)) & 63) as usize]);
+                try put_byte(out, '-');
+                acc = 0;
+                bits = 0;
+                in_b64 = false;
+            }
+            if (cp == '&') {
+                try put(out, "&-");
+            } else {
+                try put_byte(out, cp as u8);
+            }
+            continue;
+        }
+        if (!in_b64) {
+            try put_byte(out, '&');
+            in_b64 = true;
+        }
+        mut u16[2] units = [0, 0];
+        mut usize n = 1;
+        if (cp >= 0x10000) {
+            u32 v = cp - 0x10000;
+            units[0] = (0xD800 + (v >> 10)) as u16;
+            units[1] = (0xDC00 + (v & 0x3FF)) as u16;
+            n = 2;
+        } else {
+            units[0] = cp as u16;
+        }
+        for (k in 0..n) {
+            acc = (acc << 16) | (units[k] as u32);
+            bits += 16;
+            while (bits >= 6) {
+                bits -= 6;
+                try put_byte(out, UTF7_ALPHABET[((acc >> bits) & 63) as usize]);
+            }
+            acc = acc & ((1 << bits) - 1);
+        }
+    }
+    if (in_b64) {
+        if (bits > 0) try put_byte(out, UTF7_ALPHABET[((acc << (6 - bits)) & 63) as usize]);
+        try put_byte(out, '-');
+    }
+    return Status.Ok;
+}
+
+/// Decodes an IMAP modified UTF-7 mailbox name to UTF-8 (`MailError.Parse` when malformed).
+pub Status<MailError> utf7_imap_decode(mut StringBuilder* out, string name) {
+    mut usize i = 0;
+    while (i < name.len) {
+        u8 c = name[i];
+        if (c != '&') {
+            try put_byte(out, c);
+            i += 1;
+            continue;
+        }
+        mut usize j = i + 1;
+        while (j < name.len && name[j] != '-') { j += 1; }
+        if (j >= name.len) return Status.Err { error: MailError.Parse };
+        if (j == i + 1) {
+            try put_byte(out, '&');
+            i = j + 1;
+            continue;
+        }
+        mut u32 acc = 0;
+        mut u32 bits = 0;
+        mut u32 high = 0;
+        for (k in i + 1..j) {
+            u8 v = utf7_value(name[k]);
+            if (v == 255) return Status.Err { error: MailError.Parse };
+            acc = (acc << 6) | (v as u32);
+            bits += 6;
+            if (bits >= 16) {
+                bits -= 16;
+                u32 unit = (acc >> bits) & 0xFFFF;
+                acc = acc & ((1 << bits) - 1);
+                if (unit >= 0xD800 && unit <= 0xDBFF) {
+                    high = unit;
+                } else if (unit >= 0xDC00 && unit <= 0xDFFF) {
+                    if (high == 0) return Status.Err { error: MailError.Parse };
+                    try put_cp(out, 0x10000 + ((high - 0xD800) << 10) + (unit - 0xDC00));
+                    high = 0;
+                } else {
+                    try put_cp(out, unit);
+                }
+            }
+        }
+        i = j + 1;
+    }
+    return Status.Ok;
+}
+
+test "quoted-printable round trip and soft breaks" {
+    mut StringBuilder sb = builder.create(ctx.allocator);
+    defer sb.destroy();
+    qp_decode(&mut sb, "caf=C3=A9 =\r\nau lait=3D=\nok").unwrap();
+    assert_eq(sb.view(), "café au lait=ok");
+
+    sb.clear();
+    qp_encode(&mut sb, string.as_bytes("naïve = yes \nline2")).unwrap();
+    assert_eq(sb.view(), "na=C3=AFve =3D yes=20\r\nline2");
+
+    mut StringBuilder back = builder.create(ctx.allocator);
+    defer back.destroy();
+    qp_decode(&mut back, sb.view()).unwrap();
+    assert_eq(back.view(), "naïve = yes \r\nline2");
+}
+
+test "quoted-printable wraps long lines at 76 columns" {
+    mut StringBuilder sb = builder.create(ctx.allocator);
+    defer sb.destroy();
+    mut u8[200] long = [];
+    for (mut b* in long) { *b = 'x'; }
+    qp_encode(&mut sb, &long).unwrap();
+    mut string.SplitIter it = string.split(sb.view(), "\r\n");
+    for (_ in 0..10) {
+        Option<string> l = it.next();
+        if (l.is_none()) break;
+        assert(l.unwrap().len <= 76);
+    }
+    mut StringBuilder back = builder.create(ctx.allocator);
+    defer back.destroy();
+    qp_decode(&mut back, sb.view()).unwrap();
+    assert_eq(back.len(), 200 as usize);
+}
+
+test "malformed quoted-printable keeps the text" {
+    mut StringBuilder sb = builder.create(ctx.allocator);
+    defer sb.destroy();
+    qp_decode(&mut sb, "50=% off =ZZ end=").unwrap();
+    assert_eq(sb.view(), "50=% off =ZZ end");
+}
+
+test "lenient base64 skips line breaks and garbage" {
+    mut StringBuilder sb = builder.create(ctx.allocator);
+    defer sb.destroy();
+    base64_decode(&mut sb, "SGVs\r\nbG8s IH*dvcmxk\nIQ==trailing").unwrap();
+    assert_eq(sb.view(), "Hello, world!");
+}
+
+test "charsets convert to UTF-8" {
+    mut StringBuilder sb = builder.create(ctx.allocator);
+    defer sb.destroy();
+    u8[4] latin = [0x63, 0x61, 0x66, 0xE9];
+    append_charset(&mut sb, parse_charset("ISO-8859-1"), &latin).unwrap();
+    assert_eq(sb.view(), "café");
+    sb.clear();
+    u8[3] cp = [0x80, 0x93, 0x94];
+    append_charset(&mut sb, parse_charset("windows-1252"), &cp).unwrap();
+    assert_eq(sb.view(), "€“”");
+    sb.clear();
+    u8[2] l9 = [0xA4, 0xBD];
+    append_charset(&mut sb, parse_charset("iso-8859-15"), &l9).unwrap();
+    assert_eq(sb.view(), "€œ");
+    sb.clear();
+    u8[3] bad = [0x61, 0xFF, 0x62];
+    append_utf8_lossy(&mut sb, &bad).unwrap();
+    assert_eq(sb.view(), "a�b");
+}
+
+test "encoded words decode in every form" {
+    mut StringBuilder sb = builder.create(ctx.allocator);
+    defer sb.destroy();
+    decode_header(&mut sb, "=?utf-8?q?caf=C3=A9_cr=C3=A8me?= and =?UTF-8*en?B?w6l0w6k=?=").unwrap();
+    assert_eq(sb.view(), "café crème and été");
+    sb.clear();
+    decode_header(&mut sb, "Re: =?ISO-8859-1?Q?a?=\r\n =?ISO-8859-1?Q?b?= plain").unwrap();
+    assert_eq(sb.view(), "Re: ab plain");
+    sb.clear();
+    decode_header(&mut sb, "=?broken?X?abc?= and =? not a word").unwrap();
+    assert_eq(sb.view(), "=?broken?X?abc?= and =? not a word");
+}
+
+test "encode words round trips and stays short" {
+    mut StringBuilder sb = builder.create(ctx.allocator);
+    defer sb.destroy();
+    string text = "Ünïcödé subject line that is long enough to need more than one encoded word ✓";
+    encode_header_text(&mut sb, text).unwrap();
+    mut string.SplitIter it = string.split(sb.view(), "\r\n ");
+    for (_ in 0..10) {
+        Option<string> w = it.next();
+        if (w.is_none()) break;
+        assert(w.unwrap().len <= 75);
+    }
+    mut StringBuilder back = builder.create(ctx.allocator);
+    defer back.destroy();
+    decode_header(&mut back, sb.view()).unwrap();
+    assert_eq(back.view(), text);
+    sb.clear();
+    encode_header_text(&mut sb, "plain ascii").unwrap();
+    assert_eq(sb.view(), "plain ascii");
+}
+
+test "RFC 2231 extended values" {
+    mut StringBuilder sb = builder.create(ctx.allocator);
+    defer sb.destroy();
+    decode_ext_value(&mut sb, "iso-8859-1'en'r%E9sum%E9.pdf").unwrap();
+    assert_eq(sb.view(), "résumé.pdf");
+    sb.clear();
+    encode_ext_value(&mut sb, "résumé 1.pdf").unwrap();
+    assert_eq(sb.view(), "UTF-8''r%C3%A9sum%C3%A9%201.pdf");
+}
+
+test "IMAP modified UTF-7 mailbox names" {
+    mut StringBuilder sb = builder.create(ctx.allocator);
+    defer sb.destroy();
+    utf7_imap_encode(&mut sb, "~peter/mail/台北/日本語").unwrap();
+    assert_eq(sb.view(), "~peter/mail/&U,BTFw-/&ZeVnLIqe-");
+    mut StringBuilder back = builder.create(ctx.allocator);
+    defer back.destroy();
+    utf7_imap_decode(&mut back, sb.view()).unwrap();
+    assert_eq(back.view(), "~peter/mail/台北/日本語");
+    sb.clear();
+    utf7_imap_encode(&mut sb, "Tom & Jerry 😀").unwrap();
+    back.clear();
+    utf7_imap_decode(&mut back, sb.view()).unwrap();
+    assert_eq(back.view(), "Tom & Jerry 😀");
+    var bad = utf7_imap_decode(&mut back, "&Jjo");
+    assert(bad.is_err());
+}

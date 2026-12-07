@@ -1,0 +1,394 @@
+/// RFC 5322 address lists: parse `From`/`To`/`Cc` header values into `mail.Address` values and
+/// format them back.
+///
+/// Parsing is lenient, as real mail requires: display names may be atoms, quoted strings or RFC 2047
+/// encoded words; comments are skipped (an old-style `ada@example.com (Ada)` comment becomes the name);
+/// obsolete source routes are dropped; groups (`team: a@x, b@y;`) contribute their members.
+///
+/// ```vex
+/// import std.mem.arena_allocator.ArenaAllocator;
+/// import std.mem.heap_allocator.HeapAllocator;
+///
+/// test "parse a To header" {
+///     mut HeapAllocator heap = HeapAllocator {};
+///     mut ArenaAllocator arena = ArenaAllocator { child: &mut heap };
+///     defer arena.destroy();
+///     var list = address.parse_list(&mut arena, "\"Lovelace, Ada\" <ada@example.com>, bob@example.org").unwrap();
+///     assert_eq(list.len, 2 as usize);
+///     assert_eq(list[0].name, "Lovelace, Ada");
+///     assert_eq(list[1].addr, "bob@example.org");
+/// }
+/// ```
+module mail.address;
+
+import std.core.*;
+import std.collections.list;
+import std.collections.list.List;
+import std.mem;
+import std.mem.Allocator;
+import std.mem.arena_allocator.ArenaAllocator;
+import std.mem.heap_allocator.HeapAllocator;
+import std.string;
+import std.string.builder;
+import std.string.builder.StringBuilder;
+import mail;
+import mail.Address;
+import mail.MailError;
+import mail.encoding;
+
+/// Token kinds of the address lexer.
+enum TokKind { Word, Quoted, Comment, Special }
+
+struct Tok {
+    TokKind kind;
+    /// Word text, quoted-string or comment contents (still escaped), or the special character.
+    string text;
+}
+
+bool is_special(u8 c) {
+    return c == '<' || c == '>' || c == ',' || c == ':' || c == ';' || c == '@' || c == '(' || c == ')'
+        || c == '"' || c == '\\';
+}
+
+bool is_space(u8 c) {
+    return c == ' ' || c == '\t' || c == '\r' || c == '\n';
+}
+
+/// Splits `raw` into tokens. Unterminated quotes, comments and domain literals run to the end.
+Status<MailError> lex(mut List<Tok>* out, string raw) {
+    mut usize i = 0;
+    while (i < raw.len) {
+        u8 c = raw[i];
+        if (is_space(c)) {
+            i += 1;
+            continue;
+        }
+        if (c == '"') {
+            mut usize j = i + 1;
+            while (j < raw.len && raw[j] != '"') {
+                if (raw[j] == '\\' && j + 1 < raw.len) j += 1;
+                j += 1;
+            }
+            try push(out, TokKind.Quoted, string.slice(raw, i + 1, min(j, raw.len)));
+            i = j + 1;
+            continue;
+        }
+        if (c == '(') {
+            mut usize depth = 1;
+            mut usize j = i + 1;
+            while (j < raw.len && depth > 0) {
+                if (raw[j] == '\\' && j + 1 < raw.len) {
+                    j += 2;
+                    continue;
+                }
+                if (raw[j] == '(') depth += 1;
+                if (raw[j] == ')') depth -= 1;
+                j += 1;
+            }
+            usize end = if_closed(j, depth);
+            try push(out, TokKind.Comment, string.slice(raw, i + 1, min(end, raw.len)));
+            i = j;
+            continue;
+        }
+        if (c == '[') {
+            mut usize j = i + 1;
+            while (j < raw.len && raw[j] != ']') { j += 1; }
+            usize end = min(j + 1, raw.len);
+            try push(out, TokKind.Word, string.slice(raw, i, end));
+            i = end;
+            continue;
+        }
+        if (is_special(c)) {
+            try push(out, TokKind.Special, string.slice(raw, i, i + 1));
+            i += 1;
+            continue;
+        }
+        mut usize j = i;
+        while (j < raw.len && !is_space(raw[j]) && !is_special(raw[j]) && raw[j] != '[') { j += 1; }
+        try push(out, TokKind.Word, string.slice(raw, i, j));
+        i = j;
+    }
+    return Status.Ok;
+}
+
+/// End of a comment's contents: before the closing `)` when there was one.
+usize if_closed(usize j, usize depth) {
+    if (depth == 0) return j - 1;
+    return j;
+}
+
+Status<MailError> push(mut List<Tok>* out, TokKind kind, string text) {
+    out.push(Tok { kind: kind, text: text }) catch return Status.Err { error: MailError.OutOfMemory };
+    return Status.Ok;
+}
+
+Status<MailError> put(mut StringBuilder* sb, string s) {
+    sb.append(s) catch return Status.Err { error: MailError.OutOfMemory };
+    return Status.Ok;
+}
+
+/// Appends quoted-string or comment contents without their backslash escapes.
+Status<MailError> put_unescaped(mut StringBuilder* sb, string s) {
+    mut usize i = 0;
+    while (i < s.len) {
+        if (s[i] == '\\' && i + 1 < s.len) i += 1;
+        sb.append_byte(s[i]) catch return Status.Err { error: MailError.OutOfMemory };
+        i += 1;
+    }
+    return Status.Ok;
+}
+
+/// Builds a display name from the phrase tokens `toks`: words joined by single spaces, quotes
+/// removed, encoded words decoded. Returns it copied into `alloc`.
+Result<string, MailError> phrase(mut Allocator alloc, Tok[] toks) {
+    mut StringBuilder raw = builder.create(ctx.allocator);
+    defer raw.destroy();
+    for (t in toks) {
+        if (t.kind == TokKind.Comment) continue;
+        if (raw.len() > 0) try put(&mut raw, " ");
+        if (t.kind == TokKind.Quoted) {
+            try put_unescaped(&mut raw, t.text);
+        } else {
+            try put(&mut raw, t.text);
+        }
+    }
+    mut StringBuilder decoded = builder.create(ctx.allocator);
+    defer decoded.destroy();
+    try encoding.decode_header(&mut decoded, raw.view());
+    return mail.dup(alloc, string.trim(decoded.view()));
+}
+
+/// Concatenates the addr-spec tokens `toks` (no spaces), dropping comments and an obsolete route.
+Result<string, MailError> addr_spec(mut Allocator alloc, Tok[] toks) {
+    mut usize start = 0;
+    for (i, t in toks) {
+        if (t.kind == TokKind.Special && t.text == ":") start = i + 1;
+    }
+    mut StringBuilder sb = builder.create(ctx.allocator);
+    defer sb.destroy();
+    for (i in start..toks.len) {
+        Tok t = toks[i];
+        if (t.kind == TokKind.Comment) continue;
+        if (t.kind == TokKind.Quoted) {
+            try put(&mut sb, "\"");
+            try put(&mut sb, t.text);
+            try put(&mut sb, "\"");
+        } else {
+            try put(&mut sb, t.text);
+        }
+    }
+    return mail.dup(alloc, sb.view());
+}
+
+/// Parses one mailbox from the tokens `toks` (between list separators). Returns `none` for an empty
+/// run and `MailError.Parse` when there is no address in it.
+Result<Option<Address>, MailError> mailbox(mut Allocator alloc, Tok[] toks) {
+    if (toks.len == 0) return ok(none<Address>());
+    mut Option<usize> open = none();
+    mut usize close = toks.len;
+    for (i, t in toks) {
+        if (t.kind != TokKind.Special) continue;
+        if (t.text == "<" && open.is_none()) open = some(i);
+        if (t.text == ">" && open.is_some()) {
+            close = i;
+            break;
+        }
+    }
+    if (open.is_some()) {
+        usize o = open.unwrap();
+        string name = try phrase(alloc, toks[0..o]);
+        string addr = try addr_spec(alloc, toks[o + 1..close]);
+        return ok(some(Address { name: name, addr: addr }));
+    }
+    // A bare addr-spec, maybe with a comment holding the name.
+    mut bool has_word = false;
+    mut string comment = "";
+    for (t in toks) {
+        if (t.kind == TokKind.Word || t.kind == TokKind.Quoted) has_word = true;
+        if (t.kind == TokKind.Comment && comment.len == 0) comment = t.text;
+    }
+    if (!has_word) return ok(none<Address>());
+    string addr = try addr_spec(alloc, toks);
+    mut string name = "";
+    if (comment.len > 0) {
+        mut StringBuilder sb = builder.create(ctx.allocator);
+        defer sb.destroy();
+        try put_unescaped(&mut sb, comment);
+        mut StringBuilder decoded = builder.create(ctx.allocator);
+        defer decoded.destroy();
+        try encoding.decode_header(&mut decoded, sb.view());
+        name = try mail.dup(alloc, string.trim(decoded.view()));
+    }
+    return ok(some(Address { name: name, addr: addr }));
+}
+
+/// Parses an address list (a `To`, `Cc`, `From` or `Reply-To` value) into addresses allocated in
+/// `alloc`. Group members are included; empty entries (`a@x,,b@y`) are skipped. Fails with
+/// `MailError.Parse` only when an entry has a display name but no address at all.
+pub Result<Address[], MailError> parse_list(mut Allocator alloc, string raw) {
+    mut List<Tok> toks = list.create<Tok>(ctx.allocator);
+    defer toks.destroy();
+    try lex(&mut toks, raw);
+    mut List<Address> out = list.create<Address>(alloc);
+    errdefer out.destroy();
+    Tok[] ts = toks.items();
+    mut usize start = 0;
+    mut bool in_angle = false;
+    for (i in 0..ts.len + 1) {
+        mut bool boundary = i == ts.len;
+        if (!boundary) {
+            Tok t = ts[i];
+            if (t.kind == TokKind.Special) {
+                if (t.text == "<") in_angle = true;
+                if (t.text == ">") in_angle = false;
+                if (!in_angle && (t.text == "," || t.text == ";")) boundary = true;
+                if (!in_angle && t.text == ":") {
+                    // `group-name:` starts a group; its name is not an address.
+                    start = i + 1;
+                    continue;
+                }
+            }
+        }
+        if (!boundary) continue;
+        Option<Address> a = try mailbox(alloc, ts[start..i]);
+        if (a.is_some()) {
+            Address got = a.unwrap();
+            if (got.addr.len == 0) return err(MailError.Parse);
+            out.push(got) catch return err(MailError.OutOfMemory);
+        }
+        start = i + 1;
+        in_angle = false;
+    }
+    Address[] items = out.take_items() catch return err(MailError.OutOfMemory);
+    return ok(items);
+}
+
+/// Parses a single mailbox (`"Ada" <ada@example.com>` or `ada@example.com`), allocated in `alloc`.
+/// `MailError.Parse` when `raw` holds no address or more than one.
+pub Result<Address, MailError> parse(mut Allocator alloc, string raw) {
+    Address[] all = try parse_list(alloc, raw);
+    if (all.len != 1) return err(MailError.Parse);
+    return ok(all[0]);
+}
+
+/// True when `name` can be written as a display name without quoting.
+bool is_plain_phrase(string name) {
+    for (c in name) {
+        bool atext = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == ' '
+            || c == '!' || c == '#' || c == '$' || c == '%' || c == '&' || c == '\'' || c == '*' || c == '+'
+            || c == '-' || c == '/' || c == '=' || c == '?' || c == '^' || c == '_' || c == '`' || c == '{'
+            || c == '|' || c == '}' || c == '~';
+        if (!atext) return false;
+    }
+    return name.len > 0 && name[0] != ' ' && name[name.len - 1] != ' ';
+}
+
+/// Appends `a` in header form: `addr`, `Name <addr>`, `"Quoted, Name" <addr>` or
+/// `=?UTF-8?B?...?= <addr>` for non-ASCII names.
+pub Status<MailError> format(mut StringBuilder* out, Address* a) {
+    if (a.name.len == 0) return put(out, a.addr);
+    if (!string.is_ascii(a.name) || string.contains(a.name, "=?")) {
+        try encoding.encode_words(out, a.name);
+    } else if (is_plain_phrase(a.name)) {
+        try put(out, a.name);
+    } else {
+        try put(out, "\"");
+        for (c in a.name) {
+            if (c == '"' || c == '\\') try put(out, "\\");
+            out.append_byte(c) catch return Status.Err { error: MailError.OutOfMemory };
+        }
+        try put(out, "\"");
+    }
+    try put(out, " <");
+    try put(out, a.addr);
+    return put(out, ">");
+}
+
+/// Appends `list` as a comma-separated address list, folding the line between addresses.
+pub Status<MailError> format_list(mut StringBuilder* out, Address[] list) {
+    for (i, a in list) {
+        if (i > 0) try put(out, ",\r\n ");
+        try format(out, &a);
+    }
+    return Status.Ok;
+}
+
+/// True when `addr` looks like `local@domain` with no spaces, brackets or control characters.
+pub bool is_valid_addr(string addr) {
+    usize at = string.rfind_byte(addr, '@') catch return false;
+    if (at == 0 || at + 1 >= addr.len) return false;
+    for (c in addr) {
+        if (c <= 32 || c == 127 || c == '<' || c == '>' || c == ',' || c == ';' || c == '(' || c == ')') return false;
+    }
+    return true;
+}
+
+test "name-addr, quoted names and bare addresses" {
+    mut HeapAllocator heap = HeapAllocator {};
+    mut ArenaAllocator arena = ArenaAllocator { child: &mut heap };
+    defer arena.destroy();
+    Address[] l = parse_list(&mut arena, "Ada Lovelace <ada@example.com>, \"Babbage, \\\"Charles\\\"\" <cb@example.org>, x@y.z").unwrap();
+    assert_eq(l.len, 3 as usize);
+    assert_eq(l[0].name, "Ada Lovelace");
+    assert_eq(l[0].addr, "ada@example.com");
+    assert_eq(l[1].name, "Babbage, \"Charles\"");
+    assert_eq(l[1].addr, "cb@example.org");
+    assert_eq(l[2].name, "");
+    assert_eq(l[2].addr, "x@y.z");
+}
+
+test "groups, comments, routes and encoded names" {
+    mut HeapAllocator heap = HeapAllocator {};
+    mut ArenaAllocator arena = ArenaAllocator { child: &mut heap };
+    defer arena.destroy();
+    Address[] l = parse_list(
+        &mut arena,
+        "team: a@x.org, (comment) b@x.org;, old@site.com (Old Style), <@relay.net:route@dest.com>, =?UTF-8?Q?J=C3=BCrgen?= <j@de.de>"
+    ).unwrap();
+    assert_eq(l.len, 5 as usize);
+    assert_eq(l[0].addr, "a@x.org");
+    assert_eq(l[1].addr, "b@x.org");
+    assert_eq(l[2].name, "Old Style");
+    assert_eq(l[2].addr, "old@site.com");
+    assert_eq(l[3].addr, "route@dest.com");
+    assert_eq(l[4].name, "Jürgen");
+    Address[] empty = parse_list(&mut arena, "undisclosed-recipients:;").unwrap();
+    assert_eq(empty.len, 0 as usize);
+}
+
+test "malformed lists are tolerated" {
+    mut HeapAllocator heap = HeapAllocator {};
+    mut ArenaAllocator arena = ArenaAllocator { child: &mut heap };
+    defer arena.destroy();
+    Address[] skipped = parse_list(&mut arena, ",, a@b.c ,,").unwrap();
+    assert_eq(skipped.len, 1 as usize);
+    Address[] l = parse_list(&mut arena, "\"unterminated <a@b.c>, ,").unwrap();
+    assert(l.len <= 1);
+    Address[] l2 = parse_list(&mut arena, "Name <a@b.c").unwrap();
+    assert_eq(l2[0].addr, "a@b.c");
+    var bad = parse(&mut arena, "a@b.c, d@e.f");
+    assert(bad.is_err());
+}
+
+test "format quotes or encodes names as needed" {
+    mut StringBuilder sb = builder.create(ctx.allocator);
+    defer sb.destroy();
+    Address[3] l = [
+        Address { name: "Ada", addr: "ada@example.com" },
+        Address { name: "Lovelace, Ada", addr: "ada@example.com" },
+        Address { name: "Zoë", addr: "zoe@example.com" },
+    ];
+    format_list(&mut sb, &l).unwrap();
+    assert_eq(sb.view(), "Ada <ada@example.com>,\r\n \"Lovelace, Ada\" <ada@example.com>,\r\n =?UTF-8?B?Wm/Dqw==?= <zoe@example.com>");
+
+    mut HeapAllocator heap = HeapAllocator {};
+    mut ArenaAllocator arena = ArenaAllocator { child: &mut heap };
+    defer arena.destroy();
+    Address[] back = parse_list(&mut arena, sb.view()).unwrap();
+    assert_eq(back.len, 3 as usize);
+    assert_eq(back[1].name, "Lovelace, Ada");
+    assert_eq(back[2].name, "Zoë");
+    assert(is_valid_addr("a@b.c"));
+    assert(!is_valid_addr("a b@c"));
+    assert(!is_valid_addr("@c"));
+}

@@ -270,6 +270,24 @@ static inline int vx_net_connect(int64_t h, int family, const uint8_t* addr, uin
     return vx_net_set_nonblocking(h, false);
 }
 
+// Waits until `h` is readable (data, EOF or an error to report), at most `timeout_ns` (< 0 = no
+// limit). Returns 1 when readable, 0 on timeout, -1 on error.
+static inline int vx_net_wait_readable(int64_t h, int64_t timeout_ns) {
+    vx_sock_t s = vx_net_sock(h);
+    int ms = -1;
+    if (timeout_ns >= 0) ms = timeout_ns / 1000000 > 2000000000 ? 2000000000 : (int)((timeout_ns + 999999) / 1000000);
+#if defined(_WIN32)
+    WSAPOLLFD pfd = { s, POLLRDNORM, 0 };
+    int pr = WSAPoll(&pfd, 1, ms);
+#else
+    struct pollfd pfd = { s, POLLIN, 0 };
+    int pr;
+    do { pr = poll(&pfd, 1, ms); } while (pr < 0 && errno == EINTR);
+#endif
+    if (pr < 0) { vx_net_set_errno(); return -1; }
+    return pr > 0 ? 1 : 0;
+}
+
 static inline int vx_net_send(int64_t h, const uint8_t* buf, size_t len, int64_t* out_n) {
     int cap = len > 0x7fffffff ? 0x7fffffff : (int)len;
 #if defined(MSG_NOSIGNAL)

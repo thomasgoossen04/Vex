@@ -1,0 +1,1359 @@
+/// Internet messages (RFC 5322) and MIME (RFC 2045-2049): parse a raw message into headers and a
+/// flat tree of parts, decode part bodies to UTF-8, and build new messages from a `Draft`.
+///
+/// `parse` copies nothing: headers and bodies are views of the raw message, which must outlive the
+/// `Message`. Parts are stored in one array in depth-first order: `parts[0]` is the whole message, and
+/// the descendants of `parts[i]` are `parts[i + 1 .. parts[i].end]`. Malformed structure is tolerated:
+/// a missing closing boundary ends the multipart at the end of its body, headers without a colon are
+/// skipped, and nesting deeper than `MAX_DEPTH` is kept as an opaque leaf.
+///
+/// ```vex
+/// import std.mem.arena_allocator.ArenaAllocator;
+/// import std.mem.heap_allocator.HeapAllocator;
+/// import std.string.builder;
+/// import std.string.builder.StringBuilder;
+///
+/// test "read the text of a message" {
+///     mut HeapAllocator heap = HeapAllocator {};
+///     mut ArenaAllocator arena = ArenaAllocator { child: &mut heap };
+///     defer arena.destroy();
+///     string raw = "From: Ada <ada@example.com>\r\nSubject: =?UTF-8?Q?Gr=C3=BC=C3=9Fe?=\r\n\r\nHello!\r\n";
+///     mime.Message msg = mime.parse(&mut arena, raw).unwrap();
+///     var got1 = msg.subject(&mut arena).unwrap();
+///     assert_eq(got1, "Grüße");
+///     var got2 = msg.from(&mut arena).unwrap()[0].addr;
+///     assert_eq(got2, "ada@example.com");
+///     mut StringBuilder text = builder.create(ctx.allocator);
+///     defer text.destroy();
+///     msg.decode_text(msg.text_part().unwrap(), &mut text).unwrap();
+///     assert_eq(text.view(), "Hello!\r\n");
+/// }
+/// ```
+module mail.mime;
+
+import std.core.*;
+import std.collections.list;
+import std.collections.list.List;
+import std.crypto;
+import std.encoding.hex;
+import std.mem.Allocator;
+import std.mem.arena_allocator.ArenaAllocator;
+import std.mem.heap_allocator.HeapAllocator;
+import std.sort;
+import std.string;
+import std.string.builder;
+import std.string.builder.StringBuilder;
+import std.time;
+import mail;
+import mail.Address;
+import mail.MailError;
+import mail.address;
+import mail.encoding;
+import mail.encoding.TransferEncoding;
+
+/// Deepest multipart / message nesting `parse` descends into.
+pub usize MAX_DEPTH = 32;
+/// Most parts `parse` records; the rest of a larger message is kept as opaque bodies.
+pub usize MAX_PARTS = 4096;
+/// Marks the root part's `parent`.
+pub usize NO_PARENT = 0xFFFFFFFF;
+
+/// One header field: `name` as written and the raw, still folded `value` without leading space.
+pub struct Header {
+    pub string name;
+    pub string value;
+}
+
+/// How a part asks to be presented (`Content-Disposition`).
+pub enum Disposition {
+    /// No `Content-Disposition` header.
+    Unspecified,
+    /// `inline`: shown in the body (inline images, text).
+    Inline,
+    /// `attachment`: offered as a file.
+    Attachment,
+}
+
+/// A MIME entity: the whole message, a multipart container or a leaf body.
+pub struct Part {
+    /// Index of the enclosing part, or `NO_PARENT` for `parts[0]`.
+    pub usize parent;
+    /// One past the index of this part's last descendant.
+    pub usize end;
+    /// Nesting depth (0 for the message).
+    pub usize depth;
+    /// IMAP section number (`"1.2"`; `""` for the message itself, `"TEXT"`-less numbering as in
+    /// RFC 3501: a single-part message's body is section `"1"`).
+    pub string section;
+    /// First index into `Message.headers` of this part's headers.
+    pub usize header_start;
+    /// Number of headers this part has.
+    pub usize header_count;
+    /// Media type, lower case (`"text"`, `"multipart"`, `"image"`, ...).
+    pub string media_type;
+    /// Media subtype, lower case (`"plain"`, `"mixed"`, `"png"`, ...).
+    pub string subtype;
+    /// `charset` parameter (empty when absent).
+    pub string charset;
+    /// Multipart `boundary` parameter (empty for leaves).
+    pub string boundary;
+    /// `Content-Transfer-Encoding`.
+    pub TransferEncoding encoding;
+    /// `Content-Disposition`.
+    pub Disposition disposition;
+    /// Decoded file name (`filename` / `filename*` / `name` parameter), empty when absent.
+    pub string filename;
+    /// `Content-ID` without angle brackets.
+    pub string content_id;
+    /// The raw body, still transfer-encoded (a view of the raw message).
+    pub string body;
+}
+
+/// A parsed message. Everything in it views `raw` or lives in the allocator passed to `parse`.
+pub struct Message {
+    /// The input text.
+    pub string raw;
+    /// Headers of every part, grouped by part (see `Part.header_start`).
+    pub Header[] headers;
+    /// Parts in depth-first order; `parts[0]` is the message itself.
+    pub Part[] parts;
+}
+
+// ----- small helpers -----
+
+Status<MailError> put(mut StringBuilder* sb, string s) {
+    sb.append(s) catch return Status.Err { error: MailError.OutOfMemory };
+    return Status.Ok;
+}
+
+Result<string, MailError> lower(mut Allocator alloc, string s) {
+    mut StringBuilder sb = builder.create(ctx.allocator);
+    defer sb.destroy();
+    for (c in s) {
+        sb.append_byte(string.ascii_lower(c)) catch return err(MailError.OutOfMemory);
+    }
+    return mail.dup(alloc, sb.view());
+}
+
+/// Removes surrounding double quotes and backslash escapes; returns a view when there are none.
+Result<string, MailError> unquote(mut Allocator alloc, string v) {
+    string t = string.trim(v);
+    if (t.len < 2 || t[0] != '"') return ok(t);
+    mut usize end = t.len;
+    if (t[t.len - 1] == '"') end = t.len - 1;
+    string inner = string.slice(t, 1, end);
+    if (string.find_byte(inner, '\\').is_none()) return ok(inner);
+    mut StringBuilder sb = builder.create(ctx.allocator);
+    defer sb.destroy();
+    mut usize i = 0;
+    while (i < inner.len) {
+        if (inner[i] == '\\' && i + 1 < inner.len) i += 1;
+        sb.append_byte(inner[i]) catch return err(MailError.OutOfMemory);
+        i += 1;
+    }
+    return mail.dup(alloc, sb.view());
+}
+
+/// Splits `text` at the first blank line: returns the header block length and the body start.
+struct HeadSplit {
+    usize head_end;
+    usize body_start;
+}
+
+HeadSplit split_head(string text) {
+    if (text.len > 0 && text[0] == '\n') return HeadSplit { head_end: 0, body_start: 1 };
+    if (text.len > 1 && text[0] == '\r' && text[1] == '\n') return HeadSplit { head_end: 0, body_start: 2 };
+    mut usize i = 0;
+    while (i < text.len) {
+        if (text[i] == '\n') {
+            if (i + 1 < text.len && text[i + 1] == '\n') return HeadSplit { head_end: i + 1, body_start: i + 2 };
+            if (i + 2 < text.len && text[i + 1] == '\r' && text[i + 2] == '\n') {
+                return HeadSplit { head_end: i + 1, body_start: i + 3 };
+            }
+        }
+        i += 1;
+    }
+    return HeadSplit { head_end: text.len, body_start: text.len };
+}
+
+/// Appends the header fields of `block` to `out`.
+Status<MailError> parse_headers(mut List<Header>* out, string block) {
+    mut usize i = 0;
+    // An mbox `From ` separator line is not a header.
+    if (string.starts_with(block, "From ")) {
+        while (i < block.len && block[i] != '\n') { i += 1; }
+        i += 1;
+    }
+    while (i < block.len) {
+        usize line_start = i;
+        // A field runs until a line break not followed by whitespace.
+        mut usize j = i;
+        for (_ in 0..block.len + 1) {
+            while (j < block.len && block[j] != '\n') { j += 1; }
+            if (j + 1 < block.len && (block[j + 1] == ' ' || block[j + 1] == '\t')) {
+                j += 1;
+                continue;
+            }
+            break;
+        }
+        usize field_end = j;
+        i = j + 1;
+        string field = string.trim_end(string.slice(block, line_start, min(field_end, block.len)));
+        Option<usize> colon = string.find_byte(field, ':');
+        if (colon.is_none()) continue;
+        usize c = colon.unwrap();
+        string name = string.trim(string.slice(field, 0, c));
+        if (name.len == 0 || string.contains(name, " ")) continue;
+        string value = string.trim_start(string.slice(field, c + 1, field.len));
+        out.push(Header { name: name, value: value }) catch return Status.Err { error: MailError.OutOfMemory };
+    }
+    return Status.Ok;
+}
+
+/// Returns the first header named `name` (case-insensitive) among `hs`.
+Option<string> find_header(Header[] hs, string name) {
+    for (h in hs) {
+        if (string.eq_ignore_ascii_case(h.name, name)) return some(h.value);
+    }
+    return none();
+}
+
+// ----- parameters (RFC 2045 + RFC 2231) -----
+
+/// One `name*N[*]=value` segment of a continued parameter.
+struct Segment {
+    u64 index;
+    bool extended;
+    string value;
+}
+
+bool segment_less(Segment* a, Segment* b) {
+    return a.index < b.index;
+}
+
+/// Splits a structured header value into its `;`-separated items, ignoring `;` inside quotes.
+Status<MailError> split_params(mut List<string>* out, string value) {
+    mut bool quoted = false;
+    mut usize start = 0;
+    mut usize i = 0;
+    while (i < value.len) {
+        u8 c = value[i];
+        if (c == '\\' && quoted) {
+            i += 2;
+            continue;
+        }
+        if (c == '"') quoted = !quoted;
+        if (c == ';' && !quoted) {
+            out.push(string.slice(value, start, i)) catch return Status.Err { error: MailError.OutOfMemory };
+            start = i + 1;
+        }
+        i += 1;
+    }
+    out.push(string.slice(value, start, value.len)) catch return Status.Err { error: MailError.OutOfMemory };
+    return Status.Ok;
+}
+
+/// Returns the decoded value of parameter `name` of a structured header value such as
+/// `text/plain; charset="utf-8"` (case-insensitive name), allocated in `alloc`, or `""` when absent.
+/// Handles quoted strings, RFC 2231 `name*=charset''value` extended values and `name*0`, `name*1`, ...
+/// continuations, and RFC 2047 encoded words inside quoted values (a common violation).
+pub Result<string, MailError> param(mut Allocator alloc, string value, string name) {
+    mut List<string> items = list.create<string>(ctx.allocator);
+    defer items.destroy();
+    try split_params(&mut items, value);
+    mut List<Segment> segs = list.create<Segment>(ctx.allocator);
+    defer segs.destroy();
+    mut string plain = "";
+    mut bool have_plain = false;
+    mut string ext = "";
+    mut bool have_ext = false;
+    string[] all = items.items();
+    for (i in 1..all.len) {
+        string item = string.trim(all[i]);
+        usize eq = string.find_byte(item, '=') catch continue;
+        string key = string.trim(string.slice(item, 0, eq));
+        string val = string.trim(string.slice(item, eq + 1, item.len));
+        if (key.len < name.len || !string.eq_ignore_ascii_case(string.slice(key, 0, name.len), name)) continue;
+        string rest = string.slice(key, name.len, key.len);
+        if (rest.len == 0) {
+            plain = val;
+            have_plain = true;
+        } else if (rest == "*") {
+            ext = val;
+            have_ext = true;
+        } else if (rest[0] == '*') {
+            mut string num = string.slice(rest, 1, rest.len);
+            mut bool extended = false;
+            if (string.ends_with(num, "*")) {
+                num = string.slice(num, 0, num.len - 1);
+                extended = true;
+            }
+            u64 idx = string.parse_u64(num, 10) catch continue;
+            segs.push(Segment { index: idx, extended: extended, value: val }) catch return err(MailError.OutOfMemory);
+        }
+    }
+    mut StringBuilder out = builder.create(ctx.allocator);
+    defer out.destroy();
+    if (segs.len() > 0) {
+        mut Segment[] mut ss = segs.items_mut();
+        sort.sort_by<Segment>(ss, segment_less);
+        Segment[] sorted = segs.items();
+        // The charset is declared once, in the first extended segment.
+        mut encoding.Charset cs = encoding.Charset.Utf8;
+        mut StringBuilder raw = builder.create(ctx.allocator);
+        defer raw.destroy();
+        for (k, s in sorted) {
+            if (s.extended) {
+                mut string text = s.value;
+                if (k == 0) {
+                    Option<usize> q1 = string.find_byte(text, '\'');
+                    if (q1.is_some()) {
+                        string after = string.slice(text, q1.unwrap() + 1, text.len);
+                        Option<usize> q2 = string.find_byte(after, '\'');
+                        if (q2.is_some()) {
+                            cs = encoding.parse_charset(string.slice(text, 0, q1.unwrap()));
+                            text = string.slice(after, q2.unwrap() + 1, after.len);
+                        }
+                    }
+                }
+                try percent_bytes(&mut raw, text);
+            } else {
+                string u = try unquote(alloc, s.value);
+                try put(&mut raw, u);
+            }
+        }
+        try encoding.append_charset(&mut out, cs, string.as_bytes(raw.view()));
+        return mail.dup(alloc, out.view());
+    }
+    if (have_ext) {
+        try encoding.decode_ext_value(&mut out, ext);
+        return mail.dup(alloc, out.view());
+    }
+    if (!have_plain) return ok("");
+    string u = try unquote(alloc, plain);
+    if (!string.contains(u, "=?")) return ok(u);
+    try encoding.decode_header(&mut out, u);
+    return mail.dup(alloc, out.view());
+}
+
+Status<MailError> percent_bytes(mut StringBuilder* out, string text) {
+    mut usize i = 0;
+    while (i < text.len) {
+        u8 c = text[i];
+        if (c == '%' && i + 2 < text.len) {
+            u8 hi = hex.digit_value(text[i + 1]);
+            u8 lo = hex.digit_value(text[i + 2]);
+            if (hi != 255 && lo != 255) {
+                out.append_byte(hi * 16 + lo) catch return Status.Err { error: MailError.OutOfMemory };
+                i += 3;
+                continue;
+            }
+        }
+        out.append_byte(c) catch return Status.Err { error: MailError.OutOfMemory };
+        i += 1;
+    }
+    return Status.Ok;
+}
+
+/// Returns the first `;`-separated item of a structured value (`"text/plain"` of
+/// `"text/plain; charset=utf-8"`), trimmed.
+pub string main_value(string value) {
+    usize semi = string.find_byte(value, ';') ?? value.len;
+    return string.trim(string.slice(value, 0, semi));
+}
+
+// ----- parsing -----
+
+/// State shared by the recursive part parser.
+struct Parser {
+    mut Allocator alloc;
+    List<Header> headers;
+    List<Part> parts;
+}
+
+/// Parses `raw` into a `Message` whose tables are allocated in `alloc` (pass an arena). Never fails
+/// on malformed structure; only `MailError.OutOfMemory` is possible.
+pub Result<Message, MailError> parse(mut Allocator alloc, string raw) {
+    mut Parser p = Parser {
+        alloc: alloc,
+        headers: list.create<Header>(alloc),
+        parts: list.create<Part>(alloc),
+    };
+    try parse_entity(&mut p, raw, NO_PARENT, 0, "", false);
+    Header[] hs = p.headers.take_items() catch return err(MailError.OutOfMemory);
+    Part[] ps = p.parts.take_items() catch return err(MailError.OutOfMemory);
+    return ok(Message { raw: raw, headers: hs, parts: ps });
+}
+
+/// Parses one entity (headers + body) and, for containers, its children.
+Status<MailError> parse_entity(mut Parser* p, string text, usize parent, usize depth, string section, bool digest_child) {
+    HeadSplit hsplit = split_head(text);
+    usize header_start = p.headers.len();
+    try parse_headers(&mut p.headers, string.slice(text, 0, hsplit.head_end));
+    usize header_count = p.headers.len() - header_start;
+    string body = string.slice(text, hsplit.body_start, text.len);
+
+    Header[] all = p.headers.items();
+    Header[] mine = all[header_start..header_start + header_count];
+    string ctype = find_header(mine, "Content-Type") ?? "";
+    mut string type_value = main_value(ctype);
+    if (type_value.len == 0 || string.find_byte(type_value, '/').is_none()) {
+        if (digest_child) {
+            type_value = "message/rfc822";
+        } else {
+            type_value = "text/plain";
+        }
+    }
+    usize slash = string.find_byte(type_value, '/') ?? type_value.len;
+    string media_type = try lower(p.alloc, string.trim(string.slice(type_value, 0, slash)));
+    string subtype = try lower(p.alloc, string.trim(string.slice(type_value, min(slash + 1, type_value.len), type_value.len)));
+    string disp_value = find_header(mine, "Content-Disposition") ?? "";
+    string disp = main_value(disp_value);
+    mut Disposition disposition = Disposition.Unspecified;
+    if (string.eq_ignore_ascii_case(disp, "inline")) disposition = Disposition.Inline;
+    if (string.eq_ignore_ascii_case(disp, "attachment")) disposition = Disposition.Attachment;
+    mut string filename = try param(p.alloc, disp_value, "filename");
+    if (filename.len == 0) filename = try param(p.alloc, ctype, "name");
+    string cid_raw = string.trim(find_header(mine, "Content-ID") ?? "");
+    string cid = string.strip_suffix(string.strip_prefix(cid_raw, "<") ?? cid_raw, ">") ?? (string.strip_prefix(cid_raw, "<") ?? cid_raw);
+
+    string boundary = try param(p.alloc, ctype, "boundary");
+    usize index = p.parts.len();
+    p.parts.push(Part {
+        parent: parent,
+        end: index + 1,
+        depth: depth,
+        section: section,
+        header_start: header_start,
+        header_count: header_count,
+        media_type: media_type,
+        subtype: subtype,
+        charset: try param(p.alloc, ctype, "charset"),
+        boundary: boundary,
+        encoding: encoding.parse_transfer_encoding(find_header(mine, "Content-Transfer-Encoding") ?? ""),
+        disposition: disposition,
+        filename: filename,
+        content_id: cid,
+        body: body,
+    }) catch return Status.Err { error: MailError.OutOfMemory };
+
+    bool can_nest = depth < MAX_DEPTH && p.parts.len() < MAX_PARTS;
+    if (can_nest && media_type == "multipart") {
+        if (boundary.len > 0) {
+            try parse_multipart(p, index, body, boundary, depth, section, subtype == "digest");
+        }
+    } else if (can_nest && media_type == "message" && (subtype == "rfc822" || subtype == "global")) {
+        // The encapsulated message's own parts number from its section (RFC 3501 section 6.4.5).
+        try parse_entity(p, body, index, depth + 1, section, false);
+    }
+    if (mut Part* me = p.parts.get_mut(index)) {
+        me.end = p.parts.len();
+    }
+    return Status.Ok;
+}
+
+/// True when `line` is the delimiter `--boundary` (optionally followed by `--` or whitespace).
+bool is_delimiter(string line, string boundary, mut bool* closing) {
+    if (line.len < boundary.len + 2 || line[0] != '-' || line[1] != '-') return false;
+    if (string.slice(line, 2, 2 + boundary.len) != boundary) return false;
+    string rest = string.slice(line, 2 + boundary.len, line.len);
+    *closing = string.starts_with(rest, "--");
+    string tail = string.trim(string.strip_prefix(rest, "--") ?? rest);
+    return tail.len == 0;
+}
+
+/// Parses the children of the multipart `parent` whose body is `body`.
+Status<MailError> parse_multipart(mut Parser* p, usize parent, string body, string boundary, usize depth, string section, bool digest) {
+    mut usize i = 0;
+    mut Option<usize> part_start = none();
+    mut u64 number = 0;
+    mut bool done = false;
+    while (i <= body.len && !done) {
+        usize line_start = i;
+        mut usize j = i;
+        while (j < body.len && body[j] != '\n') { j += 1; }
+        string line = string.trim_end(string.slice(body, line_start, j));
+        mut bool closing = false;
+        if (is_delimiter(line, boundary, &mut closing)) {
+            if (part_start.is_some()) {
+                // The line break before the delimiter belongs to the delimiter.
+                mut usize end = line_start;
+                if (end > 0 && body[end - 1] == '\n') end -= 1;
+                if (end > 0 && body[end - 1] == '\r') end -= 1;
+                usize s = part_start.unwrap();
+                number += 1;
+                try add_child(p, parent, string.slice(body, s, max(s, end)), depth, section, number, digest);
+            }
+            if (closing) {
+                done = true;
+                part_start = none();
+            } else {
+                part_start = some(min(j + 1, body.len));
+            }
+        }
+        if (j >= body.len) break;
+        i = j + 1;
+    }
+    // A missing closing delimiter ends the last part at the end of the body.
+    if (part_start.is_some()) {
+        usize s = part_start.unwrap();
+        number += 1;
+        try add_child(p, parent, string.slice(body, s, body.len), depth, section, number, digest);
+    }
+    return Status.Ok;
+}
+
+Status<MailError> add_child(mut Parser* p, usize parent, string text, usize depth, string section, u64 number, bool digest) {
+    if (p.parts.len() >= MAX_PARTS) return Status.Ok;
+    mut StringBuilder sb = builder.create(ctx.allocator);
+    defer sb.destroy();
+    if (section.len > 0) {
+        try put(&mut sb, section);
+        try put(&mut sb, ".");
+    }
+    mut u8[24] num = [];
+    try put(&mut sb, u64_text(number, &mut num));
+    string child_section = try mail.dup(p.alloc, sb.view());
+    return parse_entity(p, text, parent, depth + 1, child_section, digest);
+}
+
+string u64_text(u64 v, mut u8[] buf) {
+    mut usize n = buf.len;
+    mut u64 x = v;
+    for (_ in 0..buf.len) {
+        n -= 1;
+        buf[n] = ('0' + (x % 10) as u8);
+        x /= 10;
+        if (x == 0) break;
+    }
+    return string.from_bytes(buf[n..buf.len]);
+}
+
+// ----- queries -----
+
+/// Returns the headers of part `index`.
+pub Header[] part_headers(Message* self, usize index) {
+    Part* pt = &self.parts[index];
+    return self.headers[pt.header_start..pt.header_start + pt.header_count];
+}
+
+/// Returns the raw value of the first top-level header named `name` (case-insensitive).
+pub Option<string> header(Message* self, string name) {
+    if (self.parts.len == 0) return none();
+    return find_header(self.part_headers(0), name);
+}
+
+/// Returns the raw value of the first header `name` of part `index`.
+pub Option<string> part_header(Message* self, usize index, string name) {
+    return find_header(self.part_headers(index), name);
+}
+
+/// Returns header `name` decoded for display (unfolded, encoded words decoded, UTF-8), allocated in
+/// `alloc`; `""` when absent.
+pub Result<string, MailError> header_text(Message* self, mut Allocator alloc, string name) {
+    string raw = self.header(name) ?? "";
+    if (raw.len == 0) return ok("");
+    mut StringBuilder sb = builder.create(ctx.allocator);
+    defer sb.destroy();
+    try encoding.decode_header(&mut sb, raw);
+    return mail.dup(alloc, sb.view());
+}
+
+/// The decoded `Subject`.
+pub Result<string, MailError> subject(Message* self, mut Allocator alloc) {
+    return self.header_text(alloc, "Subject");
+}
+
+/// Parses the address-list header `name` (`"To"`, `"Cc"`, ...) into `alloc`; empty when absent.
+pub Result<Address[], MailError> addresses(Message* self, mut Allocator alloc, string name) {
+    return address.parse_list(alloc, self.header(name) ?? "");
+}
+
+/// The `From` addresses.
+pub Result<Address[], MailError> from(Message* self, mut Allocator alloc) {
+    return self.addresses(alloc, "From");
+}
+
+/// The `To` addresses.
+pub Result<Address[], MailError> to(Message* self, mut Allocator alloc) {
+    return self.addresses(alloc, "To");
+}
+
+/// The `Cc` addresses.
+pub Result<Address[], MailError> cc(Message* self, mut Allocator alloc) {
+    return self.addresses(alloc, "Cc");
+}
+
+/// The `Date` as Unix seconds, or `none` when missing or unparsable.
+pub Option<i64> date(Message* self) {
+    return parse_date(self.header("Date") ?? "");
+}
+
+/// The `Message-ID` without angle brackets (a view), `""` when absent.
+pub string message_id(Message* self) {
+    return strip_angles(self.header("Message-ID") ?? "");
+}
+
+/// Removes surrounding whitespace and one pair of angle brackets.
+pub string strip_angles(string s) {
+    string t = string.trim(s);
+    if (t.len >= 2 && t[0] == '<' && t[t.len - 1] == '>') return string.slice(t, 1, t.len - 1);
+    return t;
+}
+
+/// True when the part's media type is `media_type/subtype` (lower case arguments).
+pub bool is_type(Part* self, string media_type, string subtype) {
+    return self.media_type == media_type && self.subtype == subtype;
+}
+
+/// True for `multipart/*` parts.
+pub bool is_multipart(Part* self) {
+    return self.media_type == "multipart";
+}
+
+/// True when the part is a downloadable file rather than message text: an explicit
+/// `attachment`, or a non-text leaf that is not marked `inline`, or a named text leaf not marked inline.
+pub bool is_attachment(Part* self) {
+    if (self.is_multipart()) return false;
+    if (self.media_type == "message" && self.disposition != Disposition.Attachment) return false;
+    if (self.disposition == Disposition.Attachment) return true;
+    if (self.disposition == Disposition.Inline) return false;
+    if (self.media_type != "text") return true;
+    return self.filename.len > 0;
+}
+
+/// Index of the first part of type `media_type/subtype` that is not an attachment, if any.
+Option<usize> find_body(Message* self, string media_type, string subtype) {
+    for (i, pt in self.parts) {
+        if (pt.is_type(media_type, subtype) && !pt.is_attachment()) return some(i);
+    }
+    return none();
+}
+
+/// Index of the plain text body (the first non-attachment `text/plain` part).
+pub Option<usize> text_part(Message* self) {
+    return self.find_body("text", "plain");
+}
+
+/// Index of the HTML body (the first non-attachment `text/html` part).
+pub Option<usize> html_part(Message* self) {
+    return self.find_body("text", "html");
+}
+
+/// Number of attachment parts.
+pub usize attachment_count(Message* self) {
+    mut usize n = 0;
+    for (pt in self.parts) {
+        if (pt.is_attachment()) n += 1;
+    }
+    return n;
+}
+
+/// Index of the part whose `Content-ID` is `cid` (with or without angle brackets), if any.
+pub Option<usize> find_content_id(Message* self, string cid) {
+    string want = strip_angles(cid);
+    for (i, pt in self.parts) {
+        if (pt.content_id == want) return some(i);
+    }
+    return none();
+}
+
+/// Appends the body of part `index` with its transfer encoding removed (raw bytes; use this for
+/// attachments).
+pub Status<MailError> decode_body(Message* self, usize index, mut StringBuilder* out) {
+    Part* pt = &self.parts[index];
+    return encoding.decode_transfer(out, pt.body, pt.encoding);
+}
+
+/// Appends the body of text part `index` as UTF-8: transfer encoding removed and its charset
+/// converted.
+pub Status<MailError> decode_text(Message* self, usize index, mut StringBuilder* out) {
+    Part* pt = &self.parts[index];
+    mut StringBuilder raw = builder.create(ctx.allocator);
+    defer raw.destroy();
+    try encoding.decode_transfer(&mut raw, pt.body, pt.encoding);
+    return encoding.append_charset(out, encoding.parse_charset(pt.charset), string.as_bytes(raw.view()));
+}
+
+// ----- dates (RFC 5322 section 3.3) -----
+
+string MONTHS = "JanFebMarAprMayJunJulAugSepOctNovDec";
+string DAYS = "ThuFriSatSunMonTueWed";
+
+/// Days since 1970-01-01 of a proleptic Gregorian date (`month` 1-12).
+pub i64 days_from_civil(i64 y0, i64 m, i64 d) {
+    mut i64 y = y0;
+    if (m <= 2) y -= 1;
+    mut i64 era = y / 400;
+    if (y < 0 && y % 400 != 0) era = (y - 399) / 400;
+    i64 yoe = y - era * 400;
+    mut i64 mp = m - 3;
+    if (m <= 2) mp = m + 9;
+    i64 doy = (153 * mp + 2) / 5 + d - 1;
+    i64 doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    return era * 146097 + doe - 719468;
+}
+
+/// Splits a date into whitespace-separated words, skipping comments.
+Status<MailError> date_words(mut List<string>* out, string s) {
+    mut usize i = 0;
+    while (i < s.len) {
+        u8 c = s[i];
+        if (c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == ',') {
+            i += 1;
+            continue;
+        }
+        if (c == '(') {
+            while (i < s.len && s[i] != ')') { i += 1; }
+            i += 1;
+            continue;
+        }
+        mut usize j = i;
+        while (j < s.len && s[j] != ' ' && s[j] != '\t' && s[j] != '\r' && s[j] != '\n' && s[j] != ',' && s[j] != '(') { j += 1; }
+        out.push(string.slice(s, i, j)) catch return Status.Err { error: MailError.OutOfMemory };
+        i = j;
+    }
+    return Status.Ok;
+}
+
+Option<i64> zone_offset(string z) {
+    if (z.len == 5 && (z[0] == '+' || z[0] == '-')) {
+        i64 hh = string.parse_i64(string.slice(z, 1, 3), 10) catch return none();
+        i64 mm = string.parse_i64(string.slice(z, 3, 5), 10) catch return none();
+        mut i64 off = hh * 3600 + mm * 60;
+        if (z[0] == '-') off = 0 - off;
+        return some(off);
+    }
+    if (string.eq_ignore_ascii_case(z, "UT") || string.eq_ignore_ascii_case(z, "UTC") || string.eq_ignore_ascii_case(z, "GMT")
+        || string.eq_ignore_ascii_case(z, "Z")) {
+        return some(0 as i64);
+    }
+    if (string.eq_ignore_ascii_case(z, "EST")) return some(-5 * 3600 as i64);
+    if (string.eq_ignore_ascii_case(z, "EDT")) return some(-4 * 3600 as i64);
+    if (string.eq_ignore_ascii_case(z, "CST")) return some(-6 * 3600 as i64);
+    if (string.eq_ignore_ascii_case(z, "CDT")) return some(-5 * 3600 as i64);
+    if (string.eq_ignore_ascii_case(z, "MST")) return some(-7 * 3600 as i64);
+    if (string.eq_ignore_ascii_case(z, "MDT")) return some(-6 * 3600 as i64);
+    if (string.eq_ignore_ascii_case(z, "PST")) return some(-8 * 3600 as i64);
+    if (string.eq_ignore_ascii_case(z, "PDT")) return some(-7 * 3600 as i64);
+    return none();
+}
+
+/// Parses an RFC 5322 date (`Tue, 1 Jul 2003 10:52:37 +0200`) into Unix seconds. Tolerates a missing
+/// day name, missing seconds, two- and three-digit years, comments, obsolete zone names, and the IMAP
+/// `INTERNALDATE` form `17-Jul-1996 02:44:25 -0700`. Unknown zones count as UTC.
+pub Option<i64> parse_date(string s) {
+    mut List<string> words = list.create<string>(ctx.allocator);
+    defer words.destroy();
+    mut string text = s;
+    // `17-Jul-1996` (IMAP) -> treat `-` between date fields as spaces.
+    mut StringBuilder norm = builder.create(ctx.allocator);
+    defer norm.destroy();
+    for (i, c in s) {
+        bool date_dash = c == '-' && i > 0 && i + 1 < s.len && s[i - 1] != ' ' && i < 12 && !string.contains(string.slice(s, 0, i), ":");
+        if (date_dash) {
+            norm.append_byte(' ') catch return none();
+        } else {
+            norm.append_byte(c) catch return none();
+        }
+    }
+    text = norm.view();
+    date_words(&mut words, text) catch return none();
+    string[] w = words.items();
+    mut usize k = 0;
+    if (k < w.len && w[k].len >= 3 && !(w[k][0] >= '0' && w[k][0] <= '9')) k += 1;   // day name
+    if (k + 3 >= w.len + 0 && k + 3 > w.len) return none();
+    if (k + 2 >= w.len) return none();
+    i64 day = string.parse_i64(w[k], 10) catch return none();
+    string mon = w[k + 1];
+    if (mon.len < 3) return none();
+    mut i64 month = 0;
+    for (m in 0..(12 as usize)) {
+        if (string.eq_ignore_ascii_case(string.slice(mon, 0, 3), string.slice(MONTHS, m * 3, m * 3 + 3))) month = (m + 1) as i64;
+    }
+    if (month == 0) return none();
+    mut i64 year = string.parse_i64(w[k + 2], 10) catch return none();
+    if (w[k + 2].len <= 2) {
+        if (year < 50) {
+            year += 2000;
+        } else {
+            year += 1900;
+        }
+    } else if (w[k + 2].len == 3) {
+        year += 1900;
+    }
+    mut i64 secs_of_day = 0;
+    mut i64 offset = 0;
+    if (k + 3 < w.len) {
+        string tm = w[k + 3];
+        mut string.SplitIter parts = string.split(tm, ":");
+        i64 hh = string.parse_i64(parts.next() ?? "", 10) catch return none();
+        i64 mi = string.parse_i64(parts.next() ?? "", 10) catch return none();
+        mut i64 ss = 0;
+        Option<string> sec = parts.next();
+        if (sec.is_some()) ss = string.parse_i64(sec.unwrap(), 10) catch return none();
+        if (hh > 23 || mi > 59 || ss > 60) return none();
+        secs_of_day = hh * 3600 + mi * 60 + ss;
+        if (k + 4 < w.len) offset = zone_offset(w[k + 4]) ?? 0;
+    }
+    if (day < 1 || day > 31) return none();
+    return some(days_from_civil(year, month, day) * 86400 + secs_of_day - offset);
+}
+
+Status<MailError> put_2(mut StringBuilder* sb, i64 v) {
+    sb.append_byte(('0' + (v / 10) as u8)) catch return Status.Err { error: MailError.OutOfMemory };
+    sb.append_byte(('0' + (v % 10) as u8)) catch return Status.Err { error: MailError.OutOfMemory };
+    return Status.Ok;
+}
+
+/// Appends `unix_secs` as an RFC 5322 date in UTC: `Mon, 07 Dec 2026 10:00:00 +0000`.
+pub Status<MailError> format_date(mut StringBuilder* out, i64 unix_secs) {
+    mut i64 days = unix_secs / 86400;
+    mut i64 rem = unix_secs % 86400;
+    if (rem < 0) {
+        rem += 86400;
+        days -= 1;
+    }
+    mut i64 wd = days % 7;
+    if (wd < 0) wd += 7;
+    time.DateTime dt = time.utc_from_unix(time.from_secs(unix_secs)) ?? time.DateTime { year: 1970, month: 1, day: 1 };
+    try put(out, string.slice(DAYS, (wd * 3) as usize, (wd * 3 + 3) as usize));
+    try put(out, ", ");
+    try put_2(out, dt.day as i64);
+    try put(out, " ");
+    usize mi = (dt.month - 1) as usize;
+    try put(out, string.slice(MONTHS, mi * 3, mi * 3 + 3));
+    try put(out, " ");
+    mut u8[24] yb = [];
+    try put(out, u64_text(dt.year as u64, &mut yb));
+    try put(out, " ");
+    try put_2(out, dt.hour as i64);
+    try put(out, ":");
+    try put_2(out, dt.minute as i64);
+    try put(out, ":");
+    try put_2(out, dt.second as i64);
+    return put(out, " +0000");
+}
+
+// ----- building messages -----
+
+/// A file to attach to a `Draft`.
+pub struct Attachment {
+    /// File name shown to the recipient (non-ASCII is encoded per RFC 2231).
+    pub string filename;
+    /// Media type such as `"application/pdf"`; empty guesses from `filename`.
+    pub string content_type;
+    /// File contents.
+    pub u8[] data;
+    /// Content-ID (without angle brackets) for an inline resource the HTML body refers to as
+    /// `cid:<content_id>`; empty for an ordinary attachment.
+    pub string content_id;
+}
+
+/// A message to compose. The zero value is an empty draft; set what you need and `render` it.
+pub struct Draft {
+    pub Address from;
+    pub Address[] to;
+    pub Address[] cc;
+    /// Recipients that get the message without being listed (used by `smtp` for the envelope, never
+    /// written into the message).
+    pub Address[] bcc;
+    pub Address[] reply_to;
+    pub string subject;
+    /// Plain-text body.
+    pub string text;
+    /// HTML body; with `text` too, the message is `multipart/alternative`.
+    pub string html;
+    pub Attachment[] attachments;
+    /// `Message-ID` without angle brackets; empty generates a random one at the sender's domain.
+    pub string message_id;
+    /// `In-Reply-To` message id (without angle brackets) when replying.
+    pub string in_reply_to;
+    /// `References` value (message ids with angle brackets, space separated).
+    pub string references;
+    /// `Date` as Unix seconds; 0 uses the current time.
+    pub i64 date;
+    /// Additional header fields, written as given (values must already be encoded).
+    pub Header[] extra_headers;
+}
+
+/// Returns a media type for `filename` from its extension (`application/octet-stream` when unknown).
+pub string guess_content_type(string filename) {
+    usize dot = string.rfind_byte(filename, '.') catch return "application/octet-stream";
+    string ext = string.slice(filename, dot + 1, filename.len);
+    if (string.eq_ignore_ascii_case(ext, "pdf")) return "application/pdf";
+    if (string.eq_ignore_ascii_case(ext, "png")) return "image/png";
+    if (string.eq_ignore_ascii_case(ext, "jpg") || string.eq_ignore_ascii_case(ext, "jpeg")) return "image/jpeg";
+    if (string.eq_ignore_ascii_case(ext, "gif")) return "image/gif";
+    if (string.eq_ignore_ascii_case(ext, "webp")) return "image/webp";
+    if (string.eq_ignore_ascii_case(ext, "svg")) return "image/svg+xml";
+    if (string.eq_ignore_ascii_case(ext, "txt")) return "text/plain";
+    if (string.eq_ignore_ascii_case(ext, "html") || string.eq_ignore_ascii_case(ext, "htm")) return "text/html";
+    if (string.eq_ignore_ascii_case(ext, "csv")) return "text/csv";
+    if (string.eq_ignore_ascii_case(ext, "ics")) return "text/calendar";
+    if (string.eq_ignore_ascii_case(ext, "json")) return "application/json";
+    if (string.eq_ignore_ascii_case(ext, "zip")) return "application/zip";
+    if (string.eq_ignore_ascii_case(ext, "eml")) return "message/rfc822";
+    return "application/octet-stream";
+}
+
+/// Appends `name: value\r\n`.
+pub Status<MailError> write_header(mut StringBuilder* out, string name, string value) {
+    try put(out, name);
+    try put(out, ": ");
+    try put(out, value);
+    return put(out, "\r\n");
+}
+
+/// Appends a header whose value is free text, encoding it when it is not plain ASCII.
+Status<MailError> write_text_header(mut StringBuilder* out, string name, string text) {
+    try put(out, name);
+    try put(out, ": ");
+    if (encoding.is_header_safe(text) && text.len + name.len + 2 <= 78) {
+        try put(out, text);
+    } else if (encoding.is_header_safe(text) && text.len < 900) {
+        try fold_ascii(out, text, name.len + 2);
+    } else {
+        try encoding.encode_words(out, text);
+    }
+    return put(out, "\r\n");
+}
+
+/// Writes ASCII `text` folded at spaces so lines stay near 78 characters.
+Status<MailError> fold_ascii(mut StringBuilder* out, string text, usize start_col) {
+    mut usize col = start_col;
+    mut string.SplitIter words = string.split(text, " ");
+    mut bool first = true;
+    for (_ in 0..text.len + 1) {
+        Option<string> w = words.next();
+        if (w.is_none()) break;
+        string word = w.unwrap();
+        if (!first) {
+            if (col + 1 + word.len > 78) {
+                try put(out, "\r\n");
+                col = 0;
+            }
+            try put(out, " ");
+            col += 1;
+        }
+        try put(out, word);
+        col += word.len;
+        first = false;
+    }
+    return Status.Ok;
+}
+
+Status<MailError> write_address_header(mut StringBuilder* out, string name, Address[] list) {
+    if (list.len == 0) return Status.Ok;
+    try put(out, name);
+    try put(out, ": ");
+    try address.format_list(out, list);
+    return put(out, "\r\n");
+}
+
+/// Returns a fresh random MIME boundary (`=_vex_` followed by 32 hex digits). `=_` never occurs in
+/// quoted-printable or base64 output, so the boundary cannot collide with encoded content.
+Status<MailError> new_boundary(mut StringBuilder* out) {
+    mut u8[16] rnd = [];
+    _ = crypto.fill_random(&mut rnd);
+    mut u8[32] hx = [];
+    try put(out, "=_vex_");
+    return put(out, hex.encode(&rnd, &mut hx));
+}
+
+/// True when `text` can be sent as `7bit`: ASCII, no NUL, lines of at most 998 bytes.
+bool is_7bit(string text) {
+    mut usize line = 0;
+    for (c in text) {
+        if (c == 0 || c > 127) return false;
+        if (c == '\n') {
+            line = 0;
+        } else {
+            line += 1;
+            if (line > 998) return false;
+        }
+    }
+    return true;
+}
+
+/// Appends a text leaf part (`text/<subtype>; charset=utf-8`).
+Status<MailError> write_text_part(mut StringBuilder* out, string subtype, string text) {
+    try put(out, "Content-Type: text/");
+    try put(out, subtype);
+    try put(out, "; charset=utf-8\r\n");
+    if (is_7bit(text)) {
+        try put(out, "Content-Transfer-Encoding: 7bit\r\n\r\n");
+        try normalize_newlines(out, text);
+    } else {
+        try put(out, "Content-Transfer-Encoding: quoted-printable\r\n\r\n");
+        try encoding.qp_encode(out, string.as_bytes(text));
+    }
+    return Status.Ok;
+}
+
+/// Appends `text` with every line break as `\r\n`.
+Status<MailError> normalize_newlines(mut StringBuilder* out, string text) {
+    for (i, c in text) {
+        if (c == '\n' && (i == 0 || text[i - 1] != '\r')) try put(out, "\r");
+        out.append_byte(c) catch return Status.Err { error: MailError.OutOfMemory };
+    }
+    return Status.Ok;
+}
+
+/// Appends a quoted parameter `; name="value"` (or `; name*=UTF-8''...` for non-ASCII values).
+Status<MailError> write_param(mut StringBuilder* out, string name, string value) {
+    try put(out, "; ");
+    try put(out, name);
+    if (!string.is_ascii(value)) {
+        try put(out, "*=");
+        return encoding.encode_ext_value(out, value);
+    }
+    try put(out, "=\"");
+    for (c in value) {
+        if (c == '"' || c == '\\') try put(out, "\\");
+        if (c >= 32) out.append_byte(c) catch return Status.Err { error: MailError.OutOfMemory };
+    }
+    return put(out, "\"");
+}
+
+/// Appends an attachment leaf part (always base64).
+Status<MailError> write_attachment(mut StringBuilder* out, Attachment* a) {
+    mut string ctype = a.content_type;
+    if (ctype.len == 0) ctype = guess_content_type(a.filename);
+    try put(out, "Content-Type: ");
+    try put(out, ctype);
+    if (a.filename.len > 0) try write_param(out, "name", a.filename);
+    try put(out, "\r\nContent-Transfer-Encoding: base64\r\n");
+    if (a.content_id.len > 0) {
+        try put(out, "Content-ID: <");
+        try put(out, a.content_id);
+        try put(out, ">\r\nContent-Disposition: inline");
+    } else {
+        try put(out, "Content-Disposition: attachment");
+    }
+    if (a.filename.len > 0) try write_param(out, "filename", a.filename);
+    try put(out, "\r\n\r\n");
+    return encoding.base64_encode_lines(out, a.data);
+}
+
+/// Writes the body tree of `d` (everything after the top-level non-MIME headers).
+Status<MailError> write_body(Draft* d, mut StringBuilder* out) {
+    mut usize inline_count = 0;
+    mut usize file_count = 0;
+    for (a in d.attachments) {
+        if (a.content_id.len > 0 && d.html.len > 0) {
+            inline_count += 1;
+        } else {
+            file_count += 1;
+        }
+    }
+    if (file_count == 0) return write_alternative(d, out, inline_count);
+    mut StringBuilder b = builder.create(ctx.allocator);
+    defer b.destroy();
+    try new_boundary(&mut b);
+    string boundary = b.view();
+    try put(out, "Content-Type: multipart/mixed; boundary=\"");
+    try put(out, boundary);
+    try put(out, "\"\r\n\r\nThis is a multi-part message in MIME format.\r\n");
+    try open_part(out, boundary);
+    try write_alternative(d, out, inline_count);
+    for (a in d.attachments) {
+        if (a.content_id.len > 0 && d.html.len > 0) continue;
+        try open_part(out, boundary);
+        try write_attachment(out, &a);
+    }
+    return close_parts(out, boundary);
+}
+
+Status<MailError> open_part(mut StringBuilder* out, string boundary) {
+    try put(out, "\r\n--");
+    try put(out, boundary);
+    return put(out, "\r\n");
+}
+
+Status<MailError> close_parts(mut StringBuilder* out, string boundary) {
+    try put(out, "\r\n--");
+    try put(out, boundary);
+    return put(out, "--\r\n");
+}
+
+/// Writes the text and/or HTML bodies (with inline resources).
+Status<MailError> write_alternative(Draft* d, mut StringBuilder* out, usize inline_count) {
+    if (d.html.len == 0) return write_text_part(out, "plain", d.text);
+    if (d.text.len == 0) return write_related(d, out, inline_count);
+    mut StringBuilder b = builder.create(ctx.allocator);
+    defer b.destroy();
+    try new_boundary(&mut b);
+    string boundary = b.view();
+    try put(out, "Content-Type: multipart/alternative; boundary=\"");
+    try put(out, boundary);
+    try put(out, "\"\r\n");
+    try open_part(out, boundary);
+    try write_text_part(out, "plain", d.text);
+    try open_part(out, boundary);
+    try write_related(d, out, inline_count);
+    return close_parts(out, boundary);
+}
+
+/// Writes the HTML body, wrapped in `multipart/related` with its inline resources when it has any.
+Status<MailError> write_related(Draft* d, mut StringBuilder* out, usize inline_count) {
+    if (inline_count == 0) return write_text_part(out, "html", d.html);
+    mut StringBuilder b = builder.create(ctx.allocator);
+    defer b.destroy();
+    try new_boundary(&mut b);
+    string boundary = b.view();
+    try put(out, "Content-Type: multipart/related; boundary=\"");
+    try put(out, boundary);
+    try put(out, "\"\r\n");
+    try open_part(out, boundary);
+    try write_text_part(out, "html", d.html);
+    for (a in d.attachments) {
+        if (a.content_id.len == 0) continue;
+        try open_part(out, boundary);
+        try write_attachment(out, &a);
+    }
+    return close_parts(out, boundary);
+}
+
+/// Appends a new `Message-ID` value (without brackets) for a sender at `domain`.
+pub Status<MailError> new_message_id(mut StringBuilder* out, string domain) {
+    mut u8[16] rnd = [];
+    _ = crypto.fill_random(&mut rnd);
+    mut u8[32] hx = [];
+    try put(out, hex.encode(&rnd, &mut hx));
+    try put(out, "@");
+    if (domain.len == 0) return put(out, "localhost");
+    return put(out, domain);
+}
+
+/// Appends `d` as a complete RFC 5322 message with CRLF line endings, ready for SMTP `DATA` or IMAP
+/// `APPEND`. `Bcc` recipients are not written. Fails with `MailError.Parse` when `from` has no address.
+pub Status<MailError> render(Draft* d, mut StringBuilder* out) {
+    if (d.from.addr.len == 0) return Status.Err { error: MailError.Parse };
+    mut StringBuilder scratch = builder.create(ctx.allocator);
+    defer scratch.destroy();
+    mut i64 when = d.date;
+    if (when == 0) when = time.unix_time().as_secs();
+    try format_date(&mut scratch, when);
+    try write_header(out, "Date", scratch.view());
+    Address[1] from = [d.from];
+    try write_address_header(out, "From", &from);
+    try write_address_header(out, "To", d.to);
+    try write_address_header(out, "Cc", d.cc);
+    try write_address_header(out, "Reply-To", d.reply_to);
+    scratch.clear();
+    if (d.message_id.len > 0) {
+        try put(&mut scratch, d.message_id);
+    } else {
+        try new_message_id(&mut scratch, d.from.domain());
+    }
+    try put(out, "Message-ID: <");
+    try put(out, scratch.view());
+    try put(out, ">\r\n");
+    if (d.in_reply_to.len > 0) {
+        try put(out, "In-Reply-To: <");
+        try put(out, strip_angles(d.in_reply_to));
+        try put(out, ">\r\n");
+    }
+    if (d.references.len > 0) try write_header(out, "References", d.references);
+    try write_text_header(out, "Subject", d.subject);
+    for (h in d.extra_headers) {
+        try write_header(out, h.name, h.value);
+    }
+    try put(out, "MIME-Version: 1.0\r\n");
+    try write_body(d, out);
+    if (!string.ends_with(out.view(), "\r\n")) try put(out, "\r\n");
+    return Status.Ok;
+}
+
+// ----- tests -----
+
+string SAMPLE = "From: \"Ada\" <ada@example.com>\r\nTo: bob@example.org, =?ISO-8859-1?Q?Ren=E9?= <rene@example.fr>\r\nSubject: Report\r\n with folding\r\nDate: Tue, 1 Jul 2003 10:52:37 +0200\r\nMessage-ID: <abc@example.com>\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=\"outer\"\r\n\r\npreamble\r\n--outer\r\nContent-Type: multipart/alternative; boundary=inner\r\n\r\n--inner\r\nContent-Type: text/plain; charset=iso-8859-1\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\ncaf=E9\r\n--inner\r\nContent-Type: text/html; charset=utf-8\r\n\r\n<p>café</p>\r\n--inner--\r\n--outer\r\nContent-Type: application/pdf\r\nContent-Disposition: attachment;\r\n filename*0*=UTF-8''r%C3%A9;\r\n filename*1=\"sum.pdf\"\r\nContent-Transfer-Encoding: base64\r\n\r\nJVBERi0x\r\nLjQ=\r\n--outer\r\nContent-Type: message/rfc822\r\n\r\nSubject: inner\r\n\r\nforwarded\r\n--outer--\r\nepilogue\r\n";
+
+test "parse a nested multipart message" {
+    mut HeapAllocator heap = HeapAllocator {};
+    mut ArenaAllocator arena = ArenaAllocator { child: &mut heap };
+    defer arena.destroy();
+    Message m = parse(&mut arena, SAMPLE).unwrap();
+    assert_eq(m.parts.len, 7 as usize);
+    assert(m.parts[0].is_type("multipart", "mixed"));
+    assert_eq(m.parts[0].end, 7 as usize);
+    assert(m.parts[1].is_type("multipart", "alternative"));
+    assert_eq(m.parts[1].section, "1");
+    assert_eq(m.parts[1].end, 4 as usize);
+    assert_eq(m.parts[2].section, "1.1");
+    assert_eq(m.parts[3].section, "1.2");
+    assert_eq(m.parts[4].section, "2");
+    assert_eq(m.parts[4].filename, "résum.pdf");
+    assert(m.parts[4].is_attachment());
+    assert(m.parts[5].is_type("message", "rfc822"));
+    assert_eq(m.parts[6].parent, 5 as usize);
+    assert_eq(m.parts[6].section, "3");
+    assert_eq(m.attachment_count(), 1 as usize);
+
+    var got3 = m.subject(&mut arena).unwrap();
+    assert_eq(got3, "Report with folding");
+    Address[] to = m.to(&mut arena).unwrap();
+    assert_eq(to.len, 2 as usize);
+    assert_eq(to[1].name, "René");
+    assert_eq(m.message_id(), "abc@example.com");
+    assert_eq(m.date().unwrap(), 1057049557 as i64);
+
+    mut StringBuilder sb = builder.create(ctx.allocator);
+    defer sb.destroy();
+    m.decode_text(m.text_part().unwrap(), &mut sb).unwrap();
+    assert_eq(sb.view(), "café");
+    sb.clear();
+    m.decode_text(m.html_part().unwrap(), &mut sb).unwrap();
+    assert_eq(sb.view(), "<p>café</p>");
+    sb.clear();
+    m.decode_body(4, &mut sb).unwrap();
+    assert_eq(sb.view(), "%PDF-1.4");
+}
+
+test "malformed messages still parse" {
+    mut HeapAllocator heap = HeapAllocator {};
+    mut ArenaAllocator arena = ArenaAllocator { child: &mut heap };
+    defer arena.destroy();
+    // No closing boundary, LF line endings, a header without colon, no blank line.
+    Message a = parse(&mut arena, "Content-Type: multipart/mixed; boundary=b\nbroken header\n\n--b\n\npart one\n--b\nContent-Type: text/html\n\n<b>x").unwrap();
+    assert_eq(a.parts.len, 3 as usize);
+    assert_eq(a.parts[1].body, "part one");
+    assert_eq(a.parts[2].body, "<b>x");
+    Message b = parse(&mut arena, "Subject: only headers").unwrap();
+    assert_eq(b.parts.len, 1 as usize);
+    assert_eq(b.parts[0].body, "");
+    Message c = parse(&mut arena, "").unwrap();
+    assert_eq(c.parts.len, 1 as usize);
+    // A multipart without a boundary parameter is a leaf.
+    Message d = parse(&mut arena, "Content-Type: multipart/mixed\r\n\r\nbody").unwrap();
+    assert_eq(d.parts.len, 1 as usize);
+    // Garbage bytes do not crash.
+    u8[12] junk = [0xFF, 0x00, ':', '\n', '\n', '-', '-', 0x80, '\r', '\n', '=', '?'];
+    Message e = parse(&mut arena, string.from_bytes(&junk)).unwrap();
+    assert_eq(e.parts.len, 1 as usize);
+}
+
+test "deep nesting stops at MAX_DEPTH" {
+    mut HeapAllocator heap = HeapAllocator {};
+    mut ArenaAllocator arena = ArenaAllocator { child: &mut heap };
+    defer arena.destroy();
+    mut StringBuilder sb = builder.create(ctx.allocator);
+    defer sb.destroy();
+    for (_ in 0..40) {
+        sb.append("Content-Type: message/rfc822\r\n\r\n").unwrap();
+    }
+    sb.append("Subject: bottom\r\n\r\nend").unwrap();
+    Message m = parse(&mut arena, sb.view()).unwrap();
+    assert_eq(m.parts.len, MAX_DEPTH + 1);
+}
+
+test "parameters with quotes, continuations and encoded words" {
+    mut HeapAllocator heap = HeapAllocator {};
+    mut ArenaAllocator arena = ArenaAllocator { child: &mut heap };
+    defer arena.destroy();
+    var got4 = param(&mut arena, "text/plain; CharSet=\"UTF-8\"", "charset").unwrap();
+    assert_eq(got4, "UTF-8");
+    var got5 = param(&mut arena, "a/b; name=\"x;y.txt\"; other=1", "name").unwrap();
+    assert_eq(got5, "x;y.txt");
+    var got6 = param(&mut arena, "a/b; name=\"=?UTF-8?B?w6kudHh0?=\"", "name").unwrap();
+    assert_eq(got6, "é.txt");
+    var got7 = param(&mut arena, "a/b; name*=iso-8859-1'fr'%E9t%E9.txt", "name").unwrap();
+    assert_eq(got7, "été.txt");
+    var got8 = param(&mut arena, "a/b; name*1=two; name*0=one", "name").unwrap();
+    assert_eq(got8, "onetwo");
+    var got9 = param(&mut arena, "a/b", "name").unwrap();
+    assert_eq(got9, "");
+    assert_eq(main_value("Text/Plain ; x=1"), "Text/Plain");
+}
+
+test "dates parse in common and obsolete forms" {
+    assert_eq(parse_date("Thu, 01 Jan 1970 00:00:00 +0000").unwrap(), 0 as i64);
+    assert_eq(parse_date("1 Jul 2003 10:52:37 +0200").unwrap(), 1057049557 as i64);
+    assert_eq(parse_date("Tue, 1 Jul 03 08:52 GMT").unwrap(), 1057049520 as i64);
+    assert_eq(parse_date("Tue, 1 Jul 2003 03:52:37 EST (comment)").unwrap(), 1057049557 as i64);
+    assert_eq(parse_date("01-Jul-2003 10:52:37 +0200").unwrap(), 1057049557 as i64);
+    assert(parse_date("not a date").is_none());
+    assert(parse_date("32 Jan 2020 00:00 +0000").is_none());
+    mut StringBuilder sb = builder.create(ctx.allocator);
+    defer sb.destroy();
+    format_date(&mut sb, 1057049557).unwrap();
+    assert_eq(sb.view(), "Tue, 01 Jul 2003 08:52:37 +0000");
+    assert_eq(parse_date(sb.view()).unwrap(), 1057049557 as i64);
+}
+
+test "render a draft and parse it back" {
+    mut HeapAllocator heap = HeapAllocator {};
+    mut ArenaAllocator arena = ArenaAllocator { child: &mut heap };
+    defer arena.destroy();
+    Address[1] to = [Address { name: "Bob", addr: "bob@example.org" }];
+    Address[1] bcc = [Address { addr: "hidden@example.org" }];
+    u8[4] png = [0x89, 'P', 'N', 'G'];
+    u8[3] pdf = ['%', 'P', 'D'];
+    Attachment[2] files = [
+        Attachment { filename: "logo.png", data: &png, content_id: "logo@x" },
+        Attachment { filename: "Résumé.pdf", data: &pdf },
+    ];
+    Draft d = Draft {
+        from: Address { name: "Zoë", addr: "zoe@example.com" },
+        to: &to,
+        bcc: &bcc,
+        subject: "Grüße aus Köln",
+        text: "Hallo Bob,\nschöne Grüße.",
+        html: "<p>Hallo <img src=\"cid:logo@x\"></p>",
+        attachments: &files,
+        date: 1057049557,
+        in_reply_to: "<prev@example.org>",
+    };
+    mut StringBuilder sb = builder.create(ctx.allocator);
+    defer sb.destroy();
+    render(&d, &mut sb).unwrap();
+    string raw = sb.view();
+    assert(!string.contains(raw, "hidden@example.org"));
+    for (c in raw) { assert(c < 128); }
+
+    Message m = parse(&mut arena, raw).unwrap();
+    assert(m.parts[0].is_type("multipart", "mixed"));
+    var got10 = m.subject(&mut arena).unwrap();
+    assert_eq(got10, "Grüße aus Köln");
+    var got11 = m.from(&mut arena).unwrap()[0].name;
+    assert_eq(got11, "Zoë");
+    assert_eq(m.date().unwrap(), 1057049557 as i64);
+    assert_eq(m.header("In-Reply-To").unwrap(), "<prev@example.org>");
+    mut StringBuilder text = builder.create(ctx.allocator);
+    defer text.destroy();
+    m.decode_text(m.text_part().unwrap(), &mut text).unwrap();
+    assert_eq(text.view(), "Hallo Bob,\r\nschöne Grüße.");
+    text.clear();
+    m.decode_text(m.html_part().unwrap(), &mut text).unwrap();
+    assert_eq(text.view(), "<p>Hallo <img src=\"cid:logo@x\"></p>");
+    usize logo = m.find_content_id("<logo@x>").unwrap();
+    assert(m.parts[m.parts[logo].parent].is_type("multipart", "related"));
+    assert(!m.parts[logo].is_attachment());
+    assert_eq(m.attachment_count(), 1 as usize);
+    mut bool found_pdf = false;
+    for (i, pt in m.parts) {
+        if (!pt.is_attachment()) continue;
+        assert_eq(pt.filename, "Résumé.pdf");
+        assert(pt.is_type("application", "pdf"));
+        text.clear();
+        m.decode_body(i, &mut text).unwrap();
+        assert_eq(text.view(), "%PD");
+        found_pdf = true;
+    }
+    assert(found_pdf);
+}
+
+test "render a plain text draft" {
+    Address[1] to = [Address { addr: "b@example.org" }];
+    Draft d = Draft { from: Address { addr: "a@example.com" }, to: &to, subject: "Hi", text: "Hello\n.\nend" };
+    mut StringBuilder sb = builder.create(ctx.allocator);
+    defer sb.destroy();
+    render(&d, &mut sb).unwrap();
+    assert(string.contains(sb.view(), "Content-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: 7bit\r\n\r\nHello\r\n.\r\nend\r\n"));
+    assert(string.contains(sb.view(), "Message-ID: <"));
+    assert(string.contains(sb.view(), "@example.com>\r\n"));
+    Draft no_from = Draft {};
+    var bad = render(&no_from, &mut sb);
+    assert(bad.is_err());
+}

@@ -577,10 +577,11 @@ impl Toolchain {
     }
 
     /// System libraries every link gets: `libm` on Linux with clang/gcc (zig links it implicitly) and
-    /// Winsock (`ws2_32`, used by `std.net`) on Windows. Unused import libraries add no DLL dependency.
+    /// Winsock (`ws2_32`, used by `std.net`) and `crypt32` (the root certificate store, used by
+    /// `std.tls.system_roots_pem`) on Windows. Unused import libraries add no DLL dependency.
     fn system_libs(&self) -> &'static [&'static str] {
         if self.is_windows() {
-            &["ws2_32"]
+            &["ws2_32", "crypt32"]
         } else if self.needs_pthread_flag() && self.kind != CcKind::Zig {
             &["m"]
         } else {

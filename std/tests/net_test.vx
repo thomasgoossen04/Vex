@@ -243,3 +243,20 @@ test "UDP read timeout and non-blocking" {
     var h7 = s.set_read_timeout(some(time.from_ns(0))).is_err();
     assert(h7);
 }
+
+test "wait_readable times out on a quiet socket and wakes on data" {
+    mut TcpListener l = net.listen(net.socket_addr(net.localhost_v4(), 0)).unwrap();
+    defer l.close();
+    mut TcpStream c = net.connect(l.local_addr().unwrap()).unwrap();
+    defer c.close();
+    mut TcpStream s = l.accept().unwrap();
+    defer s.close();
+    assert(!c.wait_readable(time.from_ms(30)).unwrap());
+    io.write_str(&mut s, "x").unwrap();
+    assert(c.wait_readable(time.from_secs(5)).unwrap());
+    mut u8[4] buf = [];
+    usize got = c.read(&mut buf).unwrap();
+    assert_eq(got, 1 as usize);
+    s.close();
+    assert(c.wait_readable(time.from_secs(5)).unwrap());
+}

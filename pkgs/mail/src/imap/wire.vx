@@ -1,0 +1,621 @@
+/// IMAP wire format (RFC 9051 / RFC 3501): the generic response parser, command builder and
+/// sequence sets that `mail.imap.Client` is built on.
+///
+/// A response is parsed into `Value`s: atoms, numbers, strings (quoted or literal), `NIL` and
+/// parenthesized lists. Bracketed parts of atoms stay in the atom (`BODY[HEADER.FIELDS (SUBJECT)]<0>`).
+///
+/// ```vex
+/// import std.mem.arena_allocator.ArenaAllocator;
+/// import std.mem.heap_allocator.HeapAllocator;
+///
+/// mut HeapAllocator heap = HeapAllocator {};
+/// mut ArenaAllocator arena = ArenaAllocator { child: &mut heap };
+/// defer arena.destroy();
+/// Response r = wire.parse_response(&mut arena, "* 12 FETCH (UID 7 FLAGS (\\Seen) BODY[1] {5}\r\nhello)").unwrap();
+/// Value[] items = r.data_items();
+/// assert_eq(items[0].number(), 12 as u64);
+/// assert_eq(items[1].text(), "FETCH");
+/// Value[] attrs = items[2].items();
+/// assert_eq(attrs[5].text(), "hello");
+/// ```
+module mail.imap.wire;
+
+import std.core.*;
+import std.collections.list;
+import std.collections.list.List;
+import std.mem;
+import std.mem.Allocator;
+import std.mem.arena_allocator.ArenaAllocator;
+import std.mem.heap_allocator.HeapAllocator;
+import std.sort;
+import std.string;
+import std.string.builder;
+import std.string.builder.StringBuilder;
+import mail;
+import mail.MailError;
+import mail.encoding;
+
+/// Deepest list nesting the parser accepts.
+pub usize MAX_NESTING = 64;
+
+/// One element of a response.
+pub enum Value {
+    /// `NIL`.
+    Nil,
+    /// An atom or flag (`FETCH`, `\Seen`, `BODY[TEXT]`).
+    Atom { string text },
+    /// A non-negative number.
+    Number { u64 value },
+    /// A quoted string (unescaped) or a literal.
+    Str { string text },
+    /// A parenthesized list.
+    List { Value[] items },
+}
+
+/// True for `NIL`.
+pub bool is_nil(Value* self) {
+    match (*self) {
+        Value.Nil => return true,
+        else => return false,
+    }
+}
+
+/// True for a list.
+pub bool is_list(Value* self) {
+    match (*self) {
+        Value.List => return true,
+        else => return false,
+    }
+}
+
+/// True for an atom.
+pub bool is_atom(Value* self) {
+    match (*self) {
+        Value.Atom => return true,
+        else => return false,
+    }
+}
+
+/// The text of an atom or string; `""` for `NIL`, numbers and lists.
+pub string text(Value* self) {
+    match (*self) {
+        Value.Atom { text } => return text,
+        Value.Str { text } => return text,
+        else => return "",
+    }
+}
+
+/// The value of a number (or of an all-digit atom or string); 0 otherwise.
+pub u64 number(Value* self) {
+    match (*self) {
+        Value.Number { value } => return value,
+        Value.Atom { text } => return string.parse_u64(text, 10) ?? 0,
+        Value.Str { text } => return string.parse_u64(text, 10) ?? 0,
+        else => return 0,
+    }
+}
+
+/// The items of a list; empty for anything else.
+pub Value[] items(Value* self) {
+    match (*self) {
+        Value.List { items } => return items,
+        else => {
+            mut Value[] empty;
+            return empty;
+        }
+    }
+}
+
+/// True when `self` is an atom equal to `word` (case-insensitive).
+pub bool is_word(Value* self, string word) {
+    match (*self) {
+        Value.Atom { text } => return string.eq_ignore_ascii_case(text, word),
+        else => return false,
+    }
+}
+
+/// Status condition of a status response.
+pub enum Cond { Ok, No, Bad, Preauth, Bye }
+
+/// A server response.
+pub enum Response {
+    /// A tagged or untagged status (`A1 OK done`, `* OK [UIDVALIDITY 3] ok`, `* BYE`). `tag` is `"*"`
+    /// for untagged ones; `code` holds the bracketed response code's items (empty when none).
+    Status { string tag, Cond cond, Value[] code, string text },
+    /// Untagged data (`* 3 EXISTS`, `* LIST (...) "/" INBOX`, `* 4 FETCH (...)`) without the `*`.
+    Data { Value[] items },
+    /// A continuation request (`+ text`).
+    Continue { string text },
+}
+
+/// The items of a `Data` response (empty for other kinds).
+pub Value[] data_items(Response* self) {
+    match (*self) {
+        Response.Data { items } => return items,
+        else => {
+            mut Value[] empty;
+            return empty;
+        }
+    }
+}
+
+/// Parser state over one response.
+struct Parser {
+    mut Allocator alloc;
+    string s;
+    usize pos;
+    usize depth;
+}
+
+bool at_end(Parser* p) {
+    return p.pos >= p.s.len;
+}
+
+void skip_spaces(mut Parser* p) {
+    while (p.pos < p.s.len && (p.s[p.pos] == ' ' || p.s[p.pos] == '\r' || p.s[p.pos] == '\n')) { p.pos += 1; }
+}
+
+bool is_atom_char(u8 c) {
+    return c > ' ' && c != '(' && c != ')' && c != '{' && c != '"' && c != ']' && c != 127;
+}
+
+/// Parses values until the end of input or a closing `)` / `]` (which is not consumed).
+Result<Value[], MailError> parse_seq(mut Parser* p) {
+    mut List<Value> out = list.create<Value>(p.alloc);
+    errdefer out.destroy();
+    for (_ in 0..p.s.len + 1) {
+        skip_spaces(p);
+        if (at_end(p)) break;
+        u8 c = p.s[p.pos];
+        if (c == ')' || c == ']') break;
+        Value v = try parse_value(p);
+        out.push(v) catch return err(MailError.OutOfMemory);
+    }
+    Value[] items = out.take_items() catch return err(MailError.OutOfMemory);
+    return ok(items);
+}
+
+/// Parses one value at the current position.
+Result<Value, MailError> parse_value(mut Parser* p) {
+    u8 c = p.s[p.pos];
+    if (c == '(') {
+        if (p.depth >= MAX_NESTING) return err(MailError.Parse);
+        p.pos += 1;
+        p.depth += 1;
+        Value[] items = try parse_seq(p);
+        p.depth -= 1;
+        if (!at_end(p) && p.s[p.pos] == ')') p.pos += 1;
+        return ok(Value.List { items: items });
+    }
+    if (c == '"') return parse_quoted(p);
+    if (c == '{' || (c == '~' && p.pos + 1 < p.s.len && p.s[p.pos + 1] == '{')) {
+        Option<Value> lit = try parse_literal(p);
+        if (lit.is_some()) return ok(lit.unwrap());
+    }
+    return parse_atom(p);
+}
+
+Result<Value, MailError> parse_quoted(mut Parser* p) {
+    usize start = p.pos + 1;
+    mut usize i = start;
+    mut bool escaped = false;
+    while (i < p.s.len && p.s[i] != '"') {
+        if (p.s[i] == '\\' && i + 1 < p.s.len) {
+            escaped = true;
+            i += 1;
+        }
+        i += 1;
+    }
+    string raw = string.slice(p.s, start, min(i, p.s.len));
+    p.pos = min(i + 1, p.s.len);
+    if (!escaped) return ok(Value.Str { text: raw });
+    mut StringBuilder sb = builder.create(ctx.allocator);
+    defer sb.destroy();
+    mut usize k = 0;
+    while (k < raw.len) {
+        if (raw[k] == '\\' && k + 1 < raw.len) k += 1;
+        sb.append_byte(raw[k]) catch return err(MailError.OutOfMemory);
+        k += 1;
+    }
+    string text = try mail.dup(p.alloc, sb.view());
+    return ok(Value.Str { text: text });
+}
+
+/// Parses `{N}\r\n<N bytes>` (also `{N+}` and `~{N}`); `none` when the brace is not a literal.
+Result<Option<Value>, MailError> parse_literal(mut Parser* p) {
+    mut usize i = p.pos;
+    if (p.s[i] == '~') i += 1;
+    i += 1;
+    usize digits = i;
+    while (i < p.s.len && p.s[i] >= '0' && p.s[i] <= '9') { i += 1; }
+    if (i == digits) return ok(none<Value>());
+    u64 n = string.parse_u64(string.slice(p.s, digits, i), 10) catch return err(MailError.Parse);
+    if (i < p.s.len && (p.s[i] == '+' || p.s[i] == '-')) i += 1;
+    if (i >= p.s.len || p.s[i] != '}') return ok(none<Value>());
+    i += 1;
+    if (i < p.s.len && p.s[i] == '\r') i += 1;
+    if (i < p.s.len && p.s[i] == '\n') i += 1;
+    if ((n as usize) > p.s.len - i) return err(MailError.Parse);
+    string data = string.slice(p.s, i, i + n as usize);
+    p.pos = i + n as usize;
+    return ok(some(Value.Str { text: data }));
+}
+
+Result<Value, MailError> parse_atom(mut Parser* p) {
+    usize start = p.pos;
+    mut usize i = p.pos;
+    mut usize bracket = 0;
+    while (i < p.s.len) {
+        u8 c = p.s[i];
+        if (c == '[') {
+            bracket += 1;
+        } else if (c == ']' && bracket > 0) {
+            bracket -= 1;
+        } else if (bracket == 0 && !is_atom_char(c)) {
+            break;
+        } else if (bracket > 0 && (c == '\r' || c == '\n')) {
+            break;
+        }
+        i += 1;
+    }
+    if (i == start) {
+        // A stray special character: skip it so parsing always advances.
+        p.pos += 1;
+        return ok(Value.Atom { text: string.slice(p.s, start, start + 1) });
+    }
+    p.pos = i;
+    string t = string.slice(p.s, start, i);
+    if (string.eq_ignore_ascii_case(t, "NIL")) return ok(Value.Nil);
+    mut bool digits = t.len <= 19;
+    for (c in t) {
+        if (c < '0' || c > '9') digits = false;
+    }
+    if (digits) return ok(Value.Number { value: string.parse_u64(t, 10) ?? 0 });
+    return ok(Value.Atom { text: t });
+}
+
+/// Parses all values of `text` (a response without its tag).
+pub Result<Value[], MailError> parse_values(mut Allocator alloc, string text) {
+    mut Parser p = Parser { alloc: alloc, s: text };
+    return parse_seq(&mut p);
+}
+
+Cond parse_cond(string word, mut bool* found) {
+    *found = true;
+    if (string.eq_ignore_ascii_case(word, "OK")) return Cond.Ok;
+    if (string.eq_ignore_ascii_case(word, "NO")) return Cond.No;
+    if (string.eq_ignore_ascii_case(word, "BAD")) return Cond.Bad;
+    if (string.eq_ignore_ascii_case(word, "PREAUTH")) return Cond.Preauth;
+    if (string.eq_ignore_ascii_case(word, "BYE")) return Cond.Bye;
+    *found = false;
+    return Cond.Bad;
+}
+
+/// Parses `[code] text` after a status condition.
+Result<Response, MailError> parse_status(mut Allocator alloc, string tag, Cond cond, string rest) {
+    Value[] mut code = parse_none();
+    mut string text = string.trim_start(rest);
+    if (text.len > 0 && text[0] == '[') {
+        mut Parser p = Parser { alloc: alloc, s: text, pos: 1 };
+        code = try parse_seq(&mut p);
+        // Skip to the matching `]` (codes may hold atoms with brackets, e.g. BADCHARSET lists).
+        while (p.pos < text.len && text[p.pos] != ']') { p.pos += 1; }
+        text = string.trim_start(string.slice(text, min(p.pos + 1, text.len), text.len));
+    }
+    return ok(Response.Status { tag: tag, cond: cond, code: code, text: text });
+}
+
+/// Parses one complete response (literals included, final CRLF optional). Strings in the result
+/// view `raw` or live in `alloc`.
+pub Result<Response, MailError> parse_response(mut Allocator alloc, string raw) {
+    string line = string.strip_suffix(raw, "\r\n") ?? raw;
+    if (line.len > 0 && line[0] == '+') {
+        return ok(Response.Continue { text: string.trim(string.slice(line, 1, line.len)) });
+    }
+    usize sp = string.find_byte(line, ' ') catch return err(MailError.Protocol);
+    string tag = string.slice(line, 0, sp);
+    string rest = string.slice(line, sp + 1, line.len);
+    usize sp2 = string.find_byte(rest, ' ') ?? rest.len;
+    string word = string.slice(rest, 0, sp2);
+    mut bool is_status = false;
+    Cond cond = parse_cond(word, &mut is_status);
+    if (is_status) return parse_status(alloc, tag, cond, string.slice(rest, sp2, rest.len));
+    if (tag != "*") return err(MailError.Protocol);
+    Value[] items = try parse_values(alloc, rest);
+    return ok(Response.Data { items: items });
+}
+
+/// If `line` ends with a literal announcement `{N}` / `{N+}` / `~{N}`, returns `N`.
+pub Option<u64> trailing_literal(string line) {
+    if (line.len < 3 || line[line.len - 1] != '}') return none();
+    usize open = string.rfind_byte(line, '{') catch return none();
+    mut string digits = string.slice(line, open + 1, line.len - 1);
+    digits = string.strip_suffix(digits, "+") ?? digits;
+    if (digits.len == 0 || digits.len > 18) return none();
+    return string.parse_u64(digits, 10).to_option();
+}
+
+// ----- commands -----
+
+/// Builds one command line: arguments are separated by spaces and strings are quoted or sent as
+/// literals as needed. `waits` lists the offsets where a synchronizing literal begins (the client
+/// must wait for a `+` continuation before sending the rest).
+pub struct Command {
+    /// The command text without tag and final CRLF.
+    pub StringBuilder text;
+    /// Offsets in `text` just after each synchronizing literal's `{N}\r\n`.
+    pub List<usize> waits;
+    /// Use non-synchronizing `{N+}` literals (`LITERAL+`).
+    pub bool literal_plus;
+    /// Send mailbox names as UTF-8 (`UTF8=ACCEPT` enabled or IMAP4rev2) instead of modified UTF-7.
+    pub bool utf8;
+}
+
+/// A command builder using `alloc` for its buffers.
+pub Command Command.create(mut Allocator alloc, bool literal_plus, bool utf8) {
+    return Command {
+        text: builder.create(alloc),
+        waits: list.create<usize>(alloc),
+        literal_plus: literal_plus,
+        utf8: utf8,
+    };
+}
+
+/// Frees the builder.
+pub void destroy(mut Command* self) {
+    self.text.destroy();
+    self.waits.destroy();
+}
+
+Status<MailError> sep(mut Command* self) {
+    if (self.text.len() == 0) return Status.Ok;
+    string t = self.text.view();
+    if (t[t.len - 1] == '(' || t[t.len - 1] == '\n') return Status.Ok;
+    self.text.append_byte(' ') catch return Status.Err { error: MailError.OutOfMemory };
+    return Status.Ok;
+}
+
+/// Appends raw text (an atom, a list, a sequence set) preceded by a space.
+pub Status<MailError> raw(mut Command* self, string s) {
+    if (s.len == 0 || s[0] != ')') try self.sep();
+    self.text.append(s) catch return Status.Err { error: MailError.OutOfMemory };
+    return Status.Ok;
+}
+
+/// Appends `s` as a quoted string, or as a literal when it holds CR, LF, NUL or 8-bit bytes the
+/// connection does not accept as quoted text.
+pub Status<MailError> str(mut Command* self, string s) {
+    mut bool needs_literal = s.len > 4000;
+    for (c in s) {
+        if (c == '\r' || c == '\n' || c == 0) needs_literal = true;
+        if (c >= 128 && !self.utf8) needs_literal = true;
+    }
+    if (needs_literal) return self.literal(string.as_bytes(s));
+    try self.sep();
+    self.text.append_byte('"') catch return Status.Err { error: MailError.OutOfMemory };
+    for (c in s) {
+        if (c == '"' || c == '\\') self.text.append_byte('\\') catch return Status.Err { error: MailError.OutOfMemory };
+        self.text.append_byte(c) catch return Status.Err { error: MailError.OutOfMemory };
+    }
+    self.text.append_byte('"') catch return Status.Err { error: MailError.OutOfMemory };
+    return Status.Ok;
+}
+
+/// Appends a literal holding `data`.
+pub Status<MailError> literal(mut Command* self, u8[] data) {
+    try self.sep();
+    mut u8[32] num = [];
+    self.text.append("{") catch return Status.Err { error: MailError.OutOfMemory };
+    self.text.append(u64_text(data.len as u64, &mut num)) catch return Status.Err { error: MailError.OutOfMemory };
+    if (self.literal_plus) self.text.append("+") catch return Status.Err { error: MailError.OutOfMemory };
+    self.text.append("}\r\n") catch return Status.Err { error: MailError.OutOfMemory };
+    if (!self.literal_plus) self.waits.push(self.text.len()) catch return Status.Err { error: MailError.OutOfMemory };
+    self.text.append_bytes(data) catch return Status.Err { error: MailError.OutOfMemory };
+    return Status.Ok;
+}
+
+/// Appends a mailbox name (UTF-8 input), encoded for the connection.
+pub Status<MailError> mailbox(mut Command* self, string name) {
+    if (self.utf8 || string.is_ascii(name) && !string.contains(name, "&")) return self.str(name);
+    mut StringBuilder enc = builder.create(ctx.allocator);
+    defer enc.destroy();
+    try encoding.utf7_imap_encode(&mut enc, name);
+    return self.str(enc.view());
+}
+
+/// Appends a number.
+pub Status<MailError> number(mut Command* self, u64 n) {
+    mut u8[32] num = [];
+    return self.raw(u64_text(n, &mut num));
+}
+
+/// Writes `n` in decimal into `buf` and returns the digits.
+pub string u64_text(u64 n, mut u8[] buf) {
+    mut usize i = buf.len;
+    mut u64 x = n;
+    for (_ in 0..buf.len) {
+        i -= 1;
+        buf[i] = '0' + (x % 10) as u8;
+        x /= 10;
+        if (x == 0) break;
+    }
+    return string.from_bytes(buf[i..buf.len]);
+}
+
+// ----- sequence sets -----
+
+bool less_u32(u32* a, u32* b) {
+    return *a < *b;
+}
+
+/// Formats message numbers or UIDs as a compact sequence set (`1:3,7,9:10`), allocated in `alloc`.
+/// The input need not be sorted; duplicates are merged. `MailError.Parse` for an empty list.
+pub Result<string, MailError> seq_set(mut Allocator alloc, u32[] ids) {
+    if (ids.len == 0) return err(MailError.Parse);
+    mut u32[] sorted = mem.alloc_slice<u32>(ctx.allocator, ids.len) catch return err(MailError.OutOfMemory);
+    defer mem.free_slice(ctx.allocator, sorted);
+    for (i, v in ids) { sorted[i] = v; }
+    sort.sort_by<u32>(sorted, less_u32);
+    mut StringBuilder sb = builder.create(ctx.allocator);
+    defer sb.destroy();
+    mut u8[32] num = [];
+    mut usize i = 0;
+    while (i < sorted.len) {
+        u32 lo = sorted[i];
+        mut u32 hi = lo;
+        mut usize j = i + 1;
+        while (j < sorted.len && (sorted[j] == hi || sorted[j] == hi + 1)) {
+            hi = sorted[j];
+            j += 1;
+        }
+        if (sb.len() > 0) sb.append_byte(',') catch return err(MailError.OutOfMemory);
+        sb.append(u64_text(lo as u64, &mut num)) catch return err(MailError.OutOfMemory);
+        if (hi != lo) {
+            sb.append_byte(':') catch return err(MailError.OutOfMemory);
+            sb.append(u64_text(hi as u64, &mut num)) catch return err(MailError.OutOfMemory);
+        }
+        i = j;
+    }
+    return mail.dup(alloc, sb.view());
+}
+
+/// Expands a sequence set without `*` (`1:3,7`) into numbers allocated in `alloc`. Fails with
+/// `MailError.TooLarge` past `limit` numbers and `MailError.Parse` on malformed input.
+pub Result<u32[], MailError> expand_seq_set(mut Allocator alloc, string set, usize limit) {
+    mut List<u32> out = list.create<u32>(alloc);
+    errdefer out.destroy();
+    mut string.SplitIter it = string.split(set, ",");
+    for (_ in 0..set.len + 1) {
+        Option<string> part = it.next();
+        if (part.is_none()) break;
+        string p = string.trim(part.unwrap());
+        if (p.len == 0) continue;
+        mut u64 lo = 0;
+        mut u64 hi = 0;
+        Option<usize> colon = string.find_byte(p, ':');
+        if (colon.is_some()) {
+            lo = string.parse_u64(string.slice(p, 0, colon.unwrap()), 10) catch return err(MailError.Parse);
+            hi = string.parse_u64(string.slice(p, colon.unwrap() + 1, p.len), 10) catch return err(MailError.Parse);
+            if (lo > hi) swap(&mut lo, &mut hi);
+        } else {
+            lo = string.parse_u64(p, 10) catch return err(MailError.Parse);
+            hi = lo;
+        }
+        if (hi > 0xFFFFFFFF) return err(MailError.Parse);
+        if ((hi - lo) as usize + out.len() >= limit) return err(MailError.TooLarge);
+        for (v in lo..hi + 1) {
+            out.push(v as u32) catch return err(MailError.OutOfMemory);
+        }
+    }
+    u32[] items = out.take_items() catch return err(MailError.OutOfMemory);
+    return ok(items);
+}
+
+test "values: atoms, numbers, NIL, quoted, literals and nested lists" {
+    mut HeapAllocator heap = HeapAllocator {};
+    mut ArenaAllocator arena = ArenaAllocator { child: &mut heap };
+    defer arena.destroy();
+    Value[] v = parse_values(&mut arena, "a 42 NIL \"q \\\"x\\\"\" (b (c)) {3}\r\nx)y BODY[HEADER.FIELDS (A B)]<0> \\Seen").unwrap();
+    assert_eq(v.len, 8 as usize);
+    assert(v[0].is_word("A"));
+    assert_eq(v[1].number(), 42 as u64);
+    assert(v[2].is_nil());
+    assert_eq(v[3].text(), "q \"x\"");
+    assert_eq(v[4].items().len, 2 as usize);
+    assert_eq(v[4].items()[1].items()[0].text(), "c");
+    assert_eq(v[5].text(), "x)y");
+    assert_eq(v[6].text(), "BODY[HEADER.FIELDS (A B)]<0>");
+    assert_eq(v[7].text(), "\\Seen");
+}
+
+test "responses: tagged, untagged status with codes, data and continuations" {
+    mut HeapAllocator heap = HeapAllocator {};
+    mut ArenaAllocator arena = ArenaAllocator { child: &mut heap };
+    defer arena.destroy();
+    Response a = parse_response(&mut arena, "A1 OK [READ-WRITE] SELECT completed\r\n").unwrap();
+    match (a) {
+        Response.Status { tag, cond, code, text } => {
+            assert_eq(tag, "A1");
+            assert(cond == Cond.Ok);
+            assert(code[0].is_word("READ-WRITE"));
+            assert_eq(text, "SELECT completed");
+        }
+        else => { panic("expected status"); }
+    }
+    Response b = parse_response(&mut arena, "* OK [PERMANENTFLAGS (\\Deleted \\Seen \\*)] Limited").unwrap();
+    match (b) {
+        Response.Status { code } => {
+            assert(code[0].is_word("PERMANENTFLAGS"));
+            assert_eq(code[1].items().len, 3 as usize);
+        }
+        else => { panic("expected status"); }
+    }
+    Response c = parse_response(&mut arena, "+ idling").unwrap();
+    match (c) {
+        Response.Continue { text } => { assert_eq(text, "idling"); }
+        else => { panic("expected continuation"); }
+    }
+    Response d = parse_response(&mut arena, "* 3 EXISTS").unwrap();
+    assert_eq(d.data_items()[0].number(), 3 as u64);
+    var bad = parse_response(&mut arena, "A2 WHAT");
+    assert(bad.is_err());
+}
+
+test "malformed input never loops or crashes" {
+    mut HeapAllocator heap = HeapAllocator {};
+    mut ArenaAllocator arena = ArenaAllocator { child: &mut heap };
+    defer arena.destroy();
+    var a = parse_values(&mut arena, "(((((");
+    assert(a.is_ok());
+    var b = parse_values(&mut arena, ")]{x} {99}\r\nshort \"unterminated");
+    assert(b.is_err() || b.is_ok());
+    mut StringBuilder deep = builder.create(ctx.allocator);
+    defer deep.destroy();
+    for (_ in 0..200) { deep.append("(").unwrap(); }
+    var c = parse_values(&mut arena, deep.view());
+    assert(c.is_err());
+    assert_eq(trailing_literal("* 1 FETCH (BODY[] {123}").unwrap(), 123 as u64);
+    assert_eq(trailing_literal("A APPEND x {5+}").unwrap(), 5 as u64);
+    assert(trailing_literal("no literal}").is_none());
+}
+
+test "command builder quotes, encodes mailboxes and marks literals" {
+    mut Command c = Command.create(ctx.allocator, false, false);
+    defer c.destroy();
+    c.raw("SELECT").unwrap();
+    c.mailbox("Entwürfe & \"x\"").unwrap();
+    assert_eq(c.text.view(), "SELECT \"Entw&APw-rfe &- \\\"x\\\"\"");
+    mut Command l = Command.create(ctx.allocator, false, true);
+    defer l.destroy();
+    l.raw("APPEND").unwrap();
+    l.str("a\r\nb").unwrap();
+    l.raw("X").unwrap();
+    assert_eq(l.text.view(), "APPEND {4}\r\na\r\nb X");
+    assert_eq(l.waits.len(), 1 as usize);
+    mut Command p = Command.create(ctx.allocator, true, true);
+    defer p.destroy();
+    p.literal(string.as_bytes("hey")).unwrap();
+    assert_eq(p.text.view(), "{3+}\r\nhey");
+    assert_eq(p.waits.len(), 0 as usize);
+}
+
+test "sequence sets compress and expand" {
+    mut HeapAllocator heap = HeapAllocator {};
+    mut ArenaAllocator arena = ArenaAllocator { child: &mut heap };
+    defer arena.destroy();
+    u32[8] ids = [9, 1, 2, 3, 7, 10, 2, 12];
+    var got1 = seq_set(&mut arena, &ids).unwrap();
+    assert_eq(got1, "1:3,7,9:10,12");
+    u32[] back = expand_seq_set(&mut arena, "3:1,7", 100).unwrap();
+    assert_eq(back.len, 4 as usize);
+    assert_eq(back[0], 1 as u32);
+    assert_eq(back[3], 7 as u32);
+    var huge = expand_seq_set(&mut arena, "1:4000000000", 1000);
+    assert(huge.is_err());
+}
+
+/// An empty value list.
+Value[] parse_none() {
+    mut Value[] empty;
+    return empty;
+}

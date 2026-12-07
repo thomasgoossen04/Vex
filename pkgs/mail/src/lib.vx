@@ -1,4 +1,182 @@
-/// Mail protocols and message formats for Vex: MIME, SMTP, IMAP, and JMAP.
+/// Mail protocols and message formats for Vex: MIME, SMTP, IMAP and JMAP.
 ///
-/// Built in pure Vex on top of `std.net`, `std.tls`, `std.http`, and `std.json`.
+/// Everything is pure Vex on top of `std.net`, `std.tls`, `std.http` and `std.json`, so a mail client
+/// cross-compiles to Linux, macOS and Windows with no system libraries. The package is split by topic:
+///
+/// | Module | What it does |
+/// |--------|--------------|
+/// | `mail` | shared types: `MailError`, `Address`, `Auth`, `Security`, `TlsOptions` |
+/// | `mail.encoding` | quoted-printable, RFC 2047 encoded words, RFC 2231 parameters, charsets, IMAP UTF-7 |
+/// | `mail.address` | RFC 5322 address lists (`"Ada" <ada@example.com>, group: a@b;`) |
+/// | `mail.mime` | parse messages into a flat part tree, decode bodies, build messages from a `Draft` |
+/// | `mail.smtp` | send mail (implicit TLS or STARTTLS, PLAIN / LOGIN / XOAUTH2) |
+/// | `mail.imap` | read and organize mail (IMAP4rev1/rev2, IDLE, UIDPLUS, MOVE, CONDSTORE, QRESYNC) |
+/// | `mail.jmap` | the JSON mail protocol (RFC 8620 / 8621) |
+///
+/// Functions that return parsed data take a `mut Allocator` and allocate everything they return in it.
+/// Pass an arena (`std.mem.arena_allocator.ArenaAllocator`) and free a whole response or message at once.
+///
+/// ```vex
+/// import mail.Address;
+///
+/// test "an address is a display name and an addr-spec" {
+///     Address a = Address { name: "Ada Lovelace", addr: "ada@example.com" };
+///     assert_eq(a.domain(), "example.com");
+///     assert_eq(a.local_part(), "ada");
+/// }
+/// ```
 module mail;
+
+import std.core.*;
+import std.io.IoError;
+import std.mem;
+import std.mem.Allocator;
+import std.string;
+import std.time;
+import std.time.Duration;
+import std.tls.TlsError;
+
+/// What went wrong in a mail operation.
+///
+/// After `Rejected` or `AuthFailed`, the client that failed keeps the server's reply text
+/// (`smtp.Client.reply_text`, `imap.Client.status_text`) for display.
+pub enum MailError {
+    /// The socket failed (refused, reset, timed out, ...).
+    Io { IoError error },
+    /// The TLS handshake or a TLS record failed.
+    Tls { TlsError error },
+    /// The server closed the connection.
+    Closed,
+    /// The server sent something that does not follow the protocol.
+    Protocol,
+    /// The server refused a command (an SMTP 4xx/5xx reply, an IMAP `NO`/`BAD`, a JMAP error).
+    Rejected,
+    /// The server refused the credentials.
+    AuthFailed,
+    /// The server does not offer what the call needs (STARTTLS, an AUTH mechanism, an extension).
+    Unsupported,
+    /// Input that should be a message, address, date or encoded text is malformed.
+    Parse,
+    /// A size limit was exceeded (line length, literal size, message size).
+    TooLarge,
+    /// An allocation failed.
+    OutOfMemory,
+}
+
+/// Returns a short, stable name for `e` (`"Io"`, `"Rejected"`, ...), for logs and tests.
+pub string error_name(MailError e) {
+    match (e) {
+        MailError.Io => return "Io",
+        MailError.Tls => return "Tls",
+        MailError.Closed => return "Closed",
+        MailError.Protocol => return "Protocol",
+        MailError.Rejected => return "Rejected",
+        MailError.AuthFailed => return "AuthFailed",
+        MailError.Unsupported => return "Unsupported",
+        MailError.Parse => return "Parse",
+        MailError.TooLarge => return "TooLarge",
+        MailError.OutOfMemory => return "OutOfMemory",
+    }
+}
+
+/// Converts a socket error into a `MailError` (`UnexpectedEof` and resets become `Closed`).
+pub MailError from_io(IoError e) {
+    match (e) {
+        IoError.UnexpectedEof => return MailError.Closed,
+        IoError.ConnectionReset => return MailError.Closed,
+        IoError.BrokenPipe => return MailError.Closed,
+        else => return MailError.Io { error: e },
+    }
+}
+
+/// How a client protects its connection.
+///
+/// The zero value is `Tls`: encrypted from the first byte.
+pub enum Security {
+    /// Implicit TLS (SMTP submission on 465, IMAP on 993, HTTPS).
+    Tls,
+    /// Plain TCP upgraded with `STARTTLS` before authenticating (SMTP 587, IMAP 143). Fails with
+    /// `MailError.Unsupported` when the server does not offer it.
+    StartTls,
+    /// No encryption. Only for local test servers: credentials travel in the clear.
+    Plain,
+}
+
+/// Certificate checking for TLS connections. The zero value verifies against the operating
+/// system's trusted roots (`tls.system_roots_pem`).
+pub struct TlsOptions {
+    /// PEM bundle of trusted roots; empty uses the system roots.
+    pub string ca_pem;
+    /// Skips certificate verification. For local testing only; never enable in production.
+    pub bool insecure_skip_verify;
+}
+
+/// Connection settings shared by the SMTP and IMAP clients.
+pub struct Endpoint {
+    /// Server host name (also the TLS server name).
+    pub string host;
+    /// Server port; 0 picks the protocol default for `security` (SMTP 465 / 587 / 25, IMAP 993 / 143).
+    pub u16 port;
+    /// How the connection is protected (default implicit TLS).
+    pub Security security;
+    /// Certificate checking.
+    pub TlsOptions tls;
+    /// Socket read/write timeout; zero means 60 seconds.
+    pub Duration timeout;
+}
+
+/// Returns `self.timeout`, or 60 seconds when it is zero.
+pub Duration effective_timeout(Endpoint* self) {
+    if (self.timeout.as_ns() <= 0) return time.from_secs(60);
+    return self.timeout;
+}
+
+/// Credentials for SMTP `AUTH`, IMAP `AUTHENTICATE` / `LOGIN` and JMAP.
+pub enum Auth {
+    /// A user name and password (SASL `PLAIN`, falling back to `LOGIN`; HTTP Basic for JMAP).
+    Password { string user, string password },
+    /// An OAuth 2.0 access token (SASL `XOAUTH2`; HTTP Bearer for JMAP).
+    OAuth2 { string user, string token },
+}
+
+/// A mailbox address: an optional display name and an `addr-spec` (`local@domain`).
+///
+/// `name` is decoded text (UTF-8, no quotes or encoded words); `addr` is the bare address.
+pub struct Address {
+    /// Display name, possibly empty.
+    pub string name;
+    /// `local-part@domain`.
+    pub string addr;
+}
+
+/// Returns the part of `addr` after the last `@` (empty when there is none).
+pub string domain(Address* self) {
+    usize at = string.rfind_byte(self.addr, '@') catch return "";
+    return string.slice(self.addr, at + 1, self.addr.len);
+}
+
+/// Returns the part of `addr` before the last `@` (all of it when there is none).
+pub string local_part(Address* self) {
+    usize at = string.rfind_byte(self.addr, '@') catch return self.addr;
+    return string.slice(self.addr, 0, at);
+}
+
+/// Copies `s` into `alloc`. Mail modules use it to hand out strings that outlive their input.
+pub Result<string, MailError> dup(mut Allocator alloc, string s) {
+    if (s.len == 0) return ok("");
+    mut u8[] out = mem.alloc_slice<u8>(alloc, s.len) catch return err(MailError.OutOfMemory);
+    for (i in 0..s.len) { out[i] = s[i]; }
+    return ok(string.from_bytes(out));
+}
+
+test "error names and io conversion" {
+    assert_eq(error_name(MailError.Rejected), "Rejected");
+    assert_eq(error_name(from_io(IoError.UnexpectedEof)), "Closed");
+    assert_eq(error_name(from_io(IoError.TimedOut)), "Io");
+}
+
+test "zero endpoint uses implicit TLS and a 60 second timeout" {
+    Endpoint e = Endpoint { host: "mail.example.com" };
+    assert(e.security == Security.Tls);
+    assert_eq(e.effective_timeout().as_secs(), 60 as i64);
+}

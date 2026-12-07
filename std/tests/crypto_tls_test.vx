@@ -14,9 +14,11 @@ import std.crypto.sha512;
 import std.crypto.pki;
 import std.encoding.hex;
 import std.io;
+import std.mem;
 import std.net;
 import std.string;
 import std.thread;
+import std.time;
 import std.tls;
 
 void assert_hex(u8[] data, string expected) {
@@ -377,6 +379,7 @@ test "tls loopback handshake verified cert and encrypted read write" {
     mut tls.TlsStream client = tls.connect(bound, &ccfg).unwrap();
     assert_eq(client.negotiated_version(), tls.TlsVersion.Tls12);
     io.write_str(&mut client, "ping over tls").unwrap();
+    assert(client.wait_readable(time.from_secs(5)).unwrap());
 
     mut u8[64] reply = [];
     usize n = client.read(&mut reply).unwrap();
@@ -528,4 +531,13 @@ test "mTLS: server verifies the client certificate and exposes its common name" 
     srv.listener.close();
     assert(srv.ok);
     assert(srv.rejected);
+}
+
+test "tls system roots load as a PEM bundle when the system has one" {
+    var r = tls.system_roots_pem(ctx.allocator);
+    if (r.is_ok()) {
+        string pem = r.unwrap();
+        assert(string.contains(pem, "-----BEGIN CERTIFICATE-----"));
+        mem.free_slice(ctx.allocator, @slice(pem.ptr as mut u8*, pem.len));
+    }
 }

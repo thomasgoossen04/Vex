@@ -397,6 +397,17 @@ pub Result<usize, IoError> read(mut TcpStream* self, mut u8[] buf) {
     return recv_on(self.handle, buf, !self.nonblocking);
 }
 
+/// Waits until a `read` would not block (data arrived, or the peer closed or reset the connection),
+/// for at most `timeout`. Returns `false` when the time ran out. Unlike a read timeout this consumes
+/// nothing, so it suits protocols that idle on an open connection (IMAP `IDLE`).
+pub Result<bool, IoError> wait_readable(TcpStream* self, Duration timeout) {
+    if (self.handle < 0) return err(IoError.NotConnected);
+    sys.vx_sys_set_errno(0);
+    int rc = sys.vx_net_wait_readable(self.handle, timeout.ns);
+    if (rc < 0) return err(io.last_os_error());
+    return ok(rc > 0);
+}
+
 /// Writes up to `bytes.len` bytes, returning how many were sent (use `io.write_all` for all).
 pub Result<usize, IoError> write(mut TcpStream* self, u8[] bytes) {
     return send_on(self.handle, bytes, !self.nonblocking);

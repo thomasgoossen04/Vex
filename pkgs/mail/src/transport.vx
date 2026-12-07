@@ -1,0 +1,371 @@
+/// A buffered, line-oriented connection over plain TCP or TLS, shared by the SMTP and IMAP clients.
+///
+/// `Conn` reads CRLF-terminated lines and exact byte counts (IMAP literals), buffers outgoing text
+/// until `flush`, and upgrades a plain connection in place with `start_tls`. Applications normally use
+/// `smtp.Client` or `imap.Client`; `Conn` is public for other line protocols (POP3, ManageSieve, ...).
+module mail.transport;
+
+import std.core.*;
+import std.encoding.base64;
+import std.io;
+import std.io.IoError;
+import std.mem;
+import std.mem.Allocator;
+import std.net;
+import std.net.TcpStream;
+import std.string;
+import std.string.builder;
+import std.string.builder.StringBuilder;
+import std.time.Duration;
+import std.tls;
+import std.tls.TlsStream;
+import mail.Endpoint;
+import mail.MailError;
+import mail.Security;
+import mail.TlsOptions;
+import mail;
+
+/// Longest line `read_line` accepts (the rest of a protocol's data comes as literals).
+pub usize MAX_LINE = 1024 * 1024;
+
+/// The socket under a `Conn`.
+enum Stream {
+    Closed,
+    Plain { TcpStream tcp },
+    Secure { TlsStream tls },
+}
+
+/// A buffered connection. Create it with `Conn.open`, release it with `close`.
+pub struct Conn {
+    Stream stream;
+    mut Allocator alloc;
+    mut u8[] buf;
+    usize start;
+    usize end;
+    StringBuilder line;
+    StringBuilder out;
+    Duration timeout;
+}
+
+/// Opens a connection to `ep`, using `default_tls_port` / `default_plain_port` when `ep.port` is 0.
+/// With `Security.Tls` the TLS handshake happens here; with `StartTls` the connection stays plain until
+/// the protocol client calls `start_tls`.
+pub Result<Conn, MailError> Conn.open(mut Allocator alloc, Endpoint* ep, u16 default_tls_port, u16 default_plain_port) {
+    mut u16 port = ep.port;
+    if (port == 0) {
+        if (ep.security == Security.Tls) {
+            port = default_tls_port;
+        } else {
+            port = default_plain_port;
+        }
+    }
+    mut TcpStream tcp = try connect_tcp(ep.host, port, ep.effective_timeout());
+    errdefer tcp.close();
+    mut u8[] buf = mem.alloc_slice<u8>(alloc, 16384) catch return err(MailError.OutOfMemory);
+    mut Conn c = Conn {
+        stream: Stream.Plain { tcp: tcp },
+        alloc: alloc,
+        buf: buf,
+        line: builder.create(alloc),
+        out: builder.create(alloc),
+        timeout: ep.effective_timeout(),
+    };
+    if (ep.security == Security.Tls) {
+        c.start_tls(ep.host, &ep.tls) catch (e) {
+            c.close();
+            return err(e);
+        };
+    }
+    return ok(c);
+}
+
+/// Resolves `host` and connects to the first address that answers within `timeout`.
+Result<TcpStream, MailError> connect_tcp(string host, u16 port, Duration timeout) {
+    mut net.SocketAddr[16] addrs = [];
+    usize n = net.resolve(host, port, &mut addrs) catch (e) return err(MailError.Io { error: e });
+    mut IoError last = IoError.NotFound;
+    for (i in 0..n) {
+        var r = net.connect_timeout(addrs[i], timeout);
+        if (r.is_err()) {
+            last = r.unwrap_err();
+            continue;
+        }
+        mut TcpStream tcp = r.unwrap();
+        _ = tcp.set_read_timeout(some(timeout));
+        _ = tcp.set_write_timeout(some(timeout));
+        _ = tcp.set_nodelay(true);
+        return ok(tcp);
+    }
+    return err(MailError.Io { error: last });
+}
+
+/// Returns the PEM roots for `opts`: its own bundle, or the system roots allocated in `alloc`
+/// (`owned` tells the caller to free them).
+Result<string, MailError> roots_for(TlsOptions* opts, mut Allocator alloc, mut bool* owned) {
+    *owned = false;
+    if (opts.insecure_skip_verify || opts.ca_pem.len > 0) return ok(opts.ca_pem);
+    string pem = tls.system_roots_pem(alloc) catch return err(MailError.Tls { error: tls.TlsError.CertificateInvalid });
+    *owned = true;
+    return ok(pem);
+}
+
+/// Upgrades a plain connection to TLS (after the protocol's `STARTTLS` exchange) and verifies the
+/// server as `host`. Fails with `MailError.Protocol` if the server already sent data past its
+/// `STARTTLS` reply (which an attacker could have injected), and closes the connection on any failure.
+pub Status<MailError> start_tls(mut Conn* self, string host, TlsOptions* opts) {
+    if (self.end > self.start) {
+        self.close();
+        return Status.Err { error: MailError.Protocol };
+    }
+    TcpStream tcp = try self.take_plain();
+    mut bool owned = false;
+    string roots = roots_for(opts, self.alloc, &mut owned) catch (e) {
+        mut TcpStream t = tcp;
+        t.close();
+        return Status.Err { error: e };
+    };
+    defer {
+        if (owned) mem.free_slice(self.alloc, @slice(roots.ptr as mut u8*, roots.len));
+    }
+    tls.ClientConfig cfg = tls.ClientConfig {
+        server_name: host,
+        ca_cert_pem: roots,
+        min_version: tls.TlsVersion.Tls12,
+        insecure_skip_verify: opts.insecure_skip_verify,
+    };
+    TlsStream s = tls.wrap_client(tcp, &cfg) catch (e) {
+        self.stream = Stream.Closed;
+        return Status.Err { error: MailError.Tls { error: e } };
+    };
+    self.stream = Stream.Secure { tls: s };
+    return Status.Ok;
+}
+
+/// Moves the plain TCP stream out of `self` (leaving it `Closed`).
+Result<TcpStream, MailError> take_plain(mut Conn* self) {
+    match (self.stream) {
+        Stream.Plain { tcp } => {
+            TcpStream t = tcp;
+            self.stream = Stream.Closed;
+            return ok(t);
+        }
+        Stream.Secure => return err(MailError.Protocol),
+        Stream.Closed => return err(MailError.Closed),
+    }
+}
+
+/// True while the connection is open.
+pub bool is_open(Conn* self) {
+    match (self.stream) {
+        Stream.Closed => return false,
+        else => return true,
+    }
+}
+
+/// True once `start_tls` succeeded or the connection was opened with implicit TLS.
+pub bool is_secure(Conn* self) {
+    match (self.stream) {
+        Stream.Secure => return true,
+        else => return false,
+    }
+}
+
+/// Closes the connection and frees its buffers. Safe to call more than once.
+pub void close(mut Conn* self) {
+    match (&mut self.stream) {
+        Stream.Plain { tcp } => tcp.close(),
+        Stream.Secure { tls } => tls.close(),
+        Stream.Closed => {}
+    }
+    self.stream = Stream.Closed;
+    if (self.buf.len > 0) {
+        mem.free_slice(self.alloc, self.buf);
+        self.buf = @slice(self.buf.ptr, 0);
+        self.line.destroy();
+        self.out.destroy();
+    }
+    self.start = 0;
+    self.end = 0;
+}
+
+/// Reads more bytes into the buffer; `MailError.Closed` at end of stream.
+Status<MailError> fill(mut Conn* self) {
+    if (self.start == self.end) {
+        self.start = 0;
+        self.end = 0;
+    }
+    if (self.end == self.buf.len) {
+        // Move the unread bytes to the front.
+        usize n = self.end - self.start;
+        for (i in 0..n) { self.buf[i] = self.buf[self.start + i]; }
+        self.start = 0;
+        self.end = n;
+    }
+    mut u8[] space = @slice(&mut self.buf[self.end], self.buf.len - self.end);
+    mut usize got = 0;
+    match (&mut self.stream) {
+        Stream.Plain { tcp } => { got = tcp.read(space) catch (e) return Status.Err { error: mail.from_io(e) }; }
+        Stream.Secure { tls } => { got = tls.read(space) catch (e) return Status.Err { error: mail.from_io(e) }; }
+        Stream.Closed => return Status.Err { error: MailError.Closed },
+    }
+    if (got == 0) return Status.Err { error: MailError.Closed };
+    self.end += got;
+    return Status.Ok;
+}
+
+/// Reads one line and returns it without its line break (`\r\n` or a bare `\n`). The result views an
+/// internal buffer that the next read replaces. `MailError.TooLarge` past `MAX_LINE`.
+@view
+pub Result<string, MailError> read_line(mut Conn* self) {
+    self.line.clear();
+    for (_ in 0..USIZE_MAX) {
+        mut usize i = self.start;
+        while (i < self.end && self.buf[i] != '\n') { i += 1; }
+        if (i < self.end) {
+            self.line.append_bytes(self.buf[self.start..i]) catch return err(MailError.OutOfMemory);
+            self.start = i + 1;
+            break;
+        }
+        self.line.append_bytes(self.buf[self.start..self.end]) catch return err(MailError.OutOfMemory);
+        self.start = self.end;
+        if (self.line.len() > MAX_LINE) return err(MailError.TooLarge);
+        try self.fill();
+    }
+    string l = self.line.view();
+    if (l.len > 0 && l[l.len - 1] == '\r') return ok(string.slice(l, 0, l.len - 1));
+    return ok(l);
+}
+
+/// Appends exactly `n` bytes from the connection to `out`.
+pub Status<MailError> read_exact(mut Conn* self, mut StringBuilder* out, usize n) {
+    mut usize left = n;
+    while (left > 0) {
+        if (self.start == self.end) try self.fill();
+        usize take = min(left, self.end - self.start);
+        out.append_bytes(self.buf[self.start..self.start + take]) catch return Status.Err { error: MailError.OutOfMemory };
+        self.start += take;
+        left -= take;
+    }
+    return Status.Ok;
+}
+
+/// Copies exactly `n` bytes from the connection to `w` without holding them in memory.
+pub Status<MailError> copy_exact(mut Conn* self, mut io.Writer w, usize n) {
+    mut usize left = n;
+    while (left > 0) {
+        if (self.start == self.end) try self.fill();
+        usize take = min(left, self.end - self.start);
+        io.write_all(w, self.buf[self.start..self.start + take]) catch (e) return Status.Err { error: mail.from_io(e) };
+        self.start += take;
+        left -= take;
+    }
+    return Status.Ok;
+}
+
+/// Queues `s` for sending; nothing goes out until `flush`.
+pub Status<MailError> send(mut Conn* self, string s) {
+    self.out.append(s) catch return Status.Err { error: MailError.OutOfMemory };
+    return Status.Ok;
+}
+
+/// Queues raw bytes for sending.
+pub Status<MailError> send_bytes(mut Conn* self, u8[] b) {
+    self.out.append_bytes(b) catch return Status.Err { error: MailError.OutOfMemory };
+    return Status.Ok;
+}
+
+/// Sends everything queued.
+pub Status<MailError> flush(mut Conn* self) {
+    u8[] data = string.as_bytes(self.out.view());
+    if (data.len > 0) {
+        match (&mut self.stream) {
+            Stream.Plain { tcp } => { io.write_all(tcp, data) catch (e) return Status.Err { error: mail.from_io(e) }; }
+            Stream.Secure { tls } => {
+                io.write_all(tls, data) catch (e) return Status.Err { error: mail.from_io(e) };
+                tls.flush() catch (e) return Status.Err { error: mail.from_io(e) };
+            }
+            Stream.Closed => return Status.Err { error: MailError.Closed },
+        }
+    }
+    self.out.clear();
+    return Status.Ok;
+}
+
+/// Queues `s` followed by CRLF and sends everything queued.
+pub Status<MailError> send_line(mut Conn* self, string s) {
+    try self.send(s);
+    try self.send("\r\n");
+    return self.flush();
+}
+
+/// True when buffered input is waiting to be read.
+pub bool has_buffered(Conn* self) {
+    return self.end > self.start;
+}
+
+/// Waits until input is available, at most `timeout`; `false` when the time ran out. Never consumes
+/// input, so a protocol can wait on an idle connection without breaking it.
+pub Result<bool, MailError> wait_readable(Conn* self, Duration timeout) {
+    if (self.end > self.start) return ok(true);
+    match (&self.stream) {
+        Stream.Plain { tcp } => {
+            bool r = tcp.wait_readable(timeout) catch (e) return err(mail.from_io(e));
+            return ok(r);
+        }
+        Stream.Secure { tls } => {
+            bool r = tls.wait_readable(timeout) catch (e) return err(mail.from_io(e));
+            return ok(r);
+        }
+        Stream.Closed => return err(MailError.Closed),
+    }
+}
+
+/// The socket read/write timeout this connection was opened with.
+pub Duration timeout(Conn* self) {
+    return self.timeout;
+}
+
+/// Base64-encodes `data` (standard alphabet) into `out`, for SASL exchanges.
+pub Status<MailError> append_base64(mut StringBuilder* out, u8[] data) {
+    mut usize i = 0;
+    mut u8[80] chunk = [];
+    while (i < data.len) {
+        usize n = min(57 as usize, data.len - i);
+        out.append(base64.encode(data[i..i + n], &mut chunk, base64.Variant.Standard)) catch return Status.Err { error: MailError.OutOfMemory };
+        i += n;
+    }
+    return Status.Ok;
+}
+
+/// Appends the SASL `PLAIN` initial response for `user` / `password`, base64-encoded.
+pub Status<MailError> sasl_plain(mut StringBuilder* out, string user, string password) {
+    mut StringBuilder raw = builder.create(ctx.allocator);
+    defer raw.destroy();
+    raw.append_byte(0) catch return Status.Err { error: MailError.OutOfMemory };
+    raw.append(user) catch return Status.Err { error: MailError.OutOfMemory };
+    raw.append_byte(0) catch return Status.Err { error: MailError.OutOfMemory };
+    raw.append(password) catch return Status.Err { error: MailError.OutOfMemory };
+    return append_base64(out, string.as_bytes(raw.view()));
+}
+
+/// Appends the SASL `XOAUTH2` initial response (`user=..^Aauth=Bearer ..^A^A`), base64-encoded.
+pub Status<MailError> sasl_xoauth2(mut StringBuilder* out, string user, string token) {
+    mut StringBuilder raw = builder.create(ctx.allocator);
+    defer raw.destroy();
+    raw.append("user=") catch return Status.Err { error: MailError.OutOfMemory };
+    raw.append(user) catch return Status.Err { error: MailError.OutOfMemory };
+    raw.append("\x01auth=Bearer ") catch return Status.Err { error: MailError.OutOfMemory };
+    raw.append(token) catch return Status.Err { error: MailError.OutOfMemory };
+    raw.append("\x01\x01") catch return Status.Err { error: MailError.OutOfMemory };
+    return append_base64(out, string.as_bytes(raw.view()));
+}
+
+test "SASL initial responses" {
+    mut StringBuilder sb = builder.create(ctx.allocator);
+    defer sb.destroy();
+    sasl_plain(&mut sb, "tim", "tanstaaftanstaaf").unwrap();
+    assert_eq(sb.view(), "AHRpbQB0YW5zdGFhZnRhbnN0YWFm");
+    sb.clear();
+    sasl_xoauth2(&mut sb, "someuser@example.com", "ya29.vF9dft4qmTc2Nvb3RlckBhdHRhdmlzdGEuY29tCg").unwrap();
+    assert_eq(sb.view(), "dXNlcj1zb21ldXNlckBleGFtcGxlLmNvbQFhdXRoPUJlYXJlciB5YTI5LnZGOWRmdDRxbVRjMk52YjNSbGNrQmhkSFJoZG1semRHRXVZMjl0Q2cBAQ==");
+}

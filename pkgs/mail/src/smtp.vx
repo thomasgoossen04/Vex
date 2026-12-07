@@ -1,0 +1,437 @@
+/// An SMTP submission client (RFC 5321, RFC 6409): implicit TLS (port 465) or STARTTLS (587),
+/// `AUTH PLAIN` / `LOGIN` / `XOAUTH2`, and sending raw messages or `mime.Draft`s.
+///
+/// ```vex no_run
+/// import std.mem.heap_allocator.HeapAllocator;
+/// import mail;
+/// import mail.Address;
+/// import mail.mime;
+///
+/// mut HeapAllocator heap = HeapAllocator {};
+/// mail.Endpoint ep = mail.Endpoint { host: "smtp.example.com", security: mail.Security.StartTls };
+/// mut smtp.Client c = smtp.Client.connect(&mut heap, &ep, "laptop.example.com").unwrap();
+/// defer c.close();
+/// c.login(mail.Auth.Password { user: "ada", password: "secret" }).unwrap();
+/// Address[1] to = [Address { addr: "bob@example.org" }];
+/// mime.Draft d = mime.Draft { from: Address { name: "Ada", addr: "ada@example.com" }, to: &to, subject: "Hi", text: "Hello!" };
+/// c.send(&d).unwrap();
+/// c.quit().unwrap();
+/// ```
+module mail.smtp;
+
+import std.core.*;
+import std.collections.list;
+import std.collections.list.List;
+import std.fmt;
+import std.mem;
+import std.mem.Allocator;
+import std.string;
+import std.string.builder;
+import std.string.builder.StringBuilder;
+import mail.Address;
+import mail.Auth;
+import mail.Endpoint;
+import mail.MailError;
+import mail.Security;
+import mail.mime;
+import mail.transport;
+import mail.transport.Conn;
+
+/// Bytes of reply text a `Client` keeps for `reply_text`.
+pub usize REPLY_CAP = 4096;
+
+/// SMTP extensions the server announced in its `EHLO` reply.
+pub struct Capabilities {
+    /// `STARTTLS` (RFC 3207).
+    pub bool starttls;
+    /// `AUTH PLAIN`.
+    pub bool auth_plain;
+    /// `AUTH LOGIN`.
+    pub bool auth_login;
+    /// `AUTH XOAUTH2` (Google, Microsoft).
+    pub bool auth_xoauth2;
+    /// `8BITMIME` (RFC 6152).
+    pub bool eight_bit_mime;
+    /// `SMTPUTF8` (RFC 6531): UTF-8 addresses.
+    pub bool smtputf8;
+    /// `PIPELINING` (RFC 2920).
+    pub bool pipelining;
+    /// `SIZE` (RFC 1870) was announced.
+    pub bool size;
+    /// The `SIZE` limit in bytes (0 = none given).
+    pub u64 max_size;
+}
+
+/// A connected SMTP session. Create it with `Client.connect`, end it with `quit` (or `close`).
+pub struct Client {
+    Conn conn;
+    /// Extensions from the latest `EHLO`.
+    pub Capabilities caps;
+    string client_name;
+    u16 code;
+    StringBuilder text;
+    mut u8[] reply;
+    usize reply_len;
+    mut Allocator alloc;
+    bool authenticated;
+}
+
+/// Connects to `ep` (port 465 for `Security.Tls`, else 587, unless `ep.port` is set), reads the
+/// greeting, introduces itself as `client_name` (`"localhost"` when empty) and, for
+/// `Security.StartTls`, upgrades the connection and introduces itself again. Fails with
+/// `MailError.Unsupported` when STARTTLS is required but not offered.
+pub Result<Client, MailError> Client.connect(mut Allocator alloc, Endpoint* ep, string client_name) {
+    Conn conn = try Conn.open(alloc, ep, 465, 587);
+    mut u8[] reply = mem.alloc_slice<u8>(alloc, REPLY_CAP) catch {
+        mut Conn cc = conn;
+        cc.close();
+        return err(MailError.OutOfMemory);
+    };
+    mut Client c = Client { conn: conn, client_name: client_name, text: builder.create(alloc), reply: reply, alloc: alloc };
+    if (c.client_name.len == 0) c.client_name = "localhost";
+    c.handshake(ep) catch (e) {
+        c.close();
+        return err(e);
+    };
+    return ok(c);
+}
+
+Status<MailError> handshake(mut Client* self, Endpoint* ep) {
+    try self.expect_code(220);
+    try self.ehlo();
+    if (ep.security != Security.StartTls) return Status.Ok;
+    if (!self.caps.starttls) return Status.Err { error: MailError.Unsupported };
+    try self.command("STARTTLS", "");
+    try self.expect_code(220);
+    try self.conn.start_tls(ep.host, &ep.tls);
+    return self.ehlo();
+}
+
+/// Closes the connection without `QUIT`. Safe to call more than once.
+pub void close(mut Client* self) {
+    if (self.conn.is_open() || self.text.capacity() > 0) {
+        self.conn.close();
+        self.text.destroy();
+        if (self.reply.len > 0) mem.free_slice(self.alloc, self.reply);
+        self.reply = @slice(self.reply.ptr, 0);
+        self.reply_len = 0;
+    }
+}
+
+/// Code of the last reply (`250`, `550`, ...).
+pub u16 reply_code(Client* self) {
+    return self.code;
+}
+
+/// Text of the last reply, lines joined by `\n` (valid until the next command).
+pub string reply_text(Client* self) {
+    return string.from_bytes(self.reply[0..self.reply_len]);
+}
+
+/// Copies the reply text gathered in `text` into the `reply` buffer (truncated to `REPLY_CAP`).
+void keep_reply(mut Client* self) {
+    string t = self.text.view();
+    usize n = min(t.len, self.reply.len);
+    for (i in 0..n) { self.reply[i] = t[i]; }
+    self.reply_len = n;
+}
+
+/// True once `login` succeeded.
+pub bool is_authenticated(Client* self) {
+    return self.authenticated;
+}
+
+/// Sends `verb` followed by `arg` (when not empty) and CRLF.
+Status<MailError> command(mut Client* self, string verb, string arg) {
+    try self.conn.send(verb);
+    if (arg.len > 0) {
+        try self.conn.send(" ");
+        try self.conn.send(arg);
+    }
+    try self.conn.send("\r\n");
+    return self.conn.flush();
+}
+
+/// Reads one (possibly multi-line) reply into `code` / `text`.
+pub Status<MailError> read_reply(mut Client* self) {
+    Status<MailError> st = read_reply_into(&mut self.conn, &mut self.text, &mut self.code);
+    self.keep_reply();
+    return st;
+}
+
+Status<MailError> read_reply_into(mut Conn* conn, mut StringBuilder* text, mut u16* code_out) {
+    text.clear();
+    for (_ in 0..10000) {
+        string line = try conn.read_line();
+        if (line.len < 3) return Status.Err { error: MailError.Protocol };
+        u64 code = string.parse_u64(string.slice(line, 0, 3), 10) catch return Status.Err { error: MailError.Protocol };
+        if (code < 100 || code > 599) return Status.Err { error: MailError.Protocol };
+        *code_out = code as u16;
+        if (text.len() > 0) text.append_byte('\n') catch return Status.Err { error: MailError.OutOfMemory };
+        if (line.len > 4) text.append(string.slice(line, 4, line.len)) catch return Status.Err { error: MailError.OutOfMemory };
+        if (line.len == 3 || line[3] == ' ') return Status.Ok;
+        if (line[3] != '-') return Status.Err { error: MailError.Protocol };
+    }
+    return Status.Err { error: MailError.TooLarge };
+}
+
+/// Reads a reply and fails with `MailError.Rejected` unless its code is `want`.
+Status<MailError> expect_code(mut Client* self, u16 want) {
+    try self.read_reply();
+    if (self.code != want) return Status.Err { error: MailError.Rejected };
+    return Status.Ok;
+}
+
+/// Reads a reply and fails with `MailError.Rejected` unless it is a 2xx success.
+Status<MailError> expect_ok(mut Client* self) {
+    try self.read_reply();
+    if (self.code < 200 || self.code > 299) return Status.Err { error: MailError.Rejected };
+    return Status.Ok;
+}
+
+/// Sends `EHLO` (falling back to `HELO` for old servers) and records the capabilities.
+Status<MailError> ehlo(mut Client* self) {
+    try self.command("EHLO", self.client_name);
+    try self.read_reply();
+    if (self.code != 250) {
+        self.caps = Capabilities {};
+        try self.command("HELO", self.client_name);
+        return self.expect_code(250);
+    }
+    self.caps = parse_capabilities(self.text.view());
+    return Status.Ok;
+}
+
+/// Parses the lines of an `EHLO` reply (the first line is the server's greeting).
+pub Capabilities parse_capabilities(string text) {
+    mut Capabilities caps = Capabilities {};
+    mut string.SplitIter lines = string.lines(text);
+    _ = lines.next();
+    for (_ in 0..text.len + 1) {
+        Option<string> l = lines.next();
+        if (l.is_none()) break;
+        string line = string.trim(l.unwrap());
+        mut string.SplitIter words = string.split(line, " ");
+        string kw = words.next() ?? "";
+        if (string.eq_ignore_ascii_case(kw, "STARTTLS")) caps.starttls = true;
+        if (string.eq_ignore_ascii_case(kw, "8BITMIME")) caps.eight_bit_mime = true;
+        if (string.eq_ignore_ascii_case(kw, "SMTPUTF8")) caps.smtputf8 = true;
+        if (string.eq_ignore_ascii_case(kw, "PIPELINING")) caps.pipelining = true;
+        if (string.eq_ignore_ascii_case(kw, "SIZE")) {
+            caps.size = true;
+            caps.max_size = string.parse_u64(words.next() ?? "0", 10) ?? 0;
+        }
+        bool auth = string.eq_ignore_ascii_case(kw, "AUTH") || string.starts_with(kw, "AUTH=");
+        if (!auth) continue;
+        if (string.starts_with(kw, "AUTH=")) words = string.split(string.slice(line, 5, line.len), " ");
+        for (_ in 0..line.len + 1) {
+            Option<string> m = words.next();
+            if (m.is_none()) break;
+            string mech = m.unwrap();
+            if (string.eq_ignore_ascii_case(mech, "PLAIN")) caps.auth_plain = true;
+            if (string.eq_ignore_ascii_case(mech, "LOGIN")) caps.auth_login = true;
+            if (string.eq_ignore_ascii_case(mech, "XOAUTH2")) caps.auth_xoauth2 = true;
+        }
+    }
+    return caps;
+}
+
+/// Authenticates. A password uses `AUTH PLAIN` (or `AUTH LOGIN` when that is all the server offers);
+/// an OAuth2 token uses `AUTH XOAUTH2`. Fails with `MailError.AuthFailed` when the server refuses the
+/// credentials and `MailError.Unsupported` when it offers no usable mechanism.
+pub Status<MailError> login(mut Client* self, Auth auth) {
+    mut StringBuilder b64 = builder.create(ctx.allocator);
+    defer b64.destroy();
+    match (auth) {
+        Auth.Password { user, password } => {
+            if (self.caps.auth_plain) {
+                try transport.sasl_plain(&mut b64, user, password);
+                try self.conn.send("AUTH PLAIN ");
+                try self.conn.send(b64.view());
+                try self.conn.send_line("");
+                return self.finish_auth();
+            }
+            if (!self.caps.auth_login) return Status.Err { error: MailError.Unsupported };
+            try self.command("AUTH", "LOGIN");
+            try self.expect_auth_continue();
+            try transport.append_base64(&mut b64, string.as_bytes(user));
+            try self.conn.send_line(b64.view());
+            try self.expect_auth_continue();
+            b64.clear();
+            try transport.append_base64(&mut b64, string.as_bytes(password));
+            try self.conn.send_line(b64.view());
+            return self.finish_auth();
+        }
+        Auth.OAuth2 { user, token } => {
+            if (!self.caps.auth_xoauth2) return Status.Err { error: MailError.Unsupported };
+            try transport.sasl_xoauth2(&mut b64, user, token);
+            try self.conn.send("AUTH XOAUTH2 ");
+            try self.conn.send(b64.view());
+            try self.conn.send_line("");
+            return self.finish_auth();
+        }
+    }
+}
+
+Status<MailError> expect_auth_continue(mut Client* self) {
+    try self.read_reply();
+    if (self.code == 334) return Status.Ok;
+    if (self.code == 535 || self.code == 534) return Status.Err { error: MailError.AuthFailed };
+    return Status.Err { error: MailError.Rejected };
+}
+
+/// Reads the result of an AUTH exchange. A `334` challenge at this point carries an error description
+/// (XOAUTH2); it is answered with an empty line as RFC 4954 requires and the final reply read.
+Status<MailError> finish_auth(mut Client* self) {
+    try self.read_reply();
+    if (self.code == 334) {
+        try self.conn.send_line("");
+        try self.read_reply();
+    }
+    if (self.code == 235) {
+        self.authenticated = true;
+        return Status.Ok;
+    }
+    if (self.code == 535 || self.code == 534 || self.code == 530) return Status.Err { error: MailError.AuthFailed };
+    return Status.Err { error: MailError.Rejected };
+}
+
+/// Starts a mail transaction from `sender` (the bounce address). `size` (0 = unknown) is announced
+/// when the server supports `SIZE`; `MailError.TooLarge` when it exceeds the server's limit.
+pub Status<MailError> mail_from(mut Client* self, string sender, u64 size) {
+    if (self.caps.size && self.caps.max_size > 0 && size > self.caps.max_size) return Status.Err { error: MailError.TooLarge };
+    try self.conn.send("MAIL FROM:<");
+    try self.conn.send(sender);
+    try self.conn.send(">");
+    if (self.caps.size && size > 0) {
+        mut u8[24] num = [];
+        try self.conn.send(" SIZE=");
+        try self.conn.send(fmt.bufprint(&mut num, "{}", [fmt.u(size)]));
+    }
+    if (self.caps.eight_bit_mime) try self.conn.send(" BODY=8BITMIME");
+    if (self.caps.smtputf8 && !string.is_ascii(sender)) try self.conn.send(" SMTPUTF8");
+    try self.conn.send_line("");
+    return self.expect_ok();
+}
+
+/// Adds a recipient to the current transaction (`MailError.Rejected` when the server refuses it).
+pub Status<MailError> rcpt_to(mut Client* self, string recipient) {
+    try self.conn.send("RCPT TO:<");
+    try self.conn.send(recipient);
+    try self.conn.send_line(">");
+    return self.expect_ok();
+}
+
+/// Sends the message content of the current transaction: line breaks become CRLF, lines starting with
+/// `.` are dot-stuffed, and the terminating `.` line is added.
+pub Status<MailError> data(mut Client* self, string message) {
+    try self.command("DATA", "");
+    try self.expect_code(354);
+    mut bool line_start = true;
+    mut usize run = 0;
+    for (i in 0..message.len) {
+        u8 c = message[i];
+        if (line_start && c == '.') {
+            try self.conn.send_bytes(string.as_bytes(string.slice(message, run, i)));
+            try self.conn.send(".");
+            run = i;
+        }
+        if (c == '\n' && (i == 0 || message[i - 1] != '\r')) {
+            try self.conn.send_bytes(string.as_bytes(string.slice(message, run, i)));
+            try self.conn.send("\r");
+            run = i;
+        }
+        line_start = c == '\n';
+        if (i - run > 65536) {
+            try self.conn.send_bytes(string.as_bytes(string.slice(message, run, i)));
+            try self.conn.flush();
+            run = i;
+        }
+    }
+    try self.conn.send_bytes(string.as_bytes(string.slice(message, run, message.len)));
+    if (message.len > 0 && message[message.len - 1] != '\n') try self.conn.send("\r\n");
+    try self.conn.send(".\r\n");
+    try self.conn.flush();
+    return self.expect_ok();
+}
+
+/// Sends `message` (a complete RFC 5322 message) from `sender` to every address in `recipients`.
+/// Any refusal aborts the transaction with `RSET` and returns `MailError.Rejected`; `reply_text` then
+/// says why.
+pub Status<MailError> send_raw(mut Client* self, string sender, string[] recipients, string message) {
+    if (recipients.len == 0) return Status.Err { error: MailError.Parse };
+    self.mail_from(sender, message.len as u64) catch (e) return self.abort(e);
+    for (r in recipients) {
+        self.rcpt_to(r) catch (e) return self.abort(e);
+    }
+    return self.data(message);
+}
+
+/// Resets the transaction after a refusal, keeping the original error (and reply text).
+Status<MailError> abort(mut Client* self, MailError e) {
+    match (e) {
+        MailError.Rejected => {}
+        MailError.TooLarge => {}
+        else => return Status.Err { error: e },
+    }
+    u16 code = self.code;
+    mut StringBuilder saved = builder.create(ctx.allocator);
+    defer saved.destroy();
+    saved.append(self.text.view()) catch return Status.Err { error: e };
+    _ = self.rset();
+    self.code = code;
+    self.text.clear();
+    _ = self.text.append(saved.view());
+    self.keep_reply();
+    return Status.Err { error: e };
+}
+
+/// Renders `draft` and sends it to its `to`, `cc` and `bcc` recipients from `draft.from`.
+pub Status<MailError> send(mut Client* self, mime.Draft* draft) {
+    mut StringBuilder msg = builder.create(ctx.allocator);
+    defer msg.destroy();
+    try mime.render(draft, &mut msg);
+    mut List<string> rcpts = list.create<string>(ctx.allocator);
+    defer rcpts.destroy();
+    try add_recipients(&mut rcpts, draft.to);
+    try add_recipients(&mut rcpts, draft.cc);
+    try add_recipients(&mut rcpts, draft.bcc);
+    return self.send_raw(draft.from.addr, rcpts.items(), msg.view());
+}
+
+Status<MailError> add_recipients(mut List<string>* out, Address[] list) {
+    for (a in list) {
+        if (out.contains(a.addr)) continue;
+        out.push(a.addr) catch return Status.Err { error: MailError.OutOfMemory };
+    }
+    return Status.Ok;
+}
+
+/// Aborts the current transaction.
+pub Status<MailError> rset(mut Client* self) {
+    try self.command("RSET", "");
+    return self.expect_ok();
+}
+
+/// Keeps the session alive.
+pub Status<MailError> noop(mut Client* self) {
+    try self.command("NOOP", "");
+    return self.expect_ok();
+}
+
+/// Ends the session politely and closes the connection.
+pub Status<MailError> quit(mut Client* self) {
+    defer self.close();
+    try self.command("QUIT", "");
+    return self.expect_code(221);
+}
+
+test "EHLO capabilities" {
+    Capabilities c = parse_capabilities("mx.example.com greets you\nPIPELINING\nSIZE 35882577\nSTARTTLS\nAUTH LOGIN PLAIN XOAUTH2\n8BITMIME\nSMTPUTF8");
+    assert(c.pipelining && c.starttls && c.eight_bit_mime && c.smtputf8);
+    assert(c.auth_login && c.auth_plain && c.auth_xoauth2);
+    assert(c.size);
+    assert_eq(c.max_size, 35882577 as u64);
+    Capabilities old = parse_capabilities("old.example\nAUTH=LOGIN");
+    assert(old.auth_login && !old.auth_plain);
+}

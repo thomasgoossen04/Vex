@@ -1,0 +1,233 @@
+/// A scripted loopback server for protocol transcript tests: it accepts one connection and plays a
+/// list of steps (send text, expect a client line, read SMTP DATA or a byte count, switch to TLS).
+module mock_server;
+
+import std.core.*;
+import std.io;
+import std.net;
+import std.net.TcpListener;
+import std.net.TcpStream;
+import std.string;
+import std.string.builder;
+import std.string.builder.StringBuilder;
+import std.thread;
+import std.thread.Thread;
+import std.time;
+import std.tls;
+import std.tls.TlsStream;
+
+/// One step of a transcript.
+pub enum Step {
+    /// Send `text` exactly (include the `\r\n`).
+    Send { string text },
+    /// Read one line and compare it with `line` (a trailing `*` matches any rest of the line).
+    Expect { string line },
+    /// Read SMTP DATA lines up to the lone `.` and keep them (with CRLF) in `data`.
+    ReadData,
+    /// Read exactly `n` bytes into `data`.
+    ReadBytes { usize n },
+    /// Perform a TLS server handshake on the connection.
+    StartTls,
+    /// Wait `ms` milliseconds (to test client timeouts).
+    Sleep { i64 ms },
+}
+
+/// Self-signed certificate for `localhost` / 127.0.0.1 (the one `std` tests use).
+pub string CERT_PEM = "-----BEGIN CERTIFICATE-----\nMIIBdzCCAR2gAwIBAgIUcp/HI2aEIUmGUwi2jLDS9xeY6WMwCgYIKoZIzj0EAwIw\nFDESMBAGA1UEAwwJbG9jYWxob3N0MCAXDTI2MTIwNjIyNDgyMVoYDzIxMjYxMTEy\nMjI0ODIxWjAUMRIwEAYDVQQDDAlsb2NhbGhvc3QwWTATBgcqhkjOPQIBBggqhkjO\nPQMBBwNCAAQnGCbvSV3L24gSyf+89PYcZmbpv+QZDPnugXLWECDwtAw4TOz6x/Y3\n9WEGlB66iqHPc1XjKMjwF7jJech5lQKpo0swSTAdBgNVHQ4EFgQUUAv1UBYxDYix\n4Lvl/Sl3eYNHtXowGgYDVR0RBBMwEYIJbG9jYWxob3N0hwR/AAABMAwGA1UdEwQF\nMAMBAf8wCgYIKoZIzj0EAwIDSAAwRQIhALet6q4wfnP9DUboBRfEzAxZp99KEvwT\n/FmDBJ53MxCRAiBmfnWQz1eH1tiXpvqqL1+SbgSYA1WzDLMXCB95lhR0LA==\n-----END CERTIFICATE-----\n";
+
+string KEY_PEM = "-----BEGIN PRIVATE KEY-----\nMIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgQBFWd6CBBKC1nOb9\nVeRSk7HRDITpgq554bwTdJ5llg+hRANCAAQnGCbvSV3L24gSyf+89PYcZmbpv+QZ\nDPnugXLWECDwtAw4TOz6x/Y39WEGlB66iqHPc1XjKMjwF7jJech5lQKp\n-----END PRIVATE KEY-----\n";
+
+enum Sock { Closed, Plain { TcpStream tcp }, Secure { TlsStream tls } }
+
+/// The server. Create it with `Server.create`, then `start` it where it will stay (the thread keeps a
+/// pointer to it) and `join` it after the client is done.
+pub struct Server {
+    TcpListener listener;
+    Step[] steps;
+    Sock sock;
+    mut u8[4096] buf;
+    usize start;
+    usize end;
+    Thread thread;
+    bool started;
+    /// True when every step ran as scripted.
+    pub bool ok;
+    /// Why the script stopped early.
+    pub StringBuilder failure;
+    /// Bytes captured by `ReadData` / `ReadBytes`.
+    pub StringBuilder data;
+}
+
+/// A server on an ephemeral loopback port that will play `steps`.
+pub Server Server.create(Step[] steps) {
+    return Server {
+        listener: net.listen(net.socket_addr(net.localhost_v4(), 0)).unwrap(),
+        steps: steps,
+        failure: builder.create(ctx.allocator),
+        data: builder.create(ctx.allocator),
+    };
+}
+
+/// The port to connect to.
+pub u16 port(Server* self) {
+    return self.listener.local_addr().unwrap().port;
+}
+
+/// Starts playing the script on a background thread.
+pub void start(mut Server* self) {
+    self.thread = thread.spawn(ctx.allocator, run, self as mut void*).unwrap();
+    self.started = true;
+}
+
+/// Waits for the script to end and releases the listener. The captured `data` and `failure` stay
+/// valid until `destroy`.
+pub void join(mut Server* self) {
+    if (self.started) self.thread.join();
+    self.started = false;
+    self.listener.close();
+}
+
+/// Frees the captured text.
+pub void destroy(mut Server* self) {
+    self.failure.destroy();
+    self.data.destroy();
+}
+
+void fail(mut Server* self, string what, string got) {
+    _ = self.failure.append(what);
+    _ = self.failure.append(" | got: ");
+    _ = self.failure.append(got);
+}
+
+void run(mut void* arg) {
+    mut Server* srv = arg as mut Server*;
+    var accepted = srv.listener.accept();
+    if (accepted.is_err()) {
+        srv.fail("accept failed", "");
+        return;
+    }
+    TcpStream tcp = accepted.unwrap();
+    _ = tcp.set_read_timeout(some(time.from_secs(10)));
+    srv.sock = Sock.Plain { tcp: tcp };
+    mut StringBuilder got = builder.create(ctx.allocator);
+    defer got.destroy();
+    mut bool good = true;
+    for (step in srv.steps) {
+        if (!good) break;
+        match (step) {
+            Step.Send { text } => {
+                if (!srv.write(text)) {
+                    srv.fail("send failed", text);
+                    good = false;
+                }
+            }
+            Step.Expect { line } => {
+                if (!srv.read_line(&mut got)) {
+                    srv.fail(line, "<eof>");
+                    good = false;
+                } else if (!matches(got.view(), line)) {
+                    srv.fail(line, got.view());
+                    good = false;
+                }
+            }
+            Step.ReadData => {
+                for (_ in 0..100000) {
+                    if (!srv.read_line(&mut got)) {
+                        srv.fail("DATA", "<eof>");
+                        good = false;
+                        break;
+                    }
+                    if (got.view() == ".") break;
+                    _ = srv.data.append(got.view());
+                    _ = srv.data.append("\r\n");
+                }
+            }
+            Step.ReadBytes { n } => {
+                for (_ in 0..n) {
+                    Option<u8> b = srv.read_byte();
+                    if (b.is_none()) {
+                        srv.fail("bytes", "<eof>");
+                        good = false;
+                        break;
+                    }
+                    _ = srv.data.append_byte(b.unwrap());
+                }
+            }
+            Step.StartTls => {
+                if (!srv.upgrade()) {
+                    srv.fail("TLS handshake", "");
+                    good = false;
+                }
+            }
+            Step.Sleep { ms } => time.sleep(time.from_ms(ms)),
+        }
+    }
+    srv.ok = good;
+    match (&mut srv.sock) {
+        Sock.Plain { tcp } => tcp.close(),
+        Sock.Secure { tls } => tls.close(),
+        Sock.Closed => {}
+    }
+    srv.sock = Sock.Closed;
+}
+
+bool matches(string got, string want) {
+    if (string.ends_with(want, "*")) return string.starts_with(got, string.slice(want, 0, want.len - 1));
+    return got == want;
+}
+
+bool upgrade(mut Server* self) {
+    match (self.sock) {
+        Sock.Plain { tcp } => {
+            tls.ServerConfig cfg = tls.ServerConfig { cert_pem: CERT_PEM, key_pem: KEY_PEM };
+            var r = tls.wrap_server(tcp, &cfg);
+            if (r.is_err()) {
+                self.sock = Sock.Closed;
+                return false;
+            }
+            self.sock = Sock.Secure { tls: r.unwrap() };
+            return true;
+        }
+        else => return false,
+    }
+}
+
+bool write(mut Server* self, string text) {
+    match (&mut self.sock) {
+        Sock.Plain { tcp } => return io.write_str(tcp, text).is_ok(),
+        Sock.Secure { tls } => {
+            if (io.write_str(tls, text).is_err()) return false;
+            return tls.flush().is_ok();
+        }
+        Sock.Closed => return false,
+    }
+}
+
+Option<u8> read_byte(mut Server* self) {
+    if (self.start == self.end) {
+        mut usize n = 0;
+        match (&mut self.sock) {
+            Sock.Plain { tcp } => { n = tcp.read(&mut self.buf) ?? 0; }
+            Sock.Secure { tls } => { n = tls.read(&mut self.buf) ?? 0; }
+            Sock.Closed => {}
+        }
+        if (n == 0) return none();
+        self.start = 0;
+        self.end = n;
+    }
+    u8 b = self.buf[self.start];
+    self.start += 1;
+    return some(b);
+}
+
+bool read_line(mut Server* self, mut StringBuilder* line) {
+    line.clear();
+    for (_ in 0..1000000) {
+        Option<u8> b = self.read_byte();
+        if (b.is_none()) return false;
+        u8 c = b.unwrap();
+        if (c == '\n') break;
+        if (c != '\r') _ = line.append_byte(c);
+    }
+    return true;
+}

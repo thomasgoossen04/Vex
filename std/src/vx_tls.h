@@ -672,6 +672,12 @@ static inline int64_t vx_tls_read(vx_tls_conn* conn, void* io_ctx, uint8_t* buf,
     return -1;
 }
 
+/* True when decrypted application data is buffered and a read would return it without I/O. */
+static inline bool vx_tls_has_buffered(const vx_tls_conn* conn) {
+    if (conn == nullptr) return false;
+    return (br_ssl_engine_current_state(conn->eng) & BR_SSL_RECVAPP) != 0;
+}
+
 /* Encrypts and writes `data`. Returns bytes written (>0), or -1 on error. */
 static inline int64_t vx_tls_write(vx_tls_conn* conn, void* io_ctx, const uint8_t* data, size_t len) {
     if (conn == nullptr) return -1;
@@ -769,5 +775,34 @@ static inline bool vx_x509_leaf_p256(const uint8_t* der, size_t der_len, uint8_t
     memcpy(out_q65, pk->key.ec.q, 65);
     return true;
 }
+
+/* Calls `fn(ctx, der, len)` for every certificate in the Windows "ROOT" system store and returns how
+ * many were visited, or -1 when the store cannot be opened (always -1 off Windows). */
+typedef void (*vx_tls_root_fn)(void* ctx, const uint8_t* der, size_t len);
+#if defined(_WIN32)
+#include <winsock2.h>
+#include <windows.h>
+#include <wincrypt.h>
+static int64_t vx_tls_windows_roots(void* ctx, vx_tls_root_fn fn) {
+    HCERTSTORE store = CertOpenSystemStoreA(0, "ROOT");
+    if (store == NULL) return -1;
+    int64_t n = 0;
+    PCCERT_CONTEXT cert = NULL;
+    while ((cert = CertEnumCertificatesInStore(store, cert)) != NULL) {
+        if (cert->dwCertEncodingType == X509_ASN_ENCODING) {
+            fn(ctx, cert->pbCertEncoded, (size_t)cert->cbCertEncoded);
+            n++;
+        }
+    }
+    CertCloseStore(store, 0);
+    return n;
+}
+#else
+static int64_t vx_tls_windows_roots(void* ctx, vx_tls_root_fn fn) {
+    (void)ctx;
+    (void)fn;
+    return -1;
+}
+#endif
 
 #endif

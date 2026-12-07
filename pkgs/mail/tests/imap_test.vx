@@ -1,0 +1,288 @@
+module imap_test;
+
+import std.mem.arena_allocator.ArenaAllocator;
+import std.mem.heap_allocator.HeapAllocator;
+import std.string.builder;
+import std.string.builder.StringBuilder;
+import std.time;
+import mail;
+import mail.Auth;
+import mail.Endpoint;
+import mail.MailError;
+import mail.Security;
+import mail.TlsOptions;
+import mail.imap;
+import mail.imap.Event;
+import mail.imap.wire;
+import mock_server.Server;
+import mock_server.Step;
+import mock_server;
+
+Endpoint plain_endpoint(u16 port) {
+    return Endpoint { host: "127.0.0.1", port: port, security: Security.Plain, timeout: time.from_secs(10) };
+}
+
+bool is_error(MailError e, string name) {
+    return mail.error_name(e) == name;
+}
+
+test "login, list, select, search, fetch with literals, unsolicited expunge, logout" {
+    Step[26] steps = [
+        Step.Send { text: "* OK [CAPABILITY IMAP4rev1 SASL-IR AUTH=PLAIN IDLE] ready\r\n" },
+        Step.Expect { line: "A1 AUTHENTICATE PLAIN AGFkYQBzZWNyZXQ=" },
+        Step.Send { text: "A1 OK [CAPABILITY IMAP4rev1 IDLE UIDPLUS MOVE LITERAL+] logged in\r\n" },
+        Step.Expect { line: "A2 LIST \"\" \"*\"" },
+        Step.Send { text: "* LIST (\\HasNoChildren) \"/\" INBOX\r\n* LIST (\\HasNoChildren \\Drafts) \"/\" \"Entw&APw-rfe\"\r\n" },
+        Step.Send { text: "A2 OK LIST done\r\n" },
+        Step.Expect { line: "A3 SELECT \"INBOX\"" },
+        Step.Send { text: "* 172 EXISTS\r\n* OK [UIDVALIDITY 3857529045] UIDs valid\r\n* OK [UIDNEXT 4392] next\r\n" },
+        Step.Send { text: "* FLAGS (\\Answered \\Flagged \\Deleted \\Seen \\Draft)\r\n" },
+        Step.Send { text: "* OK [PERMANENTFLAGS (\\Deleted \\Seen \\*)] Limited\r\n* OK [HIGHESTMODSEQ 715194045007] ok\r\n" },
+        Step.Send { text: "A3 OK [READ-WRITE] SELECT completed\r\n" },
+        Step.Expect { line: "A4 UID SEARCH UNSEEN" },
+        Step.Send { text: "* SEARCH 4390 4391\r\nA4 OK done\r\n" },
+        Step.Expect { line: "A5 UID FETCH 4390:4391 (UID FLAGS BODY.PEEK[])" },
+        Step.Send { text: "* 171 FETCH (UID 4390 FLAGS () BODY[] {17}\r\nSubject: one\r\n\r\nx)\r\n" },
+        Step.Send { text: "* 172 FETCH (UID 4391 FLAGS (\\Seen) BODY[] {17}\r\nSubject: two\r\n\r\ny)\r\n" },
+        Step.Send { text: "* 3 EXPUNGE\r\nA5 OK done\r\n" },
+        Step.Expect { line: "A6 UID STORE 4390 +FLAGS (\\Seen)" },
+        Step.Send { text: "* 170 FETCH (UID 4390 FLAGS (\\Seen))\r\nA6 OK done\r\n" },
+        Step.Expect { line: "A7 UID MOVE 4390 \"Entw&APw-rfe\"" },
+        Step.Send { text: "* OK [COPYUID 38505 4390 7] moved\r\n* 170 EXPUNGE\r\nA7 OK done\r\n" },
+        Step.Expect { line: "A8 STATUS \"INBOX\" (MESSAGES UIDNEXT UIDVALIDITY UNSEEN)" },
+        Step.Send { text: "* STATUS INBOX (MESSAGES 170 UIDNEXT 4392 UIDVALIDITY 3857529045 UNSEEN 1)\r\nA8 OK\r\n" },
+        Step.Expect { line: "A9 LOGOUT" },
+        Step.Send { text: "* BYE logging out\r\nA9 OK bye\r\n" },
+        Step.Sleep { ms: 1 },
+    ];
+    mut Server srv = Server.create(&steps);
+    defer srv.destroy();
+    srv.start();
+
+    mut HeapAllocator heap = HeapAllocator {};
+    mut ArenaAllocator arena = ArenaAllocator { child: &mut heap };
+    defer arena.destroy();
+    Endpoint ep = plain_endpoint(srv.port());
+    mut imap.Client c = imap.Client.connect(&mut heap, &ep).unwrap();
+    assert(c.has_capability("sasl-ir"));
+    c.login(Auth.Password { user: "ada", password: "secret" }).unwrap();
+    assert(c.state == imap.State.Authenticated);
+    assert(c.has_capability("MOVE"));
+
+    imap.MailboxInfo[] boxes = c.list(&mut arena, "", "*").unwrap();
+    assert_eq(boxes.len, 2 as usize);
+    assert_eq(boxes[0].role(), "\\Inbox");
+    assert_eq(boxes[1].name, "Entwürfe");
+    assert_eq(boxes[1].role(), "\\Drafts");
+    assert_eq(boxes[1].delimiter, "/");
+
+    imap.MailboxStatus st = c.select(&mut arena, "INBOX").unwrap();
+    assert(c.state == imap.State.Selected);
+    assert_eq(st.exists, 172 as u32);
+    assert_eq(st.uid_validity, 3857529045 as u32);
+    assert_eq(st.uid_next, 4392 as u32);
+    assert_eq(st.highest_modseq, 715194045007 as u64);
+    assert_eq(st.flags.len, 5 as usize);
+    assert_eq(st.permanent_flags.len, 3 as usize);
+    assert(!st.read_only);
+
+    u32[] unseen = c.uid_search(&mut arena, "UNSEEN").unwrap();
+    assert_eq(unseen.len, 2 as usize);
+    string set = wire.seq_set(&mut arena, unseen).unwrap();
+    assert_eq(set, "4390:4391");
+
+    imap.FetchItem[] items = c.uid_fetch(&mut arena, set, "(UID FLAGS BODY.PEEK[])").unwrap();
+    assert_eq(items.len, 2 as usize);
+    assert_eq(items[0].uid, 4390 as u32);
+    assert(items[0].has_flags && items[0].flags.len == 0);
+    assert_eq(items[1].section("BODY.PEEK[]").unwrap(), "Subject: two\r\n\r\ny");
+    assert(items[1].has_flag("\\Seen"));
+    Event[] events = c.take_events(&mut arena).unwrap();
+    assert_eq(events.len, 1 as usize);
+    match (events[0]) {
+        Event.Expunge { seq } => { assert_eq(seq, 3 as u32); }
+        else => { assert(false, "expected an expunge"); }
+    }
+
+    imap.FetchItem[] updated = c.uid_store(&mut arena, "4390", "+FLAGS", "(\\Seen)").unwrap();
+    assert(updated[0].has_flag("\\Seen"));
+    imap.CopyUid moved = c.uid_move(&mut arena, "4390", "Entwürfe").unwrap();
+    assert_eq(moved.uid_validity, 38505 as u32);
+    assert_eq(moved.source, "4390");
+    assert_eq(moved.dest, "7");
+    imap.MailboxStatus counts = c.status("INBOX").unwrap();
+    assert_eq(counts.exists, 170 as u32);
+    assert_eq(counts.unseen, 1 as u32);
+    c.logout().unwrap();
+    srv.join();
+    assert(srv.ok, srv.failure.view());
+}
+
+test "STARTTLS, LOGIN, APPEND with a synchronizing literal, MOVE fallback" {
+    string msg = "Subject: draft\r\n\r\nbody\r\n";
+    Step[23] steps = [
+        Step.Send { text: "* OK IMAP4rev1 ready\r\n" },
+        Step.Expect { line: "A1 CAPABILITY" },
+        Step.Send { text: "* CAPABILITY IMAP4rev1 STARTTLS LOGINDISABLED\r\nA1 OK\r\n" },
+        Step.Expect { line: "A2 STARTTLS" },
+        Step.Send { text: "A2 OK begin TLS\r\n" },
+        Step.StartTls,
+        Step.Expect { line: "A3 CAPABILITY" },
+        Step.Send { text: "* CAPABILITY IMAP4rev1 UIDPLUS\r\nA3 OK\r\n" },
+        Step.Expect { line: "A4 LOGIN \"ada\" \"p\\\"w\"" },
+        Step.Send { text: "A4 OK welcome\r\n" },
+        Step.Expect { line: "A5 CAPABILITY" },
+        Step.Send { text: "* CAPABILITY IMAP4rev1 UIDPLUS\r\nA5 OK\r\n" },
+        Step.Expect { line: "A6 APPEND \"Sent\" (\\Seen) {24}" },
+        Step.Send { text: "+ Ready for literal data\r\n" },
+        Step.ReadBytes { n: 24 },
+        Step.Expect { line: "" },
+        Step.Send { text: "A6 OK [APPENDUID 38505 3955] APPEND completed\r\n" },
+        Step.Expect { line: "A7 UID COPY 3955 \"Trash\"" },
+        Step.Send { text: "A7 OK [COPYUID 38505 3955 101] done\r\n" },
+        Step.Expect { line: "A8 UID STORE 3955 +FLAGS.SILENT (\\Deleted)" },
+        Step.Send { text: "A8 OK\r\n" },
+        Step.Expect { line: "A9 UID EXPUNGE 3955" },
+        Step.Send { text: "* 1 EXPUNGE\r\nA9 OK\r\n" },
+    ];
+    mut Server srv = Server.create(&steps);
+    defer srv.destroy();
+    srv.start();
+    mut HeapAllocator heap = HeapAllocator {};
+    mut ArenaAllocator arena = ArenaAllocator { child: &mut heap };
+    defer arena.destroy();
+    Endpoint ep = Endpoint {
+        host: "localhost",
+        port: srv.port(),
+        security: Security.StartTls,
+        tls: TlsOptions { ca_pem: mock_server.CERT_PEM },
+        timeout: time.from_secs(10),
+    };
+    mut imap.Client c = imap.Client.connect(&mut heap, &ep).unwrap();
+    assert(!c.has_capability("LOGINDISABLED"));
+    c.login(Auth.Password { user: "ada", password: "p\"w" }).unwrap();
+    imap.AppendUid a = c.append("Sent", "(\\Seen)", msg).unwrap();
+    assert_eq(a.uid_validity, 38505 as u32);
+    assert_eq(a.uid, 3955 as u32);
+    imap.CopyUid m = c.uid_move(&mut arena, "3955", "Trash").unwrap();
+    assert_eq(m.dest, "101");
+    Event[] events = c.take_events(&mut arena).unwrap();
+    assert_eq(events.len, 1 as usize);
+    c.close();
+    srv.join();
+    assert(srv.ok, srv.failure.view());
+    assert_eq(srv.data.view(), msg);
+}
+
+test "XOAUTH2, ENABLE QRESYNC, resync select, IDLE with timeouts, streaming fetch, changed-since" {
+    Step[21] steps = [
+        Step.Send { text: "* OK [CAPABILITY IMAP4rev2 IDLE QRESYNC CONDSTORE ENABLE AUTH=XOAUTH2 SASL-IR] hi\r\n" },
+        Step.Expect { line: "A1 AUTHENTICATE XOAUTH2 *" },
+        Step.Send { text: "A1 OK [CAPABILITY IMAP4rev2 IDLE QRESYNC CONDSTORE ENABLE] ok\r\n" },
+        Step.Expect { line: "A2 ENABLE QRESYNC" },
+        Step.Send { text: "* ENABLED QRESYNC\r\nA2 OK\r\n" },
+        Step.Expect { line: "A3 SELECT \"INBOX\" (QRESYNC (67890007 20050715194045000 41:211))" },
+        Step.Send { text: "* 314 EXISTS\r\n* OK [UIDVALIDITY 67890007] ok\r\n* OK [HIGHESTMODSEQ 20050715194045319] ok\r\n" },
+        Step.Send { text: "* VANISHED (EARLIER) 41,43:116,118\r\n* 49 FETCH (UID 117 FLAGS (\\Seen \\Answered) MODSEQ (90060115194045001))\r\n" },
+        Step.Send { text: "A3 OK [READ-WRITE] done\r\n" },
+        Step.Expect { line: "A4 IDLE" },
+        Step.Send { text: "+ idling\r\n" },
+        Step.Sleep { ms: 300 },
+        Step.Send { text: "* 315 EXISTS\r\n" },
+        Step.Expect { line: "DONE" },
+        Step.Send { text: "* 2 FETCH (FLAGS (\\Deleted))\r\nA4 OK IDLE terminated\r\n" },
+        Step.Expect { line: "A5 UID FETCH 117 (UID BODY.PEEK[1])" },
+        Step.Send { text: "* 49 FETCH (UID 117 BODY[1] {5}\r\nhello)\r\nA5 OK\r\n" },
+        Step.Expect { line: "A6 UID FETCH 1:* (UID FLAGS) (CHANGEDSINCE 20050715194045319 VANISHED)" },
+        Step.Send { text: "* VANISHED (EARLIER) 300\r\n* 1 FETCH (UID 1 FLAGS (\\Seen) MODSEQ (20050715194045320))\r\n" },
+        Step.Send { text: "A6 OK\r\n" },
+        Step.Sleep { ms: 1 },
+    ];
+    mut Server srv = Server.create(&steps);
+    defer srv.destroy();
+    srv.start();
+    mut HeapAllocator heap = HeapAllocator {};
+    mut ArenaAllocator arena = ArenaAllocator { child: &mut heap };
+    defer arena.destroy();
+    Endpoint ep = plain_endpoint(srv.port());
+    mut imap.Client c = imap.Client.connect(&mut heap, &ep).unwrap();
+    assert(c.is_rev2());
+    c.login(Auth.OAuth2 { user: "ada@example.com", token: "tok" }).unwrap();
+
+    imap.MailboxStatus st = c.select_qresync(&mut arena, "INBOX", imap.Resync {
+        uid_validity: 67890007,
+        modseq: 20050715194045000,
+        known_uids: "41:211",
+    }).unwrap();
+    assert_eq(st.exists, 314 as u32);
+    assert_eq(st.vanished, "41,43:116,118");
+    assert_eq(st.changed.len, 1 as usize);
+    assert_eq(st.changed[0].uid, 117 as u32);
+    assert_eq(st.changed[0].modseq, 90060115194045001 as u64);
+
+    c.idle_start().unwrap();
+    assert(c.is_idling());
+    Event[] quiet = c.idle_wait(&mut arena, time.from_ms(50)).unwrap();
+    assert_eq(quiet.len, 0 as usize);
+    Event[] pushed = c.idle_wait(&mut arena, time.from_secs(5)).unwrap();
+    assert_eq(pushed.len, 1 as usize);
+    match (pushed[0]) {
+        Event.Exists { count } => { assert_eq(count, 315 as u32); }
+        else => { assert(false, "expected EXISTS"); }
+    }
+    Event[] tail = c.idle_done(&mut arena).unwrap();
+    assert_eq(tail.len, 1 as usize);
+    match (tail[0]) {
+        Event.Fetch { item } => { assert(item.has_flag("\\Deleted")); }
+        else => { assert(false, "expected FETCH"); }
+    }
+
+    mut StringBuilder body = builder.create(ctx.allocator);
+    defer body.destroy();
+    bool found = c.uid_fetch_to(117, "BODY.PEEK[1]", &mut body).unwrap();
+    assert(found);
+    assert_eq(body.view(), "hello");
+
+    imap.Changes ch = c.uid_fetch_changes(&mut arena, "1:*", "(UID FLAGS)", 20050715194045319).unwrap();
+    assert_eq(ch.vanished, "300");
+    assert_eq(ch.changed.len, 1 as usize);
+    assert_eq(ch.changed[0].modseq, 20050715194045320 as u64);
+    c.close();
+    srv.join();
+    assert(srv.ok, srv.failure.view());
+}
+
+test "refused credentials, BYE greetings and missing extensions" {
+    Step[5] steps = [
+        Step.Send { text: "* OK [CAPABILITY IMAP4rev1 AUTH=PLAIN] hi\r\n" },
+        Step.Expect { line: "A1 AUTHENTICATE PLAIN" },
+        Step.Send { text: "+ \r\n" },
+        Step.Expect { line: "AGFkYQB4" },
+        Step.Send { text: "A1 NO [AUTHENTICATIONFAILED] Invalid credentials\r\n" },
+    ];
+    mut Server srv = Server.create(&steps);
+    defer srv.destroy();
+    srv.start();
+    mut HeapAllocator heap = HeapAllocator {};
+    Endpoint ep = plain_endpoint(srv.port());
+    mut imap.Client c = imap.Client.connect(&mut heap, &ep).unwrap();
+    var r = c.login(Auth.Password { user: "ada", password: "x" });
+    assert(is_error(r.unwrap_err(), "AuthFailed"));
+    assert_eq(c.status_text(), "Invalid credentials");
+    var idle = c.idle_start();
+    assert(is_error(idle.unwrap_err(), "Unsupported"));
+    var oauth = c.login(Auth.OAuth2 { user: "a", token: "b" });
+    assert(is_error(oauth.unwrap_err(), "Unsupported"));
+    c.close();
+    srv.join();
+    assert(srv.ok, srv.failure.view());
+
+    Step[1] bye = [Step.Send { text: "* BYE server busy\r\n" }];
+    mut Server srv2 = Server.create(&bye);
+    defer srv2.destroy();
+    srv2.start();
+    Endpoint ep2 = plain_endpoint(srv2.port());
+    var r2 = imap.Client.connect(&mut heap, &ep2);
+    assert(is_error(r2.unwrap_err(), "Rejected"));
+    srv2.join();
+}

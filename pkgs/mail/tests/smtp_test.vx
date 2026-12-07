@@ -1,0 +1,236 @@
+module smtp_test;
+
+import std.mem.arena_allocator.ArenaAllocator;
+import std.mem.heap_allocator.HeapAllocator;
+import std.string;
+import std.time;
+import mail;
+import mail.Address;
+import mail.Auth;
+import mail.Endpoint;
+import mail.MailError;
+import mail.Security;
+import mail.TlsOptions;
+import mail.mime;
+import mail.smtp;
+import mock_server.Server;
+import mock_server.Step;
+import mock_server;
+
+Endpoint plain_endpoint(u16 port) {
+    return Endpoint { host: "127.0.0.1", port: port, security: Security.Plain, timeout: time.from_secs(10) };
+}
+
+bool is_error(MailError e, string name) {
+    return mail.error_name(e) == name;
+}
+
+test "plain session: EHLO, AUTH PLAIN, send a draft with dot-stuffing, QUIT" {
+    Step[14] steps = [
+        Step.Send { text: "220 mx.test ESMTP ready\r\n" },
+        Step.Expect { line: "EHLO client.test" },
+        Step.Send { text: "250-mx.test\r\n250-SIZE 1000000\r\n250-8BITMIME\r\n250 AUTH PLAIN LOGIN\r\n" },
+        Step.Expect { line: "AUTH PLAIN AGFkYQBzZWNyZXQ=" },
+        Step.Send { text: "235 2.7.0 ok\r\n" },
+        Step.Expect { line: "MAIL FROM:<ada@example.com> SIZE=*" },
+        Step.Send { text: "250 ok\r\n" },
+        Step.Expect { line: "RCPT TO:<bob@example.org>" },
+        Step.Send { text: "250 ok\r\n" },
+        Step.Expect { line: "RCPT TO:<eve@example.org>" },
+        Step.Send { text: "250 ok\r\n" },
+        Step.Expect { line: "DATA" },
+        Step.Send { text: "354 go\r\n" },
+        Step.ReadData,
+    ];
+    Step[4] tail = [
+        Step.Send { text: "250 queued\r\n" },
+        Step.Expect { line: "QUIT" },
+        Step.Send { text: "221 bye\r\n" },
+        Step.Sleep { ms: 1 },
+    ];
+    mut Step[18] all = [];
+    for (i, s in steps) { all[i] = s; }
+    for (i, s in tail) { all[14 + i] = s; }
+    mut Server srv = Server.create(&all);
+    defer srv.destroy();
+    srv.start();
+
+    mut HeapAllocator heap = HeapAllocator {};
+    Endpoint ep = plain_endpoint(srv.port());
+    mut smtp.Client c = smtp.Client.connect(&mut heap, &ep, "client.test").unwrap();
+    assert(c.caps.auth_plain && c.caps.eight_bit_mime && c.caps.size);
+    c.login(Auth.Password { user: "ada", password: "secret" }).unwrap();
+    assert(c.is_authenticated());
+    Address[1] to = [Address { name: "Bob", addr: "bob@example.org" }];
+    Address[2] bcc = [Address { addr: "eve@example.org" }, Address { addr: "bob@example.org" }];
+    mime.Draft d = mime.Draft {
+        from: Address { name: "Ada", addr: "ada@example.com" },
+        to: &to,
+        bcc: &bcc,
+        subject: "Status",
+        text: "Line one\n.hidden dot\nend",
+    };
+    c.send(&d).unwrap();
+    assert_eq(c.reply_code(), 250 as u16);
+    assert_eq(c.reply_text(), "queued");
+    c.quit().unwrap();
+    srv.join();
+    assert(srv.ok, srv.failure.view());
+
+    string sent = srv.data.view();
+    assert(string.contains(sent, "\r\n..hidden dot\r\n"));
+    assert(!string.contains(sent, "eve@example.org"));
+    mut ArenaAllocator arena = ArenaAllocator { child: &mut heap };
+    defer arena.destroy();
+    mime.Message m = mime.parse(&mut arena, sent).unwrap();
+    string subject = m.subject(&mut arena).unwrap();
+    assert_eq(subject, "Status");
+}
+
+test "STARTTLS upgrade, then AUTH LOGIN over TLS" {
+    Step[16] steps = [
+        Step.Send { text: "220 mx.test ready\r\n" },
+        Step.Expect { line: "EHLO localhost" },
+        Step.Send { text: "250-mx.test\r\n250 STARTTLS\r\n" },
+        Step.Expect { line: "STARTTLS" },
+        Step.Send { text: "220 go ahead\r\n" },
+        Step.StartTls,
+        Step.Expect { line: "EHLO localhost" },
+        Step.Send { text: "250-mx.test\r\n250 AUTH LOGIN\r\n" },
+        Step.Expect { line: "AUTH LOGIN" },
+        Step.Send { text: "334 VXNlcm5hbWU6\r\n" },
+        Step.Expect { line: "YWRh" },
+        Step.Send { text: "334 UGFzc3dvcmQ6\r\n" },
+        Step.Expect { line: "c2VjcmV0" },
+        Step.Send { text: "235 ok\r\n" },
+        Step.Expect { line: "NOOP" },
+        Step.Send { text: "250 ok\r\n" },
+    ];
+    mut Server srv = Server.create(&steps);
+    defer srv.destroy();
+    srv.start();
+    mut HeapAllocator heap = HeapAllocator {};
+    Endpoint ep = Endpoint {
+        host: "localhost",
+        port: srv.port(),
+        security: Security.StartTls,
+        tls: TlsOptions { ca_pem: mock_server.CERT_PEM },
+        timeout: time.from_secs(10),
+    };
+    mut smtp.Client c = smtp.Client.connect(&mut heap, &ep, "").unwrap();
+    assert(!c.caps.starttls);
+    assert(c.caps.auth_login && !c.caps.auth_plain);
+    c.login(Auth.Password { user: "ada", password: "secret" }).unwrap();
+    c.noop().unwrap();
+    c.close();
+    srv.join();
+    assert(srv.ok, srv.failure.view());
+}
+
+test "implicit TLS with a rejected XOAUTH2 token" {
+    Step[8] steps = [
+        Step.StartTls,
+        Step.Send { text: "220 mx.test ready\r\n" },
+        Step.Expect { line: "EHLO localhost" },
+        Step.Send { text: "250-mx.test\r\n250 AUTH XOAUTH2\r\n" },
+        Step.Expect { line: "AUTH XOAUTH2 *" },
+        Step.Send { text: "334 eyJzdGF0dXMiOiI0MDEifQ==\r\n" },
+        Step.Expect { line: "" },
+        Step.Send { text: "535 5.7.8 Username and Password not accepted\r\n" },
+    ];
+    mut Server srv = Server.create(&steps);
+    defer srv.destroy();
+    srv.start();
+    mut HeapAllocator heap = HeapAllocator {};
+    Endpoint ep = Endpoint {
+        host: "localhost",
+        port: srv.port(),
+        tls: TlsOptions { ca_pem: mock_server.CERT_PEM },
+        timeout: time.from_secs(10),
+    };
+    mut smtp.Client c = smtp.Client.connect(&mut heap, &ep, "").unwrap();
+    var r = c.login(Auth.OAuth2 { user: "ada@example.com", token: "bad" });
+    assert(r.is_err());
+    assert(is_error(r.unwrap_err(), "AuthFailed"));
+    assert(string.contains(c.reply_text(), "not accepted"));
+    var pw = c.login(Auth.Password { user: "a", password: "b" });
+    assert(is_error(pw.unwrap_err(), "Unsupported"));
+    c.close();
+    srv.join();
+    assert(srv.ok, srv.failure.view());
+}
+
+test "a refused recipient aborts with RSET and keeps the reason" {
+    Step[10] steps = [
+        Step.Send { text: "220 ready\r\n" },
+        Step.Expect { line: "EHLO localhost" },
+        Step.Send { text: "250 mx.test\r\n" },
+        Step.Expect { line: "MAIL FROM:<a@example.com>" },
+        Step.Send { text: "250 ok\r\n" },
+        Step.Expect { line: "RCPT TO:<nobody@example.org>" },
+        Step.Send { text: "550 5.1.1 <nobody@example.org>: user unknown\r\n" },
+        Step.Expect { line: "RSET" },
+        Step.Send { text: "250 flushed\r\n" },
+        Step.Sleep { ms: 1 },
+    ];
+    mut Server srv = Server.create(&steps);
+    defer srv.destroy();
+    srv.start();
+    mut HeapAllocator heap = HeapAllocator {};
+    Endpoint ep = plain_endpoint(srv.port());
+    mut smtp.Client c = smtp.Client.connect(&mut heap, &ep, "").unwrap();
+    string[1] rcpts = ["nobody@example.org"];
+    var r = c.send_raw("a@example.com", &rcpts, "Subject: x\r\n\r\nbody\r\n");
+    assert(is_error(r.unwrap_err(), "Rejected"));
+    assert_eq(c.reply_code(), 550 as u16);
+    assert(string.contains(c.reply_text(), "user unknown"));
+    c.close();
+    srv.join();
+    assert(srv.ok, srv.failure.view());
+}
+
+test "STARTTLS required but not offered, and old HELO-only servers" {
+    Step[3] steps = [
+        Step.Send { text: "220 ready\r\n" },
+        Step.Expect { line: "EHLO localhost" },
+        Step.Send { text: "250 mx.test\r\n" },
+    ];
+    mut Server srv = Server.create(&steps);
+    defer srv.destroy();
+    srv.start();
+    mut HeapAllocator heap = HeapAllocator {};
+    Endpoint ep = Endpoint { host: "127.0.0.1", port: srv.port(), security: Security.StartTls, timeout: time.from_secs(10) };
+    var r = smtp.Client.connect(&mut heap, &ep, "");
+    assert(is_error(r.unwrap_err(), "Unsupported"));
+    srv.join();
+    assert(srv.ok, srv.failure.view());
+
+    Step[5] old = [
+        Step.Send { text: "220 ready\r\n" },
+        Step.Expect { line: "EHLO localhost" },
+        Step.Send { text: "502 what\r\n" },
+        Step.Expect { line: "HELO localhost" },
+        Step.Send { text: "250 hi\r\n" },
+    ];
+    mut Server srv2 = Server.create(&old);
+    defer srv2.destroy();
+    srv2.start();
+    Endpoint ep2 = plain_endpoint(srv2.port());
+    mut smtp.Client c = smtp.Client.connect(&mut heap, &ep2, "").unwrap();
+    assert(!c.caps.auth_plain);
+    c.close();
+    srv2.join();
+    assert(srv2.ok, srv2.failure.view());
+}
+
+test "a server that closes mid-reply is reported as Closed" {
+    Step[1] steps = [Step.Send { text: "220-partial\r\n" }];
+    mut Server srv = Server.create(&steps);
+    defer srv.destroy();
+    srv.start();
+    mut HeapAllocator heap = HeapAllocator {};
+    Endpoint ep = plain_endpoint(srv.port());
+    var r = smtp.Client.connect(&mut heap, &ep, "");
+    assert(is_error(r.unwrap_err(), "Closed"));
+    srv.join();
+}

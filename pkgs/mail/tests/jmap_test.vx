@@ -1,0 +1,222 @@
+module jmap_test;
+
+import std.core.*;
+import std.fmt;
+import std.http;
+import std.io;
+import std.mem.arena_allocator.ArenaAllocator;
+import std.mem.heap_allocator.HeapAllocator;
+import std.net;
+import std.net.TcpListener;
+import std.net.TcpStream;
+import std.string;
+import std.string.builder;
+import std.string.builder.StringBuilder;
+import std.thread;
+import std.thread.Thread;
+import std.time;
+import mail;
+import mail.Address;
+import mail.Auth;
+import mail.MailError;
+import mail.jmap;
+import mail.mime;
+
+/// An HTTP server that answers each request on one keep-alive connection with the next canned
+/// response and records `METHOD target` + body of every request.
+struct HttpMock {
+    TcpListener listener;
+    string[] responses;
+    StringBuilder log;
+    StringBuilder auth;
+    usize served;
+    Thread thread;
+}
+
+void serve(mut void* arg) {
+    mut HttpMock* m = arg as mut HttpMock*;
+    var accepted = m.listener.accept();
+    if (accepted.is_err()) return;
+    mut TcpStream s = accepted.unwrap();
+    defer s.close();
+    _ = s.set_read_timeout(some(time.from_secs(10)));
+    for (r in m.responses) {
+        var req = http.read_request(ctx.allocator, &mut s, http.default_limits());
+        if (req.is_err()) return;
+        mut http.Request q = req.unwrap();
+        _ = m.log.append(q.method.as_str());
+        _ = m.log.append(" ");
+        _ = m.log.append(q.target);
+        _ = m.log.append("\n");
+        _ = m.log.append(string.from_bytes(q.body));
+        _ = m.log.append("\n");
+        m.auth.clear();
+        _ = m.auth.append(q.headers.get("Authorization") ?? "");
+        q.destroy(ctx.allocator);
+        if (io.write_str(&mut s, r).is_err()) return;
+        m.served += 1;
+    }
+}
+
+string response(u16 status, string body) {
+    return fmt.format(ctx.allocator, "HTTP/1.1 {} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}", [fmt.u(status as u64), fmt.u(body.len as u64), fmt.s(body)]).unwrap();
+}
+
+string chunked(string body) {
+    usize half = body.len / 2;
+    return fmt.format(ctx.allocator, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{}\r\n{:x}\r\n{}\r\n0\r\n\r\n", [
+        fmt.u(half as u64), fmt.s(string.slice(body, 0, half)), fmt.u((body.len - half) as u64), fmt.s(string.slice(body, half, body.len)),
+    ]).unwrap();
+}
+
+bool is_error(MailError e, string name) {
+    return mail.error_name(e) == name;
+}
+
+string session_json(string base) {
+    return fmt.format(ctx.allocator, "{{\"capabilities\":{{\"urn:ietf:params:jmap:core\":{{\"maxSizeUpload\":50000000,\"maxCallsInRequest\":16,\"maxObjectsInGet\":500}},\"urn:ietf:params:jmap:mail\":{{}}}},\"accounts\":{{\"u1\":{{\"name\":\"ada@example.com\"}}}},\"primaryAccounts\":{{\"urn:ietf:params:jmap:mail\":\"u1\",\"urn:ietf:params:jmap:submission\":\"u1\"}},\"username\":\"ada@example.com\",\"apiUrl\":\"{0}/api\",\"downloadUrl\":\"{0}/download/{{accountId}}/{{blobId}}/{{name}}?type={{type}}\",\"uploadUrl\":\"{0}/upload/{{accountId}}/\",\"eventSourceUrl\":\"{0}/events\",\"state\":\"s1\"}}", [fmt.s(base)]).unwrap();
+}
+
+test "session discovery, mailboxes, query+get, keywords, changes, threads, blobs and errors" {
+    mut HttpMock m = HttpMock {
+        listener: net.listen(net.socket_addr(net.localhost_v4(), 0)).unwrap(),
+        log: builder.create(ctx.allocator),
+        auth: builder.create(ctx.allocator),
+    };
+    defer m.log.destroy();
+    defer m.auth.destroy();
+    u16 port = m.listener.local_addr().unwrap().port;
+    string base = fmt.format(ctx.allocator, "http://127.0.0.1:{}", [fmt.u(port as u64)]).unwrap();
+    string session = session_json(base);
+    string[11] responses = [
+        "HTTP/1.1 301 Moved\r\nLocation: /jmap/session\r\nContent-Length: 0\r\n\r\n",
+        response(200, session),
+        response(200, "{\"methodResponses\":[[\"Mailbox/get\",{\"accountId\":\"u1\",\"state\":\"m1\",\"list\":[{\"id\":\"mb1\",\"name\":\"Inbox\",\"parentId\":null,\"role\":\"inbox\",\"sortOrder\":1,\"totalEmails\":10,\"unreadEmails\":3,\"totalThreads\":8,\"unreadThreads\":2},{\"id\":\"mb2\",\"name\":\"Archiv\",\"role\":null}]},\"c0\"]],\"sessionState\":\"s1\"}"),
+        response(200, "{\"methodResponses\":[[\"Email/query\",{\"queryState\":\"q1\",\"position\":0,\"total\":2,\"ids\":[\"e1\",\"e2\"]},\"c0\"],[\"Email/get\",{\"state\":\"st1\",\"list\":[{\"id\":\"e1\",\"threadId\":\"t1\",\"mailboxIds\":{\"mb1\":true},\"keywords\":{\"$seen\":true},\"from\":[{\"name\":\"Bob\",\"email\":\"bob@example.org\"}],\"subject\":\"Hi \\u00e9\",\"receivedAt\":\"2014-10-30T14:12:00Z\",\"size\":1200,\"preview\":\"hello\",\"hasAttachment\":false,\"textBody\":[{\"partId\":\"1\"}],\"bodyValues\":{\"1\":{\"value\":\"Hello there\"}}},{\"id\":\"e2\",\"keywords\":{},\"mailboxIds\":{\"mb1\":true}}]},\"c1\"]],\"sessionState\":\"s1\"}"),
+        response(200, "{\"methodResponses\":[[\"Email/set\",{\"updated\":{\"e2\":null}},\"c0\"]],\"sessionState\":\"s1\"}"),
+        response(200, "{\"methodResponses\":[[\"Email/changes\",{\"oldState\":\"st1\",\"newState\":\"st2\",\"hasMoreChanges\":false,\"created\":[\"e3\"],\"updated\":[\"e1\"],\"destroyed\":[]},\"c0\"]],\"sessionState\":\"s1\"}"),
+        chunked("{\"methodResponses\":[[\"Thread/get\",{\"list\":[{\"id\":\"t1\",\"emailIds\":[\"e1\",\"e4\"]}]},\"c0\"]],\"sessionState\":\"s1\"}"),
+        response(201, "{\"accountId\":\"u1\",\"blobId\":\"B9\",\"type\":\"text/plain\",\"size\":5}"),
+        "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 5\r\n\r\nhello",
+        response(200, "{\"methodResponses\":[[\"error\",{\"type\":\"stateMismatch\"},\"c0\"]],\"sessionState\":\"s1\"}"),
+        response(401, "{\"type\":\"about:blank\",\"status\":401}"),
+    ];
+    m.responses = &responses;
+    m.thread = thread.spawn(ctx.allocator, serve, (&mut m) as mut void*).unwrap();
+
+    mut HeapAllocator heap = HeapAllocator {};
+    mut ArenaAllocator arena = ArenaAllocator { child: &mut heap };
+    defer arena.destroy();
+    string well_known = fmt.format(ctx.allocator, "{}/.well-known/jmap", [fmt.s(base)]).unwrap();
+    jmap.Options opts = jmap.Options {
+        session_url: well_known,
+        auth: Auth.OAuth2 { user: "ada", token: "tok123" },
+        timeout: time.from_secs(10),
+    };
+    mut jmap.Client c = jmap.Client.connect(&mut heap, &opts).unwrap();
+    assert_eq(c.session.account_id, "u1");
+    assert_eq(c.session.username, "ada@example.com");
+    assert_eq(c.session.max_calls_in_request, 16 as u64);
+
+    jmap.Mailbox[] boxes = c.mailboxes(&mut arena).unwrap();
+    assert_eq(boxes.len, 2 as usize);
+    assert_eq(boxes[0].role, "inbox");
+    assert_eq(boxes[0].unread_emails, 3 as u64);
+    assert_eq(boxes[1].parent_id, "");
+
+    jmap.Query q = jmap.Query { filter_json: "{\"inMailbox\":\"mb1\"}", limit: 20 };
+    jmap.Page page = c.query_and_get(&mut arena, &q, &jmap.DEFAULT_PROPERTIES, true).unwrap();
+    assert_eq(page.query.total, 2 as u64);
+    assert_eq(page.query.ids.len, 2 as usize);
+    assert_eq(page.emails.len, 2 as usize);
+    jmap.Email e = page.emails[0];
+    assert_eq(e.subject, "Hi é");
+    assert_eq(e.from[0].addr, "bob@example.org");
+    assert_eq(e.received_at, 1414678320 as i64);
+    assert(e.has_keyword("$seen"));
+    assert(!page.emails[1].has_keyword("$seen"));
+    assert_eq(e.mailbox_ids[0], "mb1");
+    assert_eq(e.text, "Hello there");
+
+    string[1] unread = ["e2"];
+    c.set_keyword(&mut arena, &unread, "$seen", true).unwrap();
+    jmap.Changes ch = c.changes(&mut arena, "Email", "st1", 100).unwrap();
+    assert_eq(ch.new_state, "st2");
+    assert_eq(ch.created[0], "e3");
+    string[1] tids = ["t1"];
+    jmap.Thread[] ts = c.threads(&mut arena, &tids).unwrap();
+    assert_eq(ts[0].email_ids.len, 2 as usize);
+
+    jmap.Blob b = c.upload(&mut arena, "text/plain", string.as_bytes("hello")).unwrap();
+    assert_eq(b.blob_id, "B9");
+    string data = c.download(&mut arena, "B9", "a b.txt", "text/plain").unwrap();
+    assert_eq(data, "hello");
+
+    var bad = c.mailboxes(&mut arena);
+    assert(is_error(bad.unwrap_err(), "Rejected"));
+    assert_eq(c.error_text(), "stateMismatch");
+    var denied = c.mailboxes(&mut arena);
+    assert(is_error(denied.unwrap_err(), "AuthFailed"));
+    c.close();
+    m.thread.join();
+    m.listener.close();
+    assert_eq(m.served, 11 as usize);
+    assert_eq(m.auth.view(), "Bearer tok123");
+
+    string log = m.log.view();
+    assert(string.contains(log, "GET /.well-known/jmap\n"));
+    assert(string.contains(log, "GET /jmap/session\n"));
+    assert(string.contains(log, "\"using\":[\"urn:ietf:params:jmap:core\",\"urn:ietf:params:jmap:mail\"]"));
+    assert(string.contains(log, "[\"Email/get\",{\"accountId\":\"u1\",\"#ids\":{\"resultOf\":\"c0\",\"name\":\"Email/query\",\"path\":\"/ids\"}"));
+    assert(string.contains(log, "{\"e2\":{\"keywords/$seen\":true}}"));
+    assert(string.contains(log, "POST /upload/u1/\nhello"));
+    assert(string.contains(log, "GET /download/u1/B9/a%20b.txt?type=text%2Fplain"));
+}
+
+test "submit uploads, imports and submits a draft in one flow" {
+    mut HttpMock m = HttpMock {
+        listener: net.listen(net.socket_addr(net.localhost_v4(), 0)).unwrap(),
+        log: builder.create(ctx.allocator),
+        auth: builder.create(ctx.allocator),
+    };
+    defer m.log.destroy();
+    defer m.auth.destroy();
+    u16 port = m.listener.local_addr().unwrap().port;
+    string base = fmt.format(ctx.allocator, "http://127.0.0.1:{}", [fmt.u(port as u64)]).unwrap();
+    string[5] responses = [
+        response(200, session_json(base)),
+        response(200, "{\"methodResponses\":[[\"Identity/get\",{\"list\":[{\"id\":\"id1\",\"name\":\"Ada\",\"email\":\"ada@example.com\"}]},\"c0\"]]}"),
+        response(201, "{\"blobId\":\"Bmsg\",\"type\":\"message/rfc822\",\"size\":300}"),
+        response(200, "{\"methodResponses\":[[\"Email/import\",{\"created\":{\"e0\":{\"id\":\"E77\"}}},\"c0\"]]}"),
+        response(200, "{\"methodResponses\":[[\"EmailSubmission/set\",{\"created\":{\"s0\":{\"id\":\"S5\"}}},\"c0\"]]}"),
+    ];
+    m.responses = &responses;
+    m.thread = thread.spawn(ctx.allocator, serve, (&mut m) as mut void*).unwrap();
+
+    mut HeapAllocator heap = HeapAllocator {};
+    mut ArenaAllocator arena = ArenaAllocator { child: &mut heap };
+    defer arena.destroy();
+    string session_url = fmt.format(ctx.allocator, "{}/jmap/session", [fmt.s(base)]).unwrap();
+    jmap.Options opts = jmap.Options {
+        session_url: session_url,
+        auth: Auth.Password { user: "ada", password: "pw" },
+        timeout: time.from_secs(10),
+    };
+    mut jmap.Client c = jmap.Client.connect(&mut heap, &opts).unwrap();
+    jmap.Identity[] ids = c.identities(&mut arena).unwrap();
+    assert_eq(ids[0].email, "ada@example.com");
+    Address[1] to = [Address { addr: "bob@example.org" }];
+    Address[1] bcc = [Address { addr: "eve@example.org" }];
+    mime.Draft d = mime.Draft { from: Address { addr: "ada@example.com" }, to: &to, bcc: &bcc, subject: "Hi", text: "Hello" };
+    string sub = c.submit(&mut arena, &d, ids[0].id, "mb-sent").unwrap();
+    assert_eq(sub, "S5");
+    c.close();
+    m.thread.join();
+    m.listener.close();
+    assert_eq(m.auth.view(), "Basic YWRhOnB3");
+    string log = m.log.view();
+    assert(string.contains(log, "urn:ietf:params:jmap:submission"));
+    assert(string.contains(log, "POST /upload/u1/\nDate: "));
+    assert(string.contains(log, "\"blobId\":\"Bmsg\",\"mailboxIds\":{\"mb-sent\":true},\"keywords\":{\"$seen\":true}"));
+    assert(string.contains(log, "\"rcptTo\":[{\"email\":\"bob@example.org\"},{\"email\":\"eve@example.org\"}]"));
+}

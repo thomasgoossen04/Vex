@@ -1,0 +1,1644 @@
+/// An IMAP client (IMAP4rev1 RFC 3501 and IMAP4rev2 RFC 9051) with the extensions a modern mail
+/// client relies on: `IDLE` push, `UIDPLUS`, `MOVE`, `CONDSTORE` / `QRESYNC` incremental sync,
+/// `LITERAL+`, `SASL-IR`, `ENABLE`, `UTF8=ACCEPT`, and `XOAUTH2` / `PLAIN` authentication.
+///
+/// Every call that returns data takes a `mut Allocator` and allocates the result there (strings view
+/// a copy of the server's response in the same allocator): pass an arena and reset it when the data
+/// is no longer needed.
+///
+/// ```vex no_run
+/// import std.mem.arena_allocator.ArenaAllocator;
+/// import std.mem.heap_allocator.HeapAllocator;
+/// import mail;
+///
+/// mut HeapAllocator heap = HeapAllocator {};
+/// mut ArenaAllocator arena = ArenaAllocator { child: &mut heap };
+/// defer arena.destroy();
+/// mail.Endpoint ep = mail.Endpoint { host: "imap.example.com" };
+/// mut imap.Client c = imap.Client.connect(&mut heap, &ep).unwrap();
+/// defer c.close();
+/// c.login(mail.Auth.Password { user: "ada", password: "secret" }).unwrap();
+/// imap.MailboxStatus inbox = c.select(&mut arena, "INBOX").unwrap();
+/// imap.FetchItem[] items = c.uid_fetch(&mut arena, "1:*", "(UID FLAGS ENVELOPE)").unwrap();
+/// for (it in items) {
+///     if (imap.Envelope* env = it.envelope.as_ptr()) {
+///         _ = env.subject;
+///     }
+/// }
+/// c.logout().unwrap();
+/// ```
+module mail.imap;
+
+import std.core.*;
+import std.collections.list as lists;
+import std.collections.list.List;
+import std.io;
+import std.mem;
+import std.mem.Allocator;
+import std.mem.arena_allocator.ArenaAllocator;
+import std.string;
+import std.string.builder;
+import std.string.builder.StringBuilder;
+import std.time.Duration;
+import mail;
+import mail.Address;
+import mail.Auth;
+import mail.Endpoint;
+import mail.MailError;
+import mail.Security;
+import mail.encoding;
+import mail.encoding.TransferEncoding;
+import mail.imap.wire;
+import mail.imap.wire.Command;
+import mail.imap.wire.Cond;
+import mail.imap.wire.Response;
+import mail.imap.wire.Value;
+import mail.mime;
+import mail.mime.Disposition;
+import mail.transport;
+import mail.transport.Conn;
+
+/// Largest response (literals included) the client accepts.
+pub usize MAX_RESPONSE = 256 * 1024 * 1024;
+/// Bytes of status text a `Client` keeps for `status_text`.
+pub usize STATUS_CAP = 4096;
+
+/// Session state (RFC 9051 section 3).
+pub enum State { NotAuthenticated, Authenticated, Selected, Logout }
+
+// ----- typed results -----
+
+/// A mailbox from `LIST`.
+pub struct MailboxInfo {
+    /// Name in UTF-8 (decoded from modified UTF-7 when needed), the form every call takes.
+    pub string name;
+    /// Hierarchy delimiter (`"/"`, `"."`), empty when the server has a flat namespace.
+    pub string delimiter;
+    /// Name attributes (`\HasChildren`, `\Noselect`, special-use `\Sent`, `\Trash`, ...).
+    pub string[] attributes;
+}
+
+/// True when the mailbox has attribute `attr` (case-insensitive, e.g. `"\\Sent"`).
+pub bool has_attribute(MailboxInfo* self, string attr) {
+    for (a in self.attributes) {
+        if (string.eq_ignore_ascii_case(a, attr)) return true;
+    }
+    return false;
+}
+
+/// The special-use role (`\Sent`, `\Drafts`, `\Trash`, `\Junk`, `\Archive`, `\All`, `\Flagged`),
+/// or `""`; INBOX reports `"\\Inbox"`.
+pub string role(MailboxInfo* self) {
+    if (string.eq_ignore_ascii_case(self.name, "INBOX")) return "\\Inbox";
+    string[7] roles = ["\\Sent", "\\Drafts", "\\Trash", "\\Junk", "\\Archive", "\\All", "\\Flagged"];
+    for (r in roles) {
+        if (self.has_attribute(r)) return r;
+    }
+    return "";
+}
+
+/// What `SELECT`, `EXAMINE` and `STATUS` report about a mailbox. Unreported numbers are 0.
+pub struct MailboxStatus {
+    /// Number of messages.
+    pub u32 exists;
+    /// Number of `\Recent` messages (IMAP4rev1 only).
+    pub u32 recent;
+    /// Number of unseen messages (`STATUS`) or the sequence number of the first unseen one (`SELECT`
+    /// on IMAP4rev1).
+    pub u32 unseen;
+    /// UIDVALIDITY: when it changes, every cached UID of the mailbox is invalid.
+    pub u32 uid_validity;
+    /// The UID the next message will get.
+    pub u32 uid_next;
+    /// HIGHESTMODSEQ (CONDSTORE), 0 when the server does not track modification sequences.
+    pub u64 highest_modseq;
+    /// True for `EXAMINE` or a read-only selection.
+    pub bool read_only;
+    /// Flags defined in the mailbox.
+    pub string[] flags;
+    /// Flags that can be stored permanently (`\*` = new keywords allowed).
+    pub string[] permanent_flags;
+    /// UIDs removed since the given modseq (QRESYNC `VANISHED (EARLIER)`), as a sequence set.
+    pub string vanished;
+    /// Messages changed since the given modseq (QRESYNC).
+    pub FetchItem[] changed;
+}
+
+/// A message envelope (`ENVELOPE`); strings are decoded to UTF-8.
+pub struct Envelope {
+    /// The raw `Date` header (see `mime.parse_date`).
+    pub string date;
+    pub string subject;
+    pub Address[] from;
+    pub Address[] sender;
+    pub Address[] reply_to;
+    pub Address[] to;
+    pub Address[] cc;
+    pub Address[] bcc;
+    /// `In-Reply-To` as sent (angle brackets included).
+    pub string in_reply_to;
+    /// `Message-ID` as sent (angle brackets included).
+    pub string message_id;
+}
+
+/// One part of a `BODYSTRUCTURE`, flattened in depth-first order like `mime.Message.parts`.
+pub struct BodyPart {
+    /// Section number for `BODY[<section>]` (`"1"`, `"2.1"`; `""` for a multipart message root).
+    pub string section;
+    /// Nesting depth (0 for the top level).
+    pub usize depth;
+    /// Lower-case media type and subtype.
+    pub string media_type;
+    pub string subtype;
+    pub string charset;
+    /// Decoded file name (disposition `filename` or type `name` parameter).
+    pub string filename;
+    /// `Content-ID` (with angle brackets, as sent).
+    pub string id;
+    pub string description;
+    pub TransferEncoding encoding;
+    /// Encoded size in bytes.
+    pub u64 size;
+    /// Line count of text parts.
+    pub u64 lines;
+    pub Disposition disposition;
+}
+
+/// True for an attachment part, by the same rule as `mime.Part.is_attachment`.
+pub bool is_attachment(BodyPart* self) {
+    mime.Part p = mime.Part {
+        media_type: self.media_type,
+        subtype: self.subtype,
+        disposition: self.disposition,
+        filename: self.filename,
+    };
+    return p.is_attachment();
+}
+
+/// A body section returned by `FETCH` (`BODY[HEADER]`, `BODY[1.2]`, `BINARY[2]`, ...).
+pub struct Section {
+    /// The section name as the server wrote it (`"BODY[1.2]"`, `"BODY[HEADER]<0>"`).
+    pub string name;
+    /// Its contents; empty when it was streamed to a writer.
+    pub string data;
+}
+
+/// One message from a `FETCH` (or an unsolicited flag update).
+pub struct FetchItem {
+    /// Message sequence number.
+    pub u32 seq;
+    /// UID (0 when not returned).
+    pub u32 uid;
+    /// True when `FLAGS` was returned (an empty `flags` then means no flags).
+    pub bool has_flags;
+    pub string[] flags;
+    /// `RFC822.SIZE`.
+    pub u64 size;
+    /// `INTERNALDATE` as Unix seconds (0 when not returned).
+    pub i64 internal_date;
+    /// `MODSEQ` (CONDSTORE).
+    pub u64 modseq;
+    pub Option<Envelope> envelope;
+    /// Flattened `BODYSTRUCTURE` (empty when not returned).
+    pub BodyPart[] structure;
+    pub Section[] sections;
+    /// `EMAILID` (RFC 8474) or Gmail's `X-GM-MSGID`, when returned.
+    pub string email_id;
+    /// `THREADID` (RFC 8474) or Gmail's `X-GM-THRID`, when returned.
+    pub string thread_id;
+}
+
+/// True when the message has `flag` (case-insensitive, e.g. `"\\Seen"`).
+pub bool has_flag(FetchItem* self, string flag) {
+    for (f in self.flags) {
+        if (string.eq_ignore_ascii_case(f, flag)) return true;
+    }
+    return false;
+}
+
+/// Returns the contents of section `name` (`"BODY[HEADER]"`), ignoring a partial `<origin>` suffix.
+pub Option<string> section(FetchItem* self, string name) {
+    for (s in self.sections) {
+        string base = string.slice(s.name, 0, string.find_byte(s.name, '<') ?? s.name.len);
+        if (string.eq_ignore_ascii_case(base, name)) return some(s.data);
+        // `BODY.PEEK[...]` is answered as `BODY[...]`.
+        if (string.starts_with(name, "BODY.PEEK[") && string.eq_ignore_ascii_case(string.slice(base, 4, base.len), string.slice(name, 9, name.len))) {
+            return some(s.data);
+        }
+    }
+    return none();
+}
+
+/// UIDs assigned by `COPY` / `MOVE` (UIDPLUS `COPYUID`).
+pub struct CopyUid {
+    /// UIDVALIDITY of the destination (0 when the server did not report UIDs).
+    pub u32 uid_validity;
+    /// Source UIDs, as a sequence set.
+    pub string source;
+    /// Corresponding destination UIDs, as a sequence set.
+    pub string dest;
+}
+
+/// The UID `APPEND` gave the new message (UIDPLUS `APPENDUID`; zeros when not reported).
+pub struct AppendUid {
+    pub u32 uid_validity;
+    pub u32 uid;
+}
+
+/// Changes reported by a server while a mailbox is selected (from `NOOP`, `IDLE` or any command).
+pub enum Event {
+    /// The mailbox now holds `count` messages.
+    Exists { u32 count },
+    /// `count` messages are `\Recent`.
+    Recent { u32 count },
+    /// The message with sequence number `seq` was removed (later numbers shift down by one).
+    Expunge { u32 seq },
+    /// Messages with these UIDs were removed (QRESYNC); `earlier` for a catch-up report.
+    Vanished { string uids, bool earlier },
+    /// Flags or other attributes of a message changed.
+    Fetch { FetchItem item },
+    /// The server is closing the connection.
+    Bye { string text },
+}
+
+/// Parameters of a QRESYNC `SELECT` (RFC 7162): what the client remembered from its last session.
+pub struct Resync {
+    pub u32 uid_validity;
+    pub u64 modseq;
+    /// Known UIDs as a sequence set (empty: let the server report all changes).
+    pub string known_uids;
+}
+
+/// Changes since a modseq from `uid_fetch_changes`.
+pub struct Changes {
+    pub FetchItem[] changed;
+    /// UIDs removed since the modseq (QRESYNC only), as a sequence set.
+    pub string vanished;
+}
+
+// ----- the client -----
+
+/// A connected IMAP session. Create it with `Client.connect`, end it with `logout` (or `close`).
+pub struct Client {
+    Conn conn;
+    mut Allocator alloc;
+    /// Scratch arena for commands whose responses the caller does not keep.
+    ArenaAllocator scratch;
+    u32 next_tag;
+    /// Space-separated capabilities, with a space at each end.
+    StringBuilder caps;
+    /// Counts capability updates, so `login` can tell whether the server sent new ones.
+    u32 caps_version;
+    mut u8[] status;
+    usize status_len;
+    /// The session state.
+    pub State state;
+    bool utf8;
+    bool qresync;
+    bool condstore;
+    bool idling;
+    mut u8[16] idle_tag;
+    usize idle_tag_len;
+    /// Unsolicited changes collected while running other commands; `take_events` hands them out.
+    List<Event> pending;
+    ArenaAllocator pending_arena;
+}
+
+/// Connects to `ep` (port 993 for `Security.Tls`, else 143, unless `ep.port` is set), reads the
+/// greeting and the capabilities, and for `Security.StartTls` upgrades the connection. A `PREAUTH`
+/// greeting leaves the session authenticated.
+pub Result<Client, MailError> Client.connect(mut Allocator alloc, Endpoint* ep) {
+    Conn conn = try Conn.open(alloc, ep, 993, 143);
+    mut u8[] status = mem.alloc_slice<u8>(alloc, STATUS_CAP) catch {
+        mut Conn cc = conn;
+        cc.close();
+        return err(MailError.OutOfMemory);
+    };
+    mut Client c = Client {
+        conn: conn,
+        alloc: alloc,
+        scratch: ArenaAllocator { child: alloc },
+        next_tag: 1,
+        caps: builder.create(alloc),
+        status: status,
+        pending: lists.create<Event>(alloc),
+        pending_arena: ArenaAllocator { child: alloc },
+    };
+    c.greet(ep) catch (e) {
+        c.close();
+        return err(e);
+    };
+    return ok(c);
+}
+
+Status<MailError> greet(mut Client* self, Endpoint* ep) {
+    self.scratch.reset();
+    Response r = try self.read_response(&mut self.scratch, null);
+    match (r) {
+        Response.Status { cond, code, text } => {
+            self.keep_status(text);
+            if (cond == Cond.Bye || cond == Cond.No || cond == Cond.Bad) return Status.Err { error: MailError.Rejected };
+            if (cond == Cond.Preauth) self.state = State.Authenticated;
+            try self.note_code(code);
+        }
+        else => return Status.Err { error: MailError.Protocol },
+    }
+    if (self.caps.len() == 0) try self.capability();
+    if (ep.security == Security.StartTls) {
+        if (!self.has_capability("STARTTLS")) return Status.Err { error: MailError.Unsupported };
+        try self.simple("STARTTLS");
+        try self.conn.start_tls(ep.host, &ep.tls);
+        // Capabilities before TLS must not be trusted (RFC 9051 section 6.2.1).
+        self.caps.clear();
+        try self.capability();
+    }
+    return Status.Ok;
+}
+
+/// Closes the connection without `LOGOUT` and frees the client's buffers. Safe to call twice.
+pub void close(mut Client* self) {
+    if (self.status.len == 0) return;
+    self.conn.close();
+    self.caps.destroy();
+    mem.free_slice(self.alloc, self.status);
+    self.status = @slice(self.status.ptr, 0);
+    self.status_len = 0;
+    self.pending.destroy();
+    self.pending_arena.destroy();
+    self.scratch.destroy();
+    self.state = State.Logout;
+}
+
+/// Text of the last status response (`OK` / `NO` / `BAD` / `BYE`), for showing why a command failed.
+pub string status_text(Client* self) {
+    return string.from_bytes(self.status[0..self.status_len]);
+}
+
+void keep_status(mut Client* self, string text) {
+    usize n = min(text.len, self.status.len);
+    for (i in 0..n) { self.status[i] = text[i]; }
+    self.status_len = n;
+}
+
+/// True when the server announced capability `name` (case-insensitive, e.g. `"IDLE"`, `"AUTH=PLAIN"`).
+pub bool has_capability(Client* self, string name) {
+    string all = self.caps.view();
+    if (name.len == 0 || all.len < name.len + 2) return false;
+    for (i in 0..all.len - name.len - 1) {
+        if (all[i] != ' ' || all[i + name.len + 1] != ' ') continue;
+        if (string.eq_ignore_ascii_case(string.slice(all, i + 1, i + name.len + 1), name)) return true;
+    }
+    return false;
+}
+
+/// True when the server speaks IMAP4rev2.
+pub bool is_rev2(Client* self) {
+    return self.has_capability("IMAP4rev2");
+}
+
+/// Replaces the capability set with the atoms of `items` (from `* CAPABILITY` or a code).
+Status<MailError> set_caps(mut Client* self, Value[] items) {
+    self.caps_version += 1;
+    self.caps.clear();
+    self.caps.append(" ") catch return Status.Err { error: MailError.OutOfMemory };
+    for (v in items) {
+        string t = v.text();
+        if (t.len == 0 || string.eq_ignore_ascii_case(t, "CAPABILITY")) continue;
+        self.caps.append(t) catch return Status.Err { error: MailError.OutOfMemory };
+        self.caps.append(" ") catch return Status.Err { error: MailError.OutOfMemory };
+    }
+    return Status.Ok;
+}
+
+/// Picks up capabilities announced in a response code.
+Status<MailError> note_code(mut Client* self, Value[] code) {
+    if (code.len > 0 && code[0].is_word("CAPABILITY")) return self.set_caps(code);
+    return Status.Ok;
+}
+
+// ----- reading -----
+
+/// Reads one complete response (with its literals) and parses it into `alloc`. Literals go to `sink`
+/// instead when one is given (they are then empty strings in the result).
+Result<Response, MailError> read_response(mut Client* self, mut Allocator alloc, mut io.Writer? sink) {
+    mut StringBuilder raw = builder.create(alloc);
+    for (_ in 0..1000000) {
+        string line = try self.conn.read_line();
+        Option<u64> lit = wire.trailing_literal(line);
+        raw.append(line) catch return err(MailError.OutOfMemory);
+        if (lit.is_none()) break;
+        u64 n = lit.unwrap();
+        if (n > (MAX_RESPONSE as u64) || raw.len() + n as usize > MAX_RESPONSE) return err(MailError.TooLarge);
+        raw.append("\r\n") catch return err(MailError.OutOfMemory);
+        if (mut io.Writer w = sink) {
+            try self.conn.copy_exact(w, n as usize);
+            // Rewrite the announcement as an empty literal so the parse still lines up.
+            string text = raw.view();
+            usize open = string.rfind_byte(string.slice(text, 0, text.len - 2), '{') ?? 0;
+            mut StringBuilder fixed = builder.create(alloc);
+            fixed.append(string.slice(text, 0, open)) catch return err(MailError.OutOfMemory);
+            fixed.append("{0}\r\n") catch return err(MailError.OutOfMemory);
+            raw.destroy();
+            raw = fixed;
+        } else {
+            try self.conn.read_exact(&mut raw, n as usize);
+        }
+    }
+    string text = raw.finish();
+    return wire.parse_response(alloc, text);
+}
+
+/// Returns a new tag (`A1`, `A2`, ...) in `buf`.
+string new_tag(mut Client* self, mut u8[] buf) {
+    buf[0] = 'A';
+    mut u8[24] num = [];
+    string digits = wire.u64_text(self.next_tag as u64, &mut num);
+    for (i, d in digits) { buf[i + 1] = d; }
+    self.next_tag += 1;
+    return string.from_bytes(buf[0..digits.len + 1]);
+}
+
+/// Sends `cmd` under a new tag, waiting for continuations at its synchronizing literals, and reads
+/// responses into `alloc` until the tagged completion. Untagged responses are appended to `out`.
+/// Fails with `MailError.Rejected` on `NO` / `BAD` (see `status_text`).
+Status<MailError> run(mut Client* self, mut Allocator alloc, Command* cmd, mut List<Response>* out, mut io.Writer? sink) {
+    if (self.idling) return Status.Err { error: MailError.Protocol };
+    mut u8[24] tag_buf = [];
+    string my_tag = self.new_tag(&mut tag_buf);
+    try self.conn.send(my_tag);
+    try self.conn.send(" ");
+    string cmd_text = cmd.text.view();
+    mut usize sent = 0;
+    for (w in cmd.waits.items()) {
+        try self.conn.send_bytes(string.as_bytes(string.slice(cmd_text, sent, w)));
+        try self.conn.flush();
+        sent = w;
+        // Wait for `+`; a tagged reply here means the server refused the literal.
+        mut bool go = false;
+        for (_ in 0..100000) {
+            if (go) break;
+            Response r = try self.read_response(alloc, null);
+            match (r) {
+                Response.Continue => { go = true; }
+                Response.Status { tag, code, text } => {
+                    if (tag == my_tag) {
+                        self.keep_status(text);
+                        return Status.Err { error: MailError.Rejected };
+                    }
+                    try self.note_code(code);
+                    out.push(r) catch return Status.Err { error: MailError.OutOfMemory };
+                }
+                else => { out.push(r) catch return Status.Err { error: MailError.OutOfMemory }; }
+            }
+        }
+    }
+    try self.conn.send_bytes(string.as_bytes(string.slice(cmd_text, sent, cmd_text.len)));
+    try self.conn.send("\r\n");
+    try self.conn.flush();
+    return self.finish(alloc, my_tag, out, sink);
+}
+
+/// Reads responses until the one tagged `tag`.
+Status<MailError> finish(mut Client* self, mut Allocator alloc, string my_tag, mut List<Response>* out, mut io.Writer? sink) {
+    for (_ in 0..USIZE_MAX) {
+        Response r = try self.read_response(alloc, sink);
+        match (r) {
+            Response.Status { tag, cond, code, text } => {
+                try self.note_code(code);
+                if (tag == my_tag) {
+                    self.keep_status(text);
+                    if (cond == Cond.Ok) {
+                        out.push(r) catch return Status.Err { error: MailError.OutOfMemory };
+                        return Status.Ok;
+                    }
+                    return Status.Err { error: MailError.Rejected };
+                }
+                if (cond == Cond.Bye) {
+                    self.keep_status(text);
+                    self.state = State.Logout;
+                }
+                out.push(r) catch return Status.Err { error: MailError.OutOfMemory };
+            }
+            Response.Continue => return Status.Err { error: MailError.Protocol },
+            Response.Data => { out.push(r) catch return Status.Err { error: MailError.OutOfMemory }; }
+        }
+    }
+    return Status.Err { error: MailError.Protocol };
+}
+
+/// A command builder configured for this connection.
+Command new_command(Client* self, mut Allocator alloc) {
+    bool plus = self.has_capability("LITERAL+");
+    return Command.create(alloc, plus, self.utf8);
+}
+
+/// Runs a command whose untagged responses only matter as unsolicited updates.
+Status<MailError> simple(mut Client* self, string text) {
+    self.scratch.reset();
+    mut Command cmd = self.new_command(&mut self.scratch);
+    try cmd.raw(text);
+    return self.run_collect(&mut self.scratch, &cmd);
+}
+
+/// Runs `cmd` and keeps its untagged responses only as pending events.
+Status<MailError> run_collect(mut Client* self, mut Allocator alloc, Command* cmd) {
+    mut List<Response> out = lists.create<Response>(alloc);
+    try self.run(alloc, cmd, &mut out, null);
+    return self.collect_events(out.items());
+}
+
+/// Turns unsolicited updates among `rs` into pending events (copied into the pending arena).
+Status<MailError> collect_events(mut Client* self, Response[] rs) {
+    for (r in rs) {
+        Option<Event> e = try to_event(&mut self.pending_arena, &r);
+        if (e.is_some()) self.pending.push(e.unwrap()) catch return Status.Err { error: MailError.OutOfMemory };
+    }
+    return Status.Ok;
+}
+
+/// Hands out the unsolicited updates (`EXISTS`, `EXPUNGE`, flag changes, `VANISHED`) seen since the
+/// last call, copied into `alloc`, and forgets them.
+pub Result<Event[], MailError> take_events(mut Client* self, mut Allocator alloc) {
+    mut List<Event> out = lists.create<Event>(alloc);
+    for (e in self.pending.items()) {
+        Event copy = try copy_event(alloc, &e);
+        out.push(copy) catch return err(MailError.OutOfMemory);
+    }
+    self.pending.clear();
+    self.pending_arena.reset();
+    Event[] items = out.take_items() catch return err(MailError.OutOfMemory);
+    return ok(items);
+}
+
+/// Copies the strings of an event into `alloc` (fetch items keep only flags, UID and modseq).
+Result<Event, MailError> copy_event(mut Allocator alloc, Event* e) {
+    match (*e) {
+        Event.Vanished { uids, earlier } => {
+            string u = try mail.dup(alloc, uids);
+            return ok(Event.Vanished { uids: u, earlier: earlier });
+        }
+        Event.Bye { text } => {
+            string t = try mail.dup(alloc, text);
+            return ok(Event.Bye { text: t });
+        }
+        Event.Fetch { item } => {
+            mut FetchItem f = FetchItem { seq: item.seq, uid: item.uid, has_flags: item.has_flags, modseq: item.modseq };
+            mut List<string> flags = lists.create<string>(alloc);
+            for (fl in item.flags) {
+                string d = try mail.dup(alloc, fl);
+                flags.push(d) catch return err(MailError.OutOfMemory);
+            }
+            f.flags = flags.take_items() catch return err(MailError.OutOfMemory);
+            return ok(Event.Fetch { item: f });
+        }
+        else => return ok(*e),
+    }
+}
+
+/// Converts an unsolicited response into an event, if it is one.
+Result<Option<Event>, MailError> to_event(mut Allocator alloc, Response* r) {
+    match (*r) {
+        Response.Status { tag, cond, text } => {
+            if (tag == "*" && cond == Cond.Bye) {
+                string t = try mail.dup(alloc, text);
+                return ok(some(Event.Bye { text: t }));
+            }
+            return ok(none<Event>());
+        }
+        Response.Data { items } => {
+            if (items.len >= 2 && items[0].is_word("VANISHED")) {
+                mut bool earlier = false;
+                mut usize k = 1;
+                if (items[1].is_list()) {
+                    earlier = items[1].items().len > 0 && items[1].items()[0].is_word("EARLIER");
+                    k = 2;
+                }
+                if (k >= items.len) return ok(none<Event>());
+                string uids = try mail.dup(alloc, value_set(&items[k]));
+                return ok(some(Event.Vanished { uids: uids, earlier: earlier }));
+            }
+            if (items.len < 2) return ok(none<Event>());
+            u32 n = items[0].number() as u32;
+            if (items[1].is_word("EXISTS")) return ok(some(Event.Exists { count: n }));
+            if (items[1].is_word("RECENT")) return ok(some(Event.Recent { count: n }));
+            if (items[1].is_word("EXPUNGE")) return ok(some(Event.Expunge { seq: n }));
+            if (items[1].is_word("FETCH") && items.len >= 3) {
+                FetchItem f = try parse_fetch(alloc, n, &items[2]);
+                return ok(some(Event.Fetch { item: f }));
+            }
+            return ok(none<Event>());
+        }
+        Response.Continue => return ok(none<Event>()),
+    }
+}
+
+// ----- session commands -----
+
+/// Asks for the capabilities again (after authentication they may change).
+pub Status<MailError> capability(mut Client* self) {
+    self.scratch.reset();
+    mut Command cmd = self.new_command(&mut self.scratch);
+    try cmd.raw("CAPABILITY");
+    mut List<Response> out = lists.create<Response>(&mut self.scratch);
+    try self.run(&mut self.scratch, &cmd, &mut out, null);
+    for (r in out.items()) {
+        Value[] items = r.data_items();
+        if (items.len > 0 && items[0].is_word("CAPABILITY")) try self.set_caps(items);
+    }
+    return Status.Ok;
+}
+
+/// Authenticates. A password uses `AUTHENTICATE PLAIN` when offered, else `LOGIN`; an OAuth2 token
+/// uses `AUTHENTICATE XOAUTH2`. Fails with `MailError.AuthFailed` when the server refuses the
+/// credentials and `MailError.Unsupported` when it allows no usable mechanism (for example
+/// `LOGINDISABLED` on an unencrypted connection).
+pub Status<MailError> login(mut Client* self, Auth auth) {
+    mut StringBuilder resp = builder.create(ctx.allocator);
+    defer resp.destroy();
+    mut string mech = "PLAIN";
+    u32 caps_before = self.caps_version;
+    match (auth) {
+        Auth.Password { user, password } => {
+            if (!self.has_capability("AUTH=PLAIN")) {
+                if (self.has_capability("LOGINDISABLED")) return Status.Err { error: MailError.Unsupported };
+                self.scratch.reset();
+                mut Command cmd = self.new_command(&mut self.scratch);
+                try cmd.raw("LOGIN");
+                try cmd.str(user);
+                try cmd.str(password);
+                self.run_collect(&mut self.scratch, &cmd) catch (e) return self.auth_error(e);
+                return self.after_login(caps_before);
+            }
+            try transport.sasl_plain(&mut resp, user, password);
+        }
+        Auth.OAuth2 { user, token } => {
+            if (!self.has_capability("AUTH=XOAUTH2")) return Status.Err { error: MailError.Unsupported };
+            mech = "XOAUTH2";
+            try transport.sasl_xoauth2(&mut resp, user, token);
+        }
+    }
+    self.authenticate(mech, resp.view()) catch (e) return self.auth_error(e);
+    return self.after_login(caps_before);
+}
+
+Status<MailError> auth_error(mut Client* self, MailError e) {
+    match (e) {
+        MailError.Rejected => return Status.Err { error: MailError.AuthFailed },
+        else => return Status.Err { error: e },
+    }
+}
+
+/// `AUTHENTICATE mech` with the base64 initial response `initial`, sent inline with `SASL-IR` or after
+/// the server's first continuation. A further challenge (an XOAUTH2 error) is answered with an empty
+/// line so the server can finish with `NO`.
+Status<MailError> authenticate(mut Client* self, string mech, string initial) {
+    self.scratch.reset();
+    mut u8[24] tag_buf = [];
+    string my_tag = self.new_tag(&mut tag_buf);
+    try self.conn.send(my_tag);
+    try self.conn.send(" AUTHENTICATE ");
+    try self.conn.send(mech);
+    bool inline_ir = self.has_capability("SASL-IR");
+    if (inline_ir) {
+        try self.conn.send(" ");
+        try self.conn.send(initial);
+    }
+    try self.conn.send_line("");
+    mut bool sent_initial = inline_ir;
+    mut List<Response> out = lists.create<Response>(&mut self.scratch);
+    for (_ in 0..16) {
+        Response r = try self.read_response(&mut self.scratch, null);
+        match (r) {
+            Response.Continue => {
+                if (!sent_initial) {
+                    try self.conn.send_line(initial);
+                    sent_initial = true;
+                } else {
+                    try self.conn.send_line("");
+                }
+            }
+            Response.Status { tag, cond, code, text } => {
+                try self.note_code(code);
+                if (tag == my_tag) {
+                    self.keep_status(text);
+                    if (cond == Cond.Ok) return self.collect_events(out.items());
+                    return Status.Err { error: MailError.Rejected };
+                }
+                out.push(r) catch return Status.Err { error: MailError.OutOfMemory };
+            }
+            Response.Data => { out.push(r) catch return Status.Err { error: MailError.OutOfMemory }; }
+        }
+    }
+    return Status.Err { error: MailError.Protocol };
+}
+
+/// Marks the session authenticated and refreshes capabilities unless the server already sent them.
+Status<MailError> after_login(mut Client* self, u32 caps_before) {
+    self.state = State.Authenticated;
+    if (self.caps_version != caps_before) return Status.Ok;
+    return self.capability();
+}
+
+/// Turns on extensions (`ENABLE`, RFC 5161), e.g. `["QRESYNC"]`, `["UTF8=ACCEPT"]`. Returns which
+/// of them the server enabled (allocated in `alloc`).
+pub Result<string[], MailError> enable(mut Client* self, mut Allocator alloc, string[] extensions) {
+    mut Command cmd = self.new_command(alloc);
+    try cmd.raw("ENABLE");
+    for (x in extensions) { try cmd.raw(x); }
+    mut List<Response> out = lists.create<Response>(alloc);
+    try self.run(alloc, &cmd, &mut out, null);
+    mut List<string> enabled = lists.create<string>(alloc);
+    for (r in out.items()) {
+        Value[] items = r.data_items();
+        if (items.len == 0 || !items[0].is_word("ENABLED")) continue;
+        for (i in 1..items.len) {
+            string x = items[i].text();
+            enabled.push(x) catch return err(MailError.OutOfMemory);
+            if (string.eq_ignore_ascii_case(x, "UTF8=ACCEPT") || string.eq_ignore_ascii_case(x, "UTF8=ONLY")) self.utf8 = true;
+            if (string.eq_ignore_ascii_case(x, "QRESYNC")) {
+                self.qresync = true;
+                self.condstore = true;
+            }
+            if (string.eq_ignore_ascii_case(x, "CONDSTORE")) self.condstore = true;
+        }
+    }
+    string[] items = enabled.take_items() catch return err(MailError.OutOfMemory);
+    return ok(items);
+}
+
+/// Keeps the connection alive and collects pending updates (see `take_events`).
+pub Status<MailError> noop(mut Client* self) {
+    return self.simple("NOOP");
+}
+
+/// Ends the session politely and closes the connection.
+pub Status<MailError> logout(mut Client* self) {
+    defer self.close();
+    self.scratch.reset();
+    mut Command cmd = self.new_command(&mut self.scratch);
+    try cmd.raw("LOGOUT");
+    mut List<Response> out = lists.create<Response>(&mut self.scratch);
+    return self.run(&mut self.scratch, &cmd, &mut out, null);
+}
+
+// ----- mailboxes -----
+
+/// Lists mailboxes matching `pattern` (`"*"` for all, `"%"` for the top level) under `reference`
+/// (usually `""`).
+pub Result<MailboxInfo[], MailError> list(mut Client* self, mut Allocator alloc, string reference, string pattern) {
+    mut Command cmd = self.new_command(alloc);
+    try cmd.raw("LIST");
+    try cmd.mailbox(reference);
+    try cmd.mailbox(pattern);
+    mut List<Response> out = lists.create<Response>(alloc);
+    try self.run(alloc, &cmd, &mut out, null);
+    mut List<MailboxInfo> boxes = lists.create<MailboxInfo>(alloc);
+    for (r in out.items()) {
+        Value[] items = r.data_items();
+        if (items.len < 4 || !items[0].is_word("LIST")) continue;
+        mut List<string> attrs = lists.create<string>(alloc);
+        for (a in items[1].items()) {
+            attrs.push(a.text()) catch return err(MailError.OutOfMemory);
+        }
+        string name = try self.decode_name(alloc, items[3].text());
+        boxes.push(MailboxInfo {
+            name: name,
+            delimiter: items[2].text(),
+            attributes: attrs.take_items() catch return err(MailError.OutOfMemory),
+        }) catch return err(MailError.OutOfMemory);
+    }
+    MailboxInfo[] result = boxes.take_items() catch return err(MailError.OutOfMemory);
+    return ok(result);
+}
+
+/// Decodes a mailbox name from the wire (modified UTF-7 unless UTF-8 is enabled).
+Result<string, MailError> decode_name(Client* self, mut Allocator alloc, string wire_name) {
+    if (self.utf8 || string.find_byte(wire_name, '&').is_none()) return ok(wire_name);
+    mut StringBuilder sb = builder.create(ctx.allocator);
+    defer sb.destroy();
+    encoding.utf7_imap_decode(&mut sb, wire_name) catch return ok(wire_name);
+    return mail.dup(alloc, sb.view());
+}
+
+/// Selects `mailbox` for reading and writing.
+pub Result<MailboxStatus, MailError> select(mut Client* self, mut Allocator alloc, string mailbox) {
+    return self.open_mailbox(alloc, "SELECT", mailbox, null);
+}
+
+/// Selects `mailbox` read-only (`\Seen` flags are not changed by fetching).
+pub Result<MailboxStatus, MailError> examine(mut Client* self, mut Allocator alloc, string mailbox) {
+    return self.open_mailbox(alloc, "EXAMINE", mailbox, null);
+}
+
+/// Selects `mailbox` with QRESYNC (RFC 7162): the result's `vanished` and `changed` report what changed
+/// since `resync.modseq`. Enables QRESYNC first when needed; `MailError.Unsupported` without it.
+pub Result<MailboxStatus, MailError> select_qresync(mut Client* self, mut Allocator alloc, string mailbox, Resync resync) {
+    if (!self.has_capability("QRESYNC")) return err(MailError.Unsupported);
+    if (!self.qresync) {
+        string[1] x = ["QRESYNC"];
+        _ = try self.enable(alloc, &x);
+    }
+    return self.open_mailbox(alloc, "SELECT", mailbox, &resync);
+}
+
+Result<MailboxStatus, MailError> open_mailbox(mut Client* self, mut Allocator alloc, string verb, string mailbox, Resync? resync) {
+    mut Command cmd = self.new_command(alloc);
+    try cmd.raw(verb);
+    try cmd.mailbox(mailbox);
+    if (Resync* rs = resync) {
+        try cmd.raw("(QRESYNC (");
+        mut u8[32] num = [];
+        try cmd.raw(wire.u64_text(rs.uid_validity as u64, &mut num));
+        try cmd.raw(wire.u64_text(rs.modseq, &mut num));
+        if (rs.known_uids.len > 0) try cmd.raw(rs.known_uids);
+        try cmd.raw("))");
+    } else if (self.condstore) {
+        try cmd.raw("(CONDSTORE)");
+    }
+    mut List<Response> out = lists.create<Response>(alloc);
+    self.state = State.Authenticated;
+    try self.run(alloc, &cmd, &mut out, null);
+    self.state = State.Selected;
+    mut MailboxStatus st = MailboxStatus { read_only: verb == "EXAMINE" };
+    mut List<FetchItem> changed = lists.create<FetchItem>(alloc);
+    for (r in out.items()) {
+        match (r) {
+            Response.Status { cond, code } => {
+                if (cond != Cond.Ok || code.len == 0) continue;
+                try apply_code(alloc, &mut st, code);
+            }
+            Response.Data { items } => {
+                if (items.len >= 2 && items[0].is_word("FLAGS")) st.flags = try flag_list(alloc, &items[1]);
+                if (items.len >= 2 && items[1].is_word("EXISTS")) st.exists = items[0].number() as u32;
+                if (items.len >= 2 && items[1].is_word("RECENT")) st.recent = items[0].number() as u32;
+                if (items.len >= 2 && items[0].is_word("VANISHED")) {
+                    Value last = items[items.len - 1];
+                    st.vanished = try mail.dup(alloc, value_set(&last));
+                }
+                if (items.len >= 3 && items[1].is_word("FETCH")) {
+                    FetchItem f = try parse_fetch(alloc, items[0].number() as u32, &items[2]);
+                    changed.push(f) catch return err(MailError.OutOfMemory);
+                }
+            }
+            Response.Continue => {}
+        }
+    }
+    st.changed = changed.take_items() catch return err(MailError.OutOfMemory);
+    return ok(st);
+}
+
+/// Applies a response code (`UIDVALIDITY`, `UIDNEXT`, `UNSEEN`, `HIGHESTMODSEQ`, `PERMANENTFLAGS`,
+/// `READ-ONLY`, `READ-WRITE`, `NOMODSEQ`) to `st`.
+Status<MailError> apply_code(mut Allocator alloc, mut MailboxStatus* st, Value[] code) {
+    Value k = code[0];
+    if (k.is_word("READ-ONLY")) st.read_only = true;
+    if (k.is_word("READ-WRITE")) st.read_only = false;
+    if (code.len < 2) return Status.Ok;
+    if (k.is_word("UIDVALIDITY")) st.uid_validity = code[1].number() as u32;
+    if (k.is_word("UIDNEXT")) st.uid_next = code[1].number() as u32;
+    if (k.is_word("UNSEEN")) st.unseen = code[1].number() as u32;
+    if (k.is_word("HIGHESTMODSEQ")) st.highest_modseq = code[1].number();
+    if (k.is_word("PERMANENTFLAGS")) st.permanent_flags = try flag_list(alloc, &code[1]);
+    return Status.Ok;
+}
+
+Result<string[], MailError> flag_list(mut Allocator alloc, Value* v) {
+    mut List<string> out = lists.create<string>(alloc);
+    for (f in v.items()) {
+        out.push(f.text()) catch return err(MailError.OutOfMemory);
+    }
+    string[] items = out.take_items() catch return err(MailError.OutOfMemory);
+    return ok(items);
+}
+
+/// Asks for the counters of `mailbox` without selecting it (`MESSAGES UIDNEXT UIDVALIDITY UNSEEN`,
+/// plus `HIGHESTMODSEQ` with CONDSTORE). Here `unseen` is a count; string fields stay empty.
+pub Result<MailboxStatus, MailError> status(mut Client* self, string mailbox) {
+    self.scratch.reset();
+    mut Command cmd = self.new_command(&mut self.scratch);
+    try cmd.raw("STATUS");
+    try cmd.mailbox(mailbox);
+    if (self.has_capability("CONDSTORE")) {
+        try cmd.raw("(MESSAGES UIDNEXT UIDVALIDITY UNSEEN HIGHESTMODSEQ)");
+    } else {
+        try cmd.raw("(MESSAGES UIDNEXT UIDVALIDITY UNSEEN)");
+    }
+    mut List<Response> out = lists.create<Response>(&mut self.scratch);
+    try self.run(&mut self.scratch, &cmd, &mut out, null);
+    mut MailboxStatus st = MailboxStatus {};
+    for (r in out.items()) {
+        Value[] items = r.data_items();
+        if (items.len < 3 || !items[0].is_word("STATUS")) continue;
+        Value[] kv = items[2].items();
+        mut usize i = 0;
+        while (i + 1 < kv.len) {
+            u64 n = kv[i + 1].number();
+            if (kv[i].is_word("MESSAGES")) st.exists = n as u32;
+            if (kv[i].is_word("UIDNEXT")) st.uid_next = n as u32;
+            if (kv[i].is_word("UIDVALIDITY")) st.uid_validity = n as u32;
+            if (kv[i].is_word("UNSEEN")) st.unseen = n as u32;
+            if (kv[i].is_word("RECENT")) st.recent = n as u32;
+            if (kv[i].is_word("HIGHESTMODSEQ")) st.highest_modseq = n;
+            i += 2;
+        }
+    }
+    try self.collect_events(out.items());
+    return ok(st);
+}
+
+Status<MailError> mailbox_command(mut Client* self, string verb, string a, string b) {
+    self.scratch.reset();
+    mut Command cmd = self.new_command(&mut self.scratch);
+    try cmd.raw(verb);
+    try cmd.mailbox(a);
+    if (b.len > 0) try cmd.mailbox(b);
+    return self.run_collect(&mut self.scratch, &cmd);
+}
+
+/// Creates a mailbox.
+pub Status<MailError> create(mut Client* self, string mailbox) {
+    return self.mailbox_command("CREATE", mailbox, "");
+}
+
+/// Deletes a mailbox.
+pub Status<MailError> delete(mut Client* self, string mailbox) {
+    return self.mailbox_command("DELETE", mailbox, "");
+}
+
+/// Renames a mailbox.
+pub Status<MailError> rename(mut Client* self, string from, string to) {
+    return self.mailbox_command("RENAME", from, to);
+}
+
+/// Subscribes to a mailbox.
+pub Status<MailError> subscribe(mut Client* self, string mailbox) {
+    return self.mailbox_command("SUBSCRIBE", mailbox, "");
+}
+
+/// Unsubscribes from a mailbox.
+pub Status<MailError> unsubscribe(mut Client* self, string mailbox) {
+    return self.mailbox_command("UNSUBSCRIBE", mailbox, "");
+}
+
+/// Leaves the selected mailbox, expunging `\Deleted` messages (`CLOSE`).
+pub Status<MailError> close_mailbox(mut Client* self) {
+    try self.simple("CLOSE");
+    self.state = State.Authenticated;
+    return Status.Ok;
+}
+
+/// Leaves the selected mailbox without expunging (`UNSELECT`, RFC 3691 / IMAP4rev2).
+pub Status<MailError> unselect(mut Client* self) {
+    if (!self.has_capability("UNSELECT") && !self.is_rev2()) return Status.Err { error: MailError.Unsupported };
+    try self.simple("UNSELECT");
+    self.state = State.Authenticated;
+    return Status.Ok;
+}
+
+// ----- messages -----
+
+/// Searches the selected mailbox with IMAP search `criteria` (`"UNSEEN"`,
+/// `"SINCE 1-Jan-2026 FROM \"ada\""`, `"MODSEQ 1234"`) and returns message sequence numbers.
+/// Non-ASCII criteria are sent with `CHARSET UTF-8`.
+pub Result<u32[], MailError> search(mut Client* self, mut Allocator alloc, string criteria) {
+    return self.search_impl(alloc, "SEARCH", criteria);
+}
+
+/// Like `search`, but returns UIDs.
+pub Result<u32[], MailError> uid_search(mut Client* self, mut Allocator alloc, string criteria) {
+    return self.search_impl(alloc, "UID SEARCH", criteria);
+}
+
+Result<u32[], MailError> search_impl(mut Client* self, mut Allocator alloc, string verb, string criteria) {
+    mut Command cmd = self.new_command(alloc);
+    try cmd.raw(verb);
+    if (!string.is_ascii(criteria) && !self.utf8) try cmd.raw("CHARSET UTF-8");
+    try cmd.raw(criteria);
+    mut List<Response> out = lists.create<Response>(alloc);
+    try self.run(alloc, &cmd, &mut out, null);
+    mut List<u32> ids = lists.create<u32>(alloc);
+    for (r in out.items()) {
+        Value[] items = r.data_items();
+        if (items.len == 0) continue;
+        if (items[0].is_word("SEARCH")) {
+            for (i in 1..items.len) {
+                match (items[i]) {
+                    Value.Number { value } => { ids.push(value as u32) catch return err(MailError.OutOfMemory); }
+                    else => {}
+                }
+            }
+        } else if (items[0].is_word("ESEARCH")) {
+            // `* ESEARCH (TAG "A1") UID ALL 1:3,5` (IMAP4rev2 answers SEARCH this way).
+            mut usize i = 1;
+            while (i + 1 < items.len) {
+                if (items[i].is_word("ALL")) {
+                    u32[] all = try wire.expand_seq_set(alloc, value_set(&items[i + 1]), 10000000);
+                    for (v in all) { ids.push(v) catch return err(MailError.OutOfMemory); }
+                }
+                i += 1;
+            }
+        }
+    }
+    try self.collect_events(out.items());
+    u32[] result = ids.take_items() catch return err(MailError.OutOfMemory);
+    return ok(result);
+}
+
+/// Fetches `items` (an IMAP fetch attribute list such as `"(UID FLAGS ENVELOPE BODYSTRUCTURE
+/// BODY.PEEK[HEADER])"`, or a macro like `"FAST"`) for the messages in sequence set `set`.
+pub Result<FetchItem[], MailError> fetch(mut Client* self, mut Allocator alloc, string set, string items) {
+    return self.fetch_impl(alloc, "FETCH", set, items, "");
+}
+
+/// Like `fetch`, but `set` holds UIDs (and every result carries its UID).
+pub Result<FetchItem[], MailError> uid_fetch(mut Client* self, mut Allocator alloc, string set, string items) {
+    return self.fetch_impl(alloc, "UID FETCH", set, items, "");
+}
+
+/// Fetches `items` for the UIDs in `set` that changed since `modseq` (CONDSTORE `CHANGEDSINCE`); with
+/// QRESYNC enabled also reports the UIDs that vanished.
+pub Result<Changes, MailError> uid_fetch_changes(mut Client* self, mut Allocator alloc, string set, string items, u64 modseq) {
+    if (!self.has_capability("CONDSTORE") && !self.has_capability("QRESYNC")) return err(MailError.Unsupported);
+    mut u8[32] num = [];
+    mut StringBuilder mods = builder.create(alloc);
+    mods.append("(CHANGEDSINCE ") catch return err(MailError.OutOfMemory);
+    mods.append(wire.u64_text(modseq, &mut num)) catch return err(MailError.OutOfMemory);
+    if (self.qresync) mods.append(" VANISHED") catch return err(MailError.OutOfMemory);
+    mods.append(")") catch return err(MailError.OutOfMemory);
+    mut List<Response> out = lists.create<Response>(alloc);
+    try self.fetch_run(alloc, "UID FETCH", set, items, mods.view(), &mut out, null);
+    mut Changes ch = Changes {};
+    ch.changed = try self.fetch_results(alloc, out.items());
+    for (r in out.items()) {
+        Value[] its = r.data_items();
+        if (its.len >= 2 && its[0].is_word("VANISHED")) {
+            Value last = its[its.len - 1];
+            ch.vanished = try mail.dup(alloc, value_set(&last));
+        }
+    }
+    return ok(ch);
+}
+
+Result<FetchItem[], MailError> fetch_impl(mut Client* self, mut Allocator alloc, string verb, string set, string items, string modifiers) {
+    mut List<Response> out = lists.create<Response>(alloc);
+    try self.fetch_run(alloc, verb, set, items, modifiers, &mut out, null);
+    return self.fetch_results(alloc, out.items());
+}
+
+Status<MailError> fetch_run(mut Client* self, mut Allocator alloc, string verb, string set, string items, string modifiers, mut List<Response>* out, mut io.Writer? sink) {
+    mut Command cmd = self.new_command(alloc);
+    try cmd.raw(verb);
+    try cmd.raw(set);
+    try cmd.raw(items);
+    if (modifiers.len > 0) try cmd.raw(modifiers);
+    return self.run(alloc, &cmd, out, sink);
+}
+
+/// Collects the `FETCH` responses among `rs`; other untagged responses become pending events.
+Result<FetchItem[], MailError> fetch_results(mut Client* self, mut Allocator alloc, Response[] rs) {
+    mut List<FetchItem> items = lists.create<FetchItem>(alloc);
+    for (r in rs) {
+        Value[] v = r.data_items();
+        if (v.len >= 3 && v[1].is_word("FETCH")) {
+            FetchItem f = try parse_fetch(alloc, v[0].number() as u32, &v[2]);
+            items.push(f) catch return err(MailError.OutOfMemory);
+            continue;
+        }
+        Option<Event> e = try to_event(&mut self.pending_arena, &r);
+        if (e.is_some()) self.pending.push(e.unwrap()) catch return err(MailError.OutOfMemory);
+    }
+    FetchItem[] result = items.take_items() catch return err(MailError.OutOfMemory);
+    return ok(result);
+}
+
+/// Streams body section `section` (`"BODY.PEEK[]"`, `"BODY.PEEK[2]"`, `"BINARY.PEEK[2]"`) of the message
+/// with UID `uid` into `out` without holding it in memory. Returns `false` when there is no such
+/// message.
+pub Result<bool, MailError> uid_fetch_to(mut Client* self, u32 uid, string section, mut io.Writer out) {
+    self.scratch.reset();
+    mut u8[32] num = [];
+    mut StringBuilder items = builder.create(&mut self.scratch);
+    items.append("(UID ") catch return err(MailError.OutOfMemory);
+    items.append(section) catch return err(MailError.OutOfMemory);
+    items.append(")") catch return err(MailError.OutOfMemory);
+    mut List<Response> resp = lists.create<Response>(&mut self.scratch);
+    try self.fetch_run(&mut self.scratch, "UID FETCH", wire.u64_text(uid as u64, &mut num), items.view(), "", &mut resp, out);
+    for (r in resp.items()) {
+        Value[] v = r.data_items();
+        if (v.len >= 3 && v[1].is_word("FETCH")) return ok(true);
+    }
+    return ok(false);
+}
+
+/// Changes flags: `action` is `"+FLAGS"`, `"-FLAGS"` or `"FLAGS"` (add `.SILENT` to skip the
+/// replies), `flags` a list such as `"(\\Seen \\Flagged)"`. Returns the updated messages.
+pub Result<FetchItem[], MailError> store(mut Client* self, mut Allocator alloc, string set, string action, string flags) {
+    return self.store_impl(alloc, "STORE", set, action, flags);
+}
+
+/// Like `store`, with UIDs.
+pub Result<FetchItem[], MailError> uid_store(mut Client* self, mut Allocator alloc, string set, string action, string flags) {
+    return self.store_impl(alloc, "UID STORE", set, action, flags);
+}
+
+Result<FetchItem[], MailError> store_impl(mut Client* self, mut Allocator alloc, string verb, string set, string action, string flags) {
+    mut Command cmd = self.new_command(alloc);
+    try cmd.raw(verb);
+    try cmd.raw(set);
+    try cmd.raw(action);
+    try cmd.raw(flags);
+    mut List<Response> out = lists.create<Response>(alloc);
+    try self.run(alloc, &cmd, &mut out, null);
+    return self.fetch_results(alloc, out.items());
+}
+
+/// Copies the messages with UIDs `set` to `mailbox`.
+pub Result<CopyUid, MailError> uid_copy(mut Client* self, mut Allocator alloc, string set, string mailbox) {
+    return self.copy_like(alloc, "UID COPY", set, mailbox);
+}
+
+/// Moves the messages with UIDs `set` to `mailbox`: `UID MOVE` when the server has `MOVE`, else
+/// `UID COPY`, `\Deleted` and `UID EXPUNGE` (or `EXPUNGE` without UIDPLUS, which also removes other
+/// messages already marked `\Deleted`).
+pub Result<CopyUid, MailError> uid_move(mut Client* self, mut Allocator alloc, string set, string mailbox) {
+    if (self.has_capability("MOVE") || self.is_rev2()) return self.copy_like(alloc, "UID MOVE", set, mailbox);
+    CopyUid c = try self.copy_like(alloc, "UID COPY", set, mailbox);
+    _ = try self.uid_store(alloc, set, "+FLAGS.SILENT", "(\\Deleted)");
+    if (self.has_capability("UIDPLUS")) {
+        mut Command cmd = self.new_command(alloc);
+        try cmd.raw("UID EXPUNGE");
+        try cmd.raw(set);
+        try self.run_collect(alloc, &cmd);
+    } else {
+        try self.simple("EXPUNGE");
+    }
+    return ok(c);
+}
+
+Result<CopyUid, MailError> copy_like(mut Client* self, mut Allocator alloc, string verb, string set, string mailbox) {
+    mut Command cmd = self.new_command(alloc);
+    try cmd.raw(verb);
+    try cmd.raw(set);
+    try cmd.mailbox(mailbox);
+    mut List<Response> out = lists.create<Response>(alloc);
+    try self.run(alloc, &cmd, &mut out, null);
+    mut CopyUid c = CopyUid {};
+    for (r in out.items()) {
+        match (r) {
+            Response.Status { code } => {
+                if (code.len >= 4 && code[0].is_word("COPYUID")) {
+                    c.uid_validity = code[1].number() as u32;
+                    c.source = try mail.dup(alloc, value_set(&code[2]));
+                    c.dest = try mail.dup(alloc, value_set(&code[3]));
+                }
+            }
+            else => {}
+        }
+    }
+    try self.collect_events(out.items());
+    return ok(c);
+}
+
+/// The sequence set text of a value (numbers are re-read from the raw atom).
+string value_set(Value* v) {
+    match (*v) {
+        Value.Number { value } => {
+            _ = value;
+            return number_text(v);
+        }
+        else => return v.text(),
+    }
+}
+
+/// Text form of a number value; numbers are re-formatted into a static buffer per call site, so
+/// copy the result before formatting another.
+mut u8[32] NUMBER_BUF = [];
+
+string number_text(Value* v) {
+    return wire.u64_text(v.number(), &mut NUMBER_BUF);
+}
+
+/// Adds `message` (a complete RFC 5322 message) to `mailbox` with `flags` (e.g. `"(\\Seen)"`, or `""`).
+pub Result<AppendUid, MailError> append(mut Client* self, string mailbox, string flags, string message) {
+    self.scratch.reset();
+    mut Command cmd = self.new_command(&mut self.scratch);
+    try cmd.raw("APPEND");
+    try cmd.mailbox(mailbox);
+    if (flags.len > 0) try cmd.raw(flags);
+    try cmd.literal(string.as_bytes(message));
+    mut List<Response> out = lists.create<Response>(&mut self.scratch);
+    try self.run(&mut self.scratch, &cmd, &mut out, null);
+    mut AppendUid a = AppendUid {};
+    for (r in out.items()) {
+        match (r) {
+            Response.Status { code } => {
+                if (code.len >= 3 && code[0].is_word("APPENDUID")) {
+                    a.uid_validity = code[1].number() as u32;
+                    a.uid = code[2].number() as u32;
+                }
+            }
+            else => {}
+        }
+    }
+    try self.collect_events(out.items());
+    return ok(a);
+}
+
+/// Permanently removes the `\Deleted` messages of the selected mailbox (removals arrive as events).
+pub Status<MailError> expunge(mut Client* self) {
+    return self.simple("EXPUNGE");
+}
+
+/// Permanently removes the `\Deleted` messages among UIDs `set` only (UIDPLUS).
+pub Status<MailError> uid_expunge(mut Client* self, string set) {
+    if (!self.has_capability("UIDPLUS") && !self.is_rev2()) return Status.Err { error: MailError.Unsupported };
+    self.scratch.reset();
+    mut Command cmd = self.new_command(&mut self.scratch);
+    try cmd.raw("UID EXPUNGE");
+    try cmd.raw(set);
+    return self.run_collect(&mut self.scratch, &cmd);
+}
+
+// ----- IDLE (RFC 2177) -----
+
+/// Starts `IDLE`: the server then pushes changes, which `idle_wait` returns. No other command may
+/// run until `idle_done`. Servers end an idle after about 30 minutes, so call `idle_done` and
+/// `idle_start` again at least every 29 minutes. `MailError.Unsupported` without `IDLE`.
+pub Status<MailError> idle_start(mut Client* self) {
+    if (!self.has_capability("IDLE") && !self.is_rev2()) return Status.Err { error: MailError.Unsupported };
+    if (self.idling) return Status.Err { error: MailError.Protocol };
+    mut u8[24] tag_buf = [];
+    string my_tag = self.new_tag(&mut tag_buf);
+    for (i, c in my_tag) { self.idle_tag[i] = c; }
+    self.idle_tag_len = my_tag.len;
+    try self.conn.send(my_tag);
+    try self.conn.send_line(" IDLE");
+    for (_ in 0..100000) {
+        self.scratch.reset();
+        Response r = try self.read_response(&mut self.scratch, null);
+        match (r) {
+            Response.Continue => {
+                self.idling = true;
+                return Status.Ok;
+            }
+            Response.Status { tag, text } => {
+                if (tag != "*") {
+                    self.keep_status(text);
+                    return Status.Err { error: MailError.Rejected };
+                }
+                Response[1] one = [r];
+                try self.collect_events(&one);
+            }
+            Response.Data => {
+                Response[1] one = [r];
+                try self.collect_events(&one);
+            }
+        }
+    }
+    return Status.Err { error: MailError.Protocol };
+}
+
+/// True between `idle_start` and `idle_done`.
+pub bool is_idling(Client* self) {
+    return self.idling;
+}
+
+/// Waits up to `timeout` for pushed changes and returns them (allocated in `alloc`); an empty result
+/// means the time ran out with nothing new. Waiting never breaks the connection, so a UI thread can
+/// call this in a loop with a short timeout and check for shutdown in between.
+pub Result<Event[], MailError> idle_wait(mut Client* self, mut Allocator alloc, Duration timeout) {
+    if (!self.idling) return err(MailError.Protocol);
+    if (self.pending.len() > 0) return self.take_events(alloc);
+    bool ready = try self.conn.wait_readable(timeout);
+    if (!ready) return self.take_events(alloc);
+    for (_ in 0..1000) {
+        self.scratch.reset();
+        Response r = try self.read_response(&mut self.scratch, null);
+        match (r) {
+            Response.Status { tag, text } => {
+                if (tag != "*") {
+                    // The server ended the idle on its own.
+                    self.idling = false;
+                    self.keep_status(text);
+                }
+            }
+            else => {}
+        }
+        if (!self.idling) break;
+        Response[1] one = [r];
+        try self.collect_events(&one);
+        if (!self.conn.has_buffered()) break;
+    }
+    return self.take_events(alloc);
+}
+
+/// Ends `IDLE` and returns the changes that arrived meanwhile (allocated in `alloc`).
+pub Result<Event[], MailError> idle_done(mut Client* self, mut Allocator alloc) {
+    if (!self.idling) return self.take_events(alloc);
+    self.idling = false;
+    try self.conn.send_line("DONE");
+    string my_tag = string.from_bytes(self.idle_tag[0..self.idle_tag_len]);
+    mut List<Response> out = lists.create<Response>(&mut self.pending_arena);
+    try self.finish(&mut self.pending_arena, my_tag, &mut out, null);
+    try self.collect_events(out.items());
+    return self.take_events(alloc);
+}
+
+// ----- FETCH response parsing -----
+
+/// Parses the attribute list of one `* n FETCH (...)` response.
+pub Result<FetchItem, MailError> parse_fetch(mut Allocator alloc, u32 seq, Value* attrs) {
+    mut FetchItem f = FetchItem { seq: seq };
+    Value[] kv = attrs.items();
+    mut List<Section> sections = lists.create<Section>(alloc);
+    mut usize i = 0;
+    while (i + 1 < kv.len) {
+        Value key = kv[i];
+        Value val = kv[i + 1];
+        i += 2;
+        string k = key.text();
+        if (key.is_word("UID")) {
+            f.uid = val.number() as u32;
+        } else if (key.is_word("FLAGS")) {
+            f.has_flags = true;
+            f.flags = try flag_list(alloc, &val);
+        } else if (key.is_word("RFC822.SIZE")) {
+            f.size = val.number();
+        } else if (key.is_word("INTERNALDATE")) {
+            f.internal_date = mime.parse_date(val.text()) ?? 0;
+        } else if (key.is_word("MODSEQ")) {
+            if (val.items().len > 0) f.modseq = val.items()[0].number();
+        } else if (key.is_word("ENVELOPE")) {
+            Envelope env = try parse_envelope(alloc, &val);
+            f.envelope = some(env);
+        } else if (key.is_word("BODYSTRUCTURE") || key.is_word("BODY") && val.is_list()) {
+            mut List<BodyPart> parts = lists.create<BodyPart>(alloc);
+            try flatten_body(alloc, &mut parts, &val, "", 0, true);
+            f.structure = parts.take_items() catch return err(MailError.OutOfMemory);
+        } else if (key.is_word("EMAILID") || key.is_word("X-GM-MSGID")) {
+            f.email_id = try id_text(alloc, &val);
+        } else if (key.is_word("THREADID") || key.is_word("X-GM-THRID")) {
+            f.thread_id = try id_text(alloc, &val);
+        } else if (string.find_byte(k, '[').is_some() || key.is_word("RFC822") || key.is_word("RFC822.HEADER") || key.is_word("RFC822.TEXT")) {
+            sections.push(Section { name: k, data: val.text() }) catch return err(MailError.OutOfMemory);
+        }
+    }
+    f.sections = sections.take_items() catch return err(MailError.OutOfMemory);
+    return ok(f);
+}
+
+/// The text of an object id: `(M6d99ac3275bb4e)` (RFC 8474) or a bare Gmail number.
+Result<string, MailError> id_text(mut Allocator alloc, Value* v) {
+    if (v.is_list()) {
+        if (v.items().len == 0) return ok("");
+        return id_text(alloc, &v.items()[0]);
+    }
+    match (*v) {
+        Value.Number => return mail.dup(alloc, number_text(v)),
+        else => return ok(v.text()),
+    }
+}
+
+/// Decodes header text from an envelope string.
+Result<string, MailError> decode_text(mut Allocator alloc, Value* v) {
+    string raw = v.text();
+    if (!string.contains(raw, "=?") && string.utf8_valid(raw)) return ok(raw);
+    mut StringBuilder sb = builder.create(ctx.allocator);
+    defer sb.destroy();
+    try encoding.decode_header(&mut sb, raw);
+    return mail.dup(alloc, sb.view());
+}
+
+Result<Address[], MailError> parse_addresses(mut Allocator alloc, Value* v) {
+    mut List<Address> out = lists.create<Address>(alloc);
+    for (a in v.items()) {
+        Value[] f = a.items();
+        if (f.len < 4) continue;
+        // Group start / end markers have a NIL host.
+        if (f[3].is_nil()) continue;
+        string name = try decode_text(alloc, &f[0]);
+        mut StringBuilder sb = builder.create(ctx.allocator);
+        defer sb.destroy();
+        sb.append(f[2].text()) catch return err(MailError.OutOfMemory);
+        sb.append("@") catch return err(MailError.OutOfMemory);
+        sb.append(f[3].text()) catch return err(MailError.OutOfMemory);
+        string addr = try mail.dup(alloc, sb.view());
+        out.push(Address { name: name, addr: addr }) catch return err(MailError.OutOfMemory);
+    }
+    Address[] items = out.take_items() catch return err(MailError.OutOfMemory);
+    return ok(items);
+}
+
+/// Parses an `ENVELOPE` list.
+pub Result<Envelope, MailError> parse_envelope(mut Allocator alloc, Value* v) {
+    Value[] f = v.items();
+    if (f.len < 10) return err(MailError.Protocol);
+    return ok(Envelope {
+        date: f[0].text(),
+        subject: try decode_text(alloc, &f[1]),
+        from: try parse_addresses(alloc, &f[2]),
+        sender: try parse_addresses(alloc, &f[3]),
+        reply_to: try parse_addresses(alloc, &f[4]),
+        to: try parse_addresses(alloc, &f[5]),
+        cc: try parse_addresses(alloc, &f[6]),
+        bcc: try parse_addresses(alloc, &f[7]),
+        in_reply_to: f[8].text(),
+        message_id: f[9].text(),
+    });
+}
+
+/// Builds a structured header value (`; name="value"; ...`) from a body parameter list, so
+/// `mime.param` can decode RFC 2231 and RFC 2047 forms.
+Result<string, MailError> params_text(mut Allocator alloc, Value* v) {
+    Value[] p = v.items();
+    if (p.len == 0) return ok("");
+    mut StringBuilder sb = builder.create(alloc);
+    mut usize i = 0;
+    while (i + 1 < p.len) {
+        string k = p[i].text();
+        string val = p[i + 1].text();
+        sb.append("; ") catch return err(MailError.OutOfMemory);
+        sb.append(k) catch return err(MailError.OutOfMemory);
+        sb.append("=") catch return err(MailError.OutOfMemory);
+        if (string.ends_with(k, "*")) {
+            sb.append(val) catch return err(MailError.OutOfMemory);
+        } else {
+            sb.append("\"") catch return err(MailError.OutOfMemory);
+            for (c in val) {
+                if (c == '"' || c == '\\') sb.append_byte('\\') catch return err(MailError.OutOfMemory);
+                sb.append_byte(c) catch return err(MailError.OutOfMemory);
+            }
+            sb.append("\"") catch return err(MailError.OutOfMemory);
+        }
+        i += 2;
+    }
+    return ok(sb.finish());
+}
+
+Result<string, MailError> lower(mut Allocator alloc, string s) {
+    mut bool has_upper = false;
+    for (c in s) {
+        if (c >= 'A' && c <= 'Z') has_upper = true;
+    }
+    if (!has_upper) return ok(s);
+    mut u8[] out = mem.alloc_slice<u8>(alloc, s.len) catch return err(MailError.OutOfMemory);
+    for (i, c in s) { out[i] = string.ascii_lower(c); }
+    return ok(string.from_bytes(out));
+}
+
+Result<string, MailError> child_section(mut Allocator alloc, string prefix, usize n) {
+    mut StringBuilder sb = builder.create(alloc);
+    if (prefix.len > 0) {
+        sb.append(prefix) catch return err(MailError.OutOfMemory);
+        sb.append(".") catch return err(MailError.OutOfMemory);
+    }
+    mut u8[32] num = [];
+    sb.append(wire.u64_text(n as u64, &mut num)) catch return err(MailError.OutOfMemory);
+    return ok(sb.finish());
+}
+
+/// Appends `v` (a body structure) and its descendants to `out`. `section` is this part's number;
+/// `top` marks the outermost body of a message, whose single part is section `prefix.1`.
+Status<MailError> flatten_body(mut Allocator alloc, mut List<BodyPart>* out, Value* v, string section, usize depth, bool top) {
+    Value[] f = v.items();
+    if (f.len == 0 || depth > 32) return Status.Ok;
+    if (f[0].is_list()) {
+        // multipart: (child)(child)... "subtype" [params disposition language location]
+        mut usize n = 0;
+        while (n < f.len && f[n].is_list()) { n += 1; }
+        mut BodyPart bp = BodyPart { section: section, depth: depth, media_type: "multipart" };
+        if (n < f.len) bp.subtype = try lower(alloc, f[n].text());
+        if (n + 2 < f.len) try apply_disposition(alloc, &mut bp, &f[n + 2]);
+        out.push(bp) catch return Status.Err { error: MailError.OutOfMemory };
+        for (k in 0..n) {
+            string sec = try child_section(alloc, section, k + 1);
+            try flatten_body(alloc, out, &f[k], sec, depth + 1, false);
+        }
+        return Status.Ok;
+    }
+    if (f.len < 7) return Status.Err { error: MailError.Protocol };
+    mut string sec = section;
+    if (top) sec = try child_section(alloc, section, 1);
+    string params = try params_text(alloc, &f[2]);
+    mut BodyPart bp = BodyPart {
+        section: sec,
+        depth: depth,
+        media_type: try lower(alloc, f[0].text()),
+        subtype: try lower(alloc, f[1].text()),
+        charset: try mime.param(alloc, params, "charset"),
+        filename: try mime.param(alloc, params, "name"),
+        id: f[3].text(),
+        description: try decode_text(alloc, &f[4]),
+        encoding: encoding.parse_transfer_encoding(f[5].text()),
+        size: f[6].number(),
+    };
+    mut usize next = 7;
+    if (bp.media_type == "text" && f.len > 7) {
+        bp.lines = f[7].number();
+        next = 8;
+    } else if (bp.media_type == "message" && (bp.subtype == "rfc822" || bp.subtype == "global") && f.len > 9) {
+        // envelope, body, lines
+        bp.lines = f[9].number();
+        next = 10;
+        out.push(bp) catch return Status.Err { error: MailError.OutOfMemory };
+        usize at = out.len() - 1;
+        try flatten_body(alloc, out, &f[8], sec, depth + 1, true);
+        // Disposition comes after md5 in the extension data.
+        if (next + 1 < f.len) {
+            if (mut BodyPart* me = out.get_mut(at)) {
+                try apply_disposition(alloc, me, &f[next + 1]);
+            }
+        }
+        return Status.Ok;
+    }
+    // Extension data: md5, disposition, language, location.
+    if (next + 1 < f.len) try apply_disposition(alloc, &mut bp, &f[next + 1]);
+    out.push(bp) catch return Status.Err { error: MailError.OutOfMemory };
+    return Status.Ok;
+}
+
+/// Applies a `("attachment" ("filename" "x.pdf"))` disposition to `bp`.
+Status<MailError> apply_disposition(mut Allocator alloc, mut BodyPart* bp, Value* v) {
+    Value[] d = v.items();
+    if (d.len == 0) return Status.Ok;
+    if (string.eq_ignore_ascii_case(d[0].text(), "attachment")) bp.disposition = Disposition.Attachment;
+    if (string.eq_ignore_ascii_case(d[0].text(), "inline")) bp.disposition = Disposition.Inline;
+    if (d.len > 1) {
+        string params = try params_text(alloc, &d[1]);
+        string name = try mime.param(alloc, params, "filename");
+        if (name.len > 0) bp.filename = name;
+    }
+    return Status.Ok;
+}
+
+import std.mem.heap_allocator.HeapAllocator;
+
+test "FETCH with envelope, flags, body structure and sections" {
+    mut HeapAllocator heap = HeapAllocator {};
+    mut ArenaAllocator arena = ArenaAllocator { child: &mut heap };
+    defer arena.destroy();
+    string raw = "* 12 FETCH (UID 4827 FLAGS (\\Seen $Important) RFC822.SIZE 4286 MODSEQ (12121231000) INTERNALDATE \"17-Jul-1996 02:44:25 -0700\" ENVELOPE (\"Wed, 17 Jul 1996 02:23:25 -0700 (PDT)\" \"=?UTF-8?Q?Caf=C3=A9?= plans\" ((\"Terry Gray\" NIL \"gray\" \"cac.washington.edu\")) ((\"Terry Gray\" NIL \"gray\" \"cac.washington.edu\")) NIL ((NIL NIL \"imap\" \"cac.washington.edu\")) ((NIL NIL \"minutes\" \"CNRI.Reston.VA.US\")(\"John Klensin\" NIL \"KLENSIN\" \"MIT.EDU\")) NIL NIL \"<B27397-0100000@cac.washington.edu>\") BODYSTRUCTURE ((\"TEXT\" \"PLAIN\" (\"CHARSET\" \"US-ASCII\") NIL NIL \"7BIT\" 1152 23)(\"APPLICATION\" \"PDF\" (\"NAME\" \"a.pdf\") \"<id1>\" NIL \"BASE64\" 4554 NIL (\"ATTACHMENT\" (\"FILENAME*\" \"UTF-8''r%C3%A9sum%C3%A9.pdf\")) NIL) \"MIXED\" (\"BOUNDARY\" \"x\") NIL NIL) BODY[HEADER.FIELDS (SUBJECT)] {16}\r\nSubject: hello\r\n EMAILID (M6d99ac3275bb4e))";
+    Response r = wire.parse_response(&mut arena, raw).unwrap();
+    Value[] items = r.data_items();
+    FetchItem f = parse_fetch(&mut arena, items[0].number() as u32, &items[2]).unwrap();
+    assert_eq(f.seq, 12 as u32);
+    assert_eq(f.uid, 4827 as u32);
+    assert(f.has_flag("\\seen") && f.has_flag("$Important"));
+    assert_eq(f.size, 4286 as u64);
+    assert_eq(f.modseq, 12121231000 as u64);
+    assert_eq(f.internal_date, 837596665 as i64);
+    assert_eq(f.email_id, "M6d99ac3275bb4e");
+    Envelope env = f.envelope.unwrap();
+    assert_eq(env.subject, "Café plans");
+    assert_eq(env.from[0].name, "Terry Gray");
+    assert_eq(env.from[0].addr, "gray@cac.washington.edu");
+    assert_eq(env.cc.len, 2 as usize);
+    assert_eq(env.message_id, "<B27397-0100000@cac.washington.edu>");
+    assert_eq(f.structure.len, 3 as usize);
+    assert_eq(f.structure[0].subtype, "mixed");
+    assert_eq(f.structure[1].section, "1");
+    assert_eq(f.structure[1].charset, "US-ASCII");
+    assert_eq(f.structure[1].lines, 23 as u64);
+    assert_eq(f.structure[2].section, "2");
+    assert_eq(f.structure[2].filename, "résumé.pdf");
+    assert(f.structure[2].is_attachment());
+    assert(f.structure[2].encoding == TransferEncoding.Base64);
+    assert_eq(f.section("BODY[HEADER.FIELDS (SUBJECT)]").unwrap(), "Subject: hello\r\n");
+}
+
+test "single-part and nested message body structures get RFC section numbers" {
+    mut HeapAllocator heap = HeapAllocator {};
+    mut ArenaAllocator arena = ArenaAllocator { child: &mut heap };
+    defer arena.destroy();
+    Value[] one = wire.parse_values(&mut arena, "(\"text\" \"plain\" NIL NIL NIL \"quoted-printable\" 10 1)").unwrap();
+    mut List<BodyPart> parts = lists.create<BodyPart>(&mut arena);
+    flatten_body(&mut arena, &mut parts, &one[0], "", 0, true).unwrap();
+    assert_eq(parts.len(), 1 as usize);
+    BodyPart[] ps = parts.items();
+    assert_eq(ps[0].section, "1");
+    assert(ps[0].encoding == TransferEncoding.QuotedPrintable);
+
+    Value[] nested = wire.parse_values(&mut arena, "((\"text\" \"plain\" NIL NIL NIL \"7bit\" 1 1)(\"message\" \"rfc822\" NIL NIL NIL \"7bit\" 100 (NIL \"inner\" NIL NIL NIL NIL NIL NIL NIL NIL) ((\"text\" \"plain\" NIL NIL NIL \"7bit\" 1 1)(\"image\" \"png\" NIL NIL NIL \"base64\" 9) \"mixed\") 5) \"mixed\")").unwrap();
+    mut List<BodyPart> np = lists.create<BodyPart>(&mut arena);
+    flatten_body(&mut arena, &mut np, &nested[0], "", 0, true).unwrap();
+    BodyPart[] n = np.items();
+    assert_eq(n.len, 6 as usize);
+    assert_eq(n[1].section, "1");
+    assert_eq(n[2].section, "2");
+    assert_eq(n[3].section, "2");
+    assert_eq(n[3].media_type, "multipart");
+    assert_eq(n[4].section, "2.1");
+    assert_eq(n[5].section, "2.2");
+}
+
+test "malformed FETCH data is rejected or skipped, never crashes" {
+    mut HeapAllocator heap = HeapAllocator {};
+    mut ArenaAllocator arena = ArenaAllocator { child: &mut heap };
+    defer arena.destroy();
+    Value[] v = wire.parse_values(&mut arena, "(UID FLAGS ENVELOPE (1 2) BODYSTRUCTURE (\"a\") X)").unwrap();
+    var f = parse_fetch(&mut arena, 1, &v[0]);
+    assert(f.is_err() || f.is_ok());
+    Value[] empty = wire.parse_values(&mut arena, "()").unwrap();
+    FetchItem e = parse_fetch(&mut arena, 1, &empty[0]).unwrap();
+    assert_eq(e.uid, 0 as u32);
+}
