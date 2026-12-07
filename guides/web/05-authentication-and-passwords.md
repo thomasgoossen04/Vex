@@ -13,7 +13,7 @@ sequenceDiagram
     S->>DB: Lookup User by username
     S->>S: auth.verify_password(password, user.password_hash)
     S->>DB: auth.create_session(tx, user.id, role)
-    S->>B: 200 OK + Set-Cookie: wb_session=<opaque>; HttpOnly; Secure; SameSite=Lax
+    S->>B: 200 OK + Set-Cookie: wb_session=<opaque>#59; HttpOnly#59; Secure#59; SameSite=Lax
     B->>S: GET /api/me (Cookie: wb_session=<opaque>)
     S->>DB: auth.get_session(tx, sid) -> Principal
     S->>B: 200 OK { subject, role }

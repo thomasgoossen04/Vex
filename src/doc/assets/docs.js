@@ -123,6 +123,7 @@
     }
     document.title = page.dataset.title ? `${page.dataset.title} · ${baseTitle}` : baseTitle;
     buildToc(page);
+    renderMermaid(page);
   }
 
   function flash(el) {
@@ -346,33 +347,55 @@
     }
   });
 
-  let mermaidLoading = false;
-  function renderMermaid(root) {
-    if (!root) return;
-    const nodes = Array.from(root.querySelectorAll("pre.mermaid:not([data-processed])"));
-    if (!nodes.length) return;
-    if (window.mermaid) {
-      window.mermaid.run({ nodes }).catch(() => {});
-      return;
+  // ---------- diagrams ----------
+  let mermaidLoading;
+  let diagramId = 0;
+  function loadMermaid() {
+    if (!mermaidLoading) {
+      mermaidLoading = new Promise((resolve, reject) => {
+        const script = document.createElement("script");
+        script.src = "https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.min.js";
+        script.onload = () => resolve(window.mermaid);
+        script.onerror = () => {
+          script.remove();
+          reject();
+        };
+        document.head.appendChild(script);
+      }).then((mermaid) => {
+        const theme = document.documentElement.dataset.theme
+          || (matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light");
+        mermaid.initialize({
+          startOnLoad: false,
+          suppressErrorRendering: true,
+          theme: theme === "dark" ? "dark" : "default",
+        });
+        return mermaid;
+      }).catch(() => {
+        mermaidLoading = undefined;
+      });
     }
-    if (mermaidLoading) return;
-    mermaidLoading = true;
-    const s = document.createElement("script");
-    s.src = "https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.min.js";
-    s.onload = () => {
-      if (!window.mermaid) return;
-      const dark = document.documentElement.getAttribute("data-theme") === "dark";
-      window.mermaid.initialize({ startOnLoad: false, theme: dark ? "dark" : "default" });
-      const active = document.querySelector(".page.active");
-      renderMermaid(active || document);
-    };
-    document.head.appendChild(s);
+    return mermaidLoading;
   }
 
-  window.addEventListener("hashchange", () => {
-    setTimeout(() => renderMermaid(document.querySelector(".page.active")), 0);
-  });
+  async function renderMermaid(page) {
+    const nodes = $$("pre.mermaid:not([data-processed])", page);
+    if (!nodes.length) return;
+    const mermaid = await loadMermaid();
+    if (!mermaid) return;
+    for (const node of nodes) {
+      if (current !== page) break;
+      if (node.hasAttribute("data-processed")) continue;
+      node.setAttribute("data-processed", "true");
+      try {
+        // Mermaid measures the SVG in the document body, even if the user switches pages.
+        const { svg, bindFunctions } = await mermaid.render(`vex-diagram-${++diagramId}`, node.textContent);
+        node.innerHTML = svg;
+        bindFunctions?.(node);
+      } catch {
+        // Keep the original diagram text if Mermaid cannot render it.
+      }
+    }
+  }
 
   route();
-  renderMermaid(document.querySelector(".page.active"));
 })();
