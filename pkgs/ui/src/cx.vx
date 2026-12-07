@@ -103,6 +103,8 @@ pub struct FrameKey {
     pub Key key;
     pub Modifiers mods;
     pub bool repeat;
+    /// Number of text input events that arrived before this key in the current frame.
+    pub usize text_before;
 }
 
 /// Per-window UI context owning the frame arena, theme, input state, hit table, and animations.
@@ -157,6 +159,8 @@ pub struct Cx {
     // Current frame's keyboard & text events
     List<FrameKey> frame_keys;
     List<u32> frame_chars;
+    ElementId web_edit_id;
+    StringBuilder web_edit_value;
     // Pending actions to deliver to `View.on_action`
     List<Action> pending_actions;
     // Persistent animated values
@@ -176,6 +180,7 @@ pub Cx Cx.create(mut Allocator alloc, Theme theme) {
         hit_text_buf: list.create<u8>(alloc),
         frame_keys: list.create<FrameKey>(alloc),
         frame_chars: list.create<u32>(alloc),
+        web_edit_value: builder.create(alloc),
         pending_actions: list.create<Action>(alloc),
         anims: list.create<AnimEntry>(alloc),
     };
@@ -187,6 +192,7 @@ pub void destroy(mut Cx* self) {
     self.hit_text_buf.destroy();
     self.frame_keys.destroy();
     self.frame_chars.destroy();
+    self.web_edit_value.destroy();
     self.pending_actions.destroy();
     self.anims.destroy();
     self.frame_arena.destroy();
@@ -524,6 +530,8 @@ pub void process_events(mut Cx* self, UiEvent[] events) {
     self.right_clicked_id = 0 as ElementId;
     self.frame_keys.clear();
     self.frame_chars.clear();
+    self.web_edit_id = 0 as ElementId;
+    self.web_edit_value.clear();
 
     for (ev in events) {
         self.needs_redraw = true;
@@ -619,7 +627,7 @@ pub void process_events(mut Cx* self, UiEvent[] events) {
             UiEvent.KeyDown { key, mods, repeat } => {
                 if (key == Key.Tab) {
                     cycle_focus(self, mods.shift);
-                    _ = self.frame_keys.push(FrameKey { key: key, mods: mods, repeat: repeat });
+                    _ = self.frame_keys.push(FrameKey { key: key, mods: mods, repeat: repeat, text_before: self.frame_chars.len() });
                 } else if ((self.focused_id as u64) == 0 && (self.text_sel_anchor_id as u64) != 0 && (mods.ctrl || mods.super_key) && (key == Key.C || key == Key.A)) {
                     if (key == Key.A) {
                         mut ElementId first_id = 0 as ElementId;
@@ -691,9 +699,14 @@ pub void process_events(mut Cx* self, UiEvent[] events) {
                         }
                     }
                     if (!matched_shortcut) {
-                        _ = self.frame_keys.push(FrameKey { key: key, mods: mods, repeat: repeat });
+                        _ = self.frame_keys.push(FrameKey { key: key, mods: mods, repeat: repeat, text_before: self.frame_chars.len() });
                     }
                 }
+            },
+            UiEvent.WebTextEdit { id, value } => {
+                self.web_edit_id = id;
+                self.web_edit_value.clear();
+                _ = self.web_edit_value.append(value);
             },
             UiEvent.TextInput { codepoint } => {
                 _ = self.frame_chars.push(codepoint);
@@ -748,6 +761,15 @@ pub usize text_input_count(Cx* self) {
 /// Text codepoint at index `i`.
 pub u32 text_input_at(Cx* self, usize i) {
     return self.frame_chars.items()[i];
+}
+
+/// Read the browser-native input value edited this frame, if it belongs to `id`.
+@view
+pub Option<string> web_text_edit(Cx* self, ElementId id) {
+    if ((id as u64) != 0 && (self.web_edit_id as u64) == (id as u64)) {
+        return some(self.web_edit_value.view());
+    }
+    return none();
 }
 
 /// Number of pending actions queued for `View.on_action`.

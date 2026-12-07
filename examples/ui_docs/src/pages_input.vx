@@ -158,3 +158,21 @@ pub mut Element* toggle_group(mut Demo* d, mut Cx* cx) {
         ]),
     ]);
 }
+
+/// Text area page.
+pub mut Element* text_area(mut Demo* d, mut Cx* cx) {
+    _ = cx;
+    return ui.column().full_width().gap(16.0).children([
+        doc.page("Components", "Text Area", "An editable, scrolling field for multiline plain text."),
+        doc.demo("text-area-basic", &mut d.tabs[29], ui.column().full_width().max_width(480.0).child(
+            uic.field("Notes", "", uic.text_area(&mut d.notes, 140.0))
+        )),
+        doc.section("API Reference"),
+        doc.props_table([
+            p("state", "mut TextArea*", "required", "Created with TextArea.create or TextArea.with_text."),
+            p("height", "f32", "required", "Viewport height in logical pixels."),
+            p("state.text()", "string", "", "Borrow the current text until the next edit."),
+            p(".changed()", "bool", "", "True when the user changes the text."),
+        ]),
+    ]);
+}

@@ -1,0 +1,409 @@
+/// Plain-text multiline editing for forms and compose screens.
+module uic.text_area;
+
+import std.collections.list;
+import std.collections.list.List;
+import std.core.Option;
+import std.core.none;
+import std.core.some;
+import std.math;
+import std.mem.Allocator;
+import std.string;
+import std.string.builder;
+import std.string.builder.StringBuilder;
+import ui.clipboard;
+import ui.cx;
+import ui.cx.Cx;
+import ui.element.Element;
+import ui.event.CursorIcon;
+import ui.event.ElementId;
+import ui.event.Key;
+import ui.font;
+import ui.geom.Rect;
+import ui.style.Overflow;
+import ui.style.Visual;
+import ui.theme.Theme;
+
+/// View-owned text area state. Keep it across frames and call `.destroy()` when finished.
+pub struct TextArea {
+    ElementId id;
+    StringBuilder buffer;
+    string hint;
+    usize cursor;
+    usize anchor;
+    bool wrap_end;
+    Option<f32> preferred_x;
+}
+
+/// Create an empty text area with a stable id.
+pub TextArea TextArea.create(mut Allocator alloc, string id_name) {
+    return TextArea { id: ElementId.from_str(id_name), buffer: builder.create(alloc) };
+}
+
+/// Create a text area with initial content.
+pub TextArea TextArea.with_text(mut Allocator alloc, string id_name, string initial) {
+    mut TextArea area = TextArea.create(alloc, id_name);
+    area.set_text(initial);
+    return area;
+}
+
+/// Set the hint shown when the text area is empty.
+pub TextArea placeholder(TextArea self, string hint) {
+    mut TextArea area = self;
+    area.hint = hint;
+    return area;
+}
+
+/// Borrow the current text until the next edit or destroy.
+@view
+pub string text(TextArea* self) {
+    return string.from_bytes(string.as_bytes(self.buffer.view()));
+}
+
+/// Replace the contents, collapse selection, and move the caret to the end.
+/// CRLF and CR are normalized to LF.
+pub void set_text(mut TextArea* self, string value) {
+    self.buffer.clear();
+    append_normalized(&mut self.buffer, value);
+    self.cursor = self.buffer.len();
+    self.anchor = self.cursor;
+    self.wrap_end = false;
+    self.preferred_x = none();
+}
+
+/// Release the text buffer owned by this state.
+pub void destroy(mut TextArea* self) {
+    self.buffer.destroy();
+}
+
+/// Append text using LF line endings on every backend.
+void append_normalized(mut StringBuilder* dest, string value) {
+    mut usize start = 0;
+    for (i in 0..value.len) {
+        if (value[i] != '\r') { continue; }
+        _ = dest.append(string.slice(value, start, i));
+        if (i + 1 == value.len || value[i + 1] != '\n') { _ = dest.append_byte('\n'); }
+        start = i + 1;
+    }
+    _ = dest.append(string.slice(value, start, value.len));
+}
+
+/// Replace a selection or an adjacent character using temporary storage for the old suffix.
+bool replace(mut TextArea* area, usize lo, usize hi, string value) {
+    if (string.slice(area.buffer.view(), lo, hi) == value) {
+        area.cursor = hi;
+        area.anchor = hi;
+        return false;
+    }
+    mut StringBuilder next = builder.create(ctx.allocator);
+    defer next.destroy();
+    string old = area.buffer.view();
+    _ = next.append(string.slice(old, 0, lo));
+    append_normalized(&mut next, value);
+    usize cursor = next.len();
+    _ = next.append(string.slice(old, hi, old.len));
+    area.cursor = cursor;
+    area.anchor = cursor;
+    area.wrap_end = false;
+    area.preferred_x = none();
+    area.buffer.clear();
+    _ = area.buffer.append(next.view());
+    return true;
+}
+
+/// The next UTF-8 character boundary, or the end of the buffer.
+usize next_char(string text, usize at) {
+    if (at == text.len) { return at; }
+    mut usize i = at + 1;
+    while (i < text.len && (text[i] & 0xC0) == 0x80) { i += 1; }
+    return i;
+}
+
+/// The previous UTF-8 character boundary, or the start of the buffer.
+usize prev_char(string text, usize at) {
+    if (at == 0) { return 0; }
+    mut usize i = at - 1;
+    while (i > 0 && (text[i] & 0xC0) == 0x80) { i -= 1; }
+    return i;
+}
+
+/// Byte range of a visible line, excluding its hard line break if present.
+struct Line {
+    usize start;
+    usize end;
+}
+
+/// Return the selected byte range in document order.
+Line selection(TextArea* area) {
+    if (area.cursor < area.anchor) {
+        return Line { start: area.cursor, end: area.anchor };
+    }
+    return Line { start: area.anchor, end: area.cursor };
+}
+
+/// Compute wrapped lines without splitting UTF-8 characters. Prefer breaks after spaces.
+void wrap_lines(string text, f32 size, f32 width, mut List<Line>* lines) {
+    mut usize start = 0;
+    mut usize at = 0;
+    mut usize after_space = 0;
+    mut f32 x = 0.0;
+    while (at < text.len) {
+        if (text[at] == '\n') {
+            _ = lines.push(Line { start: start, end: at });
+            at += 1;
+            start = at;
+            after_space = at;
+            x = 0.0;
+            continue;
+        }
+        usize next = next_char(text, at);
+        f32 advance = font.measure_text(string.slice(text, at, next), size).width;
+        if (x + advance > width && at > start) {
+            mut usize end = at;
+            if (after_space > start) { end = after_space; }
+            _ = lines.push(Line { start: start, end: end });
+            start = end;
+            at = end;
+            after_space = end;
+            x = 0.0;
+            continue;
+        }
+        x += advance;
+        if (text[at] == ' ') { after_space = next; }
+        at = next;
+    }
+    _ = lines.push(Line { start: start, end: text.len });
+}
+
+/// Find the visual line containing a caret, including either side of a soft wrap.
+usize line_at(Line[] lines, usize cursor, bool wrap_end) {
+    for (i in 1..lines.len) {
+        if (lines[i].start > cursor || (wrap_end && lines[i].start == cursor)) { return i - 1; }
+    }
+    return lines.len - 1;
+}
+
+/// Whether a caret is at the end of one visual row and the start of the next.
+bool at_wrap(Line[] lines, usize row, usize cursor) {
+    return row + 1 < lines.len && lines[row + 1].start == cursor && lines[row].end == cursor;
+}
+
+/// Map an x position to a UTF-8 character boundary on this line.
+usize hit_column(string text, Line line, f32 size, f32 x) {
+    mut f32 left = 0.0;
+    mut usize at = line.start;
+    while (at < line.end) {
+        usize next = next_char(text, at);
+        f32 advance = font.measure_text(string.slice(text, at, next), size).width;
+        if (x < left + advance * 0.5) { return at; }
+        left += advance;
+        at = next;
+    }
+    return line.end;
+}
+
+/// Apply native editing keys. Rebuild wrapping before the next navigation after an edit.
+bool edit_key(mut TextArea* area, mut Cx* c, cx.FrameKey press, Line[] lines, f32 size) {
+    Line sel = selection(area);
+    mut usize lo = sel.start;
+    mut usize hi = sel.end;
+    bool selected = lo != hi;
+    Key key = press.key;
+    if (press.mods.ctrl || press.mods.super_key) {
+        if (key == Key.A) {
+            area.anchor = 0;
+            area.cursor = area.buffer.len();
+            area.wrap_end = false;
+        } else if (selected && (key == Key.C || key == Key.X)) {
+            clipboard.set_text(string.slice(area.buffer.view(), lo, hi));
+            if (key == Key.X) { return replace(area, lo, hi, ""); }
+        } else if (key == Key.V) {
+            string pasted = clipboard.get_text(&mut c.frame_arena);
+            if (pasted.len > 0) { return replace(area, lo, hi, pasted); }
+        }
+        area.preferred_x = none();
+        return false;
+    }
+
+    if (key == Key.Enter) { return replace(area, lo, hi, "\n"); }
+    if (key == Key.Backspace) {
+        if (!selected) { lo = prev_char(area.buffer.view(), lo); }
+        return replace(area, lo, hi, "");
+    }
+    if (key == Key.Delete) {
+        if (!selected) { hi = next_char(area.buffer.view(), hi); }
+        return replace(area, lo, hi, "");
+    }
+
+    usize row = line_at(lines, area.cursor, area.wrap_end);
+    Line line = lines[row];
+    bool extend = press.mods.shift;
+    if (key == Key.Left) {
+        if (selected && !extend) { area.cursor = lo; area.wrap_end = false; }
+        else if (!area.wrap_end && row > 0 && at_wrap(lines, row - 1, area.cursor)) { area.wrap_end = true; }
+        else { area.cursor = prev_char(area.buffer.view(), area.cursor); area.wrap_end = false; }
+    } else if (key == Key.Right) {
+        if (selected && !extend) { area.cursor = hi; }
+        else if (!area.wrap_end) { area.cursor = next_char(area.buffer.view(), area.cursor); }
+        area.wrap_end = false;
+    } else if (key == Key.Home) {
+        area.cursor = line.start;
+        area.wrap_end = false;
+    } else if (key == Key.End) {
+        area.cursor = line.end;
+        area.wrap_end = at_wrap(lines, row, line.end);
+    } else if (key == Key.Up || key == Key.Down) {
+        bool up = key == Key.Up;
+        bool can_move = (up && row > 0) || (!up && row + 1 < lines.len);
+        if (can_move) {
+            string text = area.buffer.view();
+            f32 x = area.preferred_x.unwrap_or(font.measure_text(string.slice(text, line.start, area.cursor), size).width);
+            mut usize target = row + 1;
+            if (up) { target = row - 1; }
+            usize cursor = hit_column(text, lines[target], size, x);
+            area.cursor = cursor;
+            area.wrap_end = at_wrap(lines, target, cursor);
+            area.preferred_x = some(x);
+        }
+    } else {
+        return false;
+    }
+
+    if (key != Key.Up && key != Key.Down) { area.preferred_x = none(); }
+    if (!extend) { area.anchor = area.cursor; }
+    return false;
+}
+
+/// Insert one contiguous batch of text input before applying the next editing key.
+bool insert_typed(mut TextArea* area, Cx* c, usize from, usize to) {
+    if (from == to) { return false; }
+    mut StringBuilder typed = builder.create(ctx.allocator);
+    defer typed.destroy();
+    for (i in from..to) {
+        u32 cp = c.text_input_at(i);
+        if (cp >= 32 && cp != 127) { _ = typed.append_codepoint(cp); }
+    }
+    if (typed.is_empty()) { return false; }
+    Line sel = selection(area);
+    return replace(area, sel.start, sel.end, typed.view());
+}
+
+/// Build a themed multiline text input. `height` is the viewport height in logical pixels.
+/// The returned element reports user edits through `.changed()`.
+pub mut Element* render(mut TextArea* area, f32 height) {
+    mut Cx* c = cx.current();
+    Theme* theme = c.theme();
+    f32 size = theme.text_size;
+    f32 line_height = font.measure_text("", size).height;
+    f32 pad = 10.0;
+    f32 viewport = math.max_f(height, line_height + 2.0 * pad);
+    mut Element* el = cx.column().element_id(area.id).full_width().height(viewport)
+        .padding(pad).rounded(theme.corner_radius).background(theme.surface).border(1.0, theme.border)
+        .cursor(CursorIcon.Text).focusable().focused_style(Visual.new().with_border(theme.accent));
+    c.apply_interaction(el);
+
+    if (c.css_motion) {
+        Option<string> value = c.web_text_edit(area.id);
+        if (value.is_some() && area.buffer.view() != value.unwrap()) {
+            area.set_text(value.unwrap());
+            el.was_changed = true;
+        }
+        _ = el.text_color(theme.text).text_size(size);
+        el.web_text = some(frame_copy(c, area.buffer.view()));
+        el.web_placeholder = area.hint;
+        return el;
+    }
+
+    _ = el.selectable(false);
+    el.style.overflow = Overflow.Scroll;
+    ElementId scroll_id = area.id.child_index(997);
+    Rect rect = c.rect_of(area.id).unwrap_or(Rect.new(0.0, 0.0, c.viewport_w, viewport));
+    f32 width = math.max_f(1.0, rect.width - 2.0 * pad - 6.0);
+    mut List<Line> lines = list.create<Line>(ctx.allocator);
+    defer lines.destroy();
+    wrap_lines(area.buffer.view(), size, width, &mut lines);
+    mut f32 scroll = c.get_state(scroll_id, 0.0);
+
+    bool pressed = (c.just_pressed_id as u64) == (area.id as u64);
+    if (el.is_focused && (pressed || el.is_pressed)) {
+        f32 y = math.max_f(0.0, c.mouse_pos.y - rect.y - pad + scroll);
+        usize row = math.min_f(y / line_height, (lines.len() - 1) as f32) as usize;
+        area.cursor = hit_column(area.buffer.view(), lines.items()[row], size, c.mouse_pos.x - rect.x - pad);
+        area.wrap_end = at_wrap(lines.items(), row, area.cursor);
+        if (pressed && !c.mouse_mods.shift) { area.anchor = area.cursor; }
+        area.preferred_x = none();
+    }
+    if (el.is_focused) {
+        mut usize from = 0;
+        for (i in 0..c.key_count()) {
+            cx.FrameKey key = c.key_at(i);
+            if (insert_typed(area, c, from, key.text_before)) {
+                el.was_changed = true;
+                lines.clear();
+                wrap_lines(area.buffer.view(), size, width, &mut lines);
+            }
+            from = key.text_before;
+            if (edit_key(area, c, key, lines.items(), size)) {
+                el.was_changed = true;
+                lines.clear();
+                wrap_lines(area.buffer.view(), size, width, &mut lines);
+            }
+        }
+        if (insert_typed(area, c, from, c.text_input_count())) {
+            el.was_changed = true;
+            lines.clear();
+            wrap_lines(area.buffer.view(), size, width, &mut lines);
+        }
+    }
+
+    usize active_row = line_at(lines.items(), area.cursor, area.wrap_end);
+    f32 text_height = (lines.len() as f32) * line_height;
+    f32 visible_height = viewport - pad * 2.0;
+    if (el.is_focused && (pressed || el.is_pressed || c.key_count() > 0 || el.was_changed)) {
+        f32 caret_top = (active_row as f32) * line_height;
+        scroll = math.clamp_f(scroll, math.max_f(0.0, caret_top + line_height - visible_height), caret_top);
+    }
+    scroll = math.clamp_f(scroll, 0.0, math.max_f(0.0, text_height - visible_height));
+    c.set_state(scroll_id, scroll);
+    el.scroll_offset_y = scroll;
+
+    string text = frame_copy(c, area.buffer.view());
+    mut Element* content = cx.div().full_width().height(text_height);
+    if (text.len == 0 && area.hint.len > 0) {
+        _ = content.child(cx.label(area.hint).text_color(theme.text_muted).absolute(0.0, 0.0));
+    }
+    Line sel = selection(area);
+    usize lo = sel.start;
+    usize hi = sel.end;
+    for (i in 0..lines.len()) {
+        Line line = lines.items()[i];
+        f32 y = (i as f32) * line_height;
+        if (y + line_height < scroll || y > scroll + viewport) { continue; }
+        if (el.is_focused && lo < hi && lo <= line.end && hi > line.start) {
+            mut usize start = line.start;
+            if (lo > start) { start = lo; }
+            mut usize end = line.end;
+            if (hi < end) { end = hi; }
+            f32 x = font.measure_text(string.slice(text, line.start, start), size).width;
+            mut f32 w = font.measure_text(string.slice(text, start, end), size).width;
+            if (hi > line.end && line.end < text.len && text[line.end] == '\n') { w += size * 0.35; }
+            _ = content.child(cx.div().absolute(x, y).size(w, line_height)
+                .rounded(theme.selection_radius).background(theme.selection_background));
+        }
+        if (line.end > line.start) {
+            _ = content.child(cx.label(string.slice(text, line.start, line.end)).absolute(0.0, y));
+        }
+        if (el.is_focused && i == active_row) {
+            f32 x = font.measure_text(string.slice(text, line.start, area.cursor), size).width;
+            _ = content.child(cx.div().absolute(x, y).size(1.5, line_height).background(theme.text));
+        }
+    }
+    return el.child(content);
+}
+
+/// Keep render text valid if the application edits the area again in the same frame.
+string frame_copy(mut Cx* c, string text) {
+    mut u8[] copy = c.frame_arena.alloc_slice<u8>(text.len);
+    for (i in 0..text.len) { copy[i] = text[i]; }
+    return string.from_bytes(copy);
+}

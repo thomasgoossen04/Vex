@@ -42,6 +42,10 @@ pub struct Element {
     pub Style style;
     pub TextStyle text_style;
     pub string text;
+    /// Optional browser-native multiline input value. Native backends paint the element as usual.
+    pub Option<string> web_text;
+    /// Browser-native multiline input placeholder.
+    pub string web_placeholder;
 
     // Custom UI shader payload (valid when kind == ElementKind.Shader)
     pub string shader_mod;

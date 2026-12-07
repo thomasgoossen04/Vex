@@ -94,6 +94,8 @@ void append_html_escaped(mut StringBuilder* sb, string s) {
         else if (ch == '<') { _ = sb.append("&lt;"); }
         else if (ch == '>') { _ = sb.append("&gt;"); }
         else if (ch == '"') { _ = sb.append("&quot;"); }
+        else if (ch == 1) { _ = sb.append("&#1;"); }
+        else if (ch == 2) { _ = sb.append("&#2;"); }
         else { _ = sb.append_byte(ch); }
     }
 }
@@ -328,7 +330,9 @@ void emit_element_html(
         ElementKind.Container => {},
     }
 
-    _ = html.append("<div class=\"vx-box vx-n");
+    bool is_text_area = el.web_text.is_some();
+    if (is_text_area) { _ = html.append("<textarea class=\"vx-box vx-text-area vx-n"); }
+    else { _ = html.append("<div class=\"vx-box vx-n"); }
     append_u64(html, cid as u64);
     _ = html.append("\"");
     if (el.interactive || el.focusable) {
@@ -339,7 +343,15 @@ void emit_element_html(
     if (el.focusable) {
         _ = html.append(" tabindex=\"0\"");
     }
-    _ = html.append(" style=\"display:flex;box-sizing:border-box;");
+    if (is_text_area) {
+        _ = html.append(" placeholder=\"");
+        append_html_escaped(html, el.web_placeholder);
+        _ = html.append("\"");
+        if (el.disabled) { _ = html.append(" disabled"); }
+    }
+    _ = html.append(" style=\"box-sizing:border-box;");
+    if (is_text_area) { _ = html.append("display:block;"); }
+    else { _ = html.append("display:flex;"); }
     if (el.style.direction == Direction.Row) {
         _ = html.append("flex-direction:row;");
     } else {
@@ -434,6 +446,14 @@ void emit_element_html(
     }
     _ = html.append("\">");
 
+    if (is_text_area) {
+        // HTML ignores the first newline after the opening tag.
+        _ = html.append_byte('\n');
+        append_html_escaped(html, el.web_text.unwrap());
+        _ = html.append("</textarea>");
+        return;
+    }
+
     mut Element? mut cur = el.first_child;
     while (cur != null) {
         if (Element* c = cur) {
@@ -500,6 +520,11 @@ pub string build_html_document_with_wasm(
     _ = doc.append(".vx-box{-webkit-tap-highlight-color:transparent;}\n.vx-box:focus{outline:none;}\n.vx-box:focus-visible{outline:2px solid ");
     append_css_color(&mut doc, theme.accent);
     _ = doc.append(";outline-offset:-2px;}\n");
+    _ = doc.append(".vx-text-area{font:inherit;color:inherit;resize:none;}\n.vx-text-area:focus{border-color:");
+    append_css_color(&mut doc, theme.accent);
+    _ = doc.append(" !important;}\n.vx-text-area::placeholder{color:");
+    append_css_color(&mut doc, theme.text_muted);
+    _ = doc.append(";}\n");
     _ = doc.append("@keyframes vx-in{from{opacity:0}to{opacity:1}}.vx-in{animation:vx-in 160ms ease-out;}\n");
     if (string.contains(theme.font_family, "Inter Variable")) { append_font_face(&mut doc, "Inter Variable", "100 900", INTER_WOFF2); }
     if (string.contains(theme.mono_font_family, "JetBrains Mono Variable")) { append_font_face(&mut doc, "JetBrains Mono Variable", "100 800", MONO_WOFF2); }
@@ -599,13 +624,16 @@ pub string build_html_document_with_wasm(
     _ = doc.append("window.__vxInitShaders();\n");
     // Morph the live DOM into the new HTML in place (same node, new attributes) so CSS transitions run,
     // and focus and native scroll positions survive. Canvases are replaced because WebGL contexts are re-created.
+    _ = doc.append("window.__vxTextEdits = new WeakMap(); window.__vxComposing = new WeakSet();\n");
     _ = doc.append("window.__vxMount = (function(){\n");
     _ = doc.append("  let first = true;\n");
     _ = doc.append("  function sync(a, b){\n");
     _ = doc.append("    if(a.nodeType !== b.nodeType || a.nodeName !== b.nodeName || a.nodeName === 'CANVAS'){ a.replaceWith(b); return; }\n");
     _ = doc.append("    if(a.nodeType !== 1){ if(a.nodeValue !== b.nodeValue) a.nodeValue = b.nodeValue; return; }\n");
+    _ = doc.append("    if(a.nodeName === 'TEXTAREA' && a.dataset.vxId !== b.dataset.vxId){ a.replaceWith(b); return; }\n");
     _ = doc.append("    for(const at of Array.from(a.attributes)){ if(!b.hasAttribute(at.name)) a.removeAttribute(at.name); }\n");
     _ = doc.append("    for(const at of Array.from(b.attributes)){ if(a.getAttribute(at.name) !== at.value) a.setAttribute(at.name, at.value); }\n");
+    _ = doc.append("    if(a.nodeName === 'TEXTAREA'){ if(!window.__vxTextEdits.has(a) && !window.__vxComposing.has(a) && a.value !== b.value) a.value = b.value; return; }\n");
     _ = doc.append("    kids(a, b);\n");
     _ = doc.append("  }\n");
     _ = doc.append("  function kids(a, b){\n");
@@ -695,10 +723,11 @@ pub string build_html_document_with_wasm(
         _ = doc.append("      ex.vx_web_free(p);\n");
         _ = doc.append("      mount();\n");
         _ = doc.append("    }\n");
+        append_text_area_events(&mut doc, false);
         _ = doc.append("    let dragId = null, dragRect = null, didDrag = false;\n");
         _ = doc.append("    function rxFor(rect, x){ return rect.width > 0 ? Math.max(0, Math.min(1, (x - rect.left) / rect.width)) : 0.5; }\n");
         _ = doc.append("    document.addEventListener('pointerdown', function(e){\n");
-        _ = doc.append("      if(e.button !== 0) return;\n");
+        _ = doc.append("      if(e.button !== 0 || e.target.closest('textarea[data-vx-id]')) return;\n");
         _ = doc.append("      const el = e.target.closest('[data-vx-id]');\n");
         _ = doc.append("      if(!el) return;\n");
         _ = doc.append("      dragId = el.dataset.vxId; dragRect = el.getBoundingClientRect(); didDrag = false;\n");
@@ -710,12 +739,13 @@ pub string build_html_document_with_wasm(
         _ = doc.append("    });\n");
         _ = doc.append("    window.addEventListener('pointerup', function(){ dragId = null; dragRect = null; });\n");
         _ = doc.append("    document.addEventListener('click', function(e){\n");
-        _ = doc.append("      if(didDrag){ didDrag = false; return; }\n");
+        _ = doc.append("      if(didDrag){ didDrag = false; return; } if(e.target.closest('textarea[data-vx-id]')) return;\n");
         _ = doc.append("      const el = e.target.closest('[data-vx-id]');\n");
         _ = doc.append("      if(!el) return;\n");
         _ = doc.append("      send('click:' + el.dataset.vxId + ':' + rxFor(el.getBoundingClientRect(), e.clientX).toFixed(4));\n");
         _ = doc.append("    });\n");
         _ = doc.append("    document.addEventListener('keydown', function(e){\n");
+        _ = doc.append("    if(e.target.closest?.('textarea[data-vx-id]')) return;\n");
         _ = doc.append("      if(e.ctrlKey || e.metaKey){\n");
         _ = doc.append("        if(e.key.length === 1 && e.key !== 'c' && e.key !== 'a' && e.key !== 'v'){\n");
         _ = doc.append("          e.preventDefault(); send('key:' + e.key.toUpperCase() + ':1:' + (e.shiftKey?1:0));\n");
@@ -736,7 +766,7 @@ pub string build_html_document_with_wasm(
     } else if (interactive_ssr) {
         _ = doc.append("<script>\n");
         _ = doc.append("(function(){\n");
-        _ = doc.append("  let inFlight = false, pendingEv = null, dragId = null, dragRect = null, didDrag = false;\n");
+        _ = doc.append("  let inFlight = false, pending = [], dragId = null, dragRect = null, didDrag = false;\n");
         _ = doc.append("  function rxFor(rect, x){ return rect.width > 0 ? Math.max(0, Math.min(1, (x - rect.left) / rect.width)) : 0.5; }\n");
         _ = doc.append("  let cur = [];\n");
         _ = doc.append("  function chunkify(t){ const o = []; let last = 0; for(let i = 1; i < t.length; i++){ if(t.charCodeAt(i) === 60 || t.charCodeAt(i) === 10){ o.push(t.slice(last, i)); last = i; } } if(t.length) o.push(t.slice(last)); return o; }\n");
@@ -758,31 +788,33 @@ pub string build_html_document_with_wasm(
         _ = doc.append("    document.body.appendChild(b);\n");
         _ = doc.append("  }\n");
         _ = doc.append("  function goOffline(){\n");
-        _ = doc.append("    offline = true; pendingEv = null; netBanner(true);\n");
+        _ = doc.append("    offline = true; pending = []; netBanner(true);\n");
         _ = doc.append("    if(!retryTimer) retryTimer = setTimeout(retry, retryMs);\n");
         _ = doc.append("    retryMs = Math.min(retryMs * 2, 8000);\n");
         _ = doc.append("  }\n");
         _ = doc.append("  function retry(){ retryTimer = 0; cur = []; send('sync'); }\n");
         _ = doc.append("  window.addEventListener('online', function(){ if(offline){ clearTimeout(retryTimer); retry(); } });\n");
-        _ = doc.append("  async function send(ev){\n");
-        _ = doc.append("    if(inFlight){ pendingEv = ev; return; }\n");
+        _ = doc.append("  async function send(ev, edit){\n");
+        _ = doc.append("    if(inFlight){ const last = pending.at(-1); if(last && last.edit === edit) pending.pop(); pending.push({ev, edit}); return; }\n");
         _ = doc.append("    inFlight = true;\n");
         _ = doc.append("    try {\n");
         _ = doc.append("      const r = await fetch('/_ui/event',{method:'POST',body:ev,headers:{'X-Vx-Base':String(cur.length)}});\n");
         _ = doc.append("      if(!r.ok) throw new Error('HTTP ' + r.status);\n");
         _ = doc.append("      const t = await r.text();\n");
         _ = doc.append("      if(r.headers.get('X-Vx-Mode') === 'patch') applyPatch(t); else cur = chunkify(t);\n");
+        _ = doc.append("      if(edit && window.__vxTextEdits.get(edit) === ev) window.__vxTextEdits.delete(edit);\n");
         _ = doc.append("      window.__vxMount(cur.join(''));\n");
-        _ = doc.append("      if(offline){ offline = false; retryMs = 1000; netBanner(false); }\n");
+        _ = doc.append("      if(offline){ offline = false; retryMs = 1000; netBanner(false); document.querySelectorAll('textarea[data-vx-id]').forEach(el => { const draft = window.__vxTextEdits.get(el); if(draft) pending.push({ev:draft, edit:el}); }); }\n");
         _ = doc.append("    } catch(err) {\n");
         _ = doc.append("      cur = []; goOffline();\n");
         _ = doc.append("    } finally {\n");
         _ = doc.append("      inFlight = false;\n");
-        _ = doc.append("      if(pendingEv){ const next = pendingEv; pendingEv = null; send(next); }\n");
+        _ = doc.append("      if(pending.length){ const {ev, edit} = pending.shift(); send(ev, edit); }\n");
         _ = doc.append("    }\n");
         _ = doc.append("  }\n");
+        append_text_area_events(&mut doc, true);
         _ = doc.append("  document.addEventListener('pointerdown', function(e){\n");
-        _ = doc.append("    if(e.button !== 0) return;\n");
+        _ = doc.append("    if(e.button !== 0 || e.target.closest('textarea[data-vx-id]')) return;\n");
         _ = doc.append("    const el = e.target.closest('[data-vx-id]');\n");
         _ = doc.append("    if(!el) return;\n");
         _ = doc.append("    dragId = el.dataset.vxId; dragRect = el.getBoundingClientRect(); didDrag = false;\n");
@@ -794,12 +826,13 @@ pub string build_html_document_with_wasm(
         _ = doc.append("  });\n");
         _ = doc.append("  window.addEventListener('pointerup', function(){ dragId = null; dragRect = null; });\n");
         _ = doc.append("  document.addEventListener('click', function(e){\n");
-        _ = doc.append("    if(didDrag){ didDrag = false; return; }\n");
+        _ = doc.append("    if(didDrag){ didDrag = false; return; } if(e.target.closest('textarea[data-vx-id]')) return;\n");
         _ = doc.append("    const el = e.target.closest('[data-vx-id]');\n");
         _ = doc.append("    if(!el) return;\n");
         _ = doc.append("    send('click:' + el.dataset.vxId + ':' + rxFor(el.getBoundingClientRect(), e.clientX).toFixed(4));\n");
         _ = doc.append("  });\n");
         _ = doc.append("  document.addEventListener('keydown', function(e){\n");
+        _ = doc.append("    if(e.target.closest?.('textarea[data-vx-id]')) return;\n");
         _ = doc.append("    if(e.ctrlKey || e.metaKey){\n");
         _ = doc.append("      if(e.key.length === 1 && e.key !== 'c' && e.key !== 'a' && e.key !== 'v'){\n");
         _ = doc.append("        e.preventDefault(); send('key:' + e.key.toUpperCase() + ':1:' + (e.shiftKey?1:0));\n");
@@ -923,6 +956,21 @@ pub string diff_fragments(mut Allocator alloc, string old, string new, usize bas
     return patch;
 }
 
+/// Bridge browser-owned multiline editing without routing typing through Vex key events.
+void append_text_area_events(mut StringBuilder* doc, bool ssr) {
+    _ = doc.append("  function reportText(e){ const el = e.target; if(!el.matches?.('textarea[data-vx-id]') || e.isComposing) return;\n");
+    _ = doc.append("    const ev = 'text:' + el.dataset.vxId + ':' + el.value;\n");
+    if (ssr) {
+        _ = doc.append("    if(window.__vxTextEdits.get(el) === ev) return; window.__vxTextEdits.set(el, ev); send(ev, el);\n");
+    } else {
+        _ = doc.append("    send(ev);\n");
+    }
+    _ = doc.append("  }\n");
+    _ = doc.append("  document.addEventListener('input', reportText);\n");
+    _ = doc.append("  document.addEventListener('compositionstart', e => { if(e.target.matches?.('textarea[data-vx-id]')) window.__vxComposing.add(e.target); });\n");
+    _ = doc.append("  document.addEventListener('compositionend', e => { window.__vxComposing.delete(e.target); reportText(e); });\n");
+}
+
 /// Parse an SSR event payload (`"click:<id>:<rx>"`, `"key:<name>:<ctrl>:<shift>"`, `"char:<cp>"`)
 /// into synthetic `UiEvent`s using `cx`'s previous-frame hit table.
 pub void decode_ssr_event(mut Cx* cx_ptr, string payload, mut List<UiEvent>* out) {
@@ -961,6 +1009,19 @@ pub void decode_ssr_event(mut Cx* cx_ptr, string payload, mut List<UiEvent>* out
                 cx_ptr.web_target = eid;
                 _ = out.push(UiEvent.MouseDown { button: MouseButton.Left, x: x, y: y, mods: Modifiers {} });
                 _ = out.push(UiEvent.MouseUp { button: MouseButton.Left, x: x, y: y, mods: Modifiers {} });
+            }
+        }
+    } else if (string.starts_with(payload, "text:")) {
+        string rest = string.slice(payload, 5, payload.len);
+        Option<usize> sep = string.find_byte(rest, ':');
+        if (sep.is_some()) {
+            usize colon = sep.unwrap();
+            Result<u64, string.ParseError> id = string.parse_u64(string.slice(rest, 0, colon), 10);
+            if (id.is_ok()) {
+                ElementId eid = id.unwrap() as ElementId;
+                if (cx_ptr.rect_of(eid).is_some()) {
+                    _ = out.push(UiEvent.WebTextEdit { id: eid, value: string.slice(rest, colon + 1, rest.len) });
+                }
             }
         }
     } else if (string.starts_with(payload, "char:")) {

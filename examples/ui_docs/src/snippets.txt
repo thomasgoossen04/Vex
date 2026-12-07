@@ -146,6 +146,10 @@ uic.field("Workers", "Clamped 1..16", uic.number_stepper("workers", &mut self.n,
 uic.field("Workspace", "Lowercase letters and dashes.", uic.text_field(&mut self.workspace));
 ### text-search
 uic.search_input("search", &mut self.search, "Ctrl+K");
+### text-area-basic
+// import uic.text_area.TextArea;
+// view state: TextArea.with_text(ctx.allocator, "notes", "First line\nSecond line")
+uic.field("Notes", "", uic.text_area(&mut self.notes, 140.0));
 ### toggle-basic
 uic.toggle_group("fmt", ["B", "I", "Code"], &mut self.flags);
 ### tabs-basic

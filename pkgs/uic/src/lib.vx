@@ -20,6 +20,8 @@ import uic.navigation as nav_mod;
 import uic.overlays as overlays_mod;
 import uic.rich_text as rich_mod;
 import uic.theme as theme_mod;
+import uic.text_area as text_area_mod;
+import uic.text_area.TextArea;
 import uic.tokens.Size;
 import uic.tokens.Tone;
 import uic.tokens.Variant;
@@ -150,6 +152,9 @@ pub mut Element* field(string label, string hint, mut Element* control) {
 
 /// Single-line text input bound to `state`.
 pub mut Element* text_field(mut TextField* state) { return inputs_mod.text_field(state); }
+
+/// Multiline plain-text input bound to `state` with a viewport height in logical pixels.
+pub mut Element* text_area(mut TextArea* state, f32 height) { return text_area_mod.render(state, height); }
 
 /// Labeled checkbox bound to `*checked`.
 pub mut Element* checkbox(string label, mut bool* checked) { return inputs_mod.checkbox(label, checked); }

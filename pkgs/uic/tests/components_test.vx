@@ -2,6 +2,9 @@
 module components_test;
 
 import std.mem;
+import std.collections.list;
+import std.collections.list.List;
+import std.fmt;
 import std.string;
 import ui;
 import ui.backend.web;
@@ -10,6 +13,7 @@ import ui.controls.TextField;
 import ui.cx.Cx;
 import ui.draw.DrawList;
 import ui.element.Element;
+import ui.event.ElementId;
 import ui.event.Key;
 import ui.event.Modifiers;
 import ui.event.MouseButton;
@@ -18,6 +22,7 @@ import ui.layout;
 import ui.theme.Theme;
 import uic;
 import uic.icons.LucideIcon;
+import uic.text_area.TextArea;
 import uic.tokens.Size;
 import uic.tokens.Tone;
 
@@ -331,4 +336,63 @@ test "lucide vector icons emit native SVG and typography components lay out clea
     assert(string.contains(html, "<svg class=\"vx-icon\""), "Lucide icon emits native SVG on web");
     assert(string.contains(html, "viewBox=\"0 0 24 24\""), "Lucide SVG uses 24x24 viewBox");
     assert(string.contains(html, "Typography"), "heading rendered");
+}
+
+test "text area inserts line breaks and deletes complete UTF-8 characters on desktop" {
+    mut Cx cx = Cx.create(ctx.allocator, uic.geist_dark());
+    defer cx.destroy();
+    mut TextArea notes = TextArea.with_text(ctx.allocator, "notes", "First");
+    defer notes.destroy();
+    cx.focus(ElementId.from_str("notes"));
+    cx.process_events([
+        UiEvent.TextInput { codepoint: 33 },
+        UiEvent.KeyDown { key: Key.Enter, mods: Modifiers {}, repeat: false },
+        UiEvent.TextInput { codepoint: 0x00E9 },
+    ]);
+    cx.begin_frame(320.0, 200.0, 1.0, 1.0 / 60.0);
+    with ctx.active_cx = &mut cx;
+    mut Element* area = uic.text_area(&mut notes, 100.0);
+    assert(area.changed(), "native edit reported");
+    assert(notes.text() == "First!\né", "Enter and a Unicode codepoint were inserted");
+
+    cx.process_events([UiEvent.KeyDown { key: Key.Backspace, mods: Modifiers {}, repeat: false }]);
+    cx.begin_frame(320.0, 200.0, 1.0, 1.0 / 60.0);
+    area = uic.text_area(&mut notes, 100.0);
+    assert(area.changed(), "backspace reported");
+    assert(notes.text() == "First!\n", "entire Unicode character deleted");
+
+    cx.process_events([UiEvent.KeyDown { key: Key.Up, mods: Modifiers {}, repeat: false }]);
+    cx.begin_frame(320.0, 200.0, 1.0, 1.0 / 60.0);
+    area = uic.text_area(&mut notes, 100.0);
+    assert(!area.changed(), "navigation leaves the text unchanged");
+}
+
+test "text area round trips browser edits and escapes HTML" {
+    mut Cx cx = Cx.create(ctx.allocator, uic.geist_dark());
+    defer cx.destroy();
+    cx.css_motion = true;
+    mut DrawList draw = DrawList.create(ctx.allocator);
+    defer draw.destroy();
+    mut TextArea notes = TextArea.with_text(ctx.allocator, "notes", "\r\n</textarea>").placeholder("Notes");
+    defer notes.destroy();
+
+    cx.begin_frame(320.0, 200.0, 1.0, 1.0 / 60.0);
+    with ctx.active_cx = &mut cx;
+    mut Element* area = uic.text_area(&mut notes, 100.0);
+    layout.compute(area, 320.0, 200.0, cx.theme.default_text());
+    draw.clear(320.0, 200.0, 1.0, cx.theme.background);
+    cx.paint_tree(area, &mut draw);
+    string html = web.build_html_fragment(ctx.allocator, area);
+    assert(string.contains(html, "<textarea "), "browser-native control");
+    assert(string.contains(html, ">\n\n&lt;/textarea&gt;</textarea>"), "escaped content retains leading newline");
+
+    mut List<UiEvent> events = list.create<UiEvent>(ctx.allocator);
+    defer events.destroy();
+    string payload = cx.fmt("text:{}:One:\nTwo", [fmt.u(ElementId.from_str("notes") as u64)]);
+    web.decode_ssr_event(&mut cx, payload, &mut events);
+    cx.process_events(events.items());
+    cx.begin_frame(320.0, 200.0, 1.0, 1.0 / 60.0);
+    area = uic.text_area(&mut notes, 100.0);
+    assert(area.changed(), "browser edit reported");
+    assert(notes.text() == "One:\nTwo", "full browser value applied");
 }

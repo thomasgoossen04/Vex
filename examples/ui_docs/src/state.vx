@@ -7,6 +7,7 @@ import ui.cx.Cx;
 import ui.store;
 import ui.theme.Theme;
 import uic;
+import uic.text_area.TextArea;
 
 /// Number of `Preview | Code` toggles (one slot per demo frame).
 pub usize DEMO_SLOTS = 96;
@@ -30,6 +31,7 @@ pub struct Demo {
     pub f32 slider_b;
     pub TextField workspace_input;
     pub TextField search_field;
+    pub TextArea notes;
     pub TextField palette_query;
     pub usize select_idx;
     pub bool select_open;
@@ -83,6 +85,7 @@ pub Demo Demo.create() {
         slider_val: 68.0,
         slider_b: 35.0,
         workspace_input: TextField.with_text(ctx.allocator, "docs-ws", "vex-studio").placeholder("Workspace"),
+        notes: TextArea.with_text(ctx.allocator, "docs-text-area", "First line\nSecond line").placeholder("Write a note..."),
         search_field: TextField.create(ctx.allocator, "docs-srch").placeholder("Filter components..."),
         palette_query: TextField.create(ctx.allocator, "docs-pal").placeholder("Type a command or page..."),
         select_idx: 0,

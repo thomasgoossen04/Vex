@@ -1,0 +1,4 @@
+/// Mail protocols and message formats for Vex: MIME, SMTP, IMAP, and JMAP.
+///
+/// Built in pure Vex on top of `std.net`, `std.tls`, `std.http`, and `std.json`.
+module mail;

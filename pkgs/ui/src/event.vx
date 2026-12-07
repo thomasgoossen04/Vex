@@ -56,7 +56,9 @@ pub enum UiEvent {
     Scroll { f32 dx, f32 dy, f32 x, f32 y },
     KeyDown { Key key, Modifiers mods, bool repeat },
     KeyUp { Key key, Modifiers mods },
-    TextInput { u32 codepoint }
+    TextInput { u32 codepoint },
+    /// A browser-native multiline control reported its full value.
+    WebTextEdit { ElementId id, string value }
 }
 
 /// A value-compared UI command/action bound to shortcuts, menus, and buttons.

@@ -34,8 +34,8 @@ struct DocsApp : ui.View {
 }
 
 /// Sidebar entries: `NAV_TITLES[i]` is shown under the group heading `NAV_GROUPS[i]`.
-string[39] NAV_TITLES = ["Introduction", "Installation", "Theming", "Icons", "Typography", "Button", "Badge", "Avatar", "Card", "Alert", "Checkbox", "Switch", "Slider", "Select", "Radio Group", "Number Stepper", "Text Field", "Toggle Group", "Tabs", "Accordion", "Stepper", "Breadcrumb", "Tooltip", "Popover Menu", "Dialog", "Drawer", "Command Palette", "Table", "Tree View", "Timeline", "Skeleton", "Code Block", "Markdown", "Diff and Logs", "Sparkline and Color Picker", "Notification", "Layouts", "Shaders", "Storage"];
-string[39] NAV_GROUPS = ["Getting Started", "Getting Started", "Getting Started", "Foundations", "Foundations", "Components", "Components", "Components", "Components", "Components", "Components", "Components", "Components", "Components", "Components", "Components", "Components", "Components", "Components", "Components", "Components", "Components", "Components", "Components", "Components", "Components", "Components", "Components", "Components", "Components", "Components", "Components", "Components", "Components", "Components", "Components", "Layouts", "Rendering", "Platform"];
+string[40] NAV_TITLES = ["Introduction", "Installation", "Theming", "Icons", "Typography", "Button", "Badge", "Avatar", "Card", "Alert", "Checkbox", "Switch", "Slider", "Select", "Radio Group", "Number Stepper", "Text Field", "Text Area", "Toggle Group", "Tabs", "Accordion", "Stepper", "Breadcrumb", "Tooltip", "Popover Menu", "Dialog", "Drawer", "Command Palette", "Table", "Tree View", "Timeline", "Skeleton", "Code Block", "Markdown", "Diff and Logs", "Sparkline and Color Picker", "Notification", "Layouts", "Shaders", "Storage"];
+string[40] NAV_GROUPS = ["Getting Started", "Getting Started", "Getting Started", "Foundations", "Foundations", "Components", "Components", "Components", "Components", "Components", "Components", "Components", "Components", "Components", "Components", "Components", "Components", "Components", "Components", "Components", "Components", "Components", "Components", "Components", "Components", "Components", "Components", "Components", "Components", "Components", "Components", "Components", "Components", "Components", "Components", "Components", "Components", "Layouts", "Rendering", "Platform"];
 
 mut Element* page_content(mut Demo* d, mut Cx* cx) {
     if (d.page == 0) { return pages_basic.intro(d, cx); }
@@ -55,28 +55,29 @@ mut Element* page_content(mut Demo* d, mut Cx* cx) {
     if (d.page == 14) { return pages_input.radio(d, cx); }
     if (d.page == 15) { return pages_input.number(d, cx); }
     if (d.page == 16) { return pages_input.text_field(d, cx); }
-    if (d.page == 17) { return pages_input.toggle_group(d, cx); }
-    if (d.page == 18) { return pages_nav.tabs(d, cx); }
-    if (d.page == 19) { return pages_nav.accordion(d, cx); }
-    if (d.page == 20) { return pages_nav.stepper(d, cx); }
-    if (d.page == 21) { return pages_nav.breadcrumb(d, cx); }
-    if (d.page == 22) { return pages_nav.tooltip(d, cx); }
-    if (d.page == 23) { return pages_nav.menu(d, cx); }
-    if (d.page == 24) { return pages_nav.dialog(d, cx); }
-    if (d.page == 25) { return pages_nav.drawer(d, cx); }
-    if (d.page == 26) { return pages_nav.palette(d, cx); }
-    if (d.page == 27) { return pages_data.table(d, cx); }
-    if (d.page == 28) { return pages_data.tree(d, cx); }
-    if (d.page == 29) { return pages_data.timeline(d, cx); }
-    if (d.page == 30) { return pages_data.skeleton(d, cx); }
-    if (d.page == 31) { return pages_data.code_block(d, cx); }
-    if (d.page == 32) { return pages_data.markdown(d, cx); }
-    if (d.page == 33) { return pages_data.diff_log(d, cx); }
-    if (d.page == 34) { return pages_data.widgets(d, cx); }
-    if (d.page == 35) { return pages_data.notification(d, cx); }
-    if (d.page == 36) { return pages_data.layouts(d, cx); }
-    if (d.page == 37) { return pages_data.shader(d, cx); }
-    if (d.page == 38) { return pages_data.storage(d, cx); }
+    if (d.page == 17) { return pages_input.text_area(d, cx); }
+    if (d.page == 18) { return pages_input.toggle_group(d, cx); }
+    if (d.page == 19) { return pages_nav.tabs(d, cx); }
+    if (d.page == 20) { return pages_nav.accordion(d, cx); }
+    if (d.page == 21) { return pages_nav.stepper(d, cx); }
+    if (d.page == 22) { return pages_nav.breadcrumb(d, cx); }
+    if (d.page == 23) { return pages_nav.tooltip(d, cx); }
+    if (d.page == 24) { return pages_nav.menu(d, cx); }
+    if (d.page == 25) { return pages_nav.dialog(d, cx); }
+    if (d.page == 26) { return pages_nav.drawer(d, cx); }
+    if (d.page == 27) { return pages_nav.palette(d, cx); }
+    if (d.page == 28) { return pages_data.table(d, cx); }
+    if (d.page == 29) { return pages_data.tree(d, cx); }
+    if (d.page == 30) { return pages_data.timeline(d, cx); }
+    if (d.page == 31) { return pages_data.skeleton(d, cx); }
+    if (d.page == 32) { return pages_data.code_block(d, cx); }
+    if (d.page == 33) { return pages_data.markdown(d, cx); }
+    if (d.page == 34) { return pages_data.diff_log(d, cx); }
+    if (d.page == 35) { return pages_data.widgets(d, cx); }
+    if (d.page == 36) { return pages_data.notification(d, cx); }
+    if (d.page == 37) { return pages_data.layouts(d, cx); }
+    if (d.page == 38) { return pages_data.shader(d, cx); }
+    if (d.page == 39) { return pages_data.storage(d, cx); }
     return pages_basic.intro(d, cx);
 }
 
