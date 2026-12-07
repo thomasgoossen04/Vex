@@ -227,6 +227,9 @@ fn is_path(s: &str) -> bool {
 /// qualified names.
 fn code_block_html(info: &str, text: &str, resolve: &dyn Fn(&[&str]) -> Option<String>) -> String {
     let lang = lang_of(info);
+    if lang == "mermaid" {
+        return format!("<pre class=\"mermaid\">{}</pre>\n", escape(text.trim_end_matches('\n')));
+    }
     if lang != "vex" {
         return format!("<pre class=\"code\" data-lang=\"{}\"><code>{}</code></pre>\n", escape(lang), escape(text.trim_end_matches('\n')));
     }

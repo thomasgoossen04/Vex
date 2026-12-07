@@ -1,0 +1,53 @@
+module main;
+
+import std.fmt;
+import std.io;
+import std.net;
+import std.string as str;
+import web;
+import web.server;
+
+@web.Get("/")
+web.Resp index(mut web.Ctx* c) {
+    return web.text("Hello from a Vex web service!");
+}
+
+@web.Get("/hello/:name")
+web.Resp hello(mut web.Ctx* c) {
+    string name = c.param("name") ?? "world";
+    return web.text(string.format(ctx.temp, "hello %.*s", name.len as int, name.ptr));
+}
+
+@web.Post("/echo")
+web.Resp echo(mut web.Ctx* c) {
+    return web.text(c.body);
+}
+
+// Starts the service on a free port, sends it one request and prints the response.
+int main() {
+    net.SocketAddr addr = net.socket_addr(net.localhost_v4(), 0);
+    mut net.TcpListener l = net.listen(addr).expect("cannot listen");
+    defer l.close();
+    net.SocketAddr bound = l.local_addr().unwrap();
+    fmt.println("listening on {}", [fmt.any(&bound)]);
+    mut u8[512] buf;
+    mut usize n = 0;
+    scope {
+        var srv = spawn serve_one(&l);
+        mut net.TcpStream c = net.connect(bound).expect("cannot connect");
+        defer c.close();
+        io.write_str(&mut c, "GET /hello/vex HTTP/1.1\r\nHost: x\r\n\r\n").unwrap();
+        while (true) {
+            usize got = c.read(@slice(&mut buf[n], 512 - n)).unwrap();
+            if (got == 0) break;
+            n += got;
+        }
+        _ = srv.wait();
+    }
+    io.print(str.from_bytes(buf[0..n]));
+    return 0;
+}
+
+bool serve_one(net.TcpListener* l) {
+    return server.serve_one(l).is_ok();
+}

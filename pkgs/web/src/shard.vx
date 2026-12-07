@@ -1,0 +1,793 @@
+/// Sharded tables: the key space is split into contiguous ranges, each owned by an independent
+/// Raft group (multi-Raft). A node serves every shard it is a replica of from one process.
+///
+/// - [ShardMap] routes a key to the range (and thus group) that owns it; ranges start at `""` and
+///   are sorted. `split` carves a range in two, `merge` folds a range back into its left neighbour,
+///   and `place` picks the least-loaded nodes for a new replica set.
+/// - [ShardedStore] owns one `kv_store.PersistentRaftKv` per shard this node replicates and keeps
+///   them registered with the node's [web.peer.PeerNet] (shard 1 is the primary group).
+/// - A split is a **replicated command** in the parent's log: when it applies, every replica hands
+///   the rows `>= key` (and their optimistic-concurrency versions) to the child group's database and
+///   stops accepting writes at or above the key. The child is a fresh Raft group over the same
+///   members and starts with exactly the moved rows. A merge is the same command with an empty
+///   key, run in the right-hand group, with the left-hand group as the receiver.
+/// - A write routed with a stale map is rejected on apply (`REMOTE_CONFLICT`) rather than stranded
+///   in the wrong shard; the client re-routes and retries.
+///
+/// Reads and single-shard transactions go to one group. Transactions that span shards are not
+/// supported (route them through one key range, or use the Entity tier).
+///
+/// ```vex
+/// import web.shard;
+///
+/// test "ranges route and split" {
+///     mut shard.ShardMap m = shard.ShardMap.create(ctx.allocator, [1, 2, 3]);
+///     defer m.destroy();
+///     assert_eq(m.route("anything").id, 1 as u32);
+///     m.apply_split("m", 2);
+///     assert_eq(m.route("apple").id, 1 as u32);
+///     assert_eq(m.route("zebra").id, 2 as u32);
+/// }
+/// ```
+module web.shard;
+
+import std.collections.list as lst;
+import std.collections.list.List;
+import std.core.*;
+import std.fmt;
+import std.mem;
+import std.mem.Allocator;
+import std.string as str;
+import std.mem.arena_allocator.ArenaAllocator;
+import std.net;
+import std.time;
+import std.pack;
+import web.cluster;
+import web.kv_store;
+import web.peer;
+import web.raft;
+import web.table;
+
+/// Most replicas per shard.
+pub usize MAX_REPLICAS = 5;
+
+/// One contiguous key range `[start, next.start)` and the nodes replicating it.
+pub struct ShardRange {
+    pub string start;
+    pub u32 id;
+    pub u32[5] members;
+    pub usize member_count;
+}
+
+/// Sorted list of ranges covering the whole key space.
+pub struct ShardMap {
+    pub List<ShardRange> ranges;
+    pub u32 next_id;
+    mut Allocator alloc;
+}
+
+/// Creates a map with one range (shard 1) replicated on `members`.
+pub ShardMap ShardMap.create(mut Allocator alloc, u32[] members) {
+    mut ShardMap m = ShardMap { ranges: lst.create<ShardRange>(alloc), next_id: 2, alloc: alloc };
+    mut ShardRange r = ShardRange { start: "", id: 1, member_count: 0 };
+    for (n in members) {
+        if (r.member_count < MAX_REPLICAS) {
+            r.members[r.member_count] = n;
+            r.member_count += 1;
+        }
+    }
+    _ = m.ranges.push(r);
+    return m;
+}
+
+/// Frees the map.
+pub void destroy(mut ShardMap* self) {
+    self.ranges.destroy();
+}
+
+usize index_of_key(ShardMap* self, string key) {
+    mut usize best = 0;
+    for (i in 0..self.ranges.len()) {
+        if (str.compare(self.ranges.items()[i].start, key) != Ordering.Greater) best = i;
+    }
+    return best;
+}
+
+/// The range owning `key`.
+pub ShardRange route(ShardMap* self, string key) {
+    return self.ranges.items()[index_of_key(self, key)];
+}
+
+/// The range with shard id `id`, if it still exists.
+pub Option<ShardRange> find(ShardMap* self, u32 id) {
+    for (r in self.ranges.items()) {
+        if (r.id == id) return some(r);
+    }
+    return none<ShardRange>();
+}
+
+/// Splits the range containing `at_key` so keys `>= at_key` belong to the new shard `new_id`
+/// (same members). No-op when `at_key` is already a boundary or `new_id` exists.
+pub void apply_split(mut ShardMap* self, string at_key, u32 new_id) {
+    if (find(self, new_id).is_some()) return;
+    usize i = index_of_key(self, at_key);
+    ShardRange parent = self.ranges.items()[i];
+    if (parent.start == at_key) return;
+    mut ShardRange child = parent;
+    child.start = at_key;
+    child.id = new_id;
+    _ = self.ranges.insert(i + 1, child);
+    if (new_id >= self.next_id) self.next_id = new_id + 1;
+}
+
+/// Folds shard `right_id` into its left neighbour and returns the neighbour's id (`0` when `right_id`
+/// is the first range or unknown).
+pub u32 apply_merge(mut ShardMap* self, u32 right_id) {
+    for (i in 0..self.ranges.len()) {
+        if (self.ranges.items()[i].id != right_id) continue;
+        if (i == 0) return 0;
+        u32 left = self.ranges.items()[i - 1].id;
+        _ = self.ranges.remove(i);
+        return left;
+    }
+    return 0;
+}
+
+/// Picks `replicas` nodes for a new shard: the least-loaded of `nodes` (`load[i]` = shards already on
+/// `nodes[i]`), ties broken by node id.
+pub u32[5] place(u32[] nodes, u32[] load, usize replicas) {
+    mut u32[5] out = [];
+    mut bool[9] used = [];
+    mut usize want = replicas;
+    if (want > MAX_REPLICAS) want = MAX_REPLICAS;
+    if (want > nodes.len) want = nodes.len;
+    for (k in 0..want) {
+        mut usize best = nodes.len;
+        for (i in 0..nodes.len) {
+            if (i >= 9 || used[i]) continue;
+            if (best == nodes.len) { best = i; continue; }
+            if (load[i] < load[best] || (load[i] == load[best] && nodes[i] < nodes[best])) best = i;
+        }
+        if (best < nodes.len) {
+            used[best] = true;
+            out[k] = nodes[best];
+        }
+    }
+    return out;
+}
+
+// ----- the store -----
+
+/// One shard replica hosted by this node.
+pub struct Group {
+    pub u32 id;
+    pub mut kv_store.PersistentRaftKv* rkv;
+    pub u32[5] members;
+    pub usize member_count;
+    pub bool retired;
+    pub u64 seen_seq;
+}
+
+/// All shard groups of one node plus the routing map.
+pub struct ShardedStore {
+    pub ShardMap map;
+    pub List<Group> groups;
+    pub u32 node_id;
+    pub u64 election_ticks;
+    pub u64 heartbeat_ticks;
+    /// Directory for file-backed groups (`""` = in memory).
+    pub string dir;
+    pub mut peer.PeerNet*? net;
+    mut Allocator alloc;
+}
+
+/// Errors from sharded operations.
+pub enum ShardError {
+    NotLeader,
+    NoSuchShard,
+    Storage,
+    CannotMerge,
+}
+
+/// Opens the store with shard 1 = `primary` (the node's PeerNet primary group) replicated on `members`.
+pub ShardedStore ShardedStore.open(
+    mut Allocator alloc,
+    u32 node_id,
+    u32[] members,
+    mut kv_store.PersistentRaftKv* primary,
+    mut peer.PeerNet* net,
+    u64 election_ticks,
+    u64 heartbeat_ticks,
+    string dir
+) {
+    mut ShardedStore s = ShardedStore {
+        map: ShardMap.create(alloc, members),
+        groups: lst.create<Group>(alloc),
+        node_id: node_id,
+        election_ticks: election_ticks,
+        heartbeat_ticks: heartbeat_ticks,
+        dir: dir,
+        net: net,
+        alloc: alloc,
+    };
+    mut Group g = Group { id: 1, rkv: primary, member_count: 0, retired: false, seen_seq: 0 };
+    for (n in members) {
+        if (g.member_count < MAX_REPLICAS) { g.members[g.member_count] = n; g.member_count += 1; }
+    }
+    _ = s.groups.push(g);
+    return s;
+}
+
+/// Closes every secondary group (the primary belongs to the caller) and frees the store.
+pub void close(mut ShardedStore* self) {
+    for (i in 1..self.groups.len()) {
+        mut Group[] gs = self.groups.items_mut();
+        gs[i].rkv.close();
+    }
+    self.groups.destroy();
+    self.map.destroy();
+}
+
+usize group_index(ShardedStore* self, u32 id) {
+    for (i in 0..self.groups.len()) {
+        if (self.groups.items()[i].id == id) return i;
+    }
+    return self.groups.len();
+}
+
+/// The group with shard id `id` hosted here.
+pub Option<Group> group(ShardedStore* self, u32 id) {
+    usize i = group_index(self, id);
+    if (i >= self.groups.len()) return none<Group>();
+    return some(self.groups.items()[i]);
+}
+
+/// Sink installed on every group: moves rows into the child group (created on demand).
+void split_sink(mut u8* raw, u32 child, string table_name, u8[] key, u8[] value) {
+    mut ShardedStore* store = raw as mut ShardedStore*;
+    usize gi = ensure_group_for_split(store, child);
+    if (gi >= store.groups.len()) return;
+    mut Group[] gs = store.groups.items_mut();
+    _ = gs[gi].rkv.ingest_row(table_name, key, value);
+}
+
+/// Creates the local replica of shard `id` (members copied from the group whose split created it).
+usize ensure_group_for_split(mut ShardedStore* self, u32 id) {
+    usize existing = group_index(self, id);
+    if (existing < self.groups.len()) return existing;
+    // The parent is the range immediately left of `id` in the map, or (before the map is updated) any
+    // active group: replicas of a split child are the parent's replicas.
+    Group parent = self.groups.items()[0];
+    return create_group(self, id, parent.members[0..parent.member_count]);
+}
+
+/// Creates and registers a local replica of shard `id` over `members`.
+pub usize create_group(mut ShardedStore* self, u32 id, u32[] members) {
+    mut usize local_id = 0;
+    for (i in 0..members.len) {
+        if (members[i] == self.node_id) local_id = i + 1;
+    }
+    if (local_id == 0) return self.groups.len();
+    mut kv_store.PersistentRaftKv[] slot = mem.alloc_slice<kv_store.PersistentRaftKv>(self.alloc, 1)
+        .expect("web.shard: out of memory");
+    u64 election = self.election_ticks + (local_id as u64) * 3;
+    mut Result<kv_store.PersistentRaftKv, kv_store.KvStoreError> opened =
+        kv_store.PersistentRaftKv.open_memory(self.alloc, local_id as u32, members.len as u32, election, self.heartbeat_ticks);
+    if (self.dir.len > 0) {
+        string path = fmt.format(self.alloc, "{}/shard-{}-node-{}.kv", [fmt.s(self.dir), fmt.u(id as u64), fmt.u(self.node_id as u64)])
+            .expect("oom");
+        opened = kv_store.PersistentRaftKv.open_path(self.alloc, path, local_id as u32, members.len as u32, election, self.heartbeat_ticks);
+    }
+    if (opened.is_err()) return self.groups.len();
+    slot[0] = opened.unwrap();
+    mut kv_store.PersistentRaftKv* rkv = &mut slot[0];
+    rkv.split_sink = split_sink;
+    rkv.split_ctx = self as mut u8*;
+    mut Group g = Group { id: id, rkv: rkv, member_count: 0, retired: false, seen_seq: 0 };
+    for (m in members) {
+        if (g.member_count < MAX_REPLICAS) { g.members[g.member_count] = m; g.member_count += 1; }
+    }
+    _ = self.groups.push(g);
+    if (mut peer.PeerNet* pn = self.net) {
+        pn.add_group(id, rkv, members);
+    }
+    return self.groups.len() - 1;
+}
+
+/// Installs the split sink on the primary group (call once after `open`).
+pub void install(mut ShardedStore* self) {
+    mut Group[] gs = self.groups.items_mut();
+    gs[0].rkv.split_sink = split_sink;
+    gs[0].rkv.split_ctx = self as mut u8*;
+}
+
+/// Processes split/merge events that groups applied since the last call: creates child replicas,
+/// updates the routing map and narrows or widens key ranges. Call after each `PeerNet.pump`.
+pub void sync(mut ShardedStore* self) {
+    mut bool again = true;
+    while (again) {
+        again = false;
+        for (gi in 0..self.groups.len()) {
+            Group g = self.groups.items()[gi];
+            if (g.retired) continue;
+            kv_store.Change[] evs = g.rkv.changes_since(g.seen_seq, kv_store.SPLIT_TABLE, self.alloc)
+                catch continue;
+            if (evs.len == 0) continue;
+            for (e in evs) {
+                u32 child = ((e.value[0] as u32) << 24) | ((e.value[1] as u32) << 16) | ((e.value[2] as u32) << 8) | (e.value[3] as u32);
+                string at = str.from_bytes(e.key);
+                if (e.key.len == 0) {
+                    handle_merge(self, g.id, child);
+                } else {
+                    if (group_index(self, child) >= self.groups.len()) _ = create_group(self, child, g.members[0..g.member_count]);
+                    self.map.apply_split(at, child);
+                }
+                mut Group[] gs = self.groups.items_mut();
+                gs[gi].seen_seq = e.seq;
+                again = true;
+            }
+            break;
+        }
+    }
+}
+
+void handle_merge(mut ShardedStore* self, u32 right_id, u32 left_id) {
+    Option<ShardRange> right = self.map.find(right_id);
+    u32 left = self.map.apply_merge(right_id);
+    mut usize ri = group_index(self, right_id);
+    if (ri < self.groups.len()) {
+        mut Group[] gs = self.groups.items_mut();
+        gs[ri].retired = true;
+    }
+    usize li = group_index(self, left_id);
+    if (li < self.groups.len() && left == left_id) {
+        // The left group now also owns whatever range the right one covered.
+        mut Group[] gs = self.groups.items_mut();
+        _ = gs[li].rkv.set_upper_bound(none<u8[]>());
+    }
+    _ = right;
+}
+
+/// Splits the range containing `at_key`: proposes the split on the owning group's leader. Returns
+/// the new shard id. Run `PeerNet.pump` + `sync` until every replica has applied it.
+pub Result<u32, ShardError> split(mut ShardedStore* self, string at_key) {
+    ShardRange r = self.map.route(at_key);
+    if (r.start == at_key) return err(ShardError.NoSuchShard);
+    usize gi = group_index(self, r.id);
+    if (gi >= self.groups.len()) return err(ShardError.NoSuchShard);
+    u32 new_id = self.map.next_id;
+    mut Group[] gs = self.groups.items_mut();
+    _ = gs[gi].rkv.propose_split(new_id, str.as_bytes(at_key)) catch return err(ShardError.NotLeader);
+    self.map.next_id = new_id + 1;
+    return ok(new_id);
+}
+
+/// Merges shard `right_id` into its left neighbour (same members required). Proposes on the right
+/// group's leader; every replica moves the rows over and retires the right group.
+pub Result<u32, ShardError> merge(mut ShardedStore* self, u32 right_id) {
+    usize ri = group_index(self, right_id);
+    if (ri >= self.groups.len()) return err(ShardError.NoSuchShard);
+    mut u32 left_id = 0;
+    for (i in 1..self.map.ranges.len()) {
+        if (self.map.ranges.items()[i].id == right_id) {
+            ShardRange l = self.map.ranges.items()[i - 1];
+            ShardRange r = self.map.ranges.items()[i];
+            if (l.member_count != r.member_count) return err(ShardError.CannotMerge);
+            for (k in 0..l.member_count) {
+                if (l.members[k] != r.members[k]) return err(ShardError.CannotMerge);
+            }
+            left_id = l.id;
+        }
+    }
+    if (left_id == 0) return err(ShardError.NoSuchShard);
+    mut u8[1] empty = [];
+    mut Group[] gs = self.groups.items_mut();
+    _ = gs[ri].rkv.propose_split(left_id, empty[0..0]) catch return err(ShardError.NotLeader);
+    return ok(left_id);
+}
+
+/// Proposes a put on the group owning `key`.
+pub Result<u64, ShardError> put(mut ShardedStore* self, string table_name, string key, u8[] value) {
+    ShardRange r = self.map.route(key);
+    usize gi = group_index(self, r.id);
+    if (gi >= self.groups.len()) return err(ShardError.NoSuchShard);
+    mut Group[] gs = self.groups.items_mut();
+    return ok(gs[gi].rkv.put(table_name, str.as_bytes(key), value) catch return err(ShardError.NotLeader));
+}
+
+/// Reads `key` from the owning group's local replica (stale-ok).
+pub Result<Option<mut u8[]>, ShardError> get(
+    mut ShardedStore* self,
+    mut Allocator alloc,
+    string table_name,
+    string key
+) {
+    ShardRange r = self.map.route(key);
+    usize gi = group_index(self, r.id);
+    if (gi >= self.groups.len()) return err(ShardError.NoSuchShard);
+    Group g = self.groups.items()[gi];
+    return ok(g.rkv.get_local(alloc, table_name, str.as_bytes(key)) catch return err(ShardError.Storage));
+}
+
+// ----- cross-shard transactions (two-phase commit) -----
+
+/// One read or write of a cross-shard transaction.
+pub struct CrossOp {
+    pub string table_name;
+    pub string key;
+    pub u8[] value;
+    pub bool is_delete;
+    /// For reads: the key version the transaction saw (`has_read`).
+    pub u64 seen_version;
+    pub bool has_read;
+    /// `true` for a write, `false` for a read-only check.
+    pub bool is_write;
+}
+
+/// Called while a cross-shard commit waits, to let the rest of the node (and, in tests, the other
+/// nodes) make progress.
+pub struct WaitHook {
+    pub (fn(mut u8*) -> void)? func;
+    pub mut u8*? ctx;
+}
+
+void run_hook(WaitHook* h) {
+    if (fn(mut u8*) -> void f = h.func) {
+        if (mut u8* c = h.ctx) { f(c); }
+    }
+}
+
+/// Commits `ops` atomically across every shard they touch with two-phase commit:
+///
+/// 1. **Prepare** on each participant group (through Raft): every replica validates the read set,
+///    refuses keys locked by another transaction, locks the keys and stages the writes.
+/// 2. If every participant prepared, **commit** on each (apply the staged writes, release the
+///    locks); otherwise **abort** everywhere that prepared.
+///
+/// Ops touching a single shard skip 2PC and commit as an ordinary transaction. Returns
+/// `table.REMOTE_OK` or `table.REMOTE_CONFLICT` (nothing applied, locks released). If the
+/// coordinating node dies between the phases, the staged locks remain until `abort_cross` is run
+/// with the transaction id (durable decision logging is not implemented).
+pub Result<u8, ShardError> commit_cross(
+    mut ShardedStore* self,
+    mut peer.PeerNet* net,
+    CrossOp[] ops,
+    string txid,
+    WaitHook* hook
+) {
+    mut ArenaAllocator a = ArenaAllocator { child: self.alloc };
+    defer a.destroy();
+    // Group the ops by owning shard.
+    mut List<u32> shard_ids = lst.create<u32>(&mut a);
+    for (op in ops) {
+        u32 sid = self.map.route(op.key).id;
+        if (!shard_ids.contains(sid)) _ = shard_ids.push(sid);
+    }
+    mut List<u8[]> payloads = lst.create<u8[]>(&mut a);
+    for (sid in shard_ids.items()) {
+        mut List<table.ReadEntry> reads = lst.create<table.ReadEntry>(&mut a);
+        mut List<table.WriteEntry> writes = lst.create<table.WriteEntry>(&mut a);
+        for (op in ops) {
+            if (self.map.route(op.key).id != sid) continue;
+            if (op.has_read) {
+                _ = reads.push(table.ReadEntry { table_name: op.table_name, key: str.as_bytes(op.key), seen_version: op.seen_version });
+            }
+            if (op.is_write) {
+                _ = writes.push(table.WriteEntry {
+                    table_name: op.table_name, key: str.as_bytes(op.key), value: op.value, is_delete: op.is_delete,
+                });
+            }
+        }
+        table.TxPayload p = table.TxPayload { reads: reads.items(), writes: writes.items() };
+        mut pack.Buffer buf = pack.buffer(&mut a);
+        pack.encode(&mut buf, &p) catch return err(ShardError.Storage);
+        _ = payloads.push(own_bytes(&mut a, buf.view()));
+    }
+
+    if (shard_ids.len() == 1) {
+        peer.TxTicket t = net.submit_tx_shard(shard_ids.items()[0], payloads.items()[0]) catch return err(ShardError.NotLeader);
+        return ok(await_all(self, net, [t][0..1], hook)[0]);
+    }
+
+    // Phase 1: prepare everywhere.
+    mut List<peer.TxTicket> tickets = lst.create<peer.TxTicket>(&mut a);
+    for (i in 0..shard_ids.len()) {
+        kv_store.PrepareCmd cmd = kv_store.PrepareCmd { txid: txid, payload: payloads.items()[i] };
+        mut pack.Buffer buf = pack.buffer(&mut a);
+        pack.encode(&mut buf, &cmd) catch return err(ShardError.Storage);
+        peer.TxTicket t = net.submit_op(shard_ids.items()[i], 1, own_bytes(&mut a, buf.view())) catch {
+            abort_prepared(self, net, shard_ids.items(), txid, hook);
+            return err(ShardError.NotLeader);
+        };
+        _ = tickets.push(t);
+    }
+    u8[] prep = await_all(self, net, tickets.items(), hook);
+    mut bool all_ok = true;
+    for (c in prep) { if (c != table.REMOTE_OK) all_ok = false; }
+    if (!all_ok) {
+        abort_prepared(self, net, shard_ids.items(), txid, hook);
+        return ok(table.REMOTE_CONFLICT);
+    }
+
+    // Phase 2: commit everywhere.
+    tickets.clear();
+    for (sid in shard_ids.items()) {
+        peer.TxTicket t = net.submit_op(sid, 2, str.as_bytes(txid)) catch return err(ShardError.NotLeader);
+        _ = tickets.push(t);
+    }
+    u8[] done = await_all(self, net, tickets.items(), hook);
+    for (c in done) { if (c != table.REMOTE_OK) return ok(c); }
+    return ok(table.REMOTE_OK);
+}
+
+u8[] own_bytes(mut ArenaAllocator* a, u8[] b) {
+    mut u8[] c = mem.alloc_slice<u8>(a, b.len + 1).expect("web.shard: out of memory");
+    for (i in 0..b.len) { c[i] = b[i]; }
+    return c[0..b.len];
+}
+
+/// Pumps until every ticket has an outcome (or times out as `REMOTE_UNAVAILABLE`).
+u8[] await_all(mut ShardedStore* self, mut peer.PeerNet* net, peer.TxTicket[] tickets, WaitHook* hook) {
+    mut u8[] codes = mem.alloc_slice<u8>(self.alloc, tickets.len + 1).expect("web.shard: out of memory");
+    mut bool[] done_flags = mem.alloc_slice<bool>(self.alloc, tickets.len + 1).expect("web.shard: out of memory");
+    for (i in 0..tickets.len) { done_flags[i] = false; codes[i] = table.REMOTE_UNAVAILABLE; }
+    mut usize pending = tickets.len;
+    for (_ in 0..4000 as u32) {
+        if (pending == 0) break;
+        net.pump();
+        self.sync();
+        run_hook(hook);
+        for (i in 0..tickets.len) {
+            if (done_flags[i]) continue;
+            mut peer.TxTicket t = tickets[i];
+            Option<u8> r = net.poll_tx(&mut t);
+            if (r.is_some()) {
+                codes[i] = r.unwrap();
+                done_flags[i] = true;
+                pending -= 1;
+            }
+        }
+        time.sleep(time.from_ms(1));
+    }
+    mem.free_slice(self.alloc, done_flags);
+    return codes[0..tickets.len];
+}
+
+void abort_prepared(mut ShardedStore* self, mut peer.PeerNet* net, u32[] shard_ids, string txid, WaitHook* hook) {
+    mut List<peer.TxTicket> tickets = lst.create<peer.TxTicket>(self.alloc);
+    defer tickets.destroy();
+    for (sid in shard_ids) {
+        Result<peer.TxTicket, cluster.ClusterError> t = net.submit_op(sid, 3, str.as_bytes(txid));
+        if (t.is_ok()) _ = tickets.push(t.unwrap());
+    }
+    _ = await_all(self, net, tickets.items(), hook);
+}
+
+/// Releases the locks of an in-doubt transaction `txid` on `shard_ids` (operator recovery after a
+/// coordinator crash between the prepare and commit phases).
+pub void abort_cross(mut ShardedStore* self, mut peer.PeerNet* net, u32[] shard_ids, string txid, WaitHook* hook) {
+    abort_prepared(self, net, shard_ids, txid, hook);
+}
+
+// ----- tests -----
+
+test "shard map routes, splits, merges and places replicas" {
+    mut ShardMap m = ShardMap.create(ctx.allocator, [1, 2, 3]);
+    defer m.destroy();
+    assert_eq(m.route("anything").id, 1 as u32);
+    m.apply_split("m", 2);
+    m.apply_split("t", 3);
+    assert_eq(m.route("apple").id, 1 as u32);
+    assert_eq(m.route("m").id, 2 as u32);
+    assert_eq(m.route("sz").id, 2 as u32);
+    assert_eq(m.route("zebra").id, 3 as u32);
+    m.apply_split("m", 9);                    // already a boundary: no-op
+    assert_eq(m.ranges.len(), 3 as usize);
+    u32 left_of_3 = m.apply_merge(3);
+    assert_eq(left_of_3, 2 as u32);
+    assert_eq(m.route("zebra").id, 2 as u32);
+    u32 left_of_1 = m.apply_merge(1);         // the first range has no left neighbour
+    assert_eq(left_of_1, 0 as u32);
+
+    u32[5] nodes = [1, 2, 3, 4, 5];
+    u32[5] load = [4, 1, 1, 0, 2];
+    u32[5] picked = place(nodes[0..5], load[0..5], 3);
+    assert_eq(picked[0], 4 as u32);           // least loaded first
+    assert_eq(picked[1], 2 as u32);           // tie on load: lower id
+    assert_eq(picked[2], 3 as u32);
+}
+
+void pump_shards(mut peer.PeerNet[] nodes, mut ShardedStore[] stores, usize rounds) {
+    for (_ in 0..rounds) {
+        for (i in 0..nodes.len) {
+            nodes[i].pump();
+            stores[i].sync();
+        }
+        time.sleep(time.from_ms(1));
+    }
+}
+
+usize leader_idx(mut ShardedStore[] stores, u32 shard) {
+    for (i in 0..stores.len) {
+        Option<Group> g = stores[i].group(shard);
+        if (g.is_some() && g.unwrap().rkv.node.role == raft.Role.Leader) return i;
+    }
+    return 99;
+}
+
+test "multi-raft: split moves rows to a new group, stale writes are rejected, merge folds them back" {
+    mut kv_store.PersistentRaftKv[3] rkvs = [
+        kv_store.PersistentRaftKv.open_memory(ctx.allocator, 1, 3, 4, 1).unwrap(),
+        kv_store.PersistentRaftKv.open_memory(ctx.allocator, 2, 3, 7, 1).unwrap(),
+        kv_store.PersistentRaftKv.open_memory(ctx.allocator, 3, 3, 10, 1).unwrap(),
+    ];
+    defer { for (i in 0..3 as usize) { rkvs[i].close(); } }
+    net.SocketAddr any = net.socket_addr(net.localhost_v4(), 0);
+    mut peer.PeerNet[3] nodes = [
+        peer.PeerNet.open(ctx.allocator, &mut rkvs[0], any, 1).unwrap(),
+        peer.PeerNet.open(ctx.allocator, &mut rkvs[1], any, 1).unwrap(),
+        peer.PeerNet.open(ctx.allocator, &mut rkvs[2], any, 1).unwrap(),
+    ];
+    defer { for (i in 0..3 as usize) { nodes[i].close(); } }
+    for (i in 0..3 as usize) {
+        for (j in 0..3 as usize) {
+            if (i != j) nodes[i].add_peer((j + 1) as u32, nodes[j].local_addr());
+        }
+    }
+    u32[3] members = [1, 2, 3];
+    mut ShardedStore[3] stores = [
+        ShardedStore.open(ctx.allocator, 1, members[0..3], &mut rkvs[0], &mut nodes[0], 4, 1, ""),
+        ShardedStore.open(ctx.allocator, 2, members[0..3], &mut rkvs[1], &mut nodes[1], 7, 1, ""),
+        ShardedStore.open(ctx.allocator, 3, members[0..3], &mut rkvs[2], &mut nodes[2], 10, 1, ""),
+    ];
+    defer { for (i in 0..3 as usize) { stores[i].close(); } }
+    for (i in 0..3 as usize) { stores[i].install(); }
+
+    pump_shards(&mut nodes, &mut stores, 400);
+    usize l1 = leader_idx(&mut stores, 1);
+    assert(l1 < 3);
+    _ = stores[l1].put("wishes", "apple", str.as_bytes("A")).unwrap();
+    _ = stores[l1].put("wishes", "zebra", str.as_bytes("Z")).unwrap();
+    pump_shards(&mut nodes, &mut stores, 80);
+
+    // Split at "m": "zebra" moves to the new shard 2 on every replica.
+    u32 child = stores[l1].split("m").unwrap();
+    assert_eq(child, 2 as u32);
+    pump_shards(&mut nodes, &mut stores, 400);
+    mut ArenaAllocator a = ArenaAllocator { child: ctx.allocator };
+    defer a.destroy();
+    for (i in 0..3 as usize) {
+        assert_eq(stores[i].map.ranges.len(), 2 as usize);
+        Option<Group> g2 = stores[i].group(2);
+        assert(g2.is_some());
+        Option<mut u8[]> z_child = g2.unwrap().rkv.get_local(&mut a, "wishes", str.as_bytes("zebra")).unwrap();
+        assert(z_child.is_some());
+        assert_eq(str.from_bytes(z_child.unwrap()), "Z");
+        Option<mut u8[]> z_parent = rkvs[i].get_local(&mut a, "wishes", str.as_bytes("zebra")).unwrap();
+        assert(z_parent.is_none());
+        Option<mut u8[]> apple = rkvs[i].get_local(&mut a, "wishes", str.as_bytes("apple")).unwrap();
+        assert(apple.is_some());
+    }
+
+    // The child group elects its own leader and accepts routed writes.
+    usize l2 = leader_idx(&mut stores, 2);
+    assert(l2 < 3);
+    _ = stores[l2].put("wishes", "zulu", str.as_bytes("U")).unwrap();
+    pump_shards(&mut nodes, &mut stores, 100);
+    for (i in 0..3 as usize) {
+        Option<Group> g2 = stores[i].group(2);
+        Option<mut u8[]> u = g2.unwrap().rkv.get_local(&mut a, "wishes", str.as_bytes("zulu")).unwrap();
+        assert(u.is_some());
+    }
+
+    // A stale router that still sends "zulu" to the parent is rejected on apply (stays out of shard 1).
+    _ = rkvs[l1].put("wishes", str.as_bytes("zzz"), str.as_bytes("stale")).unwrap();
+    pump_shards(&mut nodes, &mut stores, 80);
+    for (i in 0..3 as usize) {
+        Option<mut u8[]> st = rkvs[i].get_local(&mut a, "wishes", str.as_bytes("zzz")).unwrap();
+        assert(st.is_none());
+    }
+
+    // Merge shard 2 back into shard 1.
+    u32 into = stores[l2].merge(2).unwrap();
+    assert_eq(into, 1 as u32);
+    pump_shards(&mut nodes, &mut stores, 300);
+    for (i in 0..3 as usize) {
+        assert_eq(stores[i].map.ranges.len(), 1 as usize);
+        Option<mut u8[]> z = rkvs[i].get_local(&mut a, "wishes", str.as_bytes("zebra")).unwrap();
+        assert(z.is_some());
+        Option<mut u8[]> u = rkvs[i].get_local(&mut a, "wishes", str.as_bytes("zulu")).unwrap();
+        assert(u.is_some());
+    }
+}
+
+struct TestRig {
+    mut peer.PeerNet[] nodes;
+    mut ShardedStore[] stores;
+}
+
+void rig_pump(mut u8* raw) {
+    mut TestRig* r = raw as mut TestRig*;
+    for (i in 0..r.nodes.len) {
+        r.nodes[i].pump();
+        r.stores[i].sync();
+    }
+}
+
+test "cross-shard two-phase commit is atomic, aborts cleanly on conflict, and releases its locks" {
+    mut kv_store.PersistentRaftKv[3] rkvs = [
+        kv_store.PersistentRaftKv.open_memory(ctx.allocator, 1, 3, 4, 1).unwrap(),
+        kv_store.PersistentRaftKv.open_memory(ctx.allocator, 2, 3, 7, 1).unwrap(),
+        kv_store.PersistentRaftKv.open_memory(ctx.allocator, 3, 3, 10, 1).unwrap(),
+    ];
+    defer { for (i in 0..3 as usize) { rkvs[i].close(); } }
+    net.SocketAddr any = net.socket_addr(net.localhost_v4(), 0);
+    mut peer.PeerNet[3] nodes = [
+        peer.PeerNet.open(ctx.allocator, &mut rkvs[0], any, 1).unwrap(),
+        peer.PeerNet.open(ctx.allocator, &mut rkvs[1], any, 1).unwrap(),
+        peer.PeerNet.open(ctx.allocator, &mut rkvs[2], any, 1).unwrap(),
+    ];
+    defer { for (i in 0..3 as usize) { nodes[i].close(); } }
+    for (i in 0..3 as usize) {
+        for (j in 0..3 as usize) {
+            if (i != j) nodes[i].add_peer((j + 1) as u32, nodes[j].local_addr());
+        }
+    }
+    u32[3] members = [1, 2, 3];
+    mut ShardedStore[3] stores = [
+        ShardedStore.open(ctx.allocator, 1, members[0..3], &mut rkvs[0], &mut nodes[0], 4, 1, ""),
+        ShardedStore.open(ctx.allocator, 2, members[0..3], &mut rkvs[1], &mut nodes[1], 7, 1, ""),
+        ShardedStore.open(ctx.allocator, 3, members[0..3], &mut rkvs[2], &mut nodes[2], 10, 1, ""),
+    ];
+    defer { for (i in 0..3 as usize) { stores[i].close(); } }
+    for (i in 0..3 as usize) { stores[i].install(); }
+    pump_shards(&mut nodes, &mut stores, 400);
+    usize l1 = leader_idx(&mut stores, 1);
+    _ = stores[l1].split("m").unwrap();
+    pump_shards(&mut nodes, &mut stores, 500);
+    usize l2 = leader_idx(&mut stores, 2);
+    assert(l2 < 3);
+
+    mut TestRig rig = TestRig { nodes: &mut nodes, stores: &mut stores };
+    WaitHook hook = WaitHook { func: rig_pump, ctx: (&mut rig) as mut u8* };
+
+    // Both keys commit together (apple lives in shard 1, zebra in shard 2).
+    CrossOp[2] ops = [
+        CrossOp { table_name: "acct", key: "apple", value: str.as_bytes("100"), is_delete: false, seen_version: 0, has_read: true, is_write: true },
+        CrossOp { table_name: "acct", key: "zebra", value: str.as_bytes("200"), is_delete: false, seen_version: 0, has_read: true, is_write: true },
+    ];
+    u8 r1 = stores[0].commit_cross(&mut nodes[0], ops[0..2], "tx-1", &hook).unwrap();
+    assert_eq(r1, table.REMOTE_OK);
+    pump_shards(&mut nodes, &mut stores, 60);
+    mut ArenaAllocator a = ArenaAllocator { child: ctx.allocator };
+    defer a.destroy();
+    for (i in 0..3 as usize) {
+        Option<mut u8[]> av = rkvs[i].get_local(&mut a, "acct", str.as_bytes("apple")).unwrap();
+        assert(av.is_some());
+        Option<mut u8[]> zv = stores[i].group(2).unwrap().rkv.get_local(&mut a, "acct", str.as_bytes("zebra")).unwrap();
+        assert(zv.is_some());
+        assert_eq(str.from_bytes(zv.unwrap()), "200");
+    }
+
+    // A stale read of "apple" (seen version 0, but it was just written) makes shard 1 refuse to
+    // prepare: the whole transaction aborts, so "zebra2" (shard 2) is NOT written.
+    CrossOp[2] bad = [
+        CrossOp { table_name: "acct", key: "apple", value: str.as_bytes("1"), is_delete: false, seen_version: 0, has_read: true, is_write: true },
+        CrossOp { table_name: "acct", key: "zebra2", value: str.as_bytes("2"), is_delete: false, seen_version: 0, has_read: false, is_write: true },
+    ];
+    u8 r2 = stores[0].commit_cross(&mut nodes[0], bad[0..2], "tx-2", &hook).unwrap();
+    assert_eq(r2, table.REMOTE_CONFLICT);
+    pump_shards(&mut nodes, &mut stores, 60);
+    for (i in 0..3 as usize) {
+        Option<mut u8[]> z2 = stores[i].group(2).unwrap().rkv.get_local(&mut a, "acct", str.as_bytes("zebra2")).unwrap();
+        assert(z2.is_none());
+    }
+
+    // The aborted transaction left no locks behind: a fresh, valid cross-shard commit goes through.
+    CrossOp[2] again = [
+        CrossOp { table_name: "acct", key: "apple", value: str.as_bytes("300"), is_delete: false, seen_version: 0, has_read: false, is_write: true },
+        CrossOp { table_name: "acct", key: "zebra2", value: str.as_bytes("400"), is_delete: false, seen_version: 0, has_read: false, is_write: true },
+    ];
+    u8 r3 = stores[0].commit_cross(&mut nodes[0], again[0..2], "tx-3", &hook).unwrap();
+    assert_eq(r3, table.REMOTE_OK);
+}

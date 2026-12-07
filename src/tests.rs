@@ -160,7 +160,7 @@ fn every_example_is_a_vmm_project_that_builds() {
         .map(|e| e.file_name().to_string_lossy().into_owned())
         .collect();
     names.sort();
-    assert_eq!(names, ["basics", "billion_rows", "clib", "ecs", "fractal", "gc", "gpu", "hello", "parallel", "raytracing", "savegame", "showcase", "systems", "triangle", "ui_demo", "ui_docs"]);
+    assert_eq!(names, ["basics", "billion_rows", "clib", "ecs", "fractal", "gc", "gpu", "hello", "parallel", "raytracing", "savegame", "showcase", "systems", "todo", "triangle", "ui_demo", "ui_docs", "web_hello"]);
     for name in &names {
         let proj = resolve_project_with_cache(&examples.join(name), false, &cache_dir).unwrap();
         let art = build_project(&proj, false, false).unwrap_or_else(|e| panic!("{name}: {e}"));
@@ -5987,4 +5987,33 @@ struct S { int a; }
 void main() { Schema s = @schema(S, Missing); _ = s; }
 "#;
     assert!(codes(unknown).contains(&"E0203"), "{:?}", codes(unknown));
+}
+
+#[test]
+fn collect_slice_attr_c23_strict() {
+    let src = r#"
+module m;
+attribute Route for fn() -> int { string path; string[] use; }
+
+@Route(path: "/a", use: ["auth", "csrf"])
+int a() { return 1; }
+
+@Route("/b")
+int b() { return 2; }
+
+int main() {
+    mut usize total = 0;
+    for (r in @collect(Route)) {
+        total += r.attr.use.len;
+    }
+    if (total != 2) return 1;
+    return 0;
+}
+"#;
+    let out = compile_str("collect_slice_attr.vx", src);
+    assert!(out.c_code.is_some(), "{}", out.render_diagnostics(false));
+    let c = out.c_code.clone().unwrap();
+    let (ok, err) = clang_strict(&c, "collect_slice_attr");
+    assert!(ok, "C failed:\n{err}");
+    assert_eq!(build_and_run(&out, "collect_slice_attr"), "");
 }

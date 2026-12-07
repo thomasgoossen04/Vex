@@ -1,0 +1,296 @@
+/// Outbound HTTP(S) `GET` for identity infrastructure: OIDC discovery documents and remote JWKS,
+/// with a per-cluster cache in a replicated `web.table` store (so every node and worker shares one
+/// fetched copy and an unknown `kid` cannot stampede the identity provider).
+///
+/// ```vex
+/// import web.fetch;
+///
+/// test "urls split into scheme, host, port and path" {
+///     fetch.Url u = fetch.parse_url("https://idp.example:8443/.well-known/jwks.json").unwrap();
+///     assert(u.tls);
+///     assert_eq(u.host, "idp.example");
+///     assert_eq(u.port, 8443 as u16);
+///     assert_eq(u.path, "/.well-known/jwks.json");
+/// }
+/// ```
+module web.fetch;
+
+import std.core.*;
+import std.fmt;
+import std.http;
+import std.io;
+import std.mem.Allocator;
+import std.net;
+import std.string as str;
+import std.string.builder;
+import std.string.builder.StringBuilder;
+import std.time;
+import std.tls;
+import web.jwks;
+import web.oidc;
+import web.table;
+
+/// Errors from outbound fetches.
+pub enum FetchError {
+    BadUrl,
+    Connect,
+    Tls,
+    Io,
+    BadStatus,
+    BadBody,
+    Storage,
+}
+
+/// A parsed `http://` or `https://` URL.
+pub struct Url {
+    pub bool tls;
+    pub string host;
+    pub u16 port;
+    pub string path;
+}
+
+/// Options for outbound requests.
+pub struct FetchOpts {
+    /// PEM trust anchors for `https://` (empty = no anchors, so verification fails unless
+    /// `insecure_skip_verify`).
+    pub string ca_pem;
+    /// Disable certificate verification (tests only).
+    pub bool insecure_skip_verify;
+    /// Socket read/write timeout in milliseconds (`0` = default 5000).
+    pub u64 timeout_ms;
+}
+
+/// Splits `url` into scheme, host, port and path.
+pub Result<Url, FetchError> parse_url(string url) {
+    mut bool use_tls = false;
+    mut string rest = url;
+    if (str.starts_with(url, "https://")) {
+        use_tls = true;
+        rest = str.slice(url, 8, url.len);
+    } else if (str.starts_with(url, "http://")) {
+        rest = str.slice(url, 7, url.len);
+    } else {
+        return err(FetchError.BadUrl);
+    }
+    mut string hostport = rest;
+    mut string path = "/";
+    Option<usize> slash = str.find_byte(rest, '/');
+    if (slash.is_some()) {
+        hostport = str.slice(rest, 0, slash.unwrap());
+        path = str.slice(rest, slash.unwrap(), rest.len);
+    }
+    if (hostport.len == 0) return err(FetchError.BadUrl);
+    mut string host = hostport;
+    mut u16 port = 80;
+    if (use_tls) port = 443;
+    Option<usize> colon = str.find_byte(hostport, ':');
+    if (colon.is_some()) {
+        host = str.slice(hostport, 0, colon.unwrap());
+        u64 p = str.parse_u64(str.slice(hostport, colon.unwrap() + 1, hostport.len), 10)
+            catch return err(FetchError.BadUrl);
+        if (p == 0 || p > 65535) return err(FetchError.BadUrl);
+        port = p as u16;
+    }
+    if (host.len == 0) return err(FetchError.BadUrl);
+    return ok(Url { tls: use_tls, host: host, port: port, path: path });
+}
+
+/// Performs `GET url` and returns the response body (status must be `200`). Redirects are not
+/// followed. The body is allocated from `alloc`.
+pub Result<string, FetchError> get(mut Allocator alloc, string url, FetchOpts* opts) {
+    Url u = try parse_url(url);
+    mut net.TcpStream tcp = net.connect_host(u.host, u.port) catch return err(FetchError.Connect);
+    mut u64 to = 5000;
+    if (opts.timeout_ms != 0) to = opts.timeout_ms;
+    _ = tcp.set_read_timeout(some(time.from_ms(to as i64)));
+    _ = tcp.set_write_timeout(some(time.from_ms(to as i64)));
+
+    mut StringBuilder req = builder.create(alloc);
+    defer req.destroy();
+    _ = req.append("GET ");
+    _ = req.append(u.path);
+    _ = req.append(" HTTP/1.1\r\nHost: ");
+    _ = req.append(u.host);
+    _ = req.append("\r\nAccept: application/json\r\nConnection: close\r\nUser-Agent: vex-web\r\n\r\n");
+
+    http.Limits lim = http.default_limits();
+    if (u.tls) {
+        tls.ClientConfig cc = tls.ClientConfig {
+            server_name: u.host,
+            ca_cert_pem: opts.ca_pem,
+            insecure_skip_verify: opts.insecure_skip_verify,
+        };
+        mut tls.TlsStream ts = tls.wrap_client(tcp, &cc) catch return err(FetchError.Tls);
+        defer ts.close();
+        io.write_str(&mut ts, req.view()) catch return err(FetchError.Io);
+        return read_ok_body(alloc, &mut ts, lim);
+    }
+    defer tcp.close();
+    io.write_str(&mut tcp, req.view()) catch return err(FetchError.Io);
+    return read_ok_body(alloc, &mut tcp, lim);
+}
+
+Result<string, FetchError> read_ok_body(mut Allocator alloc, mut io.Reader r, http.Limits lim) {
+    mut http.Response resp = http.read_response(alloc, r, lim) catch return err(FetchError.Io);
+    if (resp.status.code != 200) {
+        resp.destroy(alloc);
+        return err(FetchError.BadStatus);
+    }
+    string body = str.from_bytes(resp.body);
+    return ok(body);
+}
+
+/// Fetches and parses `<issuer>/.well-known/openid-configuration` (OIDC Discovery 1.0 section 4).
+pub Result<oidc.DiscoveryDoc, FetchError> discover(mut Allocator alloc, string issuer, FetchOpts* opts) {
+    string base = str.strip_suffix(issuer, "/") ?? issuer;
+    mut StringBuilder sb = builder.create(alloc);
+    defer sb.destroy();
+    _ = sb.append(base);
+    _ = sb.append("/.well-known/openid-configuration");
+    string body = try get(alloc, sb.view(), opts);
+    oidc.DiscoveryDoc doc = oidc.parse_discovery(alloc, body) catch return err(FetchError.BadBody);
+    return ok(doc);
+}
+
+/// One cached remote document in the shared store.
+pub struct CachedDoc {
+    pub u64 fetched_at;
+    pub string body;
+}
+
+/// Name of the replicated table holding cached remote JWKS documents (keyed by URL).
+pub string JWKS_TABLE = "__web_jwks_cache";
+
+/// Returns the JWKS at `jwks_url`, reading the shared cache in `store` and refetching only when the
+/// entry is older than `ttl_sec`. With `force` (an unknown `kid`), the entry is refetched unless it
+/// is younger than `min_refresh_sec`. The fetched document is written back inside a transaction, so
+/// on a replicated store every node sees it.
+pub Result<jwks.JwksCache, FetchError> jwks_cached(
+    mut Allocator alloc,
+    mut table.Store* store,
+    string jwks_url,
+    i64 now_sec,
+    i64 ttl_sec,
+    i64 min_refresh_sec,
+    bool force,
+    FetchOpts* opts
+) {
+    table.Table<CachedDoc> t = table.define<CachedDoc>(JWKS_TABLE);
+    mut table.Tx tx = table.begin(store) catch return err(FetchError.Storage);
+    defer tx.destroy();
+    Option<CachedDoc> cur = tx.get(t, jwks_url) catch return err(FetchError.Storage);
+
+    mut bool need = true;
+    if (cur.is_some()) {
+        i64 age = now_sec - (cur.unwrap().fetched_at as i64);
+        if (force) {
+            need = age >= min_refresh_sec;
+        } else {
+            need = age >= ttl_sec;
+        }
+    }
+    if (need) {
+        string body = try get(alloc, jwks_url, opts);
+        // Reject malformed documents before they can poison the shared cache.
+        jwks.parse_jwks(alloc, body, now_sec, ttl_sec, min_refresh_sec) catch return err(FetchError.BadBody);
+        CachedDoc fresh = CachedDoc { fetched_at: now_sec as u64, body: body };
+        tx.put(t, jwks_url, &fresh) catch return err(FetchError.Storage);
+        tx.commit() catch return err(FetchError.Storage);
+        return ok(jwks.parse_jwks(alloc, body, now_sec, ttl_sec, min_refresh_sec) catch return err(FetchError.BadBody));
+    }
+    CachedDoc c = cur.unwrap();
+    return ok(jwks.parse_jwks(alloc, c.body, c.fetched_at as i64, ttl_sec, min_refresh_sec)
+        catch return err(FetchError.BadBody));
+}
+
+// ----- tests -----
+
+import std.mem.arena_allocator.ArenaAllocator;
+
+struct OneShot {
+    net.TcpListener l;
+    string reply;
+    u32 hits;
+    u32 serve_n;
+}
+
+void serve_json(mut OneShot* o) {
+    for (_ in 0..o.serve_n) {
+        Result<net.TcpStream, io.IoError> c = net.accept(&o.l);
+        if (c.is_err()) return;
+        mut net.TcpStream s = c.unwrap();
+        mut u8[512] buf = [];
+        _ = s.read(&mut buf);
+        o.hits += 1;
+        _ = fmt_reply(&mut s, o.reply);
+        s.close();
+    }
+}
+
+Status<io.IoError> fmt_reply(mut net.TcpStream* s, string body) {
+    mut StringBuilder sb = builder.create(ctx.allocator);
+    defer sb.destroy();
+    _ = fmt.write(
+        &mut sb,
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n",
+        [fmt.u(body.len as u64)]
+    );
+    _ = sb.append(body);
+    return io.write_str(&mut *s, sb.view());
+}
+
+test "jwks_cached fetches once, serves the shared cache, and refetches on forced refresh" {
+    string doc = "{\"keys\":[{\"kty\":\"oct\",\"kid\":\"k1\",\"alg\":\"HS256\",\"k\":\"c2VjcmV0\"}]}";
+    mut OneShot os = OneShot {
+        l: net.listen(net.socket_addr(net.localhost_v4(), 0)).unwrap(),
+        reply: doc,
+        hits: 0,
+        serve_n: 2,
+    };
+    net.SocketAddr addr = os.l.local_addr().unwrap();
+    string url = string.format(ctx.temp, "http://127.0.0.1:%d/jwks.json", addr.port as int);
+    mut table.Store store = table.open_memory(ctx.allocator).unwrap();
+    defer store.close();
+    mut ArenaAllocator arena = ArenaAllocator { child: ctx.allocator };
+    defer arena.destroy();
+    FetchOpts opts = FetchOpts {};
+
+    scope {
+        var srv = spawn serve_json(&mut os);
+        jwks.JwksCache a = jwks_cached(&mut arena, &mut store, url, 1000, 3600, 60, false, &opts).unwrap();
+        assert(a.find_by_kid("k1").is_some());
+        // Within TTL: served from the shared store without a network call.
+        jwks.JwksCache b = jwks_cached(&mut arena, &mut store, url, 1500, 3600, 60, false, &opts).unwrap();
+        assert(b.find_by_kid("k1").is_some());
+        // Forced refresh inside the rate-limit window is also a cache hit.
+        _ = jwks_cached(&mut arena, &mut store, url, 1030, 3600, 60, true, &opts).unwrap();
+        // Forced refresh after the window refetches (second server accept).
+        _ = jwks_cached(&mut arena, &mut store, url, 1100, 3600, 60, true, &opts).unwrap();
+        _ = srv.wait();
+    }
+    os.l.close();
+    assert_eq(os.hits, 2 as u32);
+}
+
+test "discovery over a local http server parses the OIDC document" {
+    string doc = "{\"issuer\":\"http://x\",\"authorization_endpoint\":\"http://x/auth\",\"token_endpoint\":\"http://x/token\",\"jwks_uri\":\"http://x/jwks\"}";
+    mut OneShot os = OneShot {
+        l: net.listen(net.socket_addr(net.localhost_v4(), 0)).unwrap(),
+        reply: doc,
+        hits: 0,
+        serve_n: 1,
+    };
+    net.SocketAddr addr = os.l.local_addr().unwrap();
+    string issuer = string.format(ctx.temp, "http://127.0.0.1:%d", addr.port as int);
+    mut ArenaAllocator arena = ArenaAllocator { child: ctx.allocator };
+    defer arena.destroy();
+    FetchOpts opts = FetchOpts {};
+    scope {
+        var srv = spawn serve_json(&mut os);
+        oidc.DiscoveryDoc d = discover(&mut arena, issuer, &opts).unwrap();
+        assert_eq(d.jwks_uri, "http://x/jwks");
+        assert_eq(d.token_endpoint, "http://x/token");
+        _ = srv.wait();
+    }
+    os.l.close();
+}

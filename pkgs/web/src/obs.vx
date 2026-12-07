@@ -1,0 +1,684 @@
+/// Observability foundations for `web`: structured logs, request counters, latency histograms,
+/// Prometheus exposition (`/_admin/metrics`), JSON stats (`/_admin/api/stats`), and a built-in
+/// single-node `/_admin` overview page.
+module web.obs;
+
+import std.bytes;
+import std.collections.list as lst;
+import std.collections.list.List;
+import std.core.*;
+import std.fmt;
+import std.kv;
+import std.kv.Db;
+import std.mem;
+import std.mem.Allocator;
+import std.mem.arena_allocator.ArenaAllocator;
+import std.pack;
+import std.string as str;
+import std.string.builder;
+import std.string.builder.StringBuilder;
+
+/// Structured log severity.
+pub enum LogLevel {
+    Debug,
+    Info,
+    Warn,
+    Error,
+}
+
+/// Returns the short uppercase name of `lvl`.
+pub string level_name(LogLevel lvl) {
+    match (lvl) {
+        LogLevel.Debug => return "DEBUG";
+        LogLevel.Info => return "INFO";
+        LogLevel.Warn => return "WARN";
+        LogLevel.Error => return "ERROR";
+    }
+}
+
+/// One structured log record stored in the node-local ring buffer.
+pub struct LogEntry {
+    pub u64 timestamp_ms;
+    pub LogLevel level;
+    pub string route;
+    pub string request_id;
+    pub string message;
+}
+
+/// Capacity of the in-memory bounded log ring buffer.
+pub usize LOG_RING_CAP = 128;
+
+/// Single-node ingress metrics and bounded structured log ring buffer.
+///
+/// The zero value (`Metrics {}`) is a valid empty telemetry store.
+pub struct Metrics {
+    pub u64 total_requests;
+    pub u64 status_2xx;
+    pub u64 status_3xx;
+    pub u64 status_4xx;
+    pub u64 status_5xx;
+    pub u64 total_bytes_in;
+    pub u64 total_bytes_out;
+    pub u64 tx_conflicts;
+    /// Cumulative latency histogram buckets (in microseconds):
+    /// [<=1ms, <=5ms, <=25ms, <=100ms, <=500ms, +Inf].
+    pub u64[6] latency_buckets;
+    pub u64 latency_sum_us;
+    pub LogEntry[128] logs;
+    pub usize log_head;
+    pub usize log_count;
+}
+
+/// Records one completed HTTP request into counters and the latency histogram.
+pub void record_request(
+    mut Metrics* self,
+    u16 status,
+    u64 latency_us,
+    usize bytes_in,
+    usize bytes_out
+) {
+    self.total_requests += 1;
+    self.total_bytes_in += bytes_in as u64;
+    self.total_bytes_out += bytes_out as u64;
+    self.latency_sum_us += latency_us;
+
+    if (status >= 200 && status < 300) { self.status_2xx += 1; }
+    else if (status >= 300 && status < 400) { self.status_3xx += 1; }
+    else if (status >= 400 && status < 500) { self.status_4xx += 1; }
+    else if (status >= 500) { self.status_5xx += 1; }
+
+    if (latency_us <= 1000) { self.latency_buckets[0] += 1; }
+    if (latency_us <= 5000) { self.latency_buckets[1] += 1; }
+    if (latency_us <= 25000) { self.latency_buckets[2] += 1; }
+    if (latency_us <= 100000) { self.latency_buckets[3] += 1; }
+    if (latency_us <= 500000) { self.latency_buckets[4] += 1; }
+    self.latency_buckets[5] += 1;
+}
+
+/// Increments the optimistic transaction conflict retry counter.
+pub void record_conflict(mut Metrics* self) {
+    self.tx_conflicts += 1;
+}
+
+/// Appends one structured log record to the bounded ring buffer.
+pub void log(
+    mut Metrics* self,
+    u64 timestamp_ms,
+    LogLevel level,
+    string route,
+    string request_id,
+    string message
+) {
+    self.logs[self.log_head] = LogEntry {
+        timestamp_ms: timestamp_ms,
+        level: level,
+        route: route,
+        request_id: request_id,
+        message: message,
+    };
+    self.log_head = (self.log_head + 1) % LOG_RING_CAP;
+    if (self.log_count < LOG_RING_CAP) {
+        self.log_count += 1;
+    }
+}
+
+/// Renders metrics in Prometheus text exposition format (`/_admin/metrics`).
+pub string render_prometheus(Metrics* self, mut Allocator alloc) {
+    mut StringBuilder sb = builder.create(alloc);
+    _ = sb.append("# HELP vex_http_requests_total Total HTTP requests handled.\n");
+    _ = sb.append("# TYPE vex_http_requests_total counter\n");
+    _ = fmt.write(&mut sb, "vex_http_requests_total {}\n", [fmt.u(self.total_requests)]);
+    _ = fmt.write(&mut sb, "vex_http_responses_total{{class=\"2xx\"}} {}\n", [fmt.u(self.status_2xx)]);
+    _ = fmt.write(&mut sb, "vex_http_responses_total{{class=\"3xx\"}} {}\n", [fmt.u(self.status_3xx)]);
+    _ = fmt.write(&mut sb, "vex_http_responses_total{{class=\"4xx\"}} {}\n", [fmt.u(self.status_4xx)]);
+    _ = fmt.write(&mut sb, "vex_http_responses_total{{class=\"5xx\"}} {}\n", [fmt.u(self.status_5xx)]);
+    _ = fmt.write(&mut sb, "vex_http_bytes_in_total {}\n", [fmt.u(self.total_bytes_in)]);
+    _ = fmt.write(&mut sb, "vex_http_bytes_out_total {}\n", [fmt.u(self.total_bytes_out)]);
+    _ = fmt.write(&mut sb, "vex_tx_conflicts_total {}\n", [fmt.u(self.tx_conflicts)]);
+    _ = sb.append("# HELP vex_http_request_duration_us Request latency histogram in microseconds.\n");
+    _ = sb.append("# TYPE vex_http_request_duration_us histogram\n");
+    _ = fmt.write(&mut sb, "vex_http_request_duration_us_bucket{{le=\"1000\"}} {}\n", [fmt.u(self.latency_buckets[0])]);
+    _ = fmt.write(&mut sb, "vex_http_request_duration_us_bucket{{le=\"5000\"}} {}\n", [fmt.u(self.latency_buckets[1])]);
+    _ = fmt.write(&mut sb, "vex_http_request_duration_us_bucket{{le=\"25000\"}} {}\n", [fmt.u(self.latency_buckets[2])]);
+    _ = fmt.write(&mut sb, "vex_http_request_duration_us_bucket{{le=\"100000\"}} {}\n", [fmt.u(self.latency_buckets[3])]);
+    _ = fmt.write(&mut sb, "vex_http_request_duration_us_bucket{{le=\"500000\"}} {}\n", [fmt.u(self.latency_buckets[4])]);
+    _ = fmt.write(&mut sb, "vex_http_request_duration_us_bucket{{le=\"+Inf\"}} {}\n", [fmt.u(self.latency_buckets[5])]);
+    _ = fmt.write(&mut sb, "vex_http_request_duration_us_sum {}\n", [fmt.u(self.latency_sum_us)]);
+    _ = fmt.write(&mut sb, "vex_http_request_duration_us_count {}\n", [fmt.u(self.total_requests)]);
+    return sb.finish();
+}
+
+/// Renders metrics as a JSON document (`/_admin/api/stats`).
+pub string render_json(Metrics* self, mut Allocator alloc) {
+    mut StringBuilder sb = builder.create(alloc);
+    _ = fmt.write(
+        &mut sb,
+        "{{\"total_requests\":{},\"status_2xx\":{},\"status_3xx\":{},\"status_4xx\":{},\"status_5xx\":{},\"bytes_in\":{},\"bytes_out\":{},\"tx_conflicts\":{},\"latency_sum_us\":{},\"log_count\":{}}}",
+        [
+            fmt.u(self.total_requests),
+            fmt.u(self.status_2xx),
+            fmt.u(self.status_3xx),
+            fmt.u(self.status_4xx),
+            fmt.u(self.status_5xx),
+            fmt.u(self.total_bytes_in),
+            fmt.u(self.total_bytes_out),
+            fmt.u(self.tx_conflicts),
+            fmt.u(self.latency_sum_us),
+            fmt.u(self.log_count as u64)
+        ]
+    );
+    return sb.finish();
+}
+
+/// Renders the built-in single-node `/_admin` HTML overview page.
+pub string render_dashboard_html(Metrics* self, mut Allocator alloc) {
+    mut StringBuilder sb = builder.create(alloc);
+    _ = sb.append("<!doctype html><html><head><meta charset=\"utf-8\"><title>Vex Web Admin</title>");
+    _ = sb.append("<style>body{font-family:system-ui,sans-serif;max-width:900px;margin:2rem auto;padding:0 1rem;background:#0f172a;color:#e2e8f0}");
+    _ = sb.append(".grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:1rem;margin:1rem 0}");
+    _ = sb.append(".card{background:#1e293b;padding:1rem;border-radius:8px}.num{font-size:1.75rem;font-weight:700}");
+    _ = sb.append("table{width:100%;border-collapse:collapse;margin-top:1rem}th,td{text-align:left;padding:.5rem;border-bottom:1px solid #334155}</style>");
+    _ = sb.append("</head><body><h1>Vex Web Admin</h1><div class=\"grid\">");
+    _ = fmt.write(&mut sb, "<div class=\"card\"><div>Requests</div><div class=\"num\">{}</div></div>", [fmt.u(self.total_requests)]);
+    _ = fmt.write(&mut sb, "<div class=\"card\"><div>2xx</div><div class=\"num\">{}</div></div>", [fmt.u(self.status_2xx)]);
+    _ = fmt.write(&mut sb, "<div class=\"card\"><div>4xx</div><div class=\"num\">{}</div></div>", [fmt.u(self.status_4xx)]);
+    _ = fmt.write(&mut sb, "<div class=\"card\"><div>5xx</div><div class=\"num\">{}</div></div>", [fmt.u(self.status_5xx)]);
+    _ = fmt.write(&mut sb, "<div class=\"card\"><div>Tx Conflicts</div><div class=\"num\">{}</div></div>", [fmt.u(self.tx_conflicts)]);
+    _ = sb.append("</div><p><a style=\"color:#38bdf8\" href=\"/_admin/metrics\">Prometheus /_admin/metrics</a> | <a style=\"color:#38bdf8\" href=\"/_admin/api/stats\">JSON /_admin/api/stats</a></p>");
+    _ = sb.append("</body></html>");
+    return sb.finish();
+}
+
+
+// ===== Node-local std.kv Telemetry & Persisted Log Ring Buffer =====
+
+/// Errors returned by `KvTelemetry` operations.
+pub enum ObsError {
+    Storage,
+    Codec,
+    OutOfMemory,
+}
+
+/// Time-series bucket resolution for `KvTelemetry`.
+pub enum Resolution {
+    Sec1,
+    Min1,
+    Hour1,
+}
+
+/// Default bounded retention for `metrics_1s` (300 buckets = 5 minutes).
+pub u64 RETENTION_1S = 300;
+/// Default bounded retention for `metrics_1m` (120 buckets = 2 hours).
+pub u64 RETENTION_1M = 120;
+/// Default bounded retention for `metrics_1h` (48 buckets = 48 hours).
+pub u64 RETENTION_1H = 48;
+/// Default bounded retention for persisted structured logs.
+pub u64 DEFAULT_LOG_RETENTION = 1000;
+
+/// Time-bucketed telemetry aggregate persisted in `metrics_1s`, `metrics_1m`, and `metrics_1h`.
+pub struct MetricBucket {
+    pub u64 bucket_ts;
+    pub u64 requests;
+    pub u64 errors;
+    pub u64 latency_sum_us;
+    pub u64 max_rss_kb;
+}
+
+/// Node-local `std.kv`-backed telemetry store (not replicated through Raft).
+///
+/// Maintains 3 automatically downsampled metric tables (`metrics_1s`, `metrics_1m`, `metrics_1h`)
+/// and a bounded structured log ring buffer (`logs`).
+pub struct KvTelemetry {
+    pub Db db;
+    pub u64 retention_1s;
+    pub u64 retention_1m;
+    pub u64 retention_1h;
+    pub u64 max_logs;
+    pub u64 next_log_seq;
+    pub mut Allocator alloc;
+}
+
+kv.TableDef<u64, u8[]> metric_table_def(string name) {
+    return kv.define<u64, u8[]>(name, kv.u64_codec(), kv.bytes_codec());
+}
+
+kv.TableDef<u64, u8[]> logs_table_def() {
+    return kv.define<u64, u8[]>("logs", kv.u64_codec(), kv.bytes_codec());
+}
+
+string resolution_table(Resolution res) {
+    match (res) {
+        Resolution.Sec1 => return "metrics_1s";
+        Resolution.Min1 => return "metrics_1m";
+        Resolution.Hour1 => return "metrics_1h";
+    }
+}
+
+u8 level_rank(LogLevel lvl) {
+    match (lvl) {
+        LogLevel.Debug => return 0;
+        LogLevel.Info => return 1;
+        LogLevel.Warn => return 2;
+        LogLevel.Error => return 3;
+    }
+}
+
+string copy_str_alloc(mut Allocator alloc, string s) {
+    if (s.len == 0) return "";
+    mut u8[] dst = mem.alloc_slice<u8>(alloc, s.len).expect("web.obs: out of memory");
+    _ = bytes.copy(dst, str.as_bytes(s));
+    return str.from_bytes(dst);
+}
+
+/// Opens a `KvTelemetry` store backed by an existing node-local `std.kv.Db`.
+pub Result<KvTelemetry, ObsError> KvTelemetry.open(mut Allocator alloc, Db db) {
+    mut u64 max_seq = 0;
+    {
+        mut kv.ReadTxn r = db.begin_read() catch return err(ObsError.Storage);
+        defer r.end();
+        Result<kv.Table<u64, u8[]>, kv.KvError> lt_res = r.table(logs_table_def());
+        if (lt_res.is_ok()) {
+            mut kv.Cursor<u64, u8[]> cur = r.scan(lt_res.unwrap());
+            defer cur.close();
+            if (cur.prev()) {
+                max_seq = cur.key();
+            }
+        }
+    }
+    return ok(KvTelemetry {
+        db: db,
+        retention_1s: RETENTION_1S,
+        retention_1m: RETENTION_1M,
+        retention_1h: RETENTION_1H,
+        max_logs: DEFAULT_LOG_RETENTION,
+        next_log_seq: max_seq,
+        alloc: alloc,
+    });
+}
+
+/// Opens a file-backed node-local `KvTelemetry` store at `path`.
+pub Result<KvTelemetry, ObsError> KvTelemetry.open_path(mut Allocator alloc, string path) {
+    mut Db db = kv.open(alloc, path, kv.default_options()) catch return err(ObsError.Storage);
+    return KvTelemetry.open(alloc, db);
+}
+
+/// Opens an in-memory `KvTelemetry` store (useful for tests).
+pub Result<KvTelemetry, ObsError> KvTelemetry.open_memory(mut Allocator alloc) {
+    mut Db db = kv.open_memory(alloc, kv.default_options()) catch return err(ObsError.Storage);
+    return KvTelemetry.open(alloc, db);
+}
+
+/// Closes the underlying node-local `std.kv.Db`.
+pub void close(mut KvTelemetry* self) {
+    self.db.close();
+}
+
+Status<ObsError> prune_u64_table(mut kv.WriteTxn* tx, kv.Table<u64, u8[]> t, u64 max_entries) {
+    if (max_entries == 0) return Status.Ok;
+    u64 cnt = tx.count(t);
+    if (cnt <= max_entries) return Status.Ok;
+    u64 to_drop = cnt - max_entries;
+    mut u64 cutoff = 0;
+    mut u64 seen = 0;
+    {
+        mut kv.Cursor<u64, u8[]> cur = tx.scan(t);
+        defer cur.close();
+        while (seen < to_drop && cur.next()) {
+            cutoff = cur.key();
+            seen += 1;
+        }
+    }
+    if (seen > 0) {
+        _ = tx.delete_range(t, kv.unbounded<u64>(), kv.included<u64>(cutoff))
+            catch return Status.Err { error: ObsError.Storage };
+    }
+    return Status.Ok;
+}
+
+Status<ObsError> upsert_bucket(
+    mut kv.WriteTxn* tx,
+    mut Allocator alloc,
+    string table_name,
+    u64 bucket_ts,
+    u64 requests,
+    u64 errors,
+    u64 latency_sum_us,
+    u64 max_rss_kb,
+    u64 max_buckets
+) {
+    var t = tx.open_table(metric_table_def(table_name)) catch return Status.Err { error: ObsError.Storage };
+    mut MetricBucket bucket = MetricBucket {
+        bucket_ts: bucket_ts,
+        requests: requests,
+        errors: errors,
+        latency_sum_us: latency_sum_us,
+        max_rss_kb: max_rss_kb,
+    };
+
+    Option<u8[]> existing = tx.get(t, bucket_ts) catch return Status.Err { error: ObsError.Storage };
+    if (existing.is_some()) {
+        mut ArenaAllocator scratch = ArenaAllocator { child: alloc };
+        defer scratch.destroy();
+        mut MetricBucket prev;
+        pack.decode(existing.unwrap(), &mut prev, &mut scratch)
+            catch return Status.Err { error: ObsError.Codec };
+        bucket.requests += prev.requests;
+        bucket.errors += prev.errors;
+        bucket.latency_sum_us += prev.latency_sum_us;
+        if (prev.max_rss_kb > bucket.max_rss_kb) {
+            bucket.max_rss_kb = prev.max_rss_kb;
+        }
+    }
+
+    mut pack.Buffer buf = pack.buffer(alloc);
+    defer buf.destroy();
+    pack.encode(&mut buf, &bucket) catch return Status.Err { error: ObsError.Codec };
+    tx.put(t, bucket_ts, buf.view()) catch return Status.Err { error: ObsError.Storage };
+
+    return prune_u64_table(tx, t, max_buckets);
+}
+
+/// Records one telemetry sample at `ts_sec` into `metrics_1s`, automatically rolling up into
+/// `metrics_1m` and `metrics_1h` and pruning each table to its bounded retention.
+pub Status<ObsError> record_sample(
+    mut KvTelemetry* self,
+    u64 ts_sec,
+    u64 requests,
+    u64 errors,
+    u64 latency_sum_us,
+    u64 max_rss_kb
+) {
+    mut kv.WriteTxn tx = self.db.begin_write() catch return Status.Err { error: ObsError.Storage };
+    defer tx.abort();
+
+    u64 ts_1m = (ts_sec / 60) * 60;
+    u64 ts_1h = (ts_sec / 3600) * 3600;
+
+    try upsert_bucket(&mut tx, self.alloc, "metrics_1s", ts_sec, requests, errors, latency_sum_us, max_rss_kb, self.retention_1s);
+    try upsert_bucket(&mut tx, self.alloc, "metrics_1m", ts_1m, requests, errors, latency_sum_us, max_rss_kb, self.retention_1m);
+    try upsert_bucket(&mut tx, self.alloc, "metrics_1h", ts_1h, requests, errors, latency_sum_us, max_rss_kb, self.retention_1h);
+
+    tx.commit() catch return Status.Err { error: ObsError.Storage };
+    return Status.Ok;
+}
+
+/// Queries persisted `MetricBucket` records at `res` with `bucket_ts >= since_ts`.
+pub Result<List<MetricBucket>, ObsError> query_metrics(
+    KvTelemetry* self,
+    mut Allocator alloc,
+    Resolution res,
+    u64 since_ts
+) {
+    mut List<MetricBucket> out = lst.create<MetricBucket>(alloc);
+    errdefer out.destroy();
+
+    mut kv.ReadTxn r = self.db.begin_read() catch return err(ObsError.Storage);
+    defer r.end();
+
+    Result<kv.Table<u64, u8[]>, kv.KvError> t_res = r.table(metric_table_def(resolution_table(res)));
+    if (t_res.is_err()) {
+        match (t_res.unwrap_err()) {
+            kv.KvError.TableNotFound => return ok(out);
+            else => return err(ObsError.Storage);
+        }
+    }
+
+    mut ArenaAllocator scratch = ArenaAllocator { child: alloc };
+    defer scratch.destroy();
+    mut kv.Cursor<u64, u8[]> cur = r.range(t_res.unwrap(), kv.included<u64>(since_ts), kv.unbounded<u64>());
+    defer cur.close();
+    while (cur.next()) {
+        u8[] raw = cur.value() catch return err(ObsError.Storage);
+        mut MetricBucket b;
+        pack.decode(raw, &mut b, &mut scratch) catch return err(ObsError.Codec);
+        out.push(b) catch return err(ObsError.OutOfMemory);
+    }
+    return ok(out);
+}
+
+/// Appends one structured `LogEntry` to the bounded `logs` table and prunes oldest entries past
+/// `self.max_logs`. Returns the assigned monotonic sequence number.
+pub Result<u64, ObsError> append_log(
+    mut KvTelemetry* self,
+    u64 timestamp_ms,
+    LogLevel level,
+    string route,
+    string request_id,
+    string message
+) {
+    LogEntry entry = LogEntry {
+        timestamp_ms: timestamp_ms,
+        level: level,
+        route: route,
+        request_id: request_id,
+        message: message,
+    };
+
+    mut pack.Buffer buf = pack.buffer(self.alloc);
+    defer buf.destroy();
+    pack.encode(&mut buf, &entry) catch return err(ObsError.Codec);
+
+    mut kv.WriteTxn tx = self.db.begin_write() catch return err(ObsError.Storage);
+    defer tx.abort();
+
+    var t = tx.open_table(logs_table_def()) catch return err(ObsError.Storage);
+    u64 seq = self.next_log_seq + 1;
+    tx.put(t, seq, buf.view()) catch return err(ObsError.Storage);
+    try prune_u64_table(&mut tx, t, self.max_logs);
+
+    tx.commit() catch return err(ObsError.Storage);
+    self.next_log_seq = seq;
+    return ok(seq);
+}
+
+/// Queries persisted logs filtered by optional `min_level`, optional exact `route_filter` (empty
+/// string matches all routes), and `timestamp_ms >= since_ts`.
+///
+/// Returned strings are copied into `alloc` so the result outlives the read transaction.
+pub Result<List<LogEntry>, ObsError> query_logs(
+    KvTelemetry* self,
+    mut Allocator alloc,
+    Option<LogLevel> min_level,
+    string route_filter,
+    u64 since_ts
+) {
+    mut List<LogEntry> out = lst.create<LogEntry>(alloc);
+    errdefer out.destroy();
+
+    mut kv.ReadTxn r = self.db.begin_read() catch return err(ObsError.Storage);
+    defer r.end();
+
+    Result<kv.Table<u64, u8[]>, kv.KvError> t_res = r.table(logs_table_def());
+    if (t_res.is_err()) {
+        match (t_res.unwrap_err()) {
+            kv.KvError.TableNotFound => return ok(out);
+            else => return err(ObsError.Storage);
+        }
+    }
+
+    mut ArenaAllocator scratch = ArenaAllocator { child: alloc };
+    defer scratch.destroy();
+    mut kv.Cursor<u64, u8[]> cur = r.scan(t_res.unwrap());
+    defer cur.close();
+    while (cur.next()) {
+        u8[] raw = cur.value() catch return err(ObsError.Storage);
+        mut LogEntry e;
+        pack.decode(raw, &mut e, &mut scratch) catch return err(ObsError.Codec);
+
+        if (e.timestamp_ms < since_ts) continue;
+        if (min_level.is_some()) {
+            if (level_rank(e.level) < level_rank(min_level.unwrap())) continue;
+        }
+        if (route_filter.len > 0 && e.route != route_filter) continue;
+
+        out.push(LogEntry {
+            timestamp_ms: e.timestamp_ms,
+            level: e.level,
+            route: copy_str_alloc(alloc, e.route),
+            request_id: copy_str_alloc(alloc, e.request_id),
+            message: copy_str_alloc(alloc, e.message),
+        }) catch return err(ObsError.OutOfMemory);
+    }
+    return ok(out);
+}
+
+void append_json_escaped(mut StringBuilder* sb, string s) {
+    for (ch in s) {
+        if (ch == '"') {
+            _ = sb.append("\\\"");
+        } else if (ch == '\\') {
+            _ = sb.append("\\\\");
+        } else if (ch == '\n') {
+            _ = sb.append("\\n");
+        } else if (ch == '\r') {
+            _ = sb.append("\\r");
+        } else if (ch == '\t') {
+            _ = sb.append("\\t");
+        } else {
+            _ = sb.append_byte(ch);
+        }
+    }
+}
+
+/// Formats `e` as a `text/event-stream` Server-Sent Events (SSE) frame for live log tailing.
+pub string format_sse_log(LogEntry* e, mut Allocator alloc) {
+    mut StringBuilder sb = builder.create(alloc);
+    _ = sb.append("event: log\ndata: {\"ts\":");
+    _ = fmt.write(&mut sb, "{}", [fmt.u(e.timestamp_ms)]);
+    _ = sb.append(",\"level\":\"");
+    _ = sb.append(level_name(e.level));
+    _ = sb.append("\",\"route\":\"");
+    append_json_escaped(&mut sb, e.route);
+    _ = sb.append("\",\"request_id\":\"");
+    append_json_escaped(&mut sb, e.request_id);
+    _ = sb.append("\",\"message\":\"");
+    append_json_escaped(&mut sb, e.message);
+    _ = sb.append("\"}\n\n");
+    return sb.finish();
+}
+
+// ===== Tests =====
+
+test "KvTelemetry 1s/1m/1h downsampling and roll-up aggregation" {
+    mut KvTelemetry tel = KvTelemetry.open_memory(ctx.allocator).unwrap();
+    defer tel.close();
+
+    // Two samples in the same second (3605) and a third in the next second (3606), same minute (3600) & hour (3600).
+    tel.record_sample(3605, 10, 1, 5000, 1024).unwrap();
+    tel.record_sample(3605, 5, 0, 2000, 2048).unwrap();
+    tel.record_sample(3606, 20, 2, 9000, 1500).unwrap();
+    // Another sample in the next minute (3665 -> 1m bucket 3660, same 1h bucket 3600).
+    tel.record_sample(3665, 8, 1, 4000, 3000).unwrap();
+    // Another sample in the next hour (7201 -> 1m bucket 7200, 1h bucket 7200).
+    tel.record_sample(7201, 3, 0, 1000, 512).unwrap();
+
+    mut List<MetricBucket> s1 = tel.query_metrics(ctx.allocator, Resolution.Sec1, 0).unwrap();
+    defer s1.destroy();
+    assert_eq(s1.len(), 4 as usize);
+    assert_eq(s1.items()[0].bucket_ts, 3605 as u64);
+    assert_eq(s1.items()[0].requests, 15 as u64);
+    assert_eq(s1.items()[0].errors, 1 as u64);
+    assert_eq(s1.items()[0].latency_sum_us, 7000 as u64);
+    assert_eq(s1.items()[0].max_rss_kb, 2048 as u64);
+
+    mut List<MetricBucket> m1 = tel.query_metrics(ctx.allocator, Resolution.Min1, 0).unwrap();
+    defer m1.destroy();
+    assert_eq(m1.len(), 3 as usize);
+    assert_eq(m1.items()[0].bucket_ts, 3600 as u64);
+    assert_eq(m1.items()[0].requests, 35 as u64);
+    assert_eq(m1.items()[0].errors, 3 as u64);
+    assert_eq(m1.items()[0].latency_sum_us, 16000 as u64);
+    assert_eq(m1.items()[0].max_rss_kb, 2048 as u64);
+    assert_eq(m1.items()[1].bucket_ts, 3660 as u64);
+    assert_eq(m1.items()[1].requests, 8 as u64);
+    assert_eq(m1.items()[2].bucket_ts, 7200 as u64);
+    assert_eq(m1.items()[2].requests, 3 as u64);
+
+    mut List<MetricBucket> h1 = tel.query_metrics(ctx.allocator, Resolution.Hour1, 0).unwrap();
+    defer h1.destroy();
+    assert_eq(h1.len(), 2 as usize);
+    assert_eq(h1.items()[0].bucket_ts, 3600 as u64);
+    assert_eq(h1.items()[0].requests, 43 as u64);
+    assert_eq(h1.items()[0].errors, 4 as u64);
+    assert_eq(h1.items()[0].latency_sum_us, 20000 as u64);
+    assert_eq(h1.items()[0].max_rss_kb, 3000 as u64);
+    assert_eq(h1.items()[1].bucket_ts, 7200 as u64);
+    assert_eq(h1.items()[1].requests, 3 as u64);
+}
+
+test "KvTelemetry retention pruning on metrics and logs" {
+    mut KvTelemetry tel = KvTelemetry.open_memory(ctx.allocator).unwrap();
+    defer tel.close();
+    tel.retention_1s = 5;
+    tel.retention_1m = 3;
+    tel.retention_1h = 2;
+    tel.max_logs = 4;
+
+    // Insert 10 distinct 1s buckets -> only newest 5 survive.
+    for (i in 0..10 as u64) {
+        tel.record_sample(100 + i, 1, 0, 100, 500).unwrap();
+    }
+    mut List<MetricBucket> s1 = tel.query_metrics(ctx.allocator, Resolution.Sec1, 0).unwrap();
+    defer s1.destroy();
+    assert_eq(s1.len(), 5 as usize);
+    assert_eq(s1.items()[0].bucket_ts, 105 as u64);
+    assert_eq(s1.items()[4].bucket_ts, 109 as u64);
+
+    // Insert 5 distinct 1h buckets -> only newest 2 survive (and newest 3 1m buckets).
+    for (h in 1..6 as u64) {
+        tel.record_sample(h * 3600, 2, 0, 50, 600).unwrap();
+    }
+    mut List<MetricBucket> m1 = tel.query_metrics(ctx.allocator, Resolution.Min1, 0).unwrap();
+    defer m1.destroy();
+    assert_eq(m1.len(), 3 as usize);
+    assert_eq(m1.items()[0].bucket_ts, 3 * 3600 as u64);
+    assert_eq(m1.items()[2].bucket_ts, 5 * 3600 as u64);
+
+    mut List<MetricBucket> h1 = tel.query_metrics(ctx.allocator, Resolution.Hour1, 0).unwrap();
+    defer h1.destroy();
+    assert_eq(h1.len(), 2 as usize);
+    assert_eq(h1.items()[0].bucket_ts, 4 * 3600 as u64);
+    assert_eq(h1.items()[1].bucket_ts, 5 * 3600 as u64);
+
+    // Insert 7 logs with max_logs = 4 -> only newest 4 survive.
+    for (i in 1..8 as u64) {
+        _ = tel.append_log(i * 1000, LogLevel.Info, "/ping", "req", "ok").unwrap();
+    }
+    mut ArenaAllocator a = ArenaAllocator { child: ctx.allocator };
+    defer a.destroy();
+    mut List<LogEntry> logs = tel.query_logs(&mut a, none<LogLevel>(), "", 0).unwrap();
+    assert_eq(logs.len(), 4 as usize);
+    assert_eq(logs.items()[0].timestamp_ms, 4000 as u64);
+    assert_eq(logs.items()[3].timestamp_ms, 7000 as u64);
+}
+
+test "KvTelemetry filtered log queries and SSE formatting" {
+    mut KvTelemetry tel = KvTelemetry.open_memory(ctx.allocator).unwrap();
+    defer tel.close();
+
+    _ = tel.append_log(1000, LogLevel.Debug, "/health", "r1", "probe").unwrap();
+    _ = tel.append_log(2000, LogLevel.Info, "/api/orders", "r2", "created").unwrap();
+    _ = tel.append_log(3000, LogLevel.Warn, "/api/orders", "r3", "slow query").unwrap();
+    _ = tel.append_log(4000, LogLevel.Error, "/api/auth", "r4", "invalid \"token\"\nretry").unwrap();
+
+    mut ArenaAllocator a = ArenaAllocator { child: ctx.allocator };
+    defer a.destroy();
+
+    // Filter by min_level = Warn
+    mut List<LogEntry> warns = tel.query_logs(&mut a, some(LogLevel.Warn), "", 0).unwrap();
+    assert_eq(warns.len(), 2 as usize);
+    assert_eq(warns.items()[0].request_id, "r3");
+    assert_eq(warns.items()[1].request_id, "r4");
+
+    // Filter by route = "/api/orders" and since_ts = 2500
+    mut List<LogEntry> orders = tel.query_logs(&mut a, none<LogLevel>(), "/api/orders", 2500).unwrap();
+    assert_eq(orders.len(), 1 as usize);
+    assert_eq(orders.items()[0].request_id, "r3");
+    assert_eq(orders.items()[0].message, "slow query");
+
+    // Verify SSE formatting with JSON escaping
+    LogEntry err_entry = warns.items()[1];
+    string sse = format_sse_log(&err_entry, &mut a);
+    string expected = "event: log\ndata: {\"ts\":4000,\"level\":\"ERROR\",\"route\":\"/api/auth\",\"request_id\":\"r4\",\"message\":\"invalid \\\"token\\\"\\nretry\"}\n\n";
+    assert_eq(sse, expected);
+}

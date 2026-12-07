@@ -1,0 +1,53 @@
+/// Runs the `todo` `web module` service end-to-end: creates a todo via POST, fetches it via GET,
+/// and renders the SSR HTML page with embedded `std.pack` hydration state.
+module main;
+
+import service;
+import std.fmt;
+import std.http;
+import std.mem.arena_allocator.ArenaAllocator;
+import web;
+import web.page;
+import web.table;
+
+int main() {
+    mut table.Store store = table.open_memory(ctx.allocator).expect("open memory kv");
+    defer store.close();
+
+    mut ArenaAllocator arena = ArenaAllocator { child: ctx.allocator };
+    defer arena.destroy();
+    mut web.Header[1] empty;
+
+    _ = service.Todo { id: 0 };
+    web.Resp created = web.handle_with_store(
+        &mut store,
+        http.Method.Post,
+        "/api/todos",
+        "{\"title\":\"Ship Vex web\"}",
+        empty[0..0],
+        &mut arena
+    );
+    fmt.println("POST /api/todos -> {} {}", [fmt.u(created.status as u64), fmt.s(created.body)]);
+
+    web.Resp fetched = web.handle_with_store(
+        &mut store,
+        http.Method.Get,
+        "/api/todos/1",
+        "",
+        empty[0..0],
+        &mut arena
+    );
+    fmt.println("GET /api/todos/1 -> {} {}", [fmt.u(fetched.status as u64), fmt.s(fetched.body)]);
+
+    web.Resp ssr = web.handle_with_store(
+        &mut store,
+        http.Method.Get,
+        "/",
+        "",
+        empty[0..0],
+        &mut arena
+    );
+    bool has_state = page.extract_state_b64(ssr.body).is_some();
+    fmt.println("GET / -> {} (hydrated state embedded: {})", [fmt.u(ssr.status as u64), fmt.b(has_state)]);
+    return 0;
+}

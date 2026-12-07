@@ -265,3 +265,79 @@ pub Varyings vs_main(Vertex v, FrameUniforms* u) {
     return Varyings { pos: u.mvp.mul_vec4(vec4(v.pos.x, v.pos.y, v.pos.z, 1.0)), color: v.color };
 }
 ```
+
+## Web modules (`web`)
+
+Opt into the compiler-bundled `web` package with `vex_packages = ["web"]` under `[package]` in `vmm.toml`
+(or `--pkg web` on the `vex` CLI). It registers `import web;` (and `web.table`, `web.auth`, `web.jobs`, ...) and
+the `web` module kind: `web module service;`. A `web module` is a set of request handlers that can run on
+any node of a cluster, and the kind enforces what that requires:
+
+- `web` is imported as `web` automatically.
+- No threads (`spawn`, `parallel for`, `Mutex`, atomics), no `@c_import`, and no direct I/O
+  (`std.fs`, `std.net`, `std.process`, `std.thread`): handlers get their data through `c.tx` and their
+  effects through `c.after`, so they can be retried, moved and replayed.
+- No mutable globals: all state lives in tables.
+- Route paths start with `/`, have at most 8 `:param` segments and no duplicate names; a literal
+  `c.param("x")` must name a `:x` segment of the route; a `@web.Table` struct tags exactly one
+  `@web.Key` field.
+
+### Routes and middleware
+
+A route is a function `web.Resp name(mut web.Ctx* c)` tagged `@web.Get("/path")`, `@web.Post`,
+`@web.Put`, `@web.Delete`, `@web.Page` (server-rendered HTML), `@web.Static`, `@web.Ws` (WebSocket
+upgrade) or `@web.Rpc("name")` (typed `std.pack` RPC at `POST /_rpc/<name>`); each accepts
+`use: ["mw", ...]`. There is no registration: the router is built from `@collect` at compile time.
+
+```vex ignore
+web module service;
+
+@web.Get("/users/:id")
+web.Resp user(mut web.Ctx* c) {
+    string id = c.param("id") ?? "";          // checked against the route at compile time
+    return web.text(id);
+}
+
+@web.Middleware("auth", weight: 10)
+web.Flow require_login(mut web.Ctx* c) {
+    if (!c.principal().authenticated) {
+        c.response = web.status(401);
+        return web.Flow.Stop;
+    }
+    return web.Flow.Next;
+}
+```
+
+`@web.Middleware(name, weight:, global:, after:)` runs in ascending `weight` order before the
+handler (descending for `after: true`); `@web.Require(scope:, role:)` guards a route against the
+authenticated `Principal`; `@web.OnError` observes 5xx responses.
+
+### Data: tables and transactions
+
+`@web.Table` structs are typed rows. Each request gets an optimistic transaction `c.tx`
+(`web.table.Tx`): snapshot reads, read-your-writes, and a commit that validates every key it read.
+`web.handle_with_store` commits when the status is below 500 and retries on `TxError.Conflict` up to
+`MAX_TX_RETRIES` times. When the store is attached to a Raft node (`web.node`, `web.peer.attach_store`) the
+commit is shipped to the leader and validated again on every replica when the log entry applies, so the
+outcome is the same everywhere.
+
+### Tiers and attributes
+
+| Attribute / API | Meaning |
+|-----------------|---------|
+| `c.after("topic", payload)` | enqueue a job inside the request's transaction (transactional outbox) |
+| `@web.Queue("topic")` `void f(string payload)` | consumer; delivery is at-least-once |
+| `@web.Cron("every 30s")` / `("*/15 * * * *")` `void f()` | runs once per tick across the cluster |
+| `@web.Migrate(version: N)` `void f()` | schema step, run once per version cluster-wide before a release is promoted |
+| `c.subscribe(TABLE)` | live query: stream committed changes as Server-Sent Events |
+| `@web.Ws("/path")` / `@web.Live("topic")` | WebSocket rooms; all sockets of a room live on its owner node |
+| `web.entity` | single-owner serialised actors with replicated state |
+| `web.eventual` | gossip CRDTs: counters, last-writer-wins registers, global rate limits |
+| `web.shard` | multi-Raft key ranges, split/merge, cross-shard two-phase commit |
+
+### Running it
+
+`web.node` assembles a cluster node in one value. The `vexd` daemon (`vex web`, see `vex docs`)
+supervises worker processes, proxies traffic, and deploys release binaries with canary splits,
+rollback and a Landlock/seccomp sandbox. The guide *Fullstack Web (WishBox)* walks through all of
+it.

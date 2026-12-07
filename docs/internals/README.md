@@ -17,6 +17,7 @@ in [`spec/`](../../spec/); these notes cover implementation choices that are not
 - [Context and concurrency](concurrency.md)
 - [SIMD vector types](simd.md)
 - [Custom module kinds](module-kinds.md)
+- [`web` package (routing, server)](web.md)
 - [Language design decisions](language/): [`mut` placement](language/mut-placement.md),
   [statements vs declarations](language/statement-vs-declaration.md),
   [`with`, `errdefer`, `distinct`](language/feature-review.md)

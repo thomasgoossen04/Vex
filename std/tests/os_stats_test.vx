@@ -1,0 +1,76 @@
+module tests.os_stats_test;
+
+import std.os.stats;
+import std.io.IoError;
+
+test "cpu stats returns logical cpus and ticks" {
+    var c0 = stats.cpu().unwrap();
+    assert(c0.logical_cpus >= 1);
+    assert(c0.total_ticks() > 0);
+    assert(c0.load1 >= 0.0);
+    assert(c0.load5 >= 0.0);
+    assert(c0.load15 >= 0.0);
+
+    var c1 = stats.cpu().unwrap();
+    f64 u = c1.usage_since(&c0);
+    assert(u >= 0.0 && u <= 1.0);
+}
+
+test "cpu usage_since computes delta accurately" {
+    stats.CpuStats prev = stats.CpuStats {
+        user_ticks: 100,
+        system_ticks: 50,
+        idle_ticks: 800,
+        iowait_ticks: 50,
+        logical_cpus: 4,
+    };
+    stats.CpuStats curr = stats.CpuStats {
+        user_ticks: 130,
+        system_ticks: 70,
+        idle_ticks: 840,
+        iowait_ticks: 60,
+        logical_cpus: 4,
+    };
+    // dt = 100, busy = 50, idle+iowait = 50 => 0.5
+    f64 ratio = curr.usage_since(&prev);
+    assert(ratio > 0.49 && ratio < 0.51);
+}
+
+test "mem stats reports positive physical memory" {
+    var m = stats.mem().unwrap();
+    assert(m.total_bytes > 0);
+    assert(m.used_bytes <= m.total_bytes);
+    assert(m.available_bytes <= m.total_bytes);
+    f64 r = m.used_ratio();
+    assert(r >= 0.0 && r <= 1.0);
+}
+
+test "disk stats reports filesystem capacity for root" {
+    var d = stats.disk("/").unwrap();
+    assert(d.total_bytes > 0);
+    assert(d.used_bytes <= d.total_bytes);
+    assert(d.free_bytes <= d.total_bytes);
+    f64 r = d.used_ratio();
+    assert(r >= 0.0 && r <= 1.0);
+}
+
+test "disk stats rejects empty path" {
+    var res = stats.disk("");
+    assert(res.is_err());
+    assert_eq(res.unwrap_err(), IoError.InvalidInput);
+}
+
+test "process stats reports pid and rss" {
+    var p = stats.process().unwrap();
+    assert(p.pid > 0);
+    assert(p.rss_bytes > 0);
+    assert(p.open_fds >= 3);
+}
+
+test "snapshot collects all system stats" {
+    var s = stats.snapshot("/").unwrap();
+    assert(s.cpu.logical_cpus >= 1);
+    assert(s.mem.total_bytes > 0);
+    assert(s.disk.total_bytes > 0);
+    assert(s.process.pid > 0);
+}

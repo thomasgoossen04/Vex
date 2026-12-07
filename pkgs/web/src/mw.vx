@@ -1,0 +1,313 @@
+/// Built-in HTTP middleware building blocks (`web.mw`).
+///
+/// Each function has (or wraps) the `web.Flow (mut web.Ctx*)` middleware contract so services can
+/// wire them into `@web.Middleware(...)` handlers without boilerplate.
+module web.mw;
+
+import std.compress as zcomp;
+import std.core.*;
+import std.crypto.sha256;
+import std.encoding.hex;
+import std.http;
+import std.mem.arena_allocator.ArenaAllocator;
+import std.string as str;
+import std.string.builder;
+import std.string.builder.StringBuilder;
+import std.uuid;
+import web;
+
+/// Ensures every request has a `c.request_id` (reusing `X-Request-Id` if present, else a UUID v4)
+/// and echoes it in the `X-Request-Id` response header.
+pub web.Flow request_id(mut web.Ctx* c) {
+    Option<string> existing = c.header("x-request-id");
+    if (existing.is_some() && existing.unwrap().len > 0) {
+        c.request_id = existing.unwrap();
+    } else {
+        uuid.Uuid id = uuid.v4().unwrap_or(uuid.nil());
+        mut u8[36] buf;
+        string s = id.to_string(&mut buf);
+        c.request_id = string.format(ctx.temp, "%.*s", s.len as int, s.ptr);
+    }
+    c.set_header("X-Request-Id", c.request_id);
+    return web.Flow.Next;
+}
+
+/// Rejects requests whose body exceeds `max_bytes` with `413 Payload Too Large`.
+pub web.Flow body_limit(mut web.Ctx* c, usize max_bytes) {
+    if (c.body.len > max_bytes) {
+        c.response = web.status(413);
+        return web.Flow.Stop;
+    }
+    return web.Flow.Next;
+}
+
+/// Adds standard defensive security headers (CSP, HSTS, nosniff, Referrer-Policy, X-Frame-Options).
+pub web.Flow security_headers(mut web.Ctx* c) {
+    c.set_header("X-Content-Type-Options", "nosniff");
+    c.set_header("X-Frame-Options", "DENY");
+    c.set_header("Referrer-Policy", "strict-origin-when-cross-origin");
+    c.set_header("Strict-Transport-Security", "max-age=31536000; includeSubDomains");
+    c.set_header("Content-Security-Policy", "default-src 'self'");
+    return web.Flow.Next;
+}
+
+/// Configuration for `web.mw.cors`.
+pub struct CorsConfig {
+    pub string allow_origin;
+    pub string allow_methods;
+    pub string allow_headers;
+    pub bool allow_credentials;
+}
+
+/// Permissive default CORS config (`*`, standard methods, `Content-Type, Authorization`).
+pub CorsConfig default_cors() {
+    return CorsConfig {
+        allow_origin: "*",
+        allow_methods: "GET, POST, PUT, DELETE, OPTIONS",
+        allow_headers: "Content-Type, Authorization, X-CSRF-Token, X-Request-Id",
+        allow_credentials: false,
+    };
+}
+
+/// Applies CORS headers and short-circuits `OPTIONS` preflight requests with `204 No Content`.
+pub web.Flow cors(mut web.Ctx* c, CorsConfig* cfg) {
+    c.set_header("Access-Control-Allow-Origin", cfg.allow_origin);
+    c.set_header("Access-Control-Allow-Methods", cfg.allow_methods);
+    c.set_header("Access-Control-Allow-Headers", cfg.allow_headers);
+    if (cfg.allow_credentials) {
+        c.set_header("Access-Control-Allow-Credentials", "true");
+    }
+    if (c.method == http.Method.Options) {
+        c.response = web.status(204);
+        return web.Flow.Stop;
+    }
+    return web.Flow.Next;
+}
+
+/// Double-submit CSRF protection for state-changing requests (`POST`, `PUT`, `DELETE`).
+///
+/// Safe methods (`GET`, `HEAD`, `OPTIONS`) pass through. Mutating requests must present a
+/// non-empty `header_name` matching the `cookie_name` cookie, and reject `Sec-Fetch-Site: cross-site`.
+pub web.Flow csrf(mut web.Ctx* c, string cookie_name, string header_name) {
+    if (c.method == http.Method.Get || c.method == http.Method.Head || c.method == http.Method.Options) {
+        return web.Flow.Next;
+    }
+    Option<string> sfs = c.header("sec-fetch-site");
+    if (sfs.is_some() && sfs.unwrap() == "cross-site") {
+        c.response = web.status(403);
+        return web.Flow.Stop;
+    }
+    Option<string> ck = c.cookie(cookie_name);
+    Option<string> hdr = c.header(header_name);
+    if (ck.is_none() || hdr.is_none()) {
+        c.response = web.status(403);
+        return web.Flow.Stop;
+    }
+    string cv = ck.unwrap();
+    string hv = hdr.unwrap();
+    if (cv.len == 0 || cv != hv) {
+        c.response = web.status(403);
+        return web.Flow.Stop;
+    }
+    return web.Flow.Next;
+}
+
+/// Single-node token-bucket rate limiter.
+pub struct RateLimiter {
+    pub u64 capacity;
+    pub u64 refill_per_sec;
+    pub u64 tokens;
+    pub u64 last_ms;
+}
+
+/// Creates a full token bucket with `capacity` tokens refilling at `refill_per_sec`.
+pub RateLimiter RateLimiter.create(u64 capacity, u64 refill_per_sec, u64 now_ms) {
+    return RateLimiter {
+        capacity: capacity,
+        refill_per_sec: refill_per_sec,
+        tokens: capacity,
+        last_ms: now_ms,
+    };
+}
+
+/// Attempts to consume one token at timestamp `now_ms`. Returns `true` if allowed.
+pub bool allow(mut RateLimiter* self, u64 now_ms) {
+    if (now_ms > self.last_ms) {
+        u64 elapsed_ms = now_ms - self.last_ms;
+        u64 added = (elapsed_ms * self.refill_per_sec) / 1000;
+        if (added > 0) {
+            u64 next = self.tokens + added;
+            if (next > self.capacity) {
+                self.tokens = self.capacity;
+            } else {
+                self.tokens = next;
+            }
+            self.last_ms = now_ms;
+        }
+    }
+    if (self.tokens == 0) return false;
+    self.tokens -= 1;
+    return true;
+}
+
+/// Enforces `lim` on the current request, stopping with `429 Too Many Requests` when exhausted.
+pub web.Flow rate_limit(mut web.Ctx* c, mut RateLimiter* lim, u64 now_ms) {
+    if (!lim.allow(now_ms)) {
+        c.response = web.status(429).with_header("Retry-After", "1");
+        return web.Flow.Stop;
+    }
+    return web.Flow.Next;
+}
+
+/// Response-phase middleware (`after: true`): computes a strong SHA-256 `ETag` for `200 OK`
+/// responses and turns matching `If-None-Match` requests into `304 Not Modified`.
+pub web.Flow etag(mut web.Ctx* c) {
+    if (c.response.status != 200 || c.response.body.len == 0) {
+        return web.Flow.Next;
+    }
+    sha256.Digest d = sha256.hash(str.as_bytes(c.response.body));
+    mut u8[64] hex_buf;
+    string h = hex.encode(d.bytes[0..32], &mut hex_buf);
+    string tag = string.format(ctx.temp, "\"%.*s\"", 16, h.ptr);
+    c.set_header("ETag", tag);
+    Option<string> inm = c.header("if-none-match");
+    if (inm.is_some() && inm.unwrap() == tag) {
+        c.response.status = 304;
+        c.response.body = "";
+    }
+    return web.Flow.Next;
+}
+
+/// Minimum response body length (in bytes) before `compress` will attempt compression.
+pub usize COMPRESS_MIN_BYTES = 256;
+
+bool accepts_encoding(string header_val, string enc) {
+    mut str.SplitIter it = str.split(header_val, ",");
+    while (true) {
+        Option<string> part_opt = it.next();
+        if (part_opt.is_none()) break;
+        string part = str.trim(part_opt.unwrap());
+        if (part.len == 0) continue;
+        mut string name = part;
+        Option<usize> semi = str.find_byte(part, ';');
+        if (semi.is_some()) {
+            usize idx = semi.unwrap();
+            name = str.trim(str.slice(part, 0, idx));
+            string qparam = str.trim(str.slice(part, idx + 1, part.len));
+            if (qparam == "q=0" || qparam == "q=0.0" || qparam == "q=0.00" || qparam == "q=0.000") {
+                continue;
+            }
+        }
+        if (str.eq_ignore_ascii_case(name, enc)) return true;
+    }
+    return false;
+}
+
+/// Response-phase middleware (`after: true`): compresses `c.response.body` with `gzip` or
+/// `deflate` (RFC 9110) when the client advertises support in `Accept-Encoding`, the body is at
+/// least `COMPRESS_MIN_BYTES` (256) bytes, and the compressed output is smaller than the original.
+///
+/// Sets `Content-Encoding` and `Vary: Accept-Encoding` when compression is applied.
+pub web.Flow compress(mut web.Ctx* c) {
+    if (c.response.status < 200 || c.response.status == 204 || c.response.status == 304) {
+        return web.Flow.Next;
+    }
+    if (c.response.body.len < COMPRESS_MIN_BYTES) {
+        return web.Flow.Next;
+    }
+    Option<string> ae_opt = c.header("accept-encoding");
+    if (ae_opt.is_none()) return web.Flow.Next;
+    string ae = ae_opt.unwrap();
+
+    u8[] raw = str.as_bytes(c.response.body);
+    if (accepts_encoding(ae, "gzip")) {
+        mut u8[] gz = zcomp.gzip_compress(c.alloc, raw) catch return web.Flow.Next;
+        if (gz.len < raw.len) {
+            c.response.body = str.from_bytes(gz);
+            c.set_header("Content-Encoding", "gzip");
+            c.set_header("Vary", "Accept-Encoding");
+        }
+        return web.Flow.Next;
+    }
+    if (accepts_encoding(ae, "deflate")) {
+        mut u8[] df = zcomp.zlib_compress(c.alloc, raw) catch return web.Flow.Next;
+        if (df.len < raw.len) {
+            c.response.body = str.from_bytes(df);
+            c.set_header("Content-Encoding", "deflate");
+            c.set_header("Vary", "Accept-Encoding");
+        }
+        return web.Flow.Next;
+    }
+    return web.Flow.Next;
+}
+
+// ----- Unit tests -----
+
+Option<string> find_resp_header(web.Ctx* c, string name) {
+    for (i in 0..c.resp_header_count) {
+        if (str.eq_ignore_ascii_case(c.resp_headers[i].name, name)) {
+            return some(c.resp_headers[i].value);
+        }
+    }
+    return none();
+}
+
+test "mw compress applies gzip and deflate when beneficial and skips small bodies" {
+    mut ArenaAllocator arena = ArenaAllocator { child: ctx.allocator };
+    defer arena.destroy();
+
+    mut StringBuilder sb = builder.create(&mut arena);
+    for (_ in 0..32) {
+        _ = sb.append("hello vex compression middleware ");
+    }
+    string big_body = sb.finish();
+    assert(big_body.len >= COMPRESS_MIN_BYTES);
+
+    // 1. gzip
+    mut web.Ctx c1 = web.Ctx {
+        method: http.Method.Get,
+        path: "/data",
+        alloc: &mut arena,
+        response: web.text(big_body),
+    };
+    c1.req_headers[0] = web.Header { name: "Accept-Encoding", value: "br, gzip, deflate" };
+    c1.req_header_count = 1;
+    web.Flow f1 = compress(&mut c1);
+    assert_eq(f1, web.Flow.Next);
+    assert_eq(find_resp_header(&c1, "content-encoding").unwrap(), "gzip");
+    assert_eq(find_resp_header(&c1, "vary").unwrap(), "Accept-Encoding");
+    assert(c1.response.body.len < big_body.len);
+    mut u8[] raw1 = zcomp.gzip_decompress(&mut arena, str.as_bytes(c1.response.body)).unwrap();
+    assert_eq(str.from_bytes(raw1), big_body);
+
+    // 2. deflate
+    mut web.Ctx c2 = web.Ctx {
+        method: http.Method.Get,
+        path: "/data",
+        alloc: &mut arena,
+        response: web.text(big_body),
+    };
+    c2.req_headers[0] = web.Header { name: "Accept-Encoding", value: "deflate" };
+    c2.req_header_count = 1;
+    web.Flow f2 = compress(&mut c2);
+    assert_eq(f2, web.Flow.Next);
+    assert_eq(find_resp_header(&c2, "content-encoding").unwrap(), "deflate");
+    assert_eq(find_resp_header(&c2, "vary").unwrap(), "Accept-Encoding");
+    assert(c2.response.body.len < big_body.len);
+    mut u8[] raw2 = zcomp.zlib_decompress(&mut arena, str.as_bytes(c2.response.body)).unwrap();
+    assert_eq(str.from_bytes(raw2), big_body);
+
+    // 3. Small body (< 256 bytes) is left untouched
+    mut web.Ctx c3 = web.Ctx {
+        method: http.Method.Get,
+        path: "/tiny",
+        alloc: &mut arena,
+        response: web.text("too small"),
+    };
+    c3.req_headers[0] = web.Header { name: "Accept-Encoding", value: "br, gzip, deflate" };
+    c3.req_header_count = 1;
+    web.Flow f3 = compress(&mut c3);
+    assert_eq(f3, web.Flow.Next);
+    assert(find_resp_header(&c3, "content-encoding").is_none());
+    assert_eq(c3.response.body, "too small");
+}

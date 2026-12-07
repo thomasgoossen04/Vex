@@ -1,0 +1,361 @@
+/// Eventual-consistency tier: gossip-replicated CRDTs that need no consensus.
+///
+/// - `GCounter`: grow-only counter (one slot per node, merge = per-slot max).
+/// - PN-counters by name (`incr` / `decr` / `count`): two `GCounter`s.
+/// - Last-writer-wins registers by key (`set` / `get` / `del`): `(timestamp, node)` decides, deletes
+///   are tombstones, so replicas converge regardless of delivery order or duplication.
+/// - `allow(name, limit, window_ms, now_ms)`: a global fixed-window rate limit built on counters.
+///   It over-admits by at most the gossip lag; use the strong tier when the limit must be exact.
+///
+/// State travels as a full `std.pack` snapshot (`encode` / `merge_bytes`); [web.peer] gossips it to
+/// every peer on an interval. Merging is commutative, associative and idempotent.
+///
+/// ```vex
+/// import web.eventual;
+///
+/// test "two replicas converge" {
+///     mut eventual.Eventual a = eventual.create(ctx.allocator, 1);
+///     mut eventual.Eventual b = eventual.create(ctx.allocator, 2);
+///     defer a.destroy();
+///     defer b.destroy();
+///     a.incr("hits", 3);
+///     b.incr("hits", 4);
+///     b.set("motd", "hello", 10);
+///     a.merge_bytes(b.encode(ctx.allocator).unwrap()).unwrap();
+///     b.merge_bytes(a.encode(ctx.allocator).unwrap()).unwrap();
+///     assert_eq(a.count("hits"), 7 as i64);
+///     assert_eq(b.count("hits"), 7 as i64);
+///     assert_eq(a.get("motd").unwrap(), "hello");
+/// }
+/// ```
+module web.eventual;
+
+import std.collections.list as lst;
+import std.collections.list.List;
+import std.core.*;
+import std.fmt;
+import std.mem;
+import std.mem.Allocator;
+import std.mem.arena_allocator.ArenaAllocator;
+import std.pack;
+import std.string as str;
+
+/// Most nodes a counter tracks (matches `raft.MAX_NODES`).
+pub usize MAX_SLOTS = 9;
+
+/// Errors from eventual-tier operations.
+pub enum EventualError {
+    BadNode,
+    Codec,
+    OutOfMemory,
+}
+
+/// Grow-only counter: slot `node - 1` holds that node's increments.
+pub struct GCounter {
+    pub u64[9] slots;
+}
+
+/// Adds `n` to the slot of `node` (1-based).
+pub void incr(mut GCounter* self, u32 node, u64 n) {
+    if (node == 0 || node as usize > MAX_SLOTS) return;
+    self.slots[(node - 1) as usize] += n;
+}
+
+/// Sum over all slots.
+pub u64 value(GCounter* self) {
+    mut u64 t = 0;
+    for (i in 0..MAX_SLOTS) { t += self.slots[i]; }
+    return t;
+}
+
+/// Per-slot maximum with `other` (the CRDT join).
+pub void merge(mut GCounter* self, GCounter* other) {
+    for (i in 0..MAX_SLOTS) {
+        if (other.slots[i] > self.slots[i]) self.slots[i] = other.slots[i];
+    }
+}
+
+/// A named PN-counter (increments minus decrements).
+pub struct CounterEntry {
+    pub string name;
+    pub GCounter inc;
+    pub GCounter dec;
+}
+
+/// A last-writer-wins register entry; `deleted` marks a tombstone.
+pub struct LwwEntry {
+    pub string key;
+    pub u64 ts;
+    pub u32 node;
+    pub bool deleted;
+    pub u8[] value;
+}
+
+/// Full replica state as exchanged by gossip.
+pub struct Snapshot {
+    pub CounterEntry[] counters;
+    pub LwwEntry[] entries;
+}
+
+/// One replica of the eventual tier.
+pub struct Eventual {
+    pub u32 node_id;
+    List<CounterEntry> counters;
+    List<LwwEntry> entries;
+    mut Allocator alloc;
+}
+
+/// Creates a replica for `node_id` (1-based).
+pub Eventual create(mut Allocator alloc, u32 node_id) {
+    return Eventual {
+        node_id: node_id,
+        counters: lst.create<CounterEntry>(alloc),
+        entries: lst.create<LwwEntry>(alloc),
+        alloc: alloc,
+    };
+}
+
+/// Releases all memory.
+pub void destroy(mut Eventual* self) {
+    self.counters.destroy();
+    self.entries.destroy();
+}
+
+string own_string(mut Allocator alloc, string s) {
+    return str.from_bytes(own_bytes(alloc, str.as_bytes(s)));
+}
+
+/// Copies `b` into `alloc` (zero-length input yields an empty slice without allocating).
+u8[] own_bytes(mut Allocator alloc, u8[] b) {
+    if (b.len == 0) return b;
+    mut u8[] c = mem.alloc_slice<u8>(alloc, b.len).expect("web.eventual: out of memory");
+    for (i in 0..b.len) { c[i] = b[i]; }
+    return c;
+}
+
+usize find_counter(Eventual* self, string name) {
+    for (i in 0..self.counters.len()) {
+        if (self.counters.items()[i].name == name) return i;
+    }
+    return self.counters.len();
+}
+
+usize find_entry(Eventual* self, string key) {
+    for (i in 0..self.entries.len()) {
+        if (self.entries.items()[i].key == key) return i;
+    }
+    return self.entries.len();
+}
+
+usize ensure_counter(mut Eventual* self, string name) {
+    usize i = find_counter(self, name);
+    if (i < self.counters.len()) return i;
+    _ = self.counters.push(CounterEntry { name: own_string(self.alloc, name) });
+    return self.counters.len() - 1;
+}
+
+/// Adds `n` to the counter `name` on this node.
+pub void incr(mut Eventual* self, string name, u64 n) {
+    usize i = ensure_counter(self, name);
+    mut CounterEntry[] cs = self.counters.items_mut();
+    incr(&mut cs[i].inc, self.node_id, n);
+}
+
+/// Subtracts `n` from the counter `name` on this node.
+pub void decr(mut Eventual* self, string name, u64 n) {
+    usize i = ensure_counter(self, name);
+    mut CounterEntry[] cs = self.counters.items_mut();
+    incr(&mut cs[i].dec, self.node_id, n);
+}
+
+/// Current value of the counter `name` (`0` when unknown).
+pub i64 count(Eventual* self, string name) {
+    usize i = find_counter(self, name);
+    if (i >= self.counters.len()) return 0;
+    CounterEntry e = self.counters.items()[i];
+    return (value(&e.inc) as i64) - (value(&e.dec) as i64);
+}
+
+/// Writes `value` under `key` with logical timestamp `ts` (the larger `(ts, node)` wins).
+pub void set(mut Eventual* self, string key, string value, u64 ts) {
+    put_entry(self, LwwEntry {
+        key: key, ts: ts, node: self.node_id, deleted: false, value: str.as_bytes(value),
+    });
+}
+
+/// Deletes `key` (a tombstone with timestamp `ts`).
+pub void del(mut Eventual* self, string key, u64 ts) {
+    put_entry(self, LwwEntry { key: key, ts: ts, node: self.node_id, deleted: true, value: str.as_bytes("") });
+}
+
+/// Returns the live value of `key`, if any.
+pub Option<string> get(Eventual* self, string key) {
+    usize i = find_entry(self, key);
+    if (i >= self.entries.len()) return none<string>();
+    LwwEntry e = self.entries.items()[i];
+    if (e.deleted) return none<string>();
+    return some(str.from_bytes(e.value));
+}
+
+bool wins(LwwEntry* incoming, LwwEntry* cur) {
+    if (incoming.ts != cur.ts) return incoming.ts > cur.ts;
+    return incoming.node > cur.node;
+}
+
+/// Inserts `e` when it beats the stored entry for its key; copies key and value into the replica.
+void put_entry(mut Eventual* self, LwwEntry e) {
+    usize i = find_entry(self, e.key);
+    LwwEntry owned = LwwEntry {
+        key: own_string(self.alloc, e.key), ts: e.ts, node: e.node, deleted: e.deleted,
+        value: own_bytes(self.alloc, e.value),
+    };
+    if (i >= self.entries.len()) {
+        _ = self.entries.push(owned);
+        return;
+    }
+    LwwEntry cur = self.entries.items()[i];
+    if (wins(&owned, &cur)) self.entries.items_mut()[i] = owned;
+}
+
+/// Encodes the full replica state for gossip.
+pub Result<mut u8[], EventualError> encode(Eventual* self, mut Allocator alloc) {
+    Snapshot snap = Snapshot { counters: self.counters.items(), entries: self.entries.items() };
+    mut pack.Buffer buf = pack.buffer(alloc);
+    defer buf.destroy();
+    pack.encode(&mut buf, &snap) catch return err(EventualError.Codec);
+    u8[] v = buf.view();
+    mut u8[] out = mem.alloc_slice<u8>(alloc, v.len) catch return err(EventualError.OutOfMemory);
+    for (i in 0..v.len) { out[i] = v[i]; }
+    return ok(out);
+}
+
+/// Joins a gossiped snapshot into this replica.
+pub Status<EventualError> merge_bytes(mut Eventual* self, u8[] data) {
+    mut ArenaAllocator tmp = ArenaAllocator { child: self.alloc };
+    defer tmp.destroy();
+    mut Snapshot snap;
+    pack.decode(data, &mut snap, &mut tmp) catch return Status.Err { error: EventualError.Codec };
+    for (c in snap.counters) {
+        usize i = ensure_counter(self, c.name);
+        mut CounterEntry[] cs = self.counters.items_mut();
+        merge(&mut cs[i].inc, &c.inc);
+        merge(&mut cs[i].dec, &c.dec);
+    }
+    for (e in snap.entries) { put_entry(self, e); }
+    return Status.Ok;
+}
+
+/// Fixed-window global rate limit: returns `true` and counts the request when fewer than `limit`
+/// requests were seen (cluster-wide, as of the last gossip) in the current `window_ms` window.
+pub bool allow(mut Eventual* self, string name, u64 limit, u64 window_ms, u64 now_ms) {
+    u64 window = now_ms / window_ms;
+    mut ArenaAllocator tmp = ArenaAllocator { child: self.alloc };
+    defer tmp.destroy();
+    string key = fmt.format(&mut tmp, "rl:{}:{}", [fmt.s(name), fmt.u(window)]).expect("oom");
+    usize i = find_counter(self, key);
+    mut u64 seen = 0;
+    if (i < self.counters.len()) seen = value(&self.counters.items()[i].inc);
+    if (seen >= limit) return false;
+    self.incr(key, 1);
+    return true;
+}
+
+/// Drops rate-limit windows older than `window_ms` before `now_ms` so counters stay bounded.
+pub void prune_windows(mut Eventual* self, string name, u64 window_ms, u64 now_ms) {
+    u64 current = now_ms / window_ms;
+    mut ArenaAllocator tmp = ArenaAllocator { child: self.alloc };
+    defer tmp.destroy();
+    string prefix = fmt.format(&mut tmp, "rl:{}:", [fmt.s(name)]).expect("oom");
+    mut usize i = 0;
+    while (i < self.counters.len()) {
+        string cn = self.counters.items()[i].name;
+        mut bool drop = false;
+        if (str.starts_with(cn, prefix)) {
+            u64 w = str.parse_u64(str.slice(cn, prefix.len, cn.len), 10) ?? 0;
+            drop = w + 1 < current;
+        }
+        if (drop) {
+            _ = self.counters.swap_remove(i);
+        } else {
+            i += 1;
+        }
+    }
+}
+
+// ----- tests -----
+
+test "G-counter and PN-counter merge is commutative, associative and idempotent" {
+    mut Eventual a = create(ctx.allocator, 1);
+    mut Eventual b = create(ctx.allocator, 2);
+    mut Eventual c = create(ctx.allocator, 3);
+    defer a.destroy();
+    defer b.destroy();
+    defer c.destroy();
+    a.incr("n", 10);
+    b.incr("n", 5);
+    b.decr("n", 2);
+    c.incr("n", 1);
+    mut ArenaAllocator ar = ArenaAllocator { child: ctx.allocator };
+    defer ar.destroy();
+
+    // Different merge orders (and a duplicate delivery) end in the same value on every replica.
+    a.merge_bytes(b.encode(&mut ar).unwrap()).unwrap();
+    a.merge_bytes(c.encode(&mut ar).unwrap()).unwrap();
+    a.merge_bytes(c.encode(&mut ar).unwrap()).unwrap();
+    c.merge_bytes(b.encode(&mut ar).unwrap()).unwrap();
+    c.merge_bytes(a.encode(&mut ar).unwrap()).unwrap();
+    b.merge_bytes(c.encode(&mut ar).unwrap()).unwrap();
+    assert_eq(a.count("n"), 14 as i64);
+    assert_eq(b.count("n"), 14 as i64);
+    assert_eq(c.count("n"), 14 as i64);
+    assert_eq(a.count("missing"), 0 as i64);
+}
+
+test "LWW registers: newest timestamp wins, node id breaks ties, tombstones beat older sets" {
+    mut Eventual a = create(ctx.allocator, 1);
+    mut Eventual b = create(ctx.allocator, 2);
+    defer a.destroy();
+    defer b.destroy();
+    mut ArenaAllocator ar = ArenaAllocator { child: ctx.allocator };
+    defer ar.destroy();
+    a.set("k", "from-a", 100);
+    b.set("k", "from-b", 100);       // tie on ts: higher node id (b) wins
+    b.set("gone", "x", 5);
+    a.merge_bytes(b.encode(&mut ar).unwrap()).unwrap();
+    b.merge_bytes(a.encode(&mut ar).unwrap()).unwrap();
+    assert_eq(a.get("k").unwrap(), "from-b");
+    assert_eq(b.get("k").unwrap(), "from-b");
+    a.set("k", "newer", 200);
+    a.del("gone", 9);
+    b.merge_bytes(a.encode(&mut ar).unwrap()).unwrap();
+    assert_eq(b.get("k").unwrap(), "newer");
+    assert(b.get("gone").is_none());
+    // A stale set arriving late cannot resurrect the deleted key.
+    mut Eventual c = create(ctx.allocator, 3);
+    defer c.destroy();
+    c.set("gone", "stale", 6);
+    b.merge_bytes(c.encode(&mut ar).unwrap()).unwrap();
+    assert(b.get("gone").is_none());
+}
+
+test "global rate limit admits at most `limit` per window once replicas have gossiped" {
+    mut Eventual a = create(ctx.allocator, 1);
+    mut Eventual b = create(ctx.allocator, 2);
+    defer a.destroy();
+    defer b.destroy();
+    mut ArenaAllocator ar = ArenaAllocator { child: ctx.allocator };
+    defer ar.destroy();
+    mut u32 admitted = 0;
+    for (_ in 0..3 as u32) { if (a.allow("api", 5, 1000, 10_500)) admitted += 1; }
+    for (_ in 0..3 as u32) { if (b.allow("api", 5, 1000, 10_600)) admitted += 1; }
+    // Before gossip each node only sees its own 3, so all 6 pass (bounded over-admission).
+    assert_eq(admitted, 6 as u32);
+    a.merge_bytes(b.encode(&mut ar).unwrap()).unwrap();
+    bool over = a.allow("api", 5, 1000, 10_700);
+    assert(!over);
+    // A new window starts fresh.
+    bool fresh = a.allow("api", 5, 1000, 11_100);
+    assert(fresh);
+    a.prune_windows("api", 1000, 20_000);
+    assert_eq(a.count("rl:api:10"), 0 as i64);
+}

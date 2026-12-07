@@ -439,3 +439,18 @@ pre.source .line.hl { background: var(--hl-line); }
   .sig-wrap .src-link { top: 0.35rem; right: 0.6rem; }
   table.index td:first-child { white-space: normal; }
 }
+
+/* Mermaid diagrams (graceful monospace fallback when offline) */
+pre.mermaid {
+  background: var(--code-bg, #161b22);
+  border: 1px solid var(--border, #30363d);
+  border-radius: 8px;
+  padding: 1rem;
+  overflow-x: auto;
+  text-align: center;
+  margin: 1.25rem 0;
+}
+pre.mermaid svg {
+  max-width: 100%;
+  height: auto;
+}

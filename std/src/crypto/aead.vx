@@ -1,0 +1,145 @@
+/// Authenticated Encryption with Associated Data (AEAD): IETF ChaCha20-Poly1305 (RFC 8439,
+/// 12-byte nonce) and XChaCha20-Poly1305 (24-byte nonce), backed by vendored Monocypher.
+///
+/// ```vex
+/// import std.crypto.aead;
+/// import std.string;
+///
+/// u8[32] key = [1, 2, 3, 4];
+/// u8[12] nonce = [5, 6, 7];
+/// u8[] msg = string.as_bytes("hello");
+/// mut u8[5] ct = [];
+/// mut u8[16] tag = [];
+/// aead.chacha20_poly1305_seal(key, nonce, string.as_bytes("aad"), msg, &mut ct, &mut tag).unwrap();
+/// mut u8[5] pt = [];
+/// aead.chacha20_poly1305_open(key, nonce, string.as_bytes("aad"), ct, tag, &mut pt).unwrap();
+/// assert_eq(string.from_bytes(pt), "hello");
+/// ```
+module std.crypto.aead;
+
+import std.core.*;
+import std.crypto;
+
+@c_import("vx_crypto.h") as c;
+
+/// Key length in bytes (256-bit key).
+pub usize KEY_LEN = 32;
+/// IETF ChaCha20-Poly1305 nonce length in bytes (96-bit nonce, RFC 8439).
+pub usize NONCE_LEN = 12;
+/// XChaCha20-Poly1305 extended nonce length in bytes (192-bit nonce).
+pub usize XNONCE_LEN = 24;
+/// Poly1305 authentication tag length in bytes (128-bit tag).
+pub usize TAG_LEN = 16;
+
+/// Errors returned by AEAD seal and open operations.
+pub enum AeadError {
+    /// Output buffer length does not match input length.
+    BufferLengthMismatch,
+    /// Poly1305 authentication tag verification failed (ciphertext, tag, nonce, key, or AAD was tampered with).
+    AuthFailed,
+}
+
+/// Encrypts `plaintext` and authenticates `aad` with IETF ChaCha20-Poly1305 (RFC 8439).
+/// Writes `plaintext.len` bytes into `ciphertext` and the 16-byte authentication tag into `tag`.
+/// Never reuse `(key, nonce)` across two messages.
+pub Status<AeadError> chacha20_poly1305_seal(
+    u8[32] key,
+    u8[12] nonce,
+    u8[] aad,
+    u8[] plaintext,
+    mut u8[] ciphertext,
+    mut u8[16]* tag,
+) {
+    if (ciphertext.len != plaintext.len) return Status.Err { error: AeadError.BufferLengthMismatch };
+    c.vx_aead_chacha20_poly1305_seal(
+        ciphertext.ptr,
+        &mut (*tag)[0],
+        &key[0],
+        &nonce[0],
+        aad.ptr,
+        aad.len,
+        plaintext.ptr,
+        plaintext.len,
+    );
+    return Status.Ok;
+}
+
+/// Verifies `tag` and decrypts `ciphertext` with IETF ChaCha20-Poly1305 (RFC 8439).
+/// On authentication failure, wipes `plaintext` with `crypto.secure_zero` and returns `AeadError.AuthFailed`.
+pub Status<AeadError> chacha20_poly1305_open(
+    u8[32] key,
+    u8[12] nonce,
+    u8[] aad,
+    u8[] ciphertext,
+    u8[16] tag,
+    mut u8[] plaintext,
+) {
+    if (plaintext.len != ciphertext.len) return Status.Err { error: AeadError.BufferLengthMismatch };
+    bool ok_auth = c.vx_aead_chacha20_poly1305_open(
+        plaintext.ptr,
+        &tag[0],
+        &key[0],
+        &nonce[0],
+        aad.ptr,
+        aad.len,
+        ciphertext.ptr,
+        ciphertext.len,
+    );
+    if (!ok_auth) {
+        crypto.secure_zero(plaintext);
+        return Status.Err { error: AeadError.AuthFailed };
+    }
+    return Status.Ok;
+}
+
+/// Encrypts `plaintext` and authenticates `aad` with XChaCha20-Poly1305 (24-byte nonce).
+/// Random 24-byte nonces from `crypto.fill_random` are safe against collisions.
+pub Status<AeadError> xchacha20_poly1305_seal(
+    u8[32] key,
+    u8[24] nonce,
+    u8[] aad,
+    u8[] plaintext,
+    mut u8[] ciphertext,
+    mut u8[16]* tag,
+) {
+    if (ciphertext.len != plaintext.len) return Status.Err { error: AeadError.BufferLengthMismatch };
+    c.vx_aead_xchacha20_poly1305_seal(
+        ciphertext.ptr,
+        &mut (*tag)[0],
+        &key[0],
+        &nonce[0],
+        aad.ptr,
+        aad.len,
+        plaintext.ptr,
+        plaintext.len,
+    );
+    return Status.Ok;
+}
+
+/// Verifies `tag` and decrypts `ciphertext` with XChaCha20-Poly1305 (24-byte nonce).
+/// On authentication failure, wipes `plaintext` and returns `AeadError.AuthFailed`.
+pub Status<AeadError> xchacha20_poly1305_open(
+    u8[32] key,
+    u8[24] nonce,
+    u8[] aad,
+    u8[] ciphertext,
+    u8[16] tag,
+    mut u8[] plaintext,
+) {
+    if (plaintext.len != ciphertext.len) return Status.Err { error: AeadError.BufferLengthMismatch };
+    bool ok_auth = c.vx_aead_xchacha20_poly1305_open(
+        plaintext.ptr,
+        &tag[0],
+        &key[0],
+        &nonce[0],
+        aad.ptr,
+        aad.len,
+        ciphertext.ptr,
+        ciphertext.len,
+    );
+    if (!ok_auth) {
+        crypto.secure_zero(plaintext);
+        return Status.Err { error: AeadError.AuthFailed };
+    }
+    return Status.Ok;
+}

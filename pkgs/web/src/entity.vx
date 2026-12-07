@@ -1,0 +1,475 @@
+/// Entity tier: single-owner, serialised actors with strongly-consistent persisted state.
+///
+/// An entity is addressed by `(name, key)` (a chat room, a shopping cart, a game match). Exactly
+/// one node, the **owner**, runs its messages, one at a time, so handlers never race. The owner is
+/// chosen by rendezvous hashing over the live node set (`owner_of`): every node computes the same
+/// answer, and when a node dies only the entities it owned move.
+///
+/// State lives in a replicated `web.table` row (`__web_entity`), not in the owner's memory. A message
+/// handler runs inside a transaction: it reads the state, may `set_state` and `reply`, and the new
+/// state commits through Raft (when the store is replicated). If the owner crashes or ownership
+/// moves, the next owner loads the last committed state, so no state is lost.
+///
+/// Messages sent from another node are forwarded to the owner over the peer link
+/// (`web.peer` channel `CHANNEL_ENTITY`); replies come back on `CHANNEL_ENTITY_REPLY`.
+///
+/// ```vex
+/// import web.entity;
+///
+/// test "every node agrees on the owner, and removing a node only moves its entities" {
+///     u32[3] nodes = [1, 2, 3];
+///     u32 a = entity.owner_of("cart/42", nodes[0..3]);
+///     u32 b = entity.owner_of("cart/42", nodes[0..3]);
+///     assert_eq(a, b);
+///     u32[2] rest = [1, 2];
+///     if (a != 3) {
+///         assert_eq(entity.owner_of("cart/42", rest[0..2]), a);
+///     }
+/// }
+/// ```
+module web.entity;
+
+import std.collections.list as lst;
+import std.collections.list.List;
+import std.core.*;
+import std.fmt;
+import std.mem;
+import std.mem.Allocator;
+import std.mem.arena_allocator.ArenaAllocator;
+import std.pack;
+import std.string as str;
+import std.time;
+import web.cluster;
+import web.peer;
+import web.table;
+
+/// Peer-link channel carrying an entity message to its owner.
+pub u8 CHANNEL_ENTITY = 1;
+/// Peer-link channel carrying an `ask` reply back to the asking node.
+pub u8 CHANNEL_ENTITY_REPLY = 3;
+
+/// Table holding persisted entity state.
+pub string ENTITY_TABLE = "__web_entity";
+
+/// Errors from entity operations.
+pub enum EntityError {
+    NoHandler,
+    NoOwner,
+    Storage,
+    Conflict,
+    Timeout,
+    Codec,
+}
+
+/// Rendezvous (highest-random-weight) hashing: the node with the largest `hash(node, key)` owns
+/// `key`. Returns `0` when `live` is empty.
+pub u32 owner_of(string key, u32[] live) {
+    mut u32 best = 0;
+    mut u64 best_score = 0;
+    for (n in live) {
+        mut u64 h = 1469598103934665603;
+        mut u32 nn = n;
+        for (_ in 0..4 as u32) {
+            h = (h ^ ((nn & 0xff) as u64)) * 1099511628211;
+            nn = nn >> 8;
+        }
+        for (c in str.as_bytes(key)) {
+            h = (h ^ (c as u64)) * 1099511628211;
+        }
+        // Final avalanche so nearby node ids do not correlate.
+        h = h ^ (h >> 33);
+        h = h * 0xff51afd7ed558ccd;
+        h = h ^ (h >> 33);
+        if (best == 0 || h > best_score) {
+            best = n;
+            best_score = h;
+        }
+    }
+    return best;
+}
+
+/// The view a handler gets of one message.
+pub struct Call {
+    pub string name;
+    pub string key;
+    pub u8[] message;
+    /// Current persisted state (`""` for a new entity).
+    pub string state;
+    /// Set by `set_state`.
+    pub bool state_changed;
+    pub string new_state;
+    /// Set by `reply`.
+    pub string answer;
+}
+
+/// Replaces the entity's state (committed when the handler returns).
+pub void set_state(mut Call* self, string state) {
+    self.new_state = state;
+    self.state_changed = true;
+}
+
+/// Sets the reply returned to an `ask`.
+pub void reply(mut Call* self, string text) {
+    self.answer = text;
+}
+
+/// A registered entity type.
+pub struct Registered {
+    pub string name;
+    pub fn(mut Call*) -> void func;
+}
+
+/// Persisted state row.
+pub struct EntityRow {
+    pub string state;
+}
+
+struct Request {
+    string name;
+    string key;
+    u8[] body;
+    u32 reply_to;
+    u64 call_id;
+}
+
+struct Response {
+    u64 call_id;
+    string body;
+    bool ok;
+}
+
+struct ReplyRow {
+    u64 call_id;
+    string body;
+    bool ok;
+}
+
+/// One node's entity runtime.
+pub struct Host {
+    pub u32 node_id;
+    /// Live node ids used for ownership.
+    pub List<u32> live;
+    List<Registered> handlers;
+    List<ReplyRow> replies;
+    pub mut table.Store* store;
+    pub mut peer.PeerNet*? net;
+    u64 next_call;
+    mut Allocator alloc;
+}
+
+/// Creates a host over `store` (replicated if `peer.attach_store` was called on it).
+pub Host create(mut Allocator alloc, u32 node_id, mut table.Store* store) {
+    return Host {
+        node_id: node_id, live: lst.create<u32>(alloc), handlers: lst.create<Registered>(alloc),
+        replies: lst.create<ReplyRow>(alloc), store: store, net: null, next_call: 1, alloc: alloc,
+    };
+}
+
+/// Frees the host.
+pub void destroy(mut Host* self) {
+    self.live.destroy();
+    self.handlers.destroy();
+    self.replies.destroy();
+}
+
+/// Registers the handler for entity type `name`.
+pub void register(mut Host* self, string name, fn(mut Call*) -> void func) {
+    _ = self.handlers.push(Registered { name: name, func: func });
+}
+
+/// Replaces the live node set used for ownership.
+pub void set_live(mut Host* self, u32[] nodes) {
+    self.live.clear();
+    for (n in nodes) { _ = self.live.push(n); }
+}
+
+string entity_key(mut Allocator alloc, string name, string key) {
+    return fmt.format(alloc, "{}/{}", [fmt.s(name), fmt.s(key)]).expect("web.entity: out of memory");
+}
+
+/// Which node owns `(name, key)` right now.
+pub u32 owner(Host* self, string name, string key) {
+    mut ArenaAllocator a = ArenaAllocator { child: self.alloc };
+    defer a.destroy();
+    return owner_of(entity_key(&mut a, name, key), self.live.items());
+}
+
+string own(mut Allocator alloc, string s) {
+    if (s.len == 0) return s;
+    mut u8[] c = mem.alloc_slice<u8>(alloc, s.len).expect("web.entity: out of memory");
+    for (i in 0..s.len) { c[i] = str.as_bytes(s)[i]; }
+    return str.from_bytes(c);
+}
+
+/// Runs the handler for `(name, key)` here, in a transaction, retrying on conflicts. Returns the
+/// reply, copied into `alloc`.
+pub Result<string, EntityError> run_local(
+    mut Host* self,
+    mut Allocator alloc,
+    string name,
+    string key,
+    u8[] body
+) {
+    fn(mut Call*) -> void handler = find_handler(self, name) catch return err(EntityError.NoHandler);
+    mut ArenaAllocator a = ArenaAllocator { child: self.alloc };
+    defer a.destroy();
+    string row_key = entity_key(&mut a, name, key);
+    table.Table<EntityRow> t = table.define<EntityRow>(ENTITY_TABLE);
+
+    for (_ in 0..5 as u32) {
+        mut table.Tx tx = table.begin(self.store) catch return err(EntityError.Storage);
+        defer tx.destroy();
+        Option<EntityRow> cur = tx.get(t, row_key) catch return err(EntityError.Storage);
+        mut Call call = Call { name: name, key: key, message: body, state: "", answer: "" };
+        if (cur.is_some()) call.state = cur.unwrap().state;
+        handler(&mut call);
+        if (call.state_changed) {
+            EntityRow row = EntityRow { state: call.new_state };
+            tx.put(t, row_key, &row) catch return err(EntityError.Storage);
+        }
+        Status<table.TxError> done = tx.commit();
+        if (done.is_ok()) return ok(own(alloc, call.answer));
+        if (done.unwrap_err() != table.TxError.Conflict) return err(EntityError.Storage);
+    }
+    return err(EntityError.Conflict);
+}
+
+Result<fn(mut Call*) -> void, EntityError> find_handler(Host* self, string name) {
+    for (h in self.handlers.items()) {
+        if (h.name == name) return ok(h.func);
+    }
+    return err(EntityError.NoHandler);
+}
+
+/// Reads the persisted state of an entity (`""` if none), copied into `alloc`.
+pub Result<string, EntityError> state_of(mut Host* self, mut Allocator alloc, string name, string key) {
+    mut ArenaAllocator a = ArenaAllocator { child: self.alloc };
+    defer a.destroy();
+    mut table.Tx tx = table.begin(self.store) catch return err(EntityError.Storage);
+    defer tx.destroy();
+    Option<EntityRow> cur = tx.get(table.define<EntityRow>(ENTITY_TABLE), entity_key(&mut a, name, key))
+        catch return err(EntityError.Storage);
+    if (cur.is_none()) return ok("");
+    return ok(own(alloc, cur.unwrap().state));
+}
+
+/// Sends a message to `(name, key)`: runs it here if this node owns it, otherwise forwards it to the
+/// owner. Fire-and-forget; use `ask_start` to get a reply.
+pub Status<EntityError> send(mut Host* self, string name, string key, u8[] body) {
+    u32 o = owner(self, name, key);
+    if (o == 0) return Status.Err { error: EntityError.NoOwner };
+    if (o == self.node_id) {
+        mut ArenaAllocator a = ArenaAllocator { child: self.alloc };
+        defer a.destroy();
+        _ = try run_local(self, &mut a, name, key, body);
+        return Status.Ok;
+    }
+    return forward(self, o, name, key, body, 0);
+}
+
+Status<EntityError> forward(mut Host* self, u32 to, string name, string key, u8[] body, u64 call_id) {
+    Request req = Request { name: name, key: key, body: body, reply_to: self.node_id, call_id: call_id };
+    mut ArenaAllocator a = ArenaAllocator { child: self.alloc };
+    defer a.destroy();
+    mut pack.Buffer buf = pack.buffer(&mut a);
+    pack.encode(&mut buf, &req) catch return Status.Err { error: EntityError.Codec };
+    if (mut peer.PeerNet* pn = self.net) {
+        pn.send_app(to, CHANNEL_ENTITY, buf.view());
+        return Status.Ok;
+    }
+    return Status.Err { error: EntityError.NoOwner };
+}
+
+/// Starts a request/reply exchange and returns its call id; poll with `ask_poll`.
+pub Result<u64, EntityError> ask_start(mut Host* self, string name, string key, u8[] body) {
+    u32 o = owner(self, name, key);
+    if (o == 0) return err(EntityError.NoOwner);
+    u64 id = self.next_call;
+    self.next_call += 1;
+    if (o == self.node_id) {
+        Result<string, EntityError> r = run_local(self, self.alloc, name, key, body);
+        _ = self.replies.push(ReplyRow { call_id: id, body: r.unwrap_or(""), ok: r.is_ok() });
+        return ok(id);
+    }
+    try forward(self, o, name, key, body, id);
+    return ok(id);
+}
+
+/// Outcome of `ask_poll`.
+pub struct Answer {
+    /// `false` while the reply has not arrived.
+    pub bool done;
+    /// `true` when the owner ran the handler successfully.
+    pub bool ok;
+    pub string body;
+}
+
+/// Checks whether the reply for `call_id` arrived (and consumes it).
+pub Answer ask_poll(mut Host* self, u64 call_id) {
+    for (i in 0..self.replies.len()) {
+        if (self.replies.items()[i].call_id != call_id) continue;
+        ReplyRow r = self.replies.items()[i];
+        _ = self.replies.remove(i);
+        return Answer { done: true, ok: r.ok, body: r.body };
+    }
+    return Answer { done: false, ok: false, body: "" };
+}
+
+/// `PeerNet` app handler: install with `net.app_handler = entity.on_app; net.app_ctx = &mut host`.
+/// Runs forwarded messages here (the sender decided we own them) and records replies.
+pub void on_app(mut u8* raw, u8 channel, u8[] payload) {
+    mut Host* host = raw as mut Host*;
+    mut ArenaAllocator a = ArenaAllocator { child: host.alloc };
+    defer a.destroy();
+    if (channel == CHANNEL_ENTITY) {
+        mut Request req;
+        pack.decode(payload, &mut req, &mut a) catch return;
+        Result<string, EntityError> r = run_local(host, &mut a, req.name, req.key, req.body);
+        if (req.call_id != 0) {
+            Response resp = Response { call_id: req.call_id, body: r.unwrap_or(""), ok: r.is_ok() };
+            mut pack.Buffer buf = pack.buffer(&mut a);
+            pack.encode(&mut buf, &resp) catch return;
+            if (mut peer.PeerNet* pn = host.net) { pn.send_app(req.reply_to, CHANNEL_ENTITY_REPLY, buf.view()); }
+        }
+    } else if (channel == CHANNEL_ENTITY_REPLY) {
+        mut Response resp;
+        pack.decode(payload, &mut resp, &mut a) catch return;
+        _ = host.replies.push(ReplyRow { call_id: resp.call_id, body: own(host.alloc, resp.body), ok: resp.ok });
+    }
+}
+
+// ----- tests -----
+
+import std.net;
+import web.kv_store;
+
+struct TestCluster {
+    mut peer.PeerNet[] nodes;
+    usize idx;
+}
+
+void pump_all(mut peer.PeerNet[] nodes, usize rounds) {
+    for (_ in 0..rounds) {
+        for (i in 0..nodes.len) { nodes[i].pump(); }
+        time.sleep(time.from_ms(1));
+    }
+}
+
+u8 cluster_hook(mut u8* raw, u8[] payload) {
+    mut TestCluster* tc = raw as mut TestCluster*;
+    Result<peer.TxTicket, cluster.ClusterError> tk = peer.submit_tx(&mut tc.nodes[tc.idx], payload);
+    if (tk.is_err()) return table.REMOTE_UNAVAILABLE;
+    mut peer.TxTicket t = tk.unwrap();
+    for (_ in 0..600) {
+        pump_all(tc.nodes, 1);
+        Option<u8> r = peer.poll_tx(&mut tc.nodes[tc.idx], &mut t);
+        if (r.is_some()) return r.unwrap();
+    }
+    return table.REMOTE_UNAVAILABLE;
+}
+
+void counter_handler(mut Call* c) {
+    mut u64 n = 0;
+    if (c.state.len > 0) n = str.parse_u64(c.state, 10) ?? 0;
+    n += 1;
+    string text = fmt.format(ctx.allocator, "{}", [fmt.u(n)]).expect("oom");
+    c.set_state(text);
+    c.reply(text);
+}
+
+test "entities: one owner serialises messages, forwards from other nodes, and survives owner loss" {
+    mut kv_store.PersistentRaftKv[3] rkvs = [
+        kv_store.PersistentRaftKv.open_memory(ctx.allocator, 1, 3, 4, 1).unwrap(),
+        kv_store.PersistentRaftKv.open_memory(ctx.allocator, 2, 3, 7, 1).unwrap(),
+        kv_store.PersistentRaftKv.open_memory(ctx.allocator, 3, 3, 10, 1).unwrap(),
+    ];
+    defer { for (i in 0..3 as usize) { rkvs[i].close(); } }
+    net.SocketAddr any = net.socket_addr(net.localhost_v4(), 0);
+    mut peer.PeerNet[3] nodes = [
+        peer.PeerNet.open(ctx.allocator, &mut rkvs[0], any, 1).unwrap(),
+        peer.PeerNet.open(ctx.allocator, &mut rkvs[1], any, 1).unwrap(),
+        peer.PeerNet.open(ctx.allocator, &mut rkvs[2], any, 1).unwrap(),
+    ];
+    defer { for (i in 0..3 as usize) { nodes[i].close(); } }
+    for (i in 0..3 as usize) {
+        for (j in 0..3 as usize) {
+            if (i != j) nodes[i].add_peer((j + 1) as u32, nodes[j].local_addr());
+        }
+    }
+    mut TestCluster[3] tcs = [
+        TestCluster { nodes: &mut nodes, idx: 0 },
+        TestCluster { nodes: &mut nodes, idx: 1 },
+        TestCluster { nodes: &mut nodes, idx: 2 },
+    ];
+    mut table.Store[3] stores = [
+        table.Store { db: rkvs[0].db, version: 0, alloc: ctx.allocator, remote_commit: cluster_hook, remote_ctx: (&mut tcs[0]) as mut u8* },
+        table.Store { db: rkvs[1].db, version: 0, alloc: ctx.allocator, remote_commit: cluster_hook, remote_ctx: (&mut tcs[1]) as mut u8* },
+        table.Store { db: rkvs[2].db, version: 0, alloc: ctx.allocator, remote_commit: cluster_hook, remote_ctx: (&mut tcs[2]) as mut u8* },
+    ];
+    mut Host[3] hosts = [
+        create(ctx.allocator, 1, &mut stores[0]),
+        create(ctx.allocator, 2, &mut stores[1]),
+        create(ctx.allocator, 3, &mut stores[2]),
+    ];
+    defer { for (i in 0..3 as usize) { hosts[i].destroy(); } }
+    u32[3] all = [1, 2, 3];
+    for (i in 0..3 as usize) {
+        hosts[i].register("counter", counter_handler);
+        hosts[i].set_live(all[0..3]);
+        hosts[i].net = &mut nodes[i];
+        nodes[i].app_handler = on_app;
+        nodes[i].app_ctx = (&mut hosts[i]) as mut u8*;
+    }
+    pump_all(&mut nodes, 400);
+
+    u32 owner_id = hosts[0].owner("counter", "c1");
+    assert(owner_id >= 1 && owner_id <= 3);
+    assert_eq(hosts[1].owner("counter", "c1"), owner_id);       // every node agrees
+    usize asker = ((owner_id as usize) % 3);                    // a node that is not the owner
+    assert((asker + 1) as u32 != owner_id);
+
+    // Five increments from two different nodes: serialised at the owner, no lost updates.
+    mut string last = "";
+    for (k in 0..5 as u32) {
+        mut usize from = asker;
+        if (k % 2 == 1) from = (owner_id - 1) as usize;
+        u64 id = hosts[from].ask_start("counter", "c1", str.as_bytes("inc")).unwrap();
+        mut Answer ans = Answer { done: false, ok: false, body: "" };
+        for (_ in 0..800 as u32) {
+            pump_all(&mut nodes, 1);
+            ans = hosts[from].ask_poll(id);
+            if (ans.done) break;
+        }
+        assert(ans.done);
+        assert(ans.ok);
+        last = ans.body;
+    }
+    assert_eq(last, "5");
+
+    // State is replicated: any node reads the committed value.
+    pump_all(&mut nodes, 60);
+    mut ArenaAllocator ar = ArenaAllocator { child: ctx.allocator };
+    defer ar.destroy();
+    string persisted = hosts[asker].state_of(&mut ar, "counter", "c1").unwrap();
+    assert_eq(persisted, "5");
+
+    // The owner "dies": drop it from everyone's live set. Ownership moves and the count continues.
+    mut u32[2] rest = [0, 0];
+    mut usize ri = 0;
+    for (n in all) {
+        if (n != owner_id) { rest[ri] = n; ri += 1; }
+    }
+    for (i in 0..3 as usize) { hosts[i].set_live(rest[0..2]); }
+    u32 new_owner = hosts[asker].owner("counter", "c1");
+    assert(new_owner != owner_id);
+    usize survivor = (new_owner - 1) as usize;
+    u64 id2 = hosts[survivor].ask_start("counter", "c1", str.as_bytes("inc")).unwrap();
+    mut Answer a2 = Answer { done: false, ok: false, body: "" };
+    for (_ in 0..800 as u32) {
+        pump_all(&mut nodes, 1);
+        a2 = hosts[survivor].ask_poll(id2);
+        if (a2.done) break;
+    }
+    assert(a2.done);
+    assert_eq(a2.body, "6");
+}

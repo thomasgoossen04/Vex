@@ -1,0 +1,1271 @@
+/// Persistent Raft-backed key-value store (`web.kv_store`).
+///
+/// Persists Raft metadata (`current_term`, `voted_for`, `snapshot_index`, `snapshot_term`,
+/// `applied_index`, `commit_index`), the Raft log (`__raft_log`), and compacted snapshots
+/// (`__raft_snapshot`) inside a `std.kv.Db`, alongside replicated user tables. Supports:
+/// - Crash/restart recovery from `std.kv` with automatic replay of committed entries.
+/// - Local stale-ok reads (`get_local`) and linearizable `.fresh` read-index reads
+///   (`request_fresh_read` / `is_fresh_read_ready` / `get_fresh`).
+/// - Log compaction (`take_snapshot`) and incoming snapshot restoration (`restore_snapshot`)
+///   so lagging peers catch up automatically via Raft `InstallSnapshot`.
+module web.kv_store;
+
+import std.bytes;
+import std.collections.list as lst;
+import std.collections.list.List;
+import std.core.*;
+import std.kv;
+import std.kv.Db;
+import std.mem;
+import std.mem.Allocator;
+import std.mem.arena_allocator.ArenaAllocator;
+import std.pack;
+import std.string as str;
+import std.testing;
+import web.raft;
+import web.table;
+
+/// Errors returned by `PersistentRaftKv` operations.
+pub enum KvStoreError {
+    NotLeader,
+    ReadNotReady,
+    Storage,
+    Codec,
+    OutOfMemory,
+}
+
+/// One replicated key-value mutation serialized into a Raft log entry via `std.pack`.
+pub struct KvOp {
+    pub string table;
+    pub u8[] key;
+    pub u8[] value;
+    pub bool is_delete;
+}
+
+/// Reserved `KvOp.table` name marking a replicated optimistic transaction (`web.table.TxPayload`).
+pub string TX_TABLE = "__web_tx";
+/// Local (non-snapshotted) table recording each replicated transaction's outcome by log index.
+string TX_RESULT_TABLE = "__web_tx_result";
+/// How many most-recent transaction outcomes are retained.
+u64 TX_RESULT_KEEP = 1024;
+
+/// On-disk encoding of a single Raft log entry stored in `__raft_log`.
+struct StoredLogEntry {
+    u64 term;
+    u64 index;
+    u8[] data;
+}
+
+/// One user-table row included in a compacted Raft snapshot.
+struct SnapshotRow {
+    string table;
+    u8[] key;
+    u8[] value;
+}
+
+/// Full serialized snapshot of all user tables.
+struct SnapshotPayload {
+    SnapshotRow[] rows;
+}
+
+/// One applied table mutation, in apply order (the replica-local change feed behind live queries).
+pub struct Change {
+    pub u64 seq;
+    pub string table;
+    pub u8[] key;
+    pub u8[] value;
+    pub bool is_delete;
+}
+
+/// Reserved `KvOp.table` name marking a replicated range split (`SplitCmd`).
+pub string SPLIT_TABLE = "__web_split";
+
+/// Command moving every key `>= from_key` of all user tables into child shard `child`.
+pub struct SplitCmd {
+    pub u32 child;
+    pub u8[] from_key;
+}
+
+/// Reserved `KvOp.table` names for cross-shard two-phase commit (see `web.shard.commit_cross`).
+pub string PREPARE_TABLE = "__web_prepare";
+pub string COMMIT_TABLE = "__web_commit";
+pub string ABORT_TABLE = "__web_abort";
+/// Rows locked by prepared transactions (`version_key -> txid`) and their staged payloads.
+string LOCK_TABLE = "__web_locks";
+string STAGE_TABLE = "__web_stage";
+
+/// Phase-one command: validate and lock a transaction's keys, staging its writes.
+pub struct PrepareCmd {
+    pub string txid;
+    pub u8[] payload;
+}
+
+/// How many recent changes each replica retains for subscribers.
+pub usize CHANGE_BACKLOG = 1024;
+
+/// A persistent, Raft-replicated `std.kv` store with log compaction and `.fresh` read-index.
+pub struct PersistentRaftKv {
+    pub raft.Node node;
+    pub Db db;
+    pub u64 applied_index;
+    pub mut Allocator alloc;
+    /// Recent applied changes (ring of `CHANGE_BACKLOG`), oldest first.
+    pub List<Change> changes;
+    /// Sequence number of the newest change (`0` = none yet); persists only for this process.
+    pub u64 change_seq;
+    /// Receives every row moved out by a replicated range split (see `propose_split`).
+    pub (fn(mut u8*, u32, string, u8[], u8[]) -> void)? split_sink;
+    pub mut u8*? split_ctx;
+    /// Exclusive upper bound of the key range this group owns (`has_upper == false`: unbounded).
+    /// Set by a split; writes at or above it are rejected on apply so a stale router cannot
+    /// strand rows in the wrong shard.
+    pub u8[] upper_bound;
+    pub bool has_upper;
+}
+
+kv.TableDef<string, u64> meta_table_def() {
+    return kv.define<string, u64>("__raft_meta", kv.string_codec(), kv.u64_codec());
+}
+
+kv.TableDef<u64, u8[]> log_table_def() {
+    return kv.define<u64, u8[]>("__raft_log", kv.u64_codec(), kv.bytes_codec());
+}
+
+kv.TableDef<string, u8[]> snapshot_table_def() {
+    return kv.define<string, u8[]>("__raft_snapshot", kv.string_codec(), kv.bytes_codec());
+}
+
+kv.TableDef<string, u64> tables_index_def() {
+    return kv.define<string, u64>("__raft_tables", kv.string_codec(), kv.u64_codec());
+}
+
+mut u8[] copy_bytes_alloc(mut Allocator alloc, u8[] src) {
+    if (src.len == 0) {
+        mut u8[] empty;
+        return empty;
+    }
+    mut u8[] dst = mem.alloc_slice<u8>(alloc, src.len).expect("kv_store: out of memory");
+    _ = bytes.copy(dst, src);
+    return dst;
+}
+
+string copy_string_alloc(mut Allocator alloc, string src) {
+    if (src.len == 0) return "";
+    mut u8[] dst = copy_bytes_alloc(alloc, str.as_bytes(src));
+    return str.from_bytes(dst);
+}
+
+u64 read_meta_u64(kv.ReadTxn* r, kv.Table<string, u64> meta, string key) {
+    Option<u64> v = r.get(meta, key) catch return 0;
+    return v ?? 0;
+}
+
+/// Opens a `PersistentRaftKv` over an existing `std.kv.Db`, recovering persisted Raft state
+/// (`current_term`, `voted_for`, `snapshot_index`, `snapshot_term`, `applied_index`, log entries,
+/// and snapshot payload) and replaying any committed-but-unapplied entries.
+pub Result<PersistentRaftKv, KvStoreError> PersistentRaftKv.open(
+    mut Allocator alloc,
+    Db db,
+    u32 id,
+    u32 cluster_size,
+    u64 election_timeout,
+    u64 heartbeat_interval
+) {
+    mut raft.Node node = raft.Node.create(alloc, id, cluster_size, election_timeout, heartbeat_interval);
+    mut u64 applied = 0;
+
+    mut kv.ReadTxn r = db.begin_read() catch {
+        node.destroy();
+        return err(KvStoreError.Storage);
+    };
+    mut bool ended = false;
+    defer {
+        if (!ended) r.end();
+    }
+
+    // 1. Recover __raft_meta if it exists.
+    Result<kv.Table<string, u64>, kv.KvError> meta_res = r.table(meta_table_def());
+    if (meta_res.is_ok()) {
+        kv.Table<string, u64> meta = meta_res.unwrap();
+        node.current_term = read_meta_u64(&r, meta, "current_term");
+        node.voted_for = read_meta_u64(&r, meta, "voted_for") as u32;
+        node.snapshot_index = read_meta_u64(&r, meta, "snapshot_index");
+        node.snapshot_term = read_meta_u64(&r, meta, "snapshot_term");
+        applied = read_meta_u64(&r, meta, "applied_index");
+        u64 saved_commit = read_meta_u64(&r, meta, "commit_index");
+        node.last_applied = applied;
+        mut u64 ci = saved_commit;
+        if (applied > ci) ci = applied;
+        if (node.snapshot_index > ci) ci = node.snapshot_index;
+        node.commit_index = ci;
+    }
+
+    // 2. Recover __raft_snapshot payload if present.
+    Result<kv.Table<string, u8[]>, kv.KvError> snap_res = r.table(snapshot_table_def());
+    if (snap_res.is_ok()) {
+        kv.Table<string, u8[]> st = snap_res.unwrap();
+        Option<u8[]> sdata = r.get(st, "data") ?? none<u8[]>();
+        if (sdata.is_some()) {
+            node.snapshot_data = copy_bytes_alloc(alloc, sdata.unwrap());
+        }
+    }
+
+    // 3. Recover __raft_log entries in index order.
+    Result<kv.Table<u64, u8[]>, kv.KvError> log_res = r.table(log_table_def());
+    if (log_res.is_ok()) {
+        kv.Table<u64, u8[]> lt = log_res.unwrap();
+        mut ArenaAllocator scratch = ArenaAllocator { child: alloc };
+        defer scratch.destroy();
+        mut kv.Cursor<u64, u8[]> cur = r.scan(lt);
+        defer cur.close();
+        while (cur.next()) {
+            u8[] raw = cur.value() catch {
+                node.destroy();
+                return err(KvStoreError.Storage);
+            };
+            mut StoredLogEntry sle;
+            pack.decode(raw, &mut sle, &mut scratch) catch {
+                node.destroy();
+                return err(KvStoreError.Codec);
+            };
+            if (sle.index <= node.snapshot_index) continue;
+            mut u8[] owned_data = copy_bytes_alloc(alloc, sle.data);
+            node.log.push(raft.LogEntry {
+                term: sle.term,
+                index: sle.index,
+                data: owned_data,
+            }) catch {
+                node.destroy();
+                return err(KvStoreError.OutOfMemory);
+            };
+        }
+    }
+
+    mut u8[] upper = copy_bytes_alloc(alloc, str.as_bytes(""));
+    mut bool has_upper = false;
+    Result<kv.Table<u8[], u8[]>, kv.KvError> range_res = r.table(kv.bytes_table("__web_range"));
+    if (range_res.is_ok()) {
+        Option<u8[]> ub = r.get(range_res.unwrap(), str.as_bytes("upper")) ?? none<u8[]>();
+        if (ub.is_some()) {
+            has_upper = true;
+            upper = copy_bytes_alloc(alloc, ub.unwrap());
+        }
+    }
+
+    // End read transaction before any replay write transaction.
+    r.end();
+    ended = true;
+
+    // Cap commit_index to actual recovered log end.
+    u64 lli = node.last_log_index();
+    if (node.commit_index > lli) {
+        node.commit_index = lli;
+    }
+
+    mut PersistentRaftKv store = PersistentRaftKv {
+        node: node,
+        db: db,
+        applied_index: applied,
+        alloc: alloc,
+        changes: lst.create<Change>(alloc),
+        change_seq: 0,
+        split_sink: null,
+        split_ctx: null,
+        upper_bound: upper,
+        has_upper: has_upper,
+    };
+
+    // Replay any committed entries not yet applied before restart.
+    if (store.node.commit_index > store.applied_index) {
+        _ = store.apply_committed() catch (e) {
+            store.node.destroy();
+            return err(e);
+        };
+    }
+
+    return ok(store);
+}
+
+/// Opens a file-backed `PersistentRaftKv` at `path`.
+pub Result<PersistentRaftKv, KvStoreError> PersistentRaftKv.open_path(
+    mut Allocator alloc,
+    string path,
+    u32 id,
+    u32 cluster_size,
+    u64 election_timeout,
+    u64 heartbeat_interval
+) {
+    mut Db db = kv.open(alloc, path, kv.default_options()) catch return err(KvStoreError.Storage);
+    return PersistentRaftKv.open(alloc, db, id, cluster_size, election_timeout, heartbeat_interval);
+}
+
+/// Opens an in-memory `PersistentRaftKv` (useful for tests).
+pub Result<PersistentRaftKv, KvStoreError> PersistentRaftKv.open_memory(
+    mut Allocator alloc,
+    u32 id,
+    u32 cluster_size,
+    u64 election_timeout,
+    u64 heartbeat_interval
+) {
+    mut Db db = kv.open_memory(alloc, kv.default_options()) catch return err(KvStoreError.Storage);
+    return PersistentRaftKv.open(alloc, db, id, cluster_size, election_timeout, heartbeat_interval);
+}
+
+/// Closes the underlying `std.kv.Db` and releases Raft buffers.
+pub void close(mut PersistentRaftKv* self) {
+    self.changes.destroy();
+    self.node.destroy();
+    self.db.close();
+}
+
+/// Atomically persists Raft metadata, log entries, and snapshot bytes into `self.db`.
+pub Status<KvStoreError> persist_state(mut PersistentRaftKv* self) {
+    mut kv.WriteTxn tx = self.db.begin_write() catch return Status.Err { error: KvStoreError.Storage };
+    defer tx.abort();
+
+    var meta = tx.open_table(meta_table_def()) catch return Status.Err { error: KvStoreError.Storage };
+    tx.put(meta, "current_term", self.node.current_term) catch return Status.Err { error: KvStoreError.Storage };
+    tx.put(meta, "voted_for", self.node.voted_for as u64) catch return Status.Err { error: KvStoreError.Storage };
+    tx.put(meta, "snapshot_index", self.node.snapshot_index) catch return Status.Err { error: KvStoreError.Storage };
+    tx.put(meta, "snapshot_term", self.node.snapshot_term) catch return Status.Err { error: KvStoreError.Storage };
+    tx.put(meta, "applied_index", self.applied_index) catch return Status.Err { error: KvStoreError.Storage };
+    tx.put(meta, "commit_index", self.node.commit_index) catch return Status.Err { error: KvStoreError.Storage };
+
+    var lt = tx.open_table(log_table_def()) catch return Status.Err { error: KvStoreError.Storage };
+    if (self.node.snapshot_index > 0) {
+        _ = tx.delete_range(lt, kv.unbounded<u64>(), kv.included<u64>(self.node.snapshot_index))
+            catch return Status.Err { error: KvStoreError.Storage };
+    }
+    u64 last_idx = self.node.last_log_index();
+    _ = tx.delete_range(lt, kv.excluded<u64>(last_idx), kv.unbounded<u64>())
+        catch return Status.Err { error: KvStoreError.Storage };
+
+    mut pack.Buffer buf = pack.buffer(self.alloc);
+    defer buf.destroy();
+    for (entry in self.node.log.items()) {
+        buf.clear();
+        StoredLogEntry sle = StoredLogEntry {
+            term: entry.term,
+            index: entry.index,
+            data: entry.data,
+        };
+        pack.encode(&mut buf, &sle) catch return Status.Err { error: KvStoreError.Codec };
+        tx.put(lt, entry.index, buf.view()) catch return Status.Err { error: KvStoreError.Storage };
+    }
+
+    if (self.node.snapshot_index > 0) {
+        var st = tx.open_table(snapshot_table_def()) catch return Status.Err { error: KvStoreError.Storage };
+        tx.put(st, "data", self.node.snapshot_data) catch return Status.Err { error: KvStoreError.Storage };
+    }
+
+    tx.commit() catch return Status.Err { error: KvStoreError.Storage };
+    return Status.Ok;
+}
+
+/// Advances the Raft clock by one tick and persists any term/vote changes.
+pub Status<KvStoreError> tick(mut PersistentRaftKv* self) {
+    u64 prev_term = self.node.current_term;
+    u32 prev_vote = self.node.voted_for;
+    self.node.tick();
+    if (self.node.current_term != prev_term || self.node.voted_for != prev_vote) {
+        return self.persist_state();
+    }
+    return Status.Ok;
+}
+
+/// Processes one incoming Raft envelope and persists updated Raft state.
+pub Status<KvStoreError> step(mut PersistentRaftKv* self, raft.Envelope* env) {
+    self.node.step(env);
+    return self.persist_state();
+}
+
+Result<u64, KvStoreError> propose_op(mut PersistentRaftKv* self, KvOp* op) {
+    mut pack.Buffer buf = pack.buffer(self.alloc);
+    defer buf.destroy();
+    pack.encode(&mut buf, op) catch return err(KvStoreError.Codec);
+    u64 idx = self.node.propose(buf.view()) catch (e) {
+        if (e == raft.RaftError.NotLeader) return err(KvStoreError.NotLeader);
+        return err(KvStoreError.OutOfMemory);
+    };
+    try self.persist_state();
+    return ok(idx);
+}
+
+/// Proposes a key-value put to `table` through Raft and persists the log entry.
+pub Result<u64, KvStoreError> put(mut PersistentRaftKv* self, string table, u8[] key, u8[] value) {
+    KvOp op = KvOp { table: table, key: key, value: value, is_delete: false };
+    return propose_op(self, &op);
+}
+
+/// Proposes a key deletion in `table` through Raft and persists the log entry.
+pub Result<u64, KvStoreError> del(mut PersistentRaftKv* self, string table, u8[] key) {
+    mut u8[1] empty;
+    KvOp op = KvOp { table: table, key: key, value: empty[0..0], is_delete: true };
+    return propose_op(self, &op);
+}
+
+/// Reads `key` from `table` on a stale-ok local `std.kv` snapshot, copying bytes into `alloc`.
+pub Result<Option<mut u8[]>, KvStoreError> get_local(
+    PersistentRaftKv* self,
+    mut Allocator alloc,
+    string table,
+    u8[] key
+) {
+    mut kv.ReadTxn r = self.db.begin_read() catch return err(KvStoreError.Storage);
+    defer r.end();
+    var t = r.table(kv.bytes_table(table)) catch (e) {
+        match (e) {
+            kv.KvError.TableNotFound => return ok(none<mut u8[]>());
+            else => return err(KvStoreError.Storage);
+        }
+    };
+    Option<u8[]> found = r.get(t, key) catch return err(KvStoreError.Storage);
+    if (found.is_none()) return ok(none<mut u8[]>());
+    u8[] src = found.unwrap();
+    mut u8[] copy = mem.alloc_slice<u8>(alloc, src.len) catch return err(KvStoreError.OutOfMemory);
+    _ = bytes.copy(copy, src);
+    return ok(some(copy));
+}
+
+/// Starts a linearizable `.fresh` read-index barrier on the leader.
+///
+/// Returns `KvStoreError.NotLeader` on non-leaders. Once `is_fresh_read_ready(read_id)` returns
+/// `true`, call `get_fresh` to serve the linearizable read.
+pub Result<u64, KvStoreError> request_fresh_read(mut PersistentRaftKv* self) {
+    u64 rid = self.node.begin_read_index() catch (e) {
+        if (e == raft.RaftError.NotLeader) return err(KvStoreError.NotLeader);
+        return err(KvStoreError.OutOfMemory);
+    };
+    return ok(rid);
+}
+
+/// Returns `true` when linearizable read `read_id` has been confirmed by a quorum heartbeat
+/// and the local state machine has applied up to `read_index`.
+pub bool is_fresh_read_ready(PersistentRaftKv* self, u64 read_id) {
+    return self.node.is_read_ready(read_id);
+}
+
+/// Serves a linearizable `.fresh` read once `read_id` is confirmed, or returns `ReadNotReady`.
+pub Result<Option<mut u8[]>, KvStoreError> get_fresh(
+    PersistentRaftKv* self,
+    mut Allocator alloc,
+    u64 read_id,
+    string table,
+    u8[] key
+) {
+    if (!self.is_fresh_read_ready(read_id)) return err(KvStoreError.ReadNotReady);
+    return self.get_local(alloc, table, key);
+}
+
+/// Restores a serialized snapshot payload into `self.db`, replacing all user tables atomically,
+/// updating `applied_index`, and compacting `__raft_log` / `__raft_meta`.
+pub Status<KvStoreError> restore_snapshot(
+    mut PersistentRaftKv* self,
+    u64 snap_index,
+    u64 snap_term,
+    u8[] snapshot_data
+) {
+    mut ArenaAllocator arena = ArenaAllocator { child: self.alloc };
+    defer arena.destroy();
+
+    mut SnapshotPayload payload;
+    if (snapshot_data.len > 0) {
+        pack.decode(snapshot_data, &mut payload, &mut arena)
+            catch return Status.Err { error: KvStoreError.Codec };
+    }
+
+    // Collect existing user table names so we can drop them cleanly.
+    mut List<string> old_tables = lst.create<string>(&mut arena);
+    {
+        mut kv.ReadTxn r = self.db.begin_read() catch return Status.Err { error: KvStoreError.Storage };
+        defer r.end();
+        Result<kv.Table<string, u64>, kv.KvError> ti_res = r.table(tables_index_def());
+        if (ti_res.is_ok()) {
+            mut kv.Cursor<string, u64> cur = r.scan(ti_res.unwrap());
+            defer cur.close();
+            while (cur.next()) {
+                string name_copy = copy_string_alloc(&mut arena, cur.key());
+                old_tables.push(name_copy) catch return Status.Err { error: KvStoreError.OutOfMemory };
+            }
+        }
+    }
+
+    mut kv.WriteTxn tx = self.db.begin_write() catch return Status.Err { error: KvStoreError.Storage };
+    defer tx.abort();
+
+    for (tname in old_tables.items()) {
+        _ = tx.delete_table(tname) catch return Status.Err { error: KvStoreError.Storage };
+    }
+    _ = tx.delete_table("__raft_tables") catch return Status.Err { error: KvStoreError.Storage };
+
+    var tidx = tx.open_table(tables_index_def()) catch return Status.Err { error: KvStoreError.Storage };
+    for (row in payload.rows) {
+        var ut = tx.open_table(kv.bytes_table(row.table)) catch return Status.Err { error: KvStoreError.Storage };
+        tx.put(ut, row.key, row.value) catch return Status.Err { error: KvStoreError.Storage };
+        tx.put(tidx, row.table, 1) catch return Status.Err { error: KvStoreError.Storage };
+    }
+
+    var meta = tx.open_table(meta_table_def()) catch return Status.Err { error: KvStoreError.Storage };
+    tx.put(meta, "current_term", self.node.current_term) catch return Status.Err { error: KvStoreError.Storage };
+    tx.put(meta, "voted_for", self.node.voted_for as u64) catch return Status.Err { error: KvStoreError.Storage };
+    tx.put(meta, "snapshot_index", snap_index) catch return Status.Err { error: KvStoreError.Storage };
+    tx.put(meta, "snapshot_term", snap_term) catch return Status.Err { error: KvStoreError.Storage };
+    tx.put(meta, "applied_index", snap_index) catch return Status.Err { error: KvStoreError.Storage };
+    mut u64 ci = self.node.commit_index;
+    if (snap_index > ci) ci = snap_index;
+    tx.put(meta, "commit_index", ci) catch return Status.Err { error: KvStoreError.Storage };
+
+    var st = tx.open_table(snapshot_table_def()) catch return Status.Err { error: KvStoreError.Storage };
+    tx.put(st, "data", snapshot_data) catch return Status.Err { error: KvStoreError.Storage };
+
+    var lt = tx.open_table(log_table_def()) catch return Status.Err { error: KvStoreError.Storage };
+    _ = tx.delete_range(lt, kv.unbounded<u64>(), kv.included<u64>(snap_index))
+        catch return Status.Err { error: KvStoreError.Storage };
+
+    tx.commit() catch return Status.Err { error: KvStoreError.Storage };
+
+    self.applied_index = snap_index;
+    if (self.node.last_applied < snap_index) {
+        self.node.last_applied = snap_index;
+    }
+    self.node.pending_snapshot = false;
+    return Status.Ok;
+}
+
+/// Applies one replicated `web.table` transaction inside the apply batch and records its outcome
+/// (`REMOTE_OK` / `REMOTE_CONFLICT`) under its log `index`. Deterministic on every replica.
+Status<KvStoreError> apply_tx_op(
+    PersistentRaftKv* self,
+    mut kv.WriteTxn* tx,
+    mut ArenaAllocator* arena,
+    kv.Table<string, u64> tidx,
+    u64 index,
+    u8[] payload_bytes,
+    mut List<Change>* pending
+) {
+    mut table.TxPayload p;
+    pack.decode(payload_bytes, &mut p, arena) catch return Status.Err { error: KvStoreError.Codec };
+
+    mut u8 code = table.REMOTE_OK;
+    mut bool in_range = true;
+    for (w in p.writes) {
+        if (!owns_key(self, w.key)) in_range = false;
+        if (is_locked(tx, arena, w.table_name, w.key, "")) in_range = false;
+    }
+    mut Status<table.TxError> applied = Status.Ok;
+    if (in_range) {
+        applied = table.apply_payload(tx, arena, &p, index);
+    } else {
+        applied = Status.Err { error: table.TxError.Conflict };
+    }
+    if (applied.is_err()) {
+        if (applied.unwrap_err() != table.TxError.Conflict) {
+            return Status.Err { error: KvStoreError.Storage };
+        }
+        code = table.REMOTE_CONFLICT;
+    }
+    if (code == table.REMOTE_OK) {
+        for (w in p.writes) {
+            tx.put(tidx, w.table_name, 1) catch return Status.Err { error: KvStoreError.Storage };
+            _ = pending.push(Change { seq: 0, table: w.table_name, key: w.key, value: w.value, is_delete: w.is_delete });
+        }
+        tx.put(tidx, "__web_versions", 1) catch return Status.Err { error: KvStoreError.Storage };
+        tx.put(tidx, "__web_meta", 1) catch return Status.Err { error: KvStoreError.Storage };
+    }
+
+    var rt = tx.open_table(kv.bytes_table(TX_RESULT_TABLE)) catch return Status.Err { error: KvStoreError.Storage };
+    u8[8] k = table.encode_u64_key(index);
+    mut u8[1] v = [code];
+    tx.put(rt, k[0..8], v[0..1]) catch return Status.Err { error: KvStoreError.Storage };
+    if (index > TX_RESULT_KEEP) {
+        u8[8] old = table.encode_u64_key(index - TX_RESULT_KEEP);
+        _ = tx.delete(rt, old[0..8]) catch return Status.Err { error: KvStoreError.Storage };
+    }
+    return Status.Ok;
+}
+
+/// Lexicographic byte comparison (`-1`, `0`, `1`).
+pub i32 bytes_cmp(u8[] a, u8[] b) {
+    mut usize n = a.len;
+    if (b.len < n) n = b.len;
+    for (i in 0..n) {
+        if (a[i] < b[i]) return -1;
+        if (a[i] > b[i]) return 1;
+    }
+    if (a.len < b.len) return -1;
+    if (a.len > b.len) return 1;
+    return 0;
+}
+
+/// Returns `true` when `key` belongs to this group's key range.
+pub bool owns_key(PersistentRaftKv* self, u8[] key) {
+    if (!self.has_upper) return true;
+    return bytes_cmp(key, self.upper_bound) < 0;
+}
+
+/// Narrows (or, on merge, widens) the group's range to keys below `upper` (`none` = unbounded) and
+/// persists it. Call on every replica.
+pub Status<KvStoreError> set_upper_bound(mut PersistentRaftKv* self, Option<u8[]> upper) {
+    mut kv.WriteTxn tx = self.db.begin_write() catch return Status.Err { error: KvStoreError.Storage };
+    defer tx.abort();
+    var t = tx.open_table(kv.bytes_table("__web_range")) catch return Status.Err { error: KvStoreError.Storage };
+    if (upper.is_some()) {
+        tx.put(t, str.as_bytes("upper"), upper.unwrap()) catch return Status.Err { error: KvStoreError.Storage };
+        self.upper_bound = copy_bytes_alloc(self.alloc, upper.unwrap());
+        self.has_upper = true;
+    } else {
+        _ = tx.delete(t, str.as_bytes("upper")) catch return Status.Err { error: KvStoreError.Storage };
+        self.has_upper = false;
+    }
+    tx.commit() catch return Status.Err { error: KvStoreError.Storage };
+    return Status.Ok;
+}
+
+u8[] version_key(mut ArenaAllocator* arena, string table_name, u8[] key) {
+    u8[] tb = str.as_bytes(table_name);
+    mut u8[] out = mem.alloc_slice<u8>(arena, tb.len + 1 + key.len).expect("web.kv_store: out of memory");
+    for (i in 0..tb.len) { out[i] = tb[i]; }
+    out[tb.len] = 0;
+    for (i in 0..key.len) { out[tb.len + 1 + i] = key[i]; }
+    return out;
+}
+
+struct MovedRow {
+    string table;
+    u8[] key;
+    u8[] value;
+}
+
+/// Applies a split inside the apply transaction: hands every user row with key `>= from_key` (plus
+/// its optimistic-concurrency version) to `split_sink` and deletes it here. Deterministic, so every
+/// replica of the parent group ends with the same remaining rows.
+Status<KvStoreError> apply_split(
+    mut PersistentRaftKv* self,
+    mut kv.WriteTxn* tx,
+    mut ArenaAllocator* arena,
+    kv.Table<string, u64> tidx,
+    u8[] payload,
+    mut List<Change>* pending
+) {
+    mut SplitCmd cmd;
+    pack.decode(payload, &mut cmd, arena) catch return Status.Err { error: KvStoreError.Codec };
+
+    mut List<string> names = lst.create<string>(arena);
+    {
+        mut kv.Cursor<string, u64> cur = tx.scan(tidx);
+        defer cur.close();
+        while (cur.next()) {
+            string n = copy_string_alloc(arena, cur.key());
+            if (str.starts_with(n, "__")) continue;
+            names.push(n) catch return Status.Err { error: KvStoreError.OutOfMemory };
+        }
+    }
+    var versions = tx.open_table(kv.bytes_table("__web_versions")) catch return Status.Err { error: KvStoreError.Storage };
+
+    for (tname in names.items()) {
+        var t = tx.open_table(kv.bytes_table(tname)) catch return Status.Err { error: KvStoreError.Storage };
+        mut List<MovedRow> moved = lst.create<MovedRow>(arena);
+        {
+            mut kv.Cursor<u8[], u8[]> cur = tx.range(t, kv.included(cmd.from_key), kv.unbounded<u8[]>());
+            defer cur.close();
+            while (cur.next()) {
+                u8[] v = cur.value() catch return Status.Err { error: KvStoreError.Storage };
+                moved.push(MovedRow {
+                    table: tname,
+                    key: copy_bytes_alloc(arena, cur.key()),
+                    value: copy_bytes_alloc(arena, v),
+                }) catch return Status.Err { error: KvStoreError.OutOfMemory };
+            }
+        }
+        for (m in moved.items()) {
+            u8[] vkey = version_key(arena, m.table, m.key);
+            if (fn(mut u8*, u32, string, u8[], u8[]) -> void sink = self.split_sink) {
+                if (mut u8* sctx = self.split_ctx) {
+                    sink(sctx, cmd.child, m.table, m.key, m.value);
+                    Option<u8[]> ver = tx.get(versions, vkey) catch return Status.Err { error: KvStoreError.Storage };
+                    if (ver.is_some()) sink(sctx, cmd.child, "__web_versions", vkey, ver.unwrap());
+                }
+            }
+            _ = tx.delete(t, m.key) catch return Status.Err { error: KvStoreError.Storage };
+            _ = tx.delete(versions, vkey) catch return Status.Err { error: KvStoreError.Storage };
+        }
+    }
+    var rng = tx.open_table(kv.bytes_table("__web_range")) catch return Status.Err { error: KvStoreError.Storage };
+    tx.put(rng, str.as_bytes("upper"), cmd.from_key) catch return Status.Err { error: KvStoreError.Storage };
+    self.upper_bound = copy_bytes_alloc(self.alloc, cmd.from_key);
+    self.has_upper = true;
+    _ = pending.push(Change { seq: 0, table: SPLIT_TABLE, key: cmd.from_key, value: u32_bytes(arena, cmd.child), is_delete: false });
+    return Status.Ok;
+}
+
+u8[] u32_bytes(mut ArenaAllocator* arena, u32 v) {
+    mut u8[] b = mem.alloc_slice<u8>(arena, 4).expect("web.kv_store: out of memory");
+    b[0] = ((v >> 24) & 0xff) as u8;
+    b[1] = ((v >> 16) & 0xff) as u8;
+    b[2] = ((v >> 8) & 0xff) as u8;
+    b[3] = (v & 0xff) as u8;
+    return b;
+}
+
+/// Proposes splitting this group's key space at `from_key`: every replica moves the rows `>= from_key`
+/// to `child` through its `split_sink` when the entry applies.
+pub Result<u64, KvStoreError> propose_split(mut PersistentRaftKv* self, u32 child, u8[] from_key) {
+    SplitCmd cmd = SplitCmd { child: child, from_key: from_key };
+    mut pack.Buffer buf = pack.buffer(self.alloc);
+    defer buf.destroy();
+    pack.encode(&mut buf, &cmd) catch return err(KvStoreError.Codec);
+    mut u8[1] empty;
+    KvOp op = KvOp { table: SPLIT_TABLE, key: empty[0..0], value: buf.view(), is_delete: false };
+    return propose_op(self, &op);
+}
+
+/// Writes one row straight into this group's database (and its table index), bypassing the Raft log.
+/// Used by split/merge to seed a child group on every replica with identical state.
+pub Status<KvStoreError> ingest_row(mut PersistentRaftKv* self, string table_name, u8[] key, u8[] value) {
+    mut kv.WriteTxn tx = self.db.begin_write() catch return Status.Err { error: KvStoreError.Storage };
+    defer tx.abort();
+    var tidx = tx.open_table(tables_index_def()) catch return Status.Err { error: KvStoreError.Storage };
+    var t = tx.open_table(kv.bytes_table(table_name)) catch return Status.Err { error: KvStoreError.Storage };
+    tx.put(tidx, table_name, 1) catch return Status.Err { error: KvStoreError.Storage };
+    tx.put(t, key, value) catch return Status.Err { error: KvStoreError.Storage };
+    tx.commit() catch return Status.Err { error: KvStoreError.Storage };
+    return Status.Ok;
+}
+
+/// `true` when `table_name`/`key` is locked by a prepared transaction other than `owner_txid`.
+bool is_locked(mut kv.WriteTxn* tx, mut ArenaAllocator* arena, string table_name, u8[] key, string owner_txid) {
+    Result<kv.Table<u8[], u8[]>, kv.KvError> lt = tx.open_table(kv.bytes_table(LOCK_TABLE));
+    if (lt.is_err()) return false;
+    u8[] lk = table.lock_key(arena, table_name, key);
+    Result<Option<u8[]>, kv.KvError> held = tx.get(lt.unwrap(), lk);
+    if (held.is_err() || held.unwrap().is_none()) return false;
+    return str.from_bytes(held.unwrap().unwrap()) != owner_txid;
+}
+
+void record_result(mut kv.WriteTxn* tx, u64 index, u8 code) {
+    Result<kv.Table<u8[], u8[]>, kv.KvError> rt = tx.open_table(kv.bytes_table(TX_RESULT_TABLE));
+    if (rt.is_err()) return;
+    u8[8] k = table.encode_u64_key(index);
+    mut u8[1] v = [code];
+    _ = tx.put(rt.unwrap(), k[0..8], v[0..1]);
+    if (index > TX_RESULT_KEEP) {
+        u8[8] old = table.encode_u64_key(index - TX_RESULT_KEEP);
+        _ = tx.delete(rt.unwrap(), old[0..8]);
+    }
+}
+
+/// Applies a two-phase-commit step inside the apply transaction and records its outcome at `index`.
+Status<KvStoreError> apply_2pc(
+    PersistentRaftKv* self,
+    mut kv.WriteTxn* tx,
+    mut ArenaAllocator* arena,
+    kv.Table<string, u64> tidx,
+    u64 index,
+    string which,
+    u8[] value,
+    mut List<Change>* pending
+) {
+    var locks = tx.open_table(kv.bytes_table(LOCK_TABLE)) catch return Status.Err { error: KvStoreError.Storage };
+    var stage = tx.open_table(kv.bytes_table(STAGE_TABLE)) catch return Status.Err { error: KvStoreError.Storage };
+    mut u8 code = table.REMOTE_OK;
+
+    if (which == PREPARE_TABLE) {
+        mut PrepareCmd cmd;
+        pack.decode(value, &mut cmd, arena) catch return Status.Err { error: KvStoreError.Codec };
+        mut table.TxPayload p;
+        pack.decode(cmd.payload, &mut p, arena) catch return Status.Err { error: KvStoreError.Codec };
+        mut bool ok_prepare = true;
+        for (w in p.writes) {
+            if (!owns_key(self, w.key) || is_locked(tx, arena, w.table_name, w.key, cmd.txid)) ok_prepare = false;
+        }
+        for (r in p.reads) {
+            if (is_locked(tx, arena, r.table_name, r.key, cmd.txid)) ok_prepare = false;
+        }
+        if (ok_prepare) {
+            Status<table.TxError> chk = table.check_payload(tx, arena, &p);
+            if (chk.is_err()) ok_prepare = false;
+        }
+        if (ok_prepare) {
+            for (w in p.writes) {
+                tx.put(locks, table.lock_key(arena, w.table_name, w.key), str.as_bytes(cmd.txid))
+                    catch return Status.Err { error: KvStoreError.Storage };
+            }
+            for (r in p.reads) {
+                tx.put(locks, table.lock_key(arena, r.table_name, r.key), str.as_bytes(cmd.txid))
+                    catch return Status.Err { error: KvStoreError.Storage };
+            }
+            tx.put(stage, str.as_bytes(cmd.txid), cmd.payload) catch return Status.Err { error: KvStoreError.Storage };
+        } else {
+            code = table.REMOTE_CONFLICT;
+        }
+    } else {
+        string txid = str.from_bytes(value);
+        Option<u8[]> staged = tx.get(stage, str.as_bytes(txid)) catch return Status.Err { error: KvStoreError.Storage };
+        if (staged.is_some()) {
+            mut table.TxPayload p;
+            pack.decode(staged.unwrap(), &mut p, arena) catch return Status.Err { error: KvStoreError.Codec };
+            if (which == COMMIT_TABLE) {
+                // Our own locks never block the commit; reads were validated at prepare and are still locked.
+                Status<table.TxError> done = table.apply_payload(tx, arena, &p, index);
+                if (done.is_err()) {
+                    code = table.REMOTE_CONFLICT;
+                } else {
+                    for (w in p.writes) {
+                        tx.put(tidx, w.table_name, 1) catch return Status.Err { error: KvStoreError.Storage };
+                        _ = pending.push(Change { seq: 0, table: w.table_name, key: w.key, value: w.value, is_delete: w.is_delete });
+                    }
+                    tx.put(tidx, "__web_versions", 1) catch return Status.Err { error: KvStoreError.Storage };
+                    tx.put(tidx, "__web_meta", 1) catch return Status.Err { error: KvStoreError.Storage };
+                }
+            }
+            for (w in p.writes) {
+                _ = tx.delete(locks, table.lock_key(arena, w.table_name, w.key)) catch return Status.Err { error: KvStoreError.Storage };
+            }
+            for (r in p.reads) {
+                _ = tx.delete(locks, table.lock_key(arena, r.table_name, r.key)) catch return Status.Err { error: KvStoreError.Storage };
+            }
+            _ = tx.delete(stage, str.as_bytes(txid)) catch return Status.Err { error: KvStoreError.Storage };
+        } else if (which == COMMIT_TABLE) {
+            code = table.REMOTE_CONFLICT;      // nothing staged: it was aborted (or never prepared here)
+        }
+    }
+    record_result(tx, index, code);
+    return Status.Ok;
+}
+
+/// Proposes a two-phase-commit step: `which` is `PREPARE_TABLE` (value = encoded `PrepareCmd`),
+/// `COMMIT_TABLE` or `ABORT_TABLE` (value = the transaction id). Read the outcome with `tx_result`.
+pub Result<u64, KvStoreError> propose_2pc(mut PersistentRaftKv* self, string which, u8[] value) {
+    mut u8[1] empty;
+    KvOp op = KvOp { table: which, key: empty[0..0], value: value, is_delete: false };
+    return propose_op(self, &op);
+}
+
+/// Proposes a `web.table` optimistic transaction (`payload` = encoded `TxPayload`) through Raft.
+///
+/// Every replica validates the read set against its own committed versions when the entry applies,
+/// so the outcome is identical everywhere; read it back with `tx_result`.
+pub Result<u64, KvStoreError> propose_tx(mut PersistentRaftKv* self, u8[] payload) {
+    mut u8[1] empty;
+    KvOp op = KvOp { table: TX_TABLE, key: empty[0..0], value: payload, is_delete: false };
+    return propose_op(self, &op);
+}
+
+/// Returns the outcome (`table.REMOTE_OK` / `REMOTE_CONFLICT`) of the replicated transaction at log
+/// `index`, or `none` while it has not applied locally yet (or was pruned).
+pub Result<Option<u8>, KvStoreError> tx_result(mut PersistentRaftKv* self, u64 index) {
+    mut kv.ReadTxn r = self.db.begin_read() catch return err(KvStoreError.Storage);
+    defer r.end();
+    Result<kv.Table<u8[], u8[]>, kv.KvError> t = r.table(kv.bytes_table(TX_RESULT_TABLE));
+    if (t.is_err()) return ok(none<u8>());
+    u8[8] k = table.encode_u64_key(index);
+    Option<u8[]> v = r.get(t.unwrap(), k[0..8]) catch return err(KvStoreError.Storage);
+    if (v.is_none()) return ok(none<u8>());
+    u8[] b = v.unwrap();
+    if (b.len < 1) return ok(none<u8>());
+    return ok(some(b[0]));
+}
+
+u8[] copy_owned(mut Allocator alloc, u8[] src) {
+    if (src.len == 0) return src;
+    mut u8[] c = mem.alloc_slice<u8>(alloc, src.len).expect("web.kv_store: out of memory");
+    for (i in 0..src.len) { c[i] = src[i]; }
+    return c;
+}
+
+/// Appends `pending` to the change feed (copying bytes), trimming the backlog to `CHANGE_BACKLOG`.
+void publish_changes(mut PersistentRaftKv* self, Change[] pending) {
+    for (c in pending) {
+        self.change_seq += 1;
+        _ = self.changes.push(Change {
+            seq: self.change_seq,
+            table: str.from_bytes(copy_owned(self.alloc, str.as_bytes(c.table))),
+            key: copy_owned(self.alloc, c.key),
+            value: copy_owned(self.alloc, c.value),
+            is_delete: c.is_delete,
+        });
+    }
+    while (self.changes.len() > CHANGE_BACKLOG) {
+        _ = self.changes.remove(0);
+    }
+}
+
+/// Returns the changes of `table` (all tables when `""`) with `seq > after_seq`, oldest first,
+/// allocated from `alloc` (the slices still point into the feed; read them before the next apply).
+pub Result<mut Change[], KvStoreError> changes_since(PersistentRaftKv* self, u64 after_seq, string table, mut Allocator alloc) {
+    mut List<Change> out = lst.create<Change>(alloc);
+    for (c in self.changes.items()) {
+        if (c.seq <= after_seq) continue;
+        if (table.len > 0 && c.table != table) continue;
+        out.push(c) catch return err(KvStoreError.OutOfMemory);
+    }
+    return ok(out.take_items() catch return err(KvStoreError.OutOfMemory));
+}
+
+/// Applies any pending incoming snapshot and drains all newly committed Raft log entries into
+/// `self.db` atomically. Returns the number of log entries applied.
+pub Result<usize, KvStoreError> apply_committed(mut PersistentRaftKv* self) {
+    if (self.node.pending_snapshot) {
+        // Copy snapshot bytes locally before restoring so node.snapshot_data stays intact.
+        mut ArenaAllocator snap_arena = ArenaAllocator { child: self.alloc };
+        defer snap_arena.destroy();
+        mut u8[] snap_copy = copy_bytes_alloc(&mut snap_arena, self.node.snapshot_data);
+        try self.restore_snapshot(self.node.snapshot_index, self.node.snapshot_term, snap_copy);
+    }
+
+    mut List<raft.LogEntry> batch = lst.create<raft.LogEntry>(self.alloc);
+    defer batch.destroy();
+
+    while (true) {
+        Option<raft.LogEntry> next = self.node.poll_committed();
+        if (next.is_none()) break;
+        batch.push(next.unwrap()) catch return err(KvStoreError.OutOfMemory);
+    }
+
+    if (batch.len() == 0) return ok(0 as usize);
+
+    mut ArenaAllocator arena = ArenaAllocator { child: self.alloc };
+    defer arena.destroy();
+
+    mut kv.WriteTxn tx = self.db.begin_write() catch return err(KvStoreError.Storage);
+    defer tx.abort();
+
+    var tidx = tx.open_table(tables_index_def()) catch return err(KvStoreError.Storage);
+    mut List<Change> pending = lst.create<Change>(&mut arena);
+    mut u64 last_idx = self.applied_index;
+    for (entry in batch.items()) {
+        if (entry.index <= self.applied_index) continue;
+        mut KvOp op;
+        pack.decode(entry.data, &mut op, &mut arena) catch return err(KvStoreError.Codec);
+
+        if (op.table == SPLIT_TABLE) {
+            try apply_split(self, &mut tx, &mut arena, tidx, op.value, &mut pending);
+            last_idx = entry.index;
+            continue;
+        }
+
+        if (op.table == PREPARE_TABLE || op.table == COMMIT_TABLE || op.table == ABORT_TABLE) {
+            try apply_2pc(self, &mut tx, &mut arena, tidx, entry.index, op.table, op.value, &mut pending);
+            last_idx = entry.index;
+            continue;
+        }
+
+        if (op.table == TX_TABLE) {
+            try apply_tx_op(self, &mut tx, &mut arena, tidx, entry.index, op.value, &mut pending);
+            last_idx = entry.index;
+            continue;
+        }
+
+        if (!owns_key(self, op.key)) {
+            last_idx = entry.index;      // stale router: the key moved to another shard
+            continue;
+        }
+        var t = tx.open_table(kv.bytes_table(op.table)) catch return err(KvStoreError.Storage);
+        tx.put(tidx, op.table, 1) catch return err(KvStoreError.Storage);
+        _ = pending.push(Change { seq: 0, table: op.table, key: op.key, value: op.value, is_delete: op.is_delete });
+        if (op.is_delete) {
+            _ = tx.delete(t, op.key) catch return err(KvStoreError.Storage);
+        } else {
+            tx.put(t, op.key, op.value) catch return err(KvStoreError.Storage);
+        }
+        last_idx = entry.index;
+    }
+
+    var meta = tx.open_table(meta_table_def()) catch return err(KvStoreError.Storage);
+    tx.put(meta, "applied_index", last_idx) catch return err(KvStoreError.Storage);
+    tx.put(meta, "commit_index", self.node.commit_index) catch return err(KvStoreError.Storage);
+
+    tx.commit() catch return err(KvStoreError.Storage);
+    self.applied_index = last_idx;
+    self.publish_changes(pending.items());
+    return ok(batch.len());
+}
+
+/// Serializes all user tables at `self.applied_index`, compacts the Raft log up to
+/// `self.applied_index`, and persists the snapshot and pruned log to `self.db`.
+pub Status<KvStoreError> take_snapshot(mut PersistentRaftKv* self) {
+    if (self.applied_index <= self.node.snapshot_index) return Status.Ok;
+
+    mut ArenaAllocator arena = ArenaAllocator { child: self.alloc };
+    defer arena.destroy();
+
+    mut List<SnapshotRow> rows = lst.create<SnapshotRow>(&mut arena);
+    {
+        mut kv.ReadTxn r = self.db.begin_read() catch return Status.Err { error: KvStoreError.Storage };
+        defer r.end();
+
+        mut List<string> table_names = lst.create<string>(&mut arena);
+        Result<kv.Table<string, u64>, kv.KvError> ti_res = r.table(tables_index_def());
+        if (ti_res.is_ok()) {
+            mut kv.Cursor<string, u64> cur = r.scan(ti_res.unwrap());
+            defer cur.close();
+            while (cur.next()) {
+                string tname = copy_string_alloc(&mut arena, cur.key());
+                table_names.push(tname) catch return Status.Err { error: KvStoreError.OutOfMemory };
+            }
+        }
+
+        for (tname in table_names.items()) {
+            Result<kv.Table<u8[], u8[]>, kv.KvError> ut_res = r.table(kv.bytes_table(tname));
+            if (ut_res.is_err()) continue;
+            mut kv.Cursor<u8[], u8[]> cur = r.scan(ut_res.unwrap());
+            defer cur.close();
+            while (cur.next()) {
+                u8[] raw_val = cur.value() catch return Status.Err { error: KvStoreError.Storage };
+                mut u8[] kcopy = copy_bytes_alloc(&mut arena, cur.key());
+                mut u8[] vcopy = copy_bytes_alloc(&mut arena, raw_val);
+                rows.push(SnapshotRow {
+                    table: tname,
+                    key: kcopy,
+                    value: vcopy,
+                }) catch return Status.Err { error: KvStoreError.OutOfMemory };
+            }
+        }
+    }
+
+    mut pack.Buffer buf = pack.buffer(&mut arena);
+    SnapshotPayload payload = SnapshotPayload { rows: rows.items() };
+    pack.encode(&mut buf, &payload) catch return Status.Err { error: KvStoreError.Codec };
+
+    self.node.compact_log(self.applied_index, buf.view());
+    return self.persist_state();
+}
+
+// ===== Tests =====
+
+void deliver_all_kv(mut PersistentRaftKv[] nodes, bool[3] alive) {
+    mut bool progress = true;
+    while (progress) {
+        progress = false;
+        for (i in 0..nodes.len) {
+            if (!alive[i]) {
+                nodes[i].node.outbox.clear();
+                continue;
+            }
+            if (nodes[i].node.outbox.len() == 0) continue;
+            progress = true;
+            mut List<raft.Envelope> drained = lst.create<raft.Envelope>(ctx.allocator);
+            defer drained.destroy();
+            for (e in nodes[i].node.outbox.items()) {
+                drained.push(e).unwrap();
+            }
+            nodes[i].node.outbox.clear();
+            for (e in drained.items()) {
+                usize dst = (e.to - 1) as usize;
+                if (dst < nodes.len && alive[dst]) {
+                    raft.Envelope env = e;
+                    nodes[dst].step(&env).unwrap();
+                }
+            }
+        }
+    }
+}
+
+usize find_kv_leader(PersistentRaftKv[] nodes, bool[3] alive) {
+    for (i in 0..nodes.len) {
+        if (alive[i] && nodes[i].node.role == raft.Role.Leader) return i;
+    }
+    return 99;
+}
+
+test "PersistentRaftKv crash/restart recovery from std.kv" {
+    mut testing.TempDir td = testing.temp_dir(ctx.allocator, "raft_kv_recover_").unwrap();
+    defer td.cleanup();
+    string db_path = td.join(ctx.allocator, "node1.kv").unwrap();
+    defer td.free_str(ctx.allocator, db_path);
+
+    mut u64 saved_term = 0;
+    mut u32 saved_vote = 0;
+
+    // Session 1: single-node cluster elects itself, writes 3 ops, applies 2, leaves 1 committed-unapplied.
+    {
+        mut PersistentRaftKv store = PersistentRaftKv.open_path(ctx.allocator, db_path, 1, 1, 2, 1).unwrap();
+        defer store.close();
+
+        // Trigger election in 1-node cluster.
+        store.tick().unwrap();
+        store.tick().unwrap();
+        assert_eq(store.node.role, raft.Role.Leader);
+
+        u64 i1 = store.put("users", str.as_bytes("k1"), str.as_bytes("alice")).unwrap();
+        u64 i2 = store.put("users", str.as_bytes("k2"), str.as_bytes("bob")).unwrap();
+        assert_eq(i1, 1 as u64);
+        assert_eq(i2, 2 as u64);
+        usize applied = store.apply_committed().unwrap();
+        assert_eq(applied, 2 as usize);
+
+        // Propose a 3rd entry (committed in 1-node cluster) and crash BEFORE applying it!
+        u64 i3 = store.put("users", str.as_bytes("k3"), str.as_bytes("carol")).unwrap();
+        assert_eq(i3, 3 as u64);
+        assert_eq(store.applied_index, 2 as u64);
+        assert_eq(store.node.commit_index, 3 as u64);
+
+        saved_term = store.node.current_term;
+        saved_vote = store.node.voted_for;
+    }
+
+    // Session 2: re-open the same DB file and verify exact Raft state + KV replay!
+    {
+        mut Db db = kv.open(ctx.allocator, db_path, kv.default_options()).unwrap();
+        mut PersistentRaftKv recovered = PersistentRaftKv.open(ctx.allocator, db, 1, 1, 2, 1).unwrap();
+        defer recovered.close();
+
+        assert_eq(recovered.node.current_term, saved_term);
+        assert_eq(recovered.node.voted_for, saved_vote);
+        assert_eq(recovered.node.log.len(), 3 as usize);
+        assert_eq(recovered.node.last_log_index(), 3 as u64);
+        assert_eq(recovered.applied_index, 3 as u64);
+
+        mut ArenaAllocator a = ArenaAllocator { child: ctx.allocator };
+        defer a.destroy();
+        Option<mut u8[]> v1 = recovered.get_local(&mut a, "users", str.as_bytes("k1")).unwrap();
+        Option<mut u8[]> v2 = recovered.get_local(&mut a, "users", str.as_bytes("k2")).unwrap();
+        Option<mut u8[]> v3 = recovered.get_local(&mut a, "users", str.as_bytes("k3")).unwrap();
+        assert(v1.is_some(), "k1 recovered");
+        assert(v2.is_some(), "k2 recovered");
+        assert(v3.is_some(), "k3 replayed from Raft log on restart");
+        assert_eq(str.from_bytes(v1.unwrap()), "alice");
+        assert_eq(str.from_bytes(v2.unwrap()), "bob");
+        assert_eq(str.from_bytes(v3.unwrap()), "carol");
+    }
+}
+
+test "PersistentRaftKv log compaction and InstallSnapshot catches up lagging 3rd node" {
+    mut PersistentRaftKv[3] nodes = [
+        PersistentRaftKv.open_memory(ctx.allocator, 1, 3, 3, 1).unwrap(),
+        PersistentRaftKv.open_memory(ctx.allocator, 2, 3, 6, 1).unwrap(),
+        PersistentRaftKv.open_memory(ctx.allocator, 3, 3, 9, 1).unwrap(),
+    ];
+    defer {
+        for (i in 0..3 as usize) { nodes[i].close(); }
+    }
+    mut bool[3] alive = [true, true, true];
+
+    // Elect node 1.
+    for (_ in 0..4) {
+        for (i in 0..3 as usize) { nodes[i].tick().unwrap(); }
+        deliver_all_kv(&mut nodes, alive);
+    }
+    usize leader = find_kv_leader(nodes, alive);
+    assert_eq(leader, 0 as usize);
+
+    // Partition node 3 so it falls behind.
+    alive[2] = false;
+
+    // Propose 5 writes on leader 1 (quorum with node 2).
+    _ = nodes[leader].put("items", str.as_bytes("a"), str.as_bytes("1")).unwrap();
+    _ = nodes[leader].put("items", str.as_bytes("b"), str.as_bytes("2")).unwrap();
+    _ = nodes[leader].put("items", str.as_bytes("c"), str.as_bytes("3")).unwrap();
+    _ = nodes[leader].del("items", str.as_bytes("b")).unwrap();
+    _ = nodes[leader].put("meta", str.as_bytes("ver"), str.as_bytes("v5")).unwrap();
+
+    deliver_all_kv(&mut nodes, alive);
+    nodes[leader].tick().unwrap();
+    deliver_all_kv(&mut nodes, alive);
+
+    usize app0 = nodes[0].apply_committed().unwrap();
+    usize app1 = nodes[1].apply_committed().unwrap();
+    assert_eq(app0, 5 as usize);
+    assert_eq(app1, 5 as usize);
+    assert_eq(nodes[2].applied_index, 0 as u64);
+
+    // Compact log on leader 1 (all 5 entries move into snapshot).
+    nodes[leader].take_snapshot().unwrap();
+    assert_eq(nodes[leader].node.snapshot_index, 5 as u64);
+    assert_eq(nodes[leader].node.log.len(), 0 as usize);
+    assert_eq(nodes[leader].node.last_log_index(), 5 as u64);
+
+    // Propose 1 more entry AFTER snapshot (index 6).
+    u64 idx6 = nodes[leader].put("items", str.as_bytes("d"), str.as_bytes("4")).unwrap();
+    assert_eq(idx6, 6 as u64);
+    deliver_all_kv(&mut nodes, alive);
+    nodes[leader].tick().unwrap();
+    deliver_all_kv(&mut nodes, alive);
+    usize app0_post = nodes[0].apply_committed().unwrap();
+    assert_eq(app0_post, 1 as usize);
+
+    // Heal partition: node 3 reconnects and catches up via InstallSnapshot + AppendEntries!
+    alive[2] = true;
+    nodes[leader].tick().unwrap();
+    deliver_all_kv(&mut nodes, alive);
+    // One more heartbeat ensures leader_commit=6 reaches node 3.
+    nodes[leader].tick().unwrap();
+    deliver_all_kv(&mut nodes, alive);
+
+    assert_eq(nodes[2].node.snapshot_index, 5 as u64);
+    assert(nodes[2].node.pending_snapshot, "node 3 received InstallSnapshot");
+
+    usize post_snap_applied = nodes[2].apply_committed().unwrap();
+    assert_eq(post_snap_applied, 1 as usize);
+    assert_eq(nodes[2].applied_index, 6 as u64);
+    assert(!nodes[2].node.pending_snapshot, "pending snapshot cleared after restore");
+
+    // Verify node 3 has exact KV state (including deleted 'b' and post-snapshot 'd').
+    mut ArenaAllocator a = ArenaAllocator { child: ctx.allocator };
+    defer a.destroy();
+    Option<mut u8[]> va = nodes[2].get_local(&mut a, "items", str.as_bytes("a")).unwrap();
+    Option<mut u8[]> vb = nodes[2].get_local(&mut a, "items", str.as_bytes("b")).unwrap();
+    Option<mut u8[]> vc = nodes[2].get_local(&mut a, "items", str.as_bytes("c")).unwrap();
+    Option<mut u8[]> vd = nodes[2].get_local(&mut a, "items", str.as_bytes("d")).unwrap();
+    Option<mut u8[]> vm = nodes[2].get_local(&mut a, "meta", str.as_bytes("ver")).unwrap();
+    assert_eq(str.from_bytes(va.unwrap()), "1");
+    assert(vb.is_none(), "b stayed deleted");
+    assert_eq(str.from_bytes(vc.unwrap()), "3");
+    assert_eq(str.from_bytes(vd.unwrap()), "4");
+    assert_eq(str.from_bytes(vm.unwrap()), "v5");
+}
+
+test "PersistentRaftKv .fresh read-index quorum confirmation and partition rejection" {
+    mut PersistentRaftKv[3] nodes = [
+        PersistentRaftKv.open_memory(ctx.allocator, 1, 3, 3, 1).unwrap(),
+        PersistentRaftKv.open_memory(ctx.allocator, 2, 3, 6, 1).unwrap(),
+        PersistentRaftKv.open_memory(ctx.allocator, 3, 3, 9, 1).unwrap(),
+    ];
+    defer {
+        for (i in 0..3 as usize) { nodes[i].close(); }
+    }
+    mut bool[3] alive = [true, true, true];
+
+    // Elect node 1.
+    for (_ in 0..4) {
+        for (i in 0..3 as usize) { nodes[i].tick().unwrap(); }
+        deliver_all_kv(&mut nodes, alive);
+    }
+    usize leader = find_kv_leader(nodes, alive);
+    assert_eq(leader, 0 as usize);
+
+    // Non-leader rejects .fresh read-index.
+    Result<u64, KvStoreError> follower_res = nodes[1].request_fresh_read();
+    assert(follower_res.is_err(), "follower cannot serve fresh read-index");
+    assert_eq(follower_res.unwrap_err(), KvStoreError.NotLeader);
+
+    // Write and commit a value on the leader.
+    _ = nodes[leader].put("cfg", str.as_bytes("mode"), str.as_bytes("prod")).unwrap();
+    deliver_all_kv(&mut nodes, alive);
+    _ = nodes[leader].apply_committed().unwrap();
+
+    // Start a .fresh read on the leader: not ready before heartbeat quorum acks.
+    u64 rid1 = nodes[leader].request_fresh_read().unwrap();
+    assert(!nodes[leader].is_fresh_read_ready(rid1), "fresh read waits for quorum heartbeat");
+
+    // Deliver heartbeat round-trip -> read becomes ready!
+    deliver_all_kv(&mut nodes, alive);
+    assert(nodes[leader].is_fresh_read_ready(rid1), "fresh read confirmed by quorum");
+
+    mut ArenaAllocator a = ArenaAllocator { child: ctx.allocator };
+    defer a.destroy();
+    Option<mut u8[]> val = nodes[leader].get_fresh(&mut a, rid1, "cfg", str.as_bytes("mode")).unwrap();
+    assert(val.is_some(), "fresh read returns committed value");
+    assert_eq(str.from_bytes(val.unwrap()), "prod");
+
+    // Partition leader from both followers: .fresh read must NOT become ready!
+    alive[1] = false;
+    alive[2] = false;
+    u64 rid2 = nodes[leader].request_fresh_read().unwrap();
+    deliver_all_kv(&mut nodes, alive);
+    assert(!nodes[leader].is_fresh_read_ready(rid2), "partitioned leader cannot confirm fresh read");
+
+    Result<Option<mut u8[]>, KvStoreError> blocked = nodes[leader].get_fresh(&mut a, rid2, "cfg", str.as_bytes("mode"));
+    assert(blocked.is_err(), "get_fresh rejects unconfirmed read on partitioned leader");
+    assert_eq(blocked.unwrap_err(), KvStoreError.ReadNotReady);
+}

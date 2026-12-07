@@ -1,0 +1,1199 @@
+/// `vexd` — Vex Web cluster node daemon.
+///
+/// One binary, three roles:
+///
+/// - **Node** (default): HTTP/1.1 (or HTTPS) ingress, the built-in `/_admin` dashboard and API, the
+///   Raft-replicated store (`--peer-listen`, `--peers`), and the runtime tiers: entities,
+///   WebSocket rooms, live queries, gossip counters, shards, queue and cron jobs.
+/// - **Supervisor** (`--workers N`): owns the public port, proxies to N worker processes, and rolls
+///   uploaded releases out with canary splits, instant rollback and health-gated swaps.
+/// - **Sandbox trampoline** (`--sandbox-exec`): confines itself with Landlock and seccomp and then
+///   `exec`s a release binary.
+module main;
+
+import std.collections.list as lst;
+import std.collections.list.List;
+import std.core.*;
+import std.crypto.sha256;
+import std.encoding.hex;
+import std.fmt;
+import std.fs;
+import std.http;
+import std.io;
+import std.json as j;
+import std.mem;
+import std.mem.arena_allocator.ArenaAllocator;
+import std.net;
+import std.os;
+import std.os.stats;
+import std.pack;
+import std.process;
+import std.rand;
+import std.signal;
+import std.string as str;
+import std.string.builder;
+import std.string.builder.StringBuilder;
+import std.time;
+import std.tls;
+import web;
+import web.admin_ui;
+import web.auth;
+import web.cluster;
+import web.auth.mtls;
+import web.jobs;
+import web.kv_store;
+import web.live;
+import web.node;
+import web.livequery;
+import web.obs;
+import web.raft;
+import web.peer;
+import web.runtime;
+import web.sandbox;
+import web.shard;
+import web.supervisor;
+import web.table;
+import web.ws;
+
+/// Parsed CLI configuration for `vexd`.
+struct DaemonConfig {
+    string listen;
+    string admin_listen;
+    string admin_token;
+    bool no_admin;
+    u32 node_id;
+    string data_dir;
+    bool once;
+    bool is_join;
+    string seed_addr;
+    u32 workers;
+    bool is_worker;
+    string peer_listen;
+    string peers;
+    string cluster_key;
+    string tls_cert;
+    string tls_key;
+    string tls_client_ca;
+    u32 worker_base_port;
+    bool no_sandbox;
+    bool sandbox_exec;
+    string sandbox_ro;
+    string sandbox_rw;
+    string[] exec_rest;
+    bool migrate;
+    bool show_help;
+}
+
+DaemonConfig default_daemon_config() {
+    return DaemonConfig {
+        listen: "0.0.0.0:8080",
+        admin_listen: "127.0.0.1:9090",
+        admin_token: "",
+        no_admin: false,
+        node_id: 1,
+        data_dir: "",
+        once: false,
+        is_join: false,
+        seed_addr: "",
+        workers: 0,
+        is_worker: false,
+        peer_listen: "127.0.0.1:0",
+        peers: "",
+        cluster_key: "",
+        tls_cert: "",
+        tls_key: "",
+        tls_client_ca: "",
+        worker_base_port: 18000,
+        no_sandbox: false,
+        sandbox_exec: false,
+        sandbox_ro: "",
+        sandbox_rw: "",
+        migrate: false,
+        show_help: false,
+    };
+}
+
+void print_usage() {
+    io.println("vexd — Vex Web cluster node daemon");
+    io.println("");
+    io.println("Usage:");
+    io.println("  vexd [OPTIONS]");
+    io.println("  vexd join --seed <addr:port> [OPTIONS]");
+    io.println("  vexd --sandbox-exec [--sandbox-ro a,b] [--sandbox-rw c] -- <program> [args...]");
+    io.println("");
+    io.println("Options:");
+    io.println("  --listen <addr:port>        Public ingress bind address (default: 0.0.0.0:8080)");
+    io.println("  --admin-listen <addr:port>  Admin dashboard bind address (default: 127.0.0.1:9090)");
+    io.println("  --admin-token <token>       Bearer token for /_admin/* (auto-generated if omitted)");
+    io.println("  --no-admin                  Disable the built-in /_admin server");
+    io.println("  --node-id <n>               1-based Raft node ID (default: 1)");
+    io.println("  --data-dir <dir>            Directory for persistent storage, artifacts and releases");
+    io.println("  --workers <n>               Supervise <n> worker processes behind a proxy (default: 0)");
+    io.println("  --worker-base-port <p>      First loopback port for workers (default: 18000)");
+    io.println("  --no-sandbox                Run releases without the Landlock/seccomp sandbox");
+    io.println("  --peer-listen <addr:port>   Raft peer bind address (default: 127.0.0.1:0)");
+    io.println("  --peers <id=addr,...>       Other cluster nodes, e.g. 2=10.0.0.2:7000,3=10.0.0.3:7000");
+    io.println("  --cluster-key <secret>      Encrypt and authenticate peer links with this shared key (>= 16 bytes)");
+    io.println("  --tls-cert <pem> --tls-key <pem>   Serve public ingress over HTTPS (TLS 1.2)");
+    io.println("  --tls-client-ca <pem>       Require client certificates signed by this CA (mTLS)");
+    io.println("  --once                      Serve 1 request and exit (smoke test mode)");
+    io.println("  -h, --help                  Show this help message");
+}
+
+string[] rest_args(string[] args, usize from) {
+    return args[from..args.len];
+}
+
+Result<DaemonConfig, string> parse_args(string[] args) {
+    mut DaemonConfig cfg = default_daemon_config();
+    mut usize i = 1;
+    while (i < args.len) {
+        string a = args[i];
+        if (a == "-h" || a == "--help") {
+            cfg.show_help = true;
+            return ok(cfg);
+        } else if (a == "--") {
+            cfg.exec_rest = rest_args(args, i + 1);
+            break;
+        } else if (a == "join") {
+            cfg.is_join = true;
+        } else if (a == "--no-admin") {
+            cfg.no_admin = true;
+        } else if (a == "--once") {
+            cfg.once = true;
+        } else if (a == "--worker") {
+            cfg.is_worker = true;
+        } else if (a == "--no-sandbox") {
+            cfg.no_sandbox = true;
+        } else if (a == "--sandbox-exec") {
+            cfg.sandbox_exec = true;
+        } else if (a == "--migrate") {
+            cfg.migrate = true;
+        } else if (a == "--workers" || a == "--worker-base-port" || a == "--node-id") {
+            if (i + 1 >= args.len) return err("missing value for option");
+            i += 1;
+            u64 v = str.parse_u64(args[i], 10) catch return err("invalid numeric option value");
+            if (a == "--workers") {
+                if (v > 64) return err("--workers must be between 0 and 64");
+                cfg.workers = v as u32;
+            } else if (a == "--worker-base-port") {
+                if (v < 1024 || v > 65000) return err("--worker-base-port must be between 1024 and 65000");
+                cfg.worker_base_port = v as u32;
+            } else {
+                if (v == 0 || v > 9) return err("--node-id must be between 1 and 9");
+                cfg.node_id = v as u32;
+            }
+        } else if (a == "--listen" || a == "--admin-listen" || a == "--admin-token" || a == "--data-dir"
+            || a == "--seed" || a == "--peer-listen" || a == "--peers" || a == "--cluster-key"
+            || a == "--tls-cert" || a == "--tls-key" || a == "--tls-client-ca"
+            || a == "--sandbox-ro" || a == "--sandbox-rw") {
+            if (i + 1 >= args.len) return err("missing value for option");
+            i += 1;
+            string v = args[i];
+            if (a == "--listen") cfg.listen = v;
+            else if (a == "--admin-listen") cfg.admin_listen = v;
+            else if (a == "--admin-token") cfg.admin_token = v;
+            else if (a == "--data-dir") cfg.data_dir = v;
+            else if (a == "--seed") cfg.seed_addr = v;
+            else if (a == "--peer-listen") cfg.peer_listen = v;
+            else if (a == "--peers") cfg.peers = v;
+            else if (a == "--cluster-key") cfg.cluster_key = v;
+            else if (a == "--tls-cert") cfg.tls_cert = v;
+            else if (a == "--tls-key") cfg.tls_key = v;
+            else if (a == "--tls-client-ca") cfg.tls_client_ca = v;
+            else if (a == "--sandbox-ro") cfg.sandbox_ro = v;
+            else cfg.sandbox_rw = v;
+        } else {
+            return err("unknown argument");
+        }
+        i += 1;
+    }
+    if (cfg.is_join && cfg.seed_addr.len == 0) {
+        return err("`vexd join` requires --seed <addr:port>");
+    }
+    if ((cfg.tls_cert.len == 0) != (cfg.tls_key.len == 0)) {
+        return err("--tls-cert and --tls-key must be given together");
+    }
+    if (cfg.tls_client_ca.len > 0 && cfg.tls_cert.len == 0) {
+        return err("--tls-client-ca requires --tls-cert and --tls-key");
+    }
+    return ok(cfg);
+}
+
+string generate_bootstrap_token() {
+    mut rand.Xoshiro256pp rng = rand.seeded(rand.os_seed());
+    u64 a = rng.next_u64();
+    u64 b = rng.next_u64();
+    return fmt.format(ctx.allocator, "vex_{:016x}{:016x}", [fmt.u(a), fmt.u(b)]).expect("oom");
+}
+
+@web.Get("/healthz")
+web.Resp healthz(mut web.Ctx* c) {
+    _ = c;
+    return web.json("{\"status\":\"ok\"}");
+}
+
+Status<http.HttpError> write_http_resp(mut io.Writer w, web.Resp r) {
+    http.StatusCode code = http.StatusCode { code: r.status };
+    string ct = if_ct(r.content_type);
+    fmt.write(
+        w,
+        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n",
+        [fmt.u(r.status as u64), fmt.s(code.reason()), fmt.s(ct), fmt.u(r.body.len as u64)]
+    ) catch return Status.Err { error: http.HttpError.Io };
+    for (i in 0..r.header_count) {
+        fmt.write(
+            w,
+            "{}: {}\r\n",
+            [fmt.s(r.headers[i].name), fmt.s(r.headers[i].value)]
+        ) catch return Status.Err { error: http.HttpError.Io };
+    }
+    io.write_str(w, "\r\n") catch return Status.Err { error: http.HttpError.Io };
+    io.write_str(w, r.body) catch return Status.Err { error: http.HttpError.Io };
+    return Status.Ok;
+}
+
+string if_ct(string ct) {
+    if (ct.len == 0) return "text/plain; charset=utf-8";
+    return ct;
+}
+
+bool check_admin_token(web.Header[] hdrs, string expected_token) {
+    if (expected_token.len == 0) return true;
+    mut web.Ctx tmp = web.Ctx { alloc: ctx.allocator };
+    for (h in hdrs) {
+        if (tmp.req_header_count < web.MAX_HEADERS) {
+            tmp.req_headers[tmp.req_header_count] = h;
+            tmp.req_header_count += 1;
+        }
+    }
+    Option<string> tok = auth.extract_bearer(&tmp);
+    if (tok.is_none()) return false;
+    return auth.const_time_eq(str.as_bytes(tok.unwrap()), str.as_bytes(expected_token));
+}
+
+/// Cached hardware telemetry baseline for computing live CPU deltas and host/process metrics.
+struct HostTelemetry {
+    stats.CpuStats prev_cpu;
+    bool has_prev_cpu;
+    string disk_path;
+    u64 disk_used_mb;
+    u64 disk_total_mb;
+    u64 process_rss_mb;
+}
+
+u8 clamp_pct(f64 pct) {
+    if (pct <= 0.0) return 0;
+    if (pct >= 100.0) return 100;
+    return pct as u8;
+}
+
+cluster.NodeStatus existing_node_status(cluster.ControlPlane* cp, u32 node_id) {
+    for (n in cp.nodes.items()) {
+        if (n.id == node_id) return n.status;
+    }
+    return cluster.NodeStatus.Active;
+}
+
+/// Samples live host CPU, memory, disk, and process RSS via `std.os.stats.snapshot()` and
+/// updates `node_id`'s `NodeInfo` in `cp` (preserving its operational status).
+void refresh_node_stats(
+    mut HostTelemetry* tel,
+    mut cluster.ControlPlane* cp,
+    u32 node_id,
+    string addr,
+    u64 raft_term,
+    u64 commit_index
+) {
+    mut u8 cpu_pct = 0;
+    mut u32 mem_mb = 0;
+    string dp = if_non_empty(tel.disk_path, ".");
+    Result<stats.SystemStats, io.IoError> snap_res = stats.snapshot(dp);
+    if (snap_res.is_ok()) {
+        stats.SystemStats snap = snap_res.unwrap();
+        if (tel.has_prev_cpu) {
+            f64 frac = snap.cpu.usage_since(&tel.prev_cpu);
+            cpu_pct = clamp_pct(frac * 100.0);
+        } else if (snap.cpu.logical_cpus > 0) {
+            cpu_pct = clamp_pct((snap.cpu.load1 / (snap.cpu.logical_cpus as f64)) * 100.0);
+        }
+        tel.prev_cpu = snap.cpu;
+        tel.has_prev_cpu = true;
+
+        u64 used_mb = snap.mem.used_bytes / (1024 * 1024);
+        u64 rss_mb = snap.process.rss_bytes / (1024 * 1024);
+        tel.process_rss_mb = rss_mb;
+        tel.disk_used_mb = snap.disk.used_bytes / (1024 * 1024);
+        tel.disk_total_mb = snap.disk.total_bytes / (1024 * 1024);
+        if (used_mb > 0) {
+            mem_mb = used_mb as u32;
+        } else {
+            mem_mb = rss_mb as u32;
+        }
+    }
+
+    cluster.NodeStatus st = existing_node_status(cp, node_id);
+    cp.upsert_node(cluster.NodeInfo {
+        id: node_id,
+        addr: addr,
+        status: st,
+        cpu_pct: cpu_pct,
+        mem_mb: mem_mb,
+        raft_term: raft_term,
+        commit_index: commit_index,
+    });
+}
+
+string if_non_empty(string s, string fallback) {
+    if (s.len > 0) return s;
+    return fallback;
+}
+
+/// Mirrors the live Raft leader (`0` while unknown) into shard 0 of the control plane.
+void sync_shard_leader(mut cluster.ControlPlane* cp, kv_store.PersistentRaftKv* rkv) {
+    mut cluster.ShardInfo[] shards = cp.shards.items_mut();
+    for (mut sh* in shards) {
+        if (sh.id == 0) sh.leader_id = rkv.node.leader_id;
+    }
+}
+
+/// Directory holding content-addressed release binaries (`<data-dir>/artifacts/<sha256>`).
+string artifact_dir(string data_dir) {
+    return fmt.format(ctx.allocator, "{}/artifacts", [fmt.s(data_dir)]).expect("oom");
+}
+
+bool is_sha256_hex(string s) {
+    if (s.len != 64) return false;
+    for (ch in str.as_bytes(s)) {
+        bool digit = ch >= '0' && ch <= '9';
+        bool lower = ch >= 'a' && ch <= 'f';
+        if (!digit && !lower) return false;
+    }
+    return true;
+}
+
+/// `POST /_admin/api/artifacts/<sha256>`: stores the request body as a release binary, but only if
+/// its SHA-256 equals the digest in the URL. The file is written to a temp name and renamed, so a
+/// partial upload is never visible.
+web.Resp store_artifact(string data_dir, string expected_sha, string body) {
+    if (data_dir.len == 0) {
+        return web.json("{\"ok\":false,\"error\":\"no_data_dir\"}").with_status(503);
+    }
+    if (!is_sha256_hex(expected_sha)) {
+        return web.json("{\"ok\":false,\"error\":\"invalid_digest\"}").with_status(400);
+    }
+    sha256.Digest d = sha256.hash(str.as_bytes(body));
+    mut u8[64] hexbuf;
+    string actual = hex.encode(d.bytes[0..32], &mut hexbuf);
+    if (actual != expected_sha) {
+        return web.json("{\"ok\":false,\"error\":\"digest_mismatch\"}").with_status(422);
+    }
+    string dir = artifact_dir(data_dir);
+    _ = fs.make_dir_all(dir);
+    string final_path = fmt.format(ctx.allocator, "{}/{}", [fmt.s(dir), fmt.s(expected_sha)]).expect("oom");
+    string tmp_path = fmt.format(ctx.allocator, "{}.part", [fmt.s(final_path)]).expect("oom");
+    fs.write_file(tmp_path, str.as_bytes(body)) catch {
+        return web.json("{\"ok\":false,\"error\":\"write_failed\"}").with_status(500);
+    };
+    fs.rename(tmp_path, final_path) catch {
+        return web.json("{\"ok\":false,\"error\":\"write_failed\"}").with_status(500);
+    };
+    return web.json("{\"ok\":true}");
+}
+
+/// Returns the `sha256` field of a deploy payload (`""` when absent or not JSON).
+string deploy_sha(string body, mut mem.Allocator alloc) {
+    j.Value doc = j.parse(alloc, body) catch return "";
+    if (j.Value* field = doc.find("sha256")) {
+        return field.as_str() ?? "";
+    }
+    return "";
+}
+
+bool artifact_present(string data_dir, string sha) {
+    if (sha.len == 0) return true;
+    if (!is_sha256_hex(sha)) return false;
+    string p = fmt.format(ctx.allocator, "{}/{}", [fmt.s(artifact_dir(data_dir)), fmt.s(sha)]).expect("oom");
+    return fs.is_file(p);
+}
+
+string if_root_admin(string target) {
+    if (target == "/") return "/_admin";
+    return target;
+}
+
+
+// ===== shared server state =====
+
+/// Everything a request needs, wired once in `run_node` and never moved afterwards.
+struct Server {
+    DaemonConfig* cfg;
+    mut cluster.ControlPlane* cp;
+    mut obs.Metrics* metrics;
+    mut HostTelemetry* tel;
+    mut kv_store.PersistentRaftKv* rkv;
+    mut table.Store* store;
+    mut peer.PeerNet* pnet;
+    mut runtime.Runtime* rt;
+    u64 deploy_cursor;
+}
+
+string own_str(string s) {
+    if (s.len == 0) return s;
+    mut u8[] c = mem.alloc_slice<u8>(ctx.allocator, s.len).expect("oom");
+    for (i in 0..s.len) { c[i] = str.as_bytes(s)[i]; }
+    return str.from_bytes(c);
+}
+
+/// Commits `reads`/`writes` through Raft (the peer link forwards to the leader). `true` on success.
+bool replicate(mut Server* srv, table.ReadEntry[] reads, table.WriteEntry[] writes) {
+    mut ArenaAllocator a = ArenaAllocator { child: ctx.allocator };
+    defer a.destroy();
+    table.TxPayload p = table.TxPayload { reads: reads, writes: writes };
+    mut pack.Buffer buf = pack.buffer(&mut a);
+    pack.encode(&mut buf, &p) catch return false;
+    return srv.pnet.commit_tx(buf.view()) == table.REMOTE_OK;
+}
+
+table.ReadEntry[] no_reads(mut ArenaAllocator* a) {
+    mut table.ReadEntry[] one = mem.alloc_slice<table.ReadEntry>(a, 1).expect("oom");
+    return one[0..0];
+}
+
+bool replicate_put(mut Server* srv, string tbl, string key, u8[] value) {
+    mut ArenaAllocator a = ArenaAllocator { child: ctx.allocator };
+    defer a.destroy();
+    table.WriteEntry[1] ws = [table.WriteEntry { table_name: tbl, key: str.as_bytes(key), value: value, is_delete: false }];
+    return replicate(srv, no_reads(&mut a), ws[0..1]);
+}
+
+/// Wins the cluster-wide lease for `name` (`true` for exactly one node): an optimistic transaction
+/// that reads the row at version 0 and writes it, so every later attempt conflicts on apply.
+bool try_lease(mut Server* srv, string name, string owner) {
+    mut ArenaAllocator a = ArenaAllocator { child: ctx.allocator };
+    defer a.destroy();
+    table.ReadEntry[1] rs = [table.ReadEntry { table_name: "__web_lease", key: str.as_bytes(name), seen_version: 0 }];
+    table.WriteEntry[1] ws = [table.WriteEntry {
+        table_name: "__web_lease", key: str.as_bytes(name), value: str.as_bytes(owner), is_delete: false,
+    }];
+    return replicate(srv, rs[0..1], ws[0..1]);
+}
+
+Option<string> read_row(mut Server* srv, string tbl, string key, mut ArenaAllocator* a) {
+    Result<Option<mut u8[]>, kv_store.KvStoreError> r = srv.rkv.get_local(a, tbl, str.as_bytes(key));
+    if (r.is_err() || r.unwrap().is_none()) return none<string>();
+    return some(str.from_bytes(r.unwrap().unwrap()));
+}
+
+// ===== releases: replicated artifacts, deploy records, migrations =====
+
+string control_file(string data_dir) {
+    return supervisor.control_path(ctx.allocator, data_dir);
+}
+
+void materialize_artifact(DaemonConfig* cfg, string sha, u8[] bytes) {
+    if (cfg.data_dir.len == 0 || !is_sha256_hex(sha)) return;
+    sha256.Digest d = sha256.hash(bytes);
+    mut u8[64] hexbuf;
+    if (hex.encode(d.bytes[0..32], &mut hexbuf) != sha) return;     // never trust the log blindly
+    string dir = artifact_dir(cfg.data_dir);
+    _ = fs.make_dir_all(dir);
+    string final_path = fmt.format(ctx.allocator, "{}/{}", [fmt.s(dir), fmt.s(sha)]).expect("oom");
+    if (fs.is_file(final_path)) return;
+    string tmp = fmt.format(ctx.allocator, "{}.part", [fmt.s(final_path)]).expect("oom");
+    _ = fs.write_file(tmp, bytes);
+    _ = fs.rename(tmp, final_path);
+}
+
+/// Runs `<release> --migrate` (sandboxed unless disabled) and waits for it, pumping the cluster so
+/// this node keeps serving Raft traffic meanwhile. `true` when it exits successfully.
+bool run_migration(mut Server* srv, string version, string sha) {
+    DaemonConfig* cfg = srv.cfg;
+    string release = fmt.format(ctx.allocator, "{}/{}", [fmt.s(artifact_dir(cfg.data_dir)), fmt.s(sha)]).expect("oom");
+    string rel_dir = fmt.format(ctx.allocator, "{}/releases/{}", [fmt.s(cfg.data_dir), fmt.s(version)]).expect("oom");
+    _ = fs.make_dir_all(rel_dir);
+    _ = supervisor.make_executable(ctx.allocator, release);
+    string self_exe = os.args()[0];
+    mut process.Command cmd = process.command(ctx.allocator, self_exe);
+    defer cmd.destroy();
+    if (cfg.no_sandbox) {
+        cmd = process.command(ctx.allocator, release);
+        _ = cmd.arg("--migrate");
+        _ = cmd.arg("--data-dir");
+        _ = cmd.arg(rel_dir);
+    } else {
+        _ = cmd.arg("--sandbox-exec");
+        _ = cmd.arg("--sandbox-rw");
+        _ = cmd.arg(rel_dir);
+        _ = cmd.arg("--");
+        _ = cmd.arg(release);
+        _ = cmd.arg("--migrate");
+        _ = cmd.arg("--data-dir");
+        _ = cmd.arg(rel_dir);
+    }
+    Result<process.Child, io.IoError> spawned = cmd.spawn();
+    if (spawned.is_err()) return false;
+    mut process.Child child = spawned.unwrap();
+    defer child.destroy();
+    u64 deadline = time.unix_time().as_ms() as u64 + 120000;
+    while ((time.unix_time().as_ms() as u64) < deadline) {
+        Result<Option<process.ExitStatus>, io.IoError> st = child.try_wait();
+        if (st.is_ok() && st.unwrap().is_some()) return st.unwrap().unwrap().success();
+        srv.rt.pump();
+        time.sleep(time.from_ms(10));
+    }
+    _ = child.kill();
+    return false;
+}
+
+/// Gate before promotion: exactly one node (the lease winner) runs the release's migrations; the
+/// others wait for its `done` record. Returns `true` when migrations are complete (or not needed).
+bool migrations_ready(mut Server* srv, supervisor.Control rec) {
+    if (rec.sha256.len == 0) return true;
+    mut ArenaAllocator a = ArenaAllocator { child: ctx.allocator };
+    defer a.destroy();
+    string done_key = fmt.format(&mut a, "{}", [fmt.s(rec.version)]).expect("oom");
+    Option<string> done = read_row(srv, "__web_migrate_done", done_key, &mut a);
+    if (done.is_some()) return done.unwrap() == "ok";
+    string owner = fmt.format(&mut a, "node-{}", [fmt.u(srv.cfg.node_id as u64)]).expect("oom");
+    if (try_lease(srv, done_key, owner)) {
+        bool ok_run = run_migration(srv, rec.version, rec.sha256);
+        mut string verdict = "failed";
+        if (ok_run) verdict = "ok";
+        _ = replicate_put(srv, "__web_migrate_done", done_key, str.as_bytes(verdict));
+        string line = fmt.format(&mut a, "version={} result={}", [fmt.s(rec.version), fmt.s(verdict)]).expect("oom");
+        srv.cp.record_audit("vexd", "migrate", rec.service, line);
+        return ok_run;
+    }
+    // Another node holds the lease: wait for its verdict.
+    u64 deadline = time.unix_time().as_ms() as u64 + 130000;
+    while ((time.unix_time().as_ms() as u64) < deadline) {
+        srv.rt.pump();
+        Option<string> d2 = read_row(srv, "__web_migrate_done", done_key, &mut a);
+        if (d2.is_some()) return d2.unwrap() == "ok";
+        time.sleep(time.from_ms(10));
+    }
+    return false;
+}
+
+/// Applies a replicated deploy/rollback record on this node: migrations first, then the control file
+/// that its supervisor acts on.
+void apply_record(mut Server* srv, string text) {
+    if (srv.cfg.data_dir.len == 0) return;
+    mut ArenaAllocator a = ArenaAllocator { child: ctx.allocator };
+    defer a.destroy();
+    Result<supervisor.Control, supervisor.SupervisorError> parsed = supervisor.parse_control(&mut a, text);
+    if (parsed.is_err()) return;
+    supervisor.Control rec = parsed.unwrap();
+    string path = control_file(srv.cfg.data_dir);
+    if (fs.is_file(path)) {
+        Result<string, io.IoError> cur = fs.read_string(path, &mut a);
+        if (cur.is_ok()) {
+            Result<supervisor.Control, supervisor.SupervisorError> c = supervisor.parse_control(&mut a, cur.unwrap());
+            if (c.is_ok() && c.unwrap().seq >= rec.seq) return;     // already applied
+        }
+    }
+    if (rec.op == "deploy" && !migrations_ready(srv, rec)) {
+        srv.cp.record_audit("vexd", "deploy_blocked", rec.service, "migrations failed");
+        return;
+    }
+    _ = supervisor.write_control(&mut a, path, &rec);
+}
+
+/// Follows the replicated change feed: materialises uploaded artifacts and applies deploy records.
+void deploy_sync(mut Server* srv) {
+    if (srv.cfg.data_dir.len == 0 || srv.cfg.no_admin) return;
+    mut ArenaAllocator a = ArenaAllocator { child: ctx.allocator };
+    defer a.destroy();
+    kv_store.Change[] fresh = srv.rkv.changes_since(srv.deploy_cursor, "", &mut a) catch return;
+    for (c in fresh) {
+        srv.deploy_cursor = c.seq;
+        if (c.table == "__web_artifacts") {
+            materialize_artifact(srv.cfg, str.from_bytes(c.key), c.value);
+        } else if (c.table == "__web_deploy" && !c.is_delete) {
+            apply_record(srv, str.from_bytes(c.value));
+        }
+    }
+}
+
+/// On startup, re-reads the last replicated deploy record (the in-memory feed starts empty).
+void deploy_boot(mut Server* srv) {
+    if (srv.cfg.data_dir.len == 0 || srv.cfg.no_admin) return;
+    mut ArenaAllocator a = ArenaAllocator { child: ctx.allocator };
+    defer a.destroy();
+    Option<string> rec = read_row(srv, "__web_deploy", "current", &mut a);
+    if (rec.is_some()) apply_record(srv, rec.unwrap());
+}
+
+// ===== admin API extensions =====
+
+string json_escape_simple(mut ArenaAllocator* a, string s) {
+    mut StringBuilder sb = builder.create(a);
+    for (c in str.as_bytes(s)) {
+        if (c == '"' || c == '\\') { _ = sb.append_byte('\\'); }
+        if (c >= 0x20) { _ = sb.append_byte(c); }
+    }
+    return sb.finish();
+}
+
+/// `GET /_admin/api/runtime`: Raft, shard, queue and connection state of this node.
+string runtime_json(mut Server* srv, mut ArenaAllocator* a) {
+    mut StringBuilder sb = builder.create(a);
+    _ = fmt.write(
+        &mut sb,
+        "{{\"node_id\":{},\"raft\":{{\"term\":{},\"commit\":{},\"applied\":{},\"leader\":{},\"is_leader\":{}}},",
+        [fmt.u(srv.cfg.node_id as u64), fmt.u(srv.rkv.node.current_term), fmt.u(srv.rkv.node.commit_index),
+         fmt.u(srv.rkv.applied_index), fmt.u(srv.rkv.node.leader_id as u64),
+         fmt.s(if_bool(srv.rkv.node.role == raft.Role.Leader))]
+    );
+    _ = sb.append("\"shards\":[");
+    if (mut shard.ShardedStore* sh = srv.rt.shards) {
+        for (i in 0..sh.map.ranges.len()) {
+            shard.ShardRange r = sh.map.ranges.items()[i];
+            if (i > 0) _ = sb.append(",");
+            _ = fmt.write(&mut sb, "{{\"id\":{},\"start\":\"{}\",\"replicas\":{}", [fmt.u(r.id as u64), fmt.s(json_escape_simple(a, r.start)), fmt.u(r.member_count as u64)]);
+            Option<shard.Group> g = sh.group(r.id);
+            if (g.is_some()) {
+                _ = fmt.write(&mut sb, ",\"role\":\"{}\"", [fmt.s(role_name(g.unwrap().rkv.node.role))]);
+            }
+            _ = sb.append("}");
+        }
+    }
+    _ = sb.append("],\"queue\":");
+    Result<jobs.QueueDepth, jobs.JobError> d = jobs.depth(srv.store);
+    if (d.is_ok()) {
+        _ = fmt.write(&mut sb, "{{\"pending\":{},\"dead\":{}}}", [fmt.u(d.unwrap().pending as u64), fmt.u(d.unwrap().dead as u64)]);
+    } else {
+        _ = sb.append("null");
+    }
+    mut usize nws = 0;
+    if (mut ws.Hub* hub = srv.rt.sockets) { nws = hub.len(); }
+    mut usize nsse = 0;
+    if (mut livequery.Hub* st = srv.rt.streams) { nsse = st.len(); }
+    _ = fmt.write(&mut sb, ",\"websockets\":{},\"live_streams\":{}}}", [fmt.u(nws as u64), fmt.u(nsse as u64)]);
+    return sb.finish();
+}
+
+string if_bool(bool b) {
+    if (b) return "true";
+    return "false";
+}
+
+string role_name(raft.Role r) {
+    if (r == raft.Role.Leader) return "leader";
+    if (r == raft.Role.Candidate) return "candidate";
+    return "follower";
+}
+
+/// Extra admin routes handled before `admin_ui` (artifact upload/deploy bookkeeping, runtime info).
+Option<web.Resp> admin_extra(mut Server* srv, http.Method method, string target, string body, mut ArenaAllocator* a) {
+    DaemonConfig* cfg = srv.cfg;
+    string art_prefix = "/_admin/api/artifacts/";
+    if (method == http.Method.Post && str.starts_with(target, art_prefix)) {
+        string sha = str.slice(target, art_prefix.len, target.len);
+        web.Resp r = store_artifact(cfg.data_dir, sha, body);
+        if (r.status == 200 && !cfg.no_admin) {
+            // Replicate the bytes so every node can start this release.
+            _ = replicate_put(srv, "__web_artifacts", sha, str.as_bytes(body));
+        }
+        return some(r);
+    }
+    if (method == http.Method.Post && target == "/_admin/api/deploy") {
+        if (cfg.data_dir.len > 0 && !artifact_present(cfg.data_dir, deploy_sha(body, a))) {
+            return some(web.json("{\"ok\":false,\"error\":\"artifact_missing\"}").with_status(409));
+        }
+        web.Resp r = admin_ui.handle_admin(method, target, body, srv.cp, srv.metrics, a);
+        if (r.status == 200 && cfg.data_dir.len > 0) {
+            Result<supervisor.Control, supervisor.SupervisorError> parsed = deploy_to_control(a, body);
+            if (parsed.is_ok()) {
+                supervisor.Control rec = parsed.unwrap();
+                string text = supervisor.render_control(a, &rec);
+                _ = replicate_put(srv, "__web_deploy", "current", str.as_bytes(text));
+            }
+        }
+        return some(r);
+    }
+    if (method == http.Method.Post && target == "/_admin/api/action" && str.contains(body, "rollback")) {
+        web.Resp r = admin_ui.handle_admin(method, target, body, srv.cp, srv.metrics, a);
+        if (r.status == 200 && cfg.data_dir.len > 0) {
+            supervisor.Control rec = supervisor.Control {
+                seq: time.unix_time().as_ms() as u64, op: "rollback", service: "", version: "",
+                sha256: "", canary_pct: 0, replicas: 0,
+            };
+            _ = replicate_put(srv, "__web_deploy", "current", str.as_bytes(supervisor.render_control(a, &rec)));
+        }
+        return some(r);
+    }
+    if (method == http.Method.Get && target == "/_admin/api/runtime") {
+        return some(web.json(runtime_json(srv, a)));
+    }
+    return none<web.Resp>();
+}
+
+Result<supervisor.Control, supervisor.SupervisorError> deploy_to_control(mut ArenaAllocator* a, string body) {
+    j.Value doc = j.parse(a, body) catch return err(supervisor.SupervisorError.BadControl);
+    mut supervisor.Control c = supervisor.Control {};
+    c.seq = time.unix_time().as_ms() as u64;
+    c.op = "deploy";
+    c.service = doc.get("service").as_str() ?? "";
+    c.sha256 = doc.get("sha256").as_str() ?? "";
+    c.version = doc.get("version").as_str() ?? "";
+    if (c.version.len == 0 && c.sha256.len >= 12) c.version = str.slice(c.sha256, 0, 12);
+    c.canary_pct = (doc.get("canary_pct").as_i64() ?? 0) as u32;
+    c.replicas = (doc.get("replicas").as_i64() ?? 1) as u32;
+    return ok(c);
+}
+
+// ===== request handling =====
+
+/// What the connection became after a request: closed (`0`), a live-query stream (`1`) or a WebSocket (`2`).
+struct Adopt {
+    u8 kind;
+    string name;
+    string key;
+}
+
+/// Serves one request. With `can_adopt`, a response tagged by `c.subscribe` or `ws.upgrade_response`
+/// hands the connection to the SSE or WebSocket hub instead of answering with a body.
+Adopt serve_one_http(
+    mut io.Reader rd,
+    mut io.Writer wr,
+    bool admin_port,
+    bool can_adopt,
+    string cert_cn,
+    string cert_thumb,
+    mut Server* srv
+) {
+    time.Instant start = time.now();
+    http.Limits lim = http.default_limits();
+    Result<http.Request, http.HttpError> parsed = http.read_request(ctx.allocator, rd, lim);
+    if (parsed.is_err()) {
+        web.Resp bad = web.status(400);
+        srv.metrics.record_request(400, start.elapsed().as_us() as u64, 0, 0);
+        _ = write_http_resp(wr, bad);
+        return Adopt { kind: 0, name: "", key: "" };
+    }
+    mut http.Request req = parsed.unwrap();
+    defer req.destroy(ctx.allocator);
+
+    mut ArenaAllocator arena = ArenaAllocator { child: ctx.allocator };
+    defer arena.destroy();
+
+    mut web.Header[34] hdrs;
+    mut usize hcount = 0;
+    usize n = req.headers.len();
+    for (i in 0..n) {
+        if (hcount >= web.MAX_HEADERS) break;
+        http.Header h = req.headers.at(i);
+        // Client-supplied identity headers are never trusted: only the TLS layer may set them.
+        if (str.eq_ignore_ascii_case(h.name, "X-Client-Cert-CN") || str.eq_ignore_ascii_case(h.name, "X-Client-Cert-SHA256")) continue;
+        hdrs[hcount] = web.Header { name: h.name, value: h.value };
+        hcount += 1;
+    }
+    if (cert_thumb.len > 0 && hcount + 2 <= web.MAX_HEADERS) {
+        hdrs[hcount] = web.Header { name: "X-Client-Cert-CN", value: cert_cn };
+        hdrs[hcount + 1] = web.Header { name: "X-Client-Cert-SHA256", value: cert_thumb };
+        hcount += 2;
+    }
+    web.Header[] hdr_slice = hdrs[0..hcount];
+    string body = str.from_bytes(req.body);
+
+    mut web.Resp resp = web.status(404);
+    if (admin_port || str.starts_with(req.target, "/_admin")) {
+        if (!check_admin_token(hdr_slice, srv.cfg.admin_token)) {
+            resp = auth.bearer_error("invalid_token");
+        } else {
+            refresh_node_stats(
+                srv.tel, srv.cp, srv.cfg.node_id, srv.cfg.listen,
+                srv.rkv.node.current_term, srv.rkv.node.commit_index
+            );
+            sync_shard_leader(srv.cp, srv.rkv);
+            string target = if_root_admin(req.target);
+            Option<web.Resp> extra = admin_extra(srv, req.method, target, body, &mut arena);
+            if (extra.is_some()) {
+                resp = extra.unwrap();
+            } else {
+                resp = admin_ui.handle_admin(req.method, target, body, srv.cp, srv.metrics, &mut arena);
+            }
+        }
+    } else {
+        resp = web.handle_with_store(srv.store, req.method, req.target, body, hdr_slice, &mut arena);
+    }
+
+    u64 elapsed = start.elapsed().as_us() as u64;
+    srv.metrics.record_request(resp.status, elapsed, req.body.len, resp.body.len);
+    srv.metrics.log(elapsed, obs.LogLevel.Info, own_str(req.target), "vexd", "handled request");
+
+    Option<string> sub = livequery.subscribed_table(&resp);
+    Option<string> room = ws.upgrade_room(&resp);
+    if (sub.is_some() || room.is_some()) {
+        if (!can_adopt) {
+            _ = write_http_resp(wr, web.status(501));
+            return Adopt { kind: 0, name: "", key: "" };
+        }
+        if (sub.is_some()) return Adopt { kind: 1, name: own_str(sub.unwrap()), key: "" };
+        return Adopt { kind: 2, name: own_str(room.unwrap()), key: own_str(ws.upgrade_client_key(&resp)) };
+    }
+    _ = write_http_resp(wr, resp);
+    return Adopt { kind: 0, name: "", key: "" };
+}
+
+/// Closes `conn` unless the request handed it to a hub.
+void finish_conn(mut Server* srv, mut net.TcpStream conn, Adopt a) {
+    if (a.kind == 1) {
+        if (mut livequery.Hub* st = srv.rt.streams) {
+            _ = st.adopt(conn, livequery.subscribe(srv.rkv, a.name, false));
+            return;
+        }
+    } else if (a.kind == 2) {
+        if (mut ws.Hub* hub = srv.rt.sockets) {
+            _ = hub.adopt(conn, a.name, a.key);
+            return;
+        }
+    }
+    mut net.TcpStream c = conn;
+    c.close();
+}
+
+void ws_message(mut u8* raw, string room, u8[] text) {
+    mut live.Live* lv = raw as mut live.Live*;
+    lv.handle_message(room, str.from_bytes(text));
+}
+
+void sockets_handler_install(mut node.Node* nd) {
+    nd.sockets.handler = ws.Handler { on_message: ws_message, ctx: (&mut nd.sessions) as mut u8* };
+}
+
+// ===== sandbox trampoline =====
+
+void split_csv(mut List<string>* out, string s) {
+    if (s.len > 0) {
+        mut str.SplitIter it = str.split(s, ",");
+        while (true) {
+            Option<string> p = it.next();
+            if (p.is_none()) break;
+            if (p.unwrap().len > 0) _ = out.push(p.unwrap());
+        }
+    }
+}
+
+int run_sandbox_exec(DaemonConfig* cfg) {
+    if (cfg.exec_rest.len == 0) {
+        io.eprintln("vexd: --sandbox-exec needs `-- <program> [args...]`");
+        return 2;
+    }
+    mut ArenaAllocator a = ArenaAllocator { child: ctx.allocator };
+    defer a.destroy();
+    mut List<string> ro = lst.create<string>(&mut a);
+    for (p in sandbox.DEFAULT_RO) { _ = ro.push(p); }
+    split_csv(&mut ro, cfg.sandbox_ro);
+    // The release binary's own directory must be readable/executable.
+    _ = ro.push(cfg.exec_rest[0]);
+    mut List<string> rw = lst.create<string>(&mut a);
+    split_csv(&mut rw, cfg.sandbox_rw);
+    Result<u32, sandbox.SandboxError> applied = sandbox.apply(&mut a, ro.items(), rw.items());
+    if (applied.is_err()) {
+        io.eprintln("vexd: error: could not apply the sandbox; refusing to start unconfined");
+        return 1;
+    }
+    sandbox.SandboxError e = sandbox.exec(&mut a, cfg.exec_rest[0], cfg.exec_rest[1..cfg.exec_rest.len]);
+    _ = e;
+    io.eprintln("vexd: error: exec failed");
+    return 1;
+}
+
+// ===== supervisor mode =====
+
+int run_supervisor_mode(DaemonConfig* cfg) {
+    mut List<string> bootstrap = lst.create<string>(ctx.allocator);
+    _ = bootstrap.push("--admin-listen");
+    _ = bootstrap.push(cfg.admin_listen);
+    if (cfg.admin_token.len > 0) { _ = bootstrap.push("--admin-token"); _ = bootstrap.push(cfg.admin_token); }
+    if (cfg.peers.len > 0) {
+        _ = bootstrap.push("--peer-listen");
+        _ = bootstrap.push(cfg.peer_listen);
+        _ = bootstrap.push("--peers");
+        _ = bootstrap.push(cfg.peers);
+    }
+    if (cfg.cluster_key.len > 0) { _ = bootstrap.push("--cluster-key"); _ = bootstrap.push(cfg.cluster_key); }
+    if (cfg.no_sandbox) _ = bootstrap.push("--no-sandbox");
+
+    Result<net.SocketAddr, net.AddrParseError> listen_sa = net.parse_socket_addr(cfg.listen);
+    if (listen_sa.is_err()) {
+        fmt.eprintln("vexd: error: invalid --listen address `{}`", [fmt.s(cfg.listen)]);
+        return 1;
+    }
+    mut net.TcpListener front = net.listen(listen_sa.unwrap()) catch {
+        fmt.eprintln("vexd: error: failed to bind --listen `{}`", [fmt.s(cfg.listen)]);
+        return 1;
+    };
+    defer front.close();
+    _ = front.set_nonblocking(true);
+
+    supervisor.Config scfg = supervisor.Config {
+        exe: os.args()[0], data_dir: cfg.data_dir, node_id: cfg.node_id, workers: cfg.workers,
+        base_port: cfg.worker_base_port as u16, bootstrap_args: bootstrap.items(),
+        sandbox: !cfg.no_sandbox, control: !cfg.no_admin,
+    };
+    mut supervisor.Supervisor sup = supervisor.create(ctx.allocator, scfg);
+    defer sup.destroy();
+    sup.set_front(&mut front);
+    sup.start(8000) catch {
+        io.eprintln("vexd: error: failed to start workers");
+        return 1;
+    };
+    net.SocketAddr bound = front.local_addr().unwrap();
+    fmt.println(
+        "vexd: supervising {} worker(s), proxy on {}",
+        [fmt.u(cfg.workers as u64), fmt.any(&bound)]
+    );
+    if (cfg.once) {
+        // Smoke-test mode: give the proxy a moment to relay one request, then stop.
+        for (_ in 0..400 as u32) { sup.tick(); time.sleep(time.from_ms(10)); }
+        return 0;
+    }
+    _ = signal.install_shutdown();
+    while (!signal.any_shutdown()) {
+        sup.tick();
+        time.sleep(time.from_ms(2));
+    }
+    io.println("vexd: shutting down, stopping workers");
+    return 0;      // `defer sup.destroy()` stops every worker
+}
+
+// ===== node mode =====
+
+Result<List<peer.PeerAddr>, string> parse_peers(string peers) {
+    mut List<peer.PeerAddr> out = lst.create<peer.PeerAddr>(ctx.allocator);
+    if (peers.len == 0) return ok(out);
+    mut usize start = 0;
+    while (start <= peers.len) {
+        mut usize end = start;
+        while (end < peers.len && peers[end] != ',') end += 1;
+        string item = str.slice(peers, start, end);
+        mut usize eq = 0;
+        while (eq < item.len && item[eq] != '=') eq += 1;
+        if (eq == 0 || eq >= item.len) return err("invalid --peers entry (want id=addr:port)");
+        Result<u64, str.ParseError> pid = str.parse_u64(str.slice(item, 0, eq), 10);
+        Result<net.SocketAddr, net.AddrParseError> paddr = net.parse_socket_addr(str.slice(item, eq + 1, item.len));
+        if (pid.is_err() || paddr.is_err() || pid.unwrap() == 0 || pid.unwrap() > 9) return err("invalid --peers entry");
+        _ = out.push(peer.PeerAddr { id: pid.unwrap() as u32, addr: paddr.unwrap() });
+        start = end + 1;
+    }
+    return ok(out);
+}
+
+int run_node(DaemonConfig* cfg) {
+    Result<List<peer.PeerAddr>, string> peers_res = parse_peers(cfg.peers);
+    if (peers_res.is_err()) {
+        fmt.eprintln("vexd: error: {}", [fmt.s(peers_res.unwrap_err())]);
+        return 1;
+    }
+    mut List<peer.PeerAddr> peer_list = peers_res.unwrap();
+    defer peer_list.destroy();
+    Result<net.SocketAddr, net.AddrParseError> peer_sa = net.parse_socket_addr(cfg.peer_listen);
+    if (peer_sa.is_err()) {
+        fmt.eprintln("vexd: error: invalid --peer-listen address `{}`", [fmt.s(cfg.peer_listen)]);
+        return 1;
+    }
+    mut node.Node nd;
+    node.start(&mut nd, ctx.allocator, node.NodeOptions {
+        node_id: cfg.node_id, peers: peer_list.items(), peer_listen: peer_sa.unwrap(), data_dir: cfg.data_dir,
+    }) catch {
+        io.eprintln("vexd: error: failed to start the node (storage or peer port)");
+        return 1;
+    };
+    defer nd.stop();
+    u32 cluster_size = nd.cluster_size;
+    sockets_handler_install(&mut nd);
+    net.SocketAddr bound_peer = nd.pnet.local_addr();
+    fmt.println("vexd: raft peer port {} (cluster size {})", [fmt.any(&bound_peer), fmt.u(cluster_size as u64)]);
+
+    // ----- control plane & observability -----
+    mut cluster.ControlPlane cp = cluster.ControlPlane.create(ctx.allocator);
+    defer cp.destroy();
+    mut HostTelemetry tel = HostTelemetry { disk_path: if_non_empty(cfg.data_dir, ".") };
+    refresh_node_stats(&mut tel, &mut cp, cfg.node_id, cfg.listen, nd.rkv.node.current_term, nd.rkv.node.commit_index);
+    mut cluster.ShardInfo s0 = cluster.ShardInfo { id: 0, leader_id: 0, replica_count: 1 };
+    s0.replicas[0] = cfg.node_id;
+    for (pa in peer_list.items()) {
+        if (s0.replica_count < cluster.MAX_SHARD_REPLICAS) {
+            s0.replicas[s0.replica_count] = pa.id;
+            s0.replica_count += 1;
+        }
+        cp.upsert_node(cluster.NodeInfo {
+            id: pa.id, addr: fmt.format(ctx.allocator, "{}", [fmt.any(&pa.addr)]).expect("oom"),
+            status: cluster.NodeStatus.Active, cpu_pct: 0, mem_mb: 0, raft_term: 0, commit_index: 0,
+        });
+    }
+    cp.upsert_shard(s0);
+    mut StringBuilder hw_detail = builder.create(ctx.allocator);
+    defer hw_detail.destroy();
+    _ = fmt.write(
+        &mut hw_detail, "rss_mb={} disk_mb={}/{}",
+        [fmt.u(tel.process_rss_mb), fmt.u(tel.disk_used_mb), fmt.u(tel.disk_total_mb)]
+    );
+    cp.record_audit("vexd", "start_node", cfg.listen, hw_detail.view());
+    if (cfg.is_join) {
+        fmt.println("vexd: joining cluster via seed {}", [fmt.s(cfg.seed_addr)]);
+        cp.record_audit("vexd", "join_cluster", cfg.seed_addr, "requested");
+    }
+    mut obs.Metrics metrics = obs.Metrics {};
+
+    mut Server srv = Server {
+        cfg: cfg, cp: &mut cp, metrics: &mut metrics, tel: &mut tel, rkv: &mut nd.rkv, store: &mut nd.store,
+        pnet: &mut nd.pnet, rt: &mut nd.rt, deploy_cursor: nd.rkv.change_seq,
+    };
+    deploy_boot(&mut srv);
+
+    // ----- listeners -----
+    Result<net.SocketAddr, net.AddrParseError> listen_sa = net.parse_socket_addr(cfg.listen);
+    if (listen_sa.is_err()) {
+        fmt.eprintln("vexd: error: invalid --listen address `{}`", [fmt.s(cfg.listen)]);
+        return 1;
+    }
+    mut Option<net.TcpListener> plain_opt = none<net.TcpListener>();
+    mut Option<tls.TlsListener> tls_opt = none<tls.TlsListener>();
+    if (cfg.tls_cert.len > 0) {
+        string cert = fs.read_string(cfg.tls_cert, ctx.allocator) catch {
+            fmt.eprintln("vexd: error: cannot read --tls-cert `{}`", [fmt.s(cfg.tls_cert)]);
+            return 1;
+        };
+        string key = fs.read_string(cfg.tls_key, ctx.allocator) catch {
+            fmt.eprintln("vexd: error: cannot read --tls-key `{}`", [fmt.s(cfg.tls_key)]);
+            return 1;
+        };
+        mut string ca = "";
+        if (cfg.tls_client_ca.len > 0) {
+            ca = fs.read_string(cfg.tls_client_ca, ctx.allocator) catch {
+                fmt.eprintln("vexd: error: cannot read --tls-client-ca `{}`", [fmt.s(cfg.tls_client_ca)]);
+                return 1;
+            };
+        }
+        mut tls.TlsListener tl = tls.listen(listen_sa.unwrap(), tls.ServerConfig {
+            cert_pem: cert, key_pem: key, client_ca_pem: ca, require_client_cert: ca.len > 0,
+        }) catch {
+            fmt.eprintln("vexd: error: failed to start HTTPS on --listen `{}`", [fmt.s(cfg.listen)]);
+            return 1;
+        };
+        _ = tl.set_nonblocking(!cfg.once);
+        net.SocketAddr b = tl.local_addr().unwrap();
+        fmt.println("vexd: node {} serving HTTPS on {}", [fmt.u(cfg.node_id as u64), fmt.any(&b)]);
+        tls_opt = some(tl);
+    } else {
+        mut net.TcpListener pl = net.listen(listen_sa.unwrap()) catch {
+            fmt.eprintln("vexd: error: failed to bind --listen `{}`", [fmt.s(cfg.listen)]);
+            return 1;
+        };
+        _ = pl.set_nonblocking(!cfg.once);
+        net.SocketAddr b = pl.local_addr().unwrap();
+        fmt.println("vexd: node {} listening on {}", [fmt.u(cfg.node_id as u64), fmt.any(&b)]);
+        plain_opt = some(pl);
+    }
+    mut Option<net.TcpListener> admin_opt = none<net.TcpListener>();
+    if (!cfg.no_admin && cfg.admin_listen != cfg.listen) {
+        Result<net.SocketAddr, net.AddrParseError> admin_sa = net.parse_socket_addr(cfg.admin_listen);
+        if (admin_sa.is_err()) {
+            fmt.eprintln("vexd: error: invalid --admin-listen address `{}`", [fmt.s(cfg.admin_listen)]);
+            return 1;
+        }
+        mut net.TcpListener al = net.listen(admin_sa.unwrap()) catch {
+            fmt.eprintln("vexd: error: failed to bind --admin-listen `{}`", [fmt.s(cfg.admin_listen)]);
+            return 1;
+        };
+        _ = al.set_nonblocking(!cfg.once);
+        net.SocketAddr b = al.local_addr().unwrap();
+        fmt.println("vexd: admin dashboard on http://{}/_admin", [fmt.any(&b)]);
+        admin_opt = some(al);
+    }
+
+    mut u64 last_deploy_ms = 0;
+    mut u64 last_bg_ms = 0;
+    while (true) {
+        nd.rt.pump();
+        u64 now = time.unix_time().as_ms() as u64;
+        if (now - last_deploy_ms >= 200) {
+            last_deploy_ms = now;
+            deploy_sync(&mut srv);
+        }
+        if (now - last_bg_ms >= 1000) {
+            last_bg_ms = now;
+            _ = nd.rt.run_background(now);
+        }
+        mut bool did_work = false;
+
+        if (admin_opt.is_some()) {
+            net.TcpListener al = admin_opt.unwrap();
+            Result<net.TcpStream, io.IoError> ac = net.accept(&al);
+            if (ac.is_ok()) {
+                mut net.TcpStream conn = ac.unwrap();
+                Adopt ad = serve_one_http(&mut conn, &mut conn, true, true, "", "", &mut srv);
+                finish_conn(&mut srv, conn, ad);
+                ctx.temp.reset();
+                did_work = true;
+            }
+        }
+        if (plain_opt.is_some()) {
+            net.TcpListener pl = plain_opt.unwrap();
+            Result<net.TcpStream, io.IoError> ic = net.accept(&pl);
+            if (ic.is_ok()) {
+                mut net.TcpStream conn = ic.unwrap();
+                Adopt ad = serve_one_http(&mut conn, &mut conn, !cfg.no_admin && admin_opt.is_none(), true, "", "", &mut srv);
+                finish_conn(&mut srv, conn, ad);
+                ctx.temp.reset();
+                did_work = true;
+                if (cfg.once) return 0;
+            }
+        } else if (tls_opt.is_some()) {
+            mut tls.TlsListener tl = tls_opt.unwrap();
+            Result<tls.TlsStream, tls.TlsError> tc = tl.accept();
+            if (tc.is_ok()) {
+                mut tls.TlsStream conn = tc.unwrap();
+                mut u8[128] cn_buf = [];
+                string cn = conn.peer_common_name(&mut cn_buf);
+                mut string thumb = "";
+                u8[] der = conn.peer_certificate();
+                if (der.len > 0) thumb = mtls.thumbprint(ctx.allocator, der);
+                _ = serve_one_http(&mut conn, &mut conn, !cfg.no_admin && admin_opt.is_none(), false, cn, thumb, &mut srv);
+                conn.close();
+                ctx.temp.reset();
+                did_work = true;
+                if (cfg.once) return 0;
+            }
+        }
+        if (!did_work) time.sleep(time.from_ms(2));
+    }
+    return 0;
+}
+
+int main() {
+    Result<DaemonConfig, string> parsed = parse_args(os.args());
+    if (parsed.is_err()) {
+        fmt.eprintln("vexd: error: {}", [fmt.s(parsed.unwrap_err())]);
+        print_usage();
+        return 1;
+    }
+    mut DaemonConfig cfg = parsed.unwrap();
+    if (cfg.show_help) {
+        print_usage();
+        return 0;
+    }
+    if (cfg.sandbox_exec) return run_sandbox_exec(&cfg);
+    if (cfg.migrate) return 0;      // `vexd` as its own release: nothing to migrate
+
+    if (!cfg.no_admin && cfg.admin_token.len == 0) {
+        cfg.admin_token = generate_bootstrap_token();
+        fmt.println("vexd: generated first-run admin bootstrap token: {}", [fmt.s(cfg.admin_token)]);
+    }
+    if (cfg.cluster_key.len > 0) {
+        peer.set_cluster_key(str.as_bytes(cfg.cluster_key)) catch {
+            io.eprintln("vexd: error: --cluster-key must be at least 16 bytes");
+            return 1;
+        };
+    }
+
+    if (cfg.workers > 0 && !cfg.is_worker) {
+        return run_supervisor_mode(&cfg);
+    }
+    return run_node(&cfg);
+}

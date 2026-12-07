@@ -1,0 +1,87 @@
+/// Typed RPC over `std.pack` (`@web.Rpc("name")` served at `POST /_rpc/<name>`).
+///
+/// On the server, `rpc.call<Req, Res>` dispatches directly in-process through `web.handle` using
+/// `std.pack` binary framing. On `wasm32` targets (the browser client) it instead POSTs the same
+/// frame to `/_rpc/<name>` through the host import `env.vex_fetch` (see `vx_web_fetch.h`). Endpoints decode their request with `rpc.arg<Req>(c)` and answer
+/// with `rpc.reply<Res>(c, &res)`.
+module web.rpc;
+
+import std.core.*;
+import std.http;
+import std.mem;
+import std.mem.Allocator;
+import std.pack;
+import std.string as str;
+import web;
+
+@c_import("vx_web_fetch.h") as host;
+
+/// Largest RPC response the wasm32 transport accepts (1 MiB).
+pub usize WASM_MAX_RESPONSE = 1024 * 1024;
+
+/// Why an RPC call or handler failed.
+pub enum RpcError {
+    EncodeFailed,
+    DecodeFailed,
+    RemoteError { u16 status },
+}
+
+/// Decodes the `std.pack` request payload of an `@web.Rpc` handler into `Req`.
+pub Result<Req, RpcError> arg<Req>(mut web.Ctx* c) {
+    mut Req out;
+    pack.decode<Req>(str.as_bytes(c.body), &mut out, c.alloc) catch return err(RpcError.DecodeFailed);
+    return ok(out);
+}
+
+/// Encodes `res` with `std.pack` and returns a `200 OK` binary RPC response.
+pub Result<web.Resp, RpcError> reply<Res>(mut web.Ctx* c, Res* res) {
+    mut pack.Buffer buf = pack.buffer(c.alloc);
+    pack.encode<Res>(&mut buf, res) catch return err(RpcError.EncodeFailed);
+    return ok(web.Resp {
+        status: 200,
+        content_type: "application/octet-stream",
+        body: str.from_bytes(buf.view()),
+    });
+}
+
+/// Invokes `@web.Rpc(name)` with a `std.pack`-encoded `Req` and decodes the `Res` response.
+pub Result<Res, RpcError> call<Req, Res>(mut Allocator alloc, string name, Req* req) {
+    mut pack.Buffer buf = pack.buffer(alloc);
+    pack.encode<Req>(&mut buf, req) catch return err(RpcError.EncodeFailed);
+    string target = string.format(ctx.temp, "/_rpc/%.*s", name.len as int, name.ptr);
+    @if(target.arch == "wasm32") {
+        return call_over_fetch<Res>(alloc, target, buf.view());
+    }
+    mut web.Header[1] empty;
+    web.Resp r = web.handle_with_headers(
+        http.Method.Post,
+        target,
+        str.from_bytes(buf.view()),
+        empty[0..0],
+        alloc
+    );
+    if (r.status != 200) {
+        return err(RpcError.RemoteError { status: r.status });
+    }
+    mut Res out;
+    pack.decode<Res>(str.as_bytes(r.body), &mut out, alloc) catch return err(RpcError.DecodeFailed);
+    return ok(out);
+}
+
+/// wasm32 transport: POSTs `frame` to `target` via the host `fetch` import and decodes the reply.
+Result<Res, RpcError> call_over_fetch<Res>(mut Allocator alloc, string target, u8[] frame) {
+    u8[] url = str.as_bytes(target);
+    mut u8[] out = mem.alloc_slice<u8>(alloc, WASM_MAX_RESPONSE) catch return err(RpcError.DecodeFailed);
+    mut i32 status = 0;
+    i32 n = host.vx_host_fetch(&url[0], url.len, if_ptr(frame), frame.len, &mut out[0], out.len, &mut status);
+    if (n < 0) return err(RpcError.RemoteError { status: 0 });
+    if (status != 200) return err(RpcError.RemoteError { status: status as u16 });
+    mut Res res;
+    pack.decode<Res>(out[0..(n as usize)], &mut res, alloc) catch return err(RpcError.DecodeFailed);
+    return ok(res);
+}
+
+u8? if_ptr(u8[] s) {
+    if (s.len == 0) return null;
+    return &s[0];
+}

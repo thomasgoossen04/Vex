@@ -1,0 +1,150 @@
+/// PBKDF2 (Password-Based Key Derivation Function 2, RFC 8018 §5.2) using HMAC-SHA256 and HMAC-SHA512.
+///
+/// For new password storage, prefer Argon2id (`std.crypto.argon2`); PBKDF2 is provided for legacy
+/// interoperability and FIPS-aligned KDFs.
+///
+/// ```vex
+/// import std.crypto.pbkdf2;
+/// import std.string;
+///
+/// mut u8[32] key = [];
+/// pbkdf2.derive_sha256(string.as_bytes("password"), string.as_bytes("salt"), 1, &mut key).unwrap();
+/// ```
+module std.crypto.pbkdf2;
+
+import std.core.*;
+import std.crypto;
+import std.crypto.hmac;
+import std.crypto.sha256;
+import std.crypto.sha512;
+
+/// Errors returned by PBKDF2 derivation.
+pub enum Pbkdf2Error {
+    /// `iterations` must be at least 1, and `out` must be non-empty.
+    InvalidParams,
+}
+
+/// Derives `out.len` bytes using PBKDF2-HMAC-SHA256 (RFC 8018).
+pub Status<Pbkdf2Error> derive_sha256(u8[] password, u8[] salt, u32 iterations, mut u8[] out) {
+    if ((iterations == 0) || (out.len == 0)) return Status.Err { error: Pbkdf2Error.InvalidParams };
+
+    hmac.HmacSha256 base = hmac.create_sha256(password);
+    mut usize pos = 0;
+    mut u32 block_idx = 1;
+    mut u8[32] u = [];
+    mut u8[32] t = [];
+
+    while (pos < out.len) {
+        u8[4] be = [
+            ((block_idx >> 24) & 0xff) as u8,
+            ((block_idx >> 16) & 0xff) as u8,
+            ((block_idx >> 8) & 0xff) as u8,
+            (block_idx & 0xff) as u8,
+        ];
+        mut hmac.HmacSha256 m1 = base;
+        m1.update(salt);
+        m1.update(be);
+        sha256.Digest d1 = m1.finish();
+        for (i in 0..32 as usize) {
+            u[i] = d1.bytes[i];
+            t[i] = d1.bytes[i];
+        }
+        mut u32 iter = 1;
+        while (iter < iterations) {
+            mut hmac.HmacSha256 mi = base;
+            mi.update(u);
+            sha256.Digest di = mi.finish();
+            for (i in 0..32 as usize) {
+                u[i] = di.bytes[i];
+                t[i] ^= di.bytes[i];
+            }
+            iter += 1;
+        }
+        usize rem = out.len - pos;
+        mut usize take = 32;
+        if (rem < take) take = rem;
+        for (i in 0..take) { out[pos + i] = t[i]; }
+        pos += take;
+        block_idx += 1;
+    }
+
+    crypto.secure_zero(&mut u);
+    crypto.secure_zero(&mut t);
+    return Status.Ok;
+}
+
+/// Derives `out.len` bytes using PBKDF2-HMAC-SHA512 (RFC 8018).
+pub Status<Pbkdf2Error> derive_sha512(u8[] password, u8[] salt, u32 iterations, mut u8[] out) {
+    if ((iterations == 0) || (out.len == 0)) return Status.Err { error: Pbkdf2Error.InvalidParams };
+
+    // Precompute HMAC-SHA512 inner/outer key pads once.
+    mut u8[128] kblock = [];
+    if (password.len > 128) {
+        sha512.Digest kd = sha512.hash(password);
+        for (i in 0..64 as usize) { kblock[i] = kd.bytes[i]; }
+    } else {
+        for (i, b in password) { kblock[i] = b; }
+    }
+    mut u8[128] ipad = [];
+    mut u8[128] opad = [];
+    for (i in 0..128 as usize) {
+        ipad[i] = kblock[i] ^ 0x36;
+        opad[i] = kblock[i] ^ 0x5c;
+    }
+    mut sha512.Sha512 base_inner = sha512.create();
+    base_inner.update(ipad);
+    mut sha512.Sha512 base_outer = sha512.create();
+    base_outer.update(opad);
+
+    mut usize pos = 0;
+    mut u32 block_idx = 1;
+    mut u8[64] u = [];
+    mut u8[64] t = [];
+
+    while (pos < out.len) {
+        u8[4] be = [
+            ((block_idx >> 24) & 0xff) as u8,
+            ((block_idx >> 16) & 0xff) as u8,
+            ((block_idx >> 8) & 0xff) as u8,
+            (block_idx & 0xff) as u8,
+        ];
+        mut sha512.Sha512 inner1 = base_inner;
+        inner1.update(salt);
+        inner1.update(be);
+        sha512.Digest ih1 = inner1.finish();
+        mut sha512.Sha512 outer1 = base_outer;
+        outer1.update(ih1.bytes);
+        sha512.Digest d1 = outer1.finish();
+        for (i in 0..64 as usize) {
+            u[i] = d1.bytes[i];
+            t[i] = d1.bytes[i];
+        }
+        mut u32 iter = 1;
+        while (iter < iterations) {
+            mut sha512.Sha512 inneri = base_inner;
+            inneri.update(u);
+            sha512.Digest ihi = inneri.finish();
+            mut sha512.Sha512 outeri = base_outer;
+            outeri.update(ihi.bytes);
+            sha512.Digest di = outeri.finish();
+            for (i in 0..64 as usize) {
+                u[i] = di.bytes[i];
+                t[i] ^= di.bytes[i];
+            }
+            iter += 1;
+        }
+        usize rem = out.len - pos;
+        mut usize take = 64;
+        if (rem < take) take = rem;
+        for (i in 0..take) { out[pos + i] = t[i]; }
+        pos += take;
+        block_idx += 1;
+    }
+
+    crypto.secure_zero(&mut u);
+    crypto.secure_zero(&mut t);
+    crypto.secure_zero(&mut kblock);
+    crypto.secure_zero(&mut ipad);
+    crypto.secure_zero(&mut opad);
+    return Status.Ok;
+}

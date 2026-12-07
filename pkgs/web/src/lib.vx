@@ -1,0 +1,812 @@
+/// Attribute-routed web services: tag a function with `@web.Get("/path")` and it is a route.
+///
+/// - A **route** is a plain function `web.Resp (mut web.Ctx*)` tagged with `@web.Get`, `@web.Post`,
+///   `@web.Put`, `@web.Delete`, `@web.Page`, `@web.Static`, or `@web.Rpc`. There is no registration
+///   and no `routes()` function: the router is built from `@collect` at compile time
+///   ([Attributes](spec:attributes)).
+/// - A **path** may contain `:name` segments; `c.param("name")` returns the matched text.
+///   In a `web module`, literal `c.param("...")` calls are checked against the route path at compile time.
+/// - **Middleware** is a function `web.Flow (mut web.Ctx*)` tagged with `@web.Middleware("name", weight: N)`.
+///   Global middlewares (`global: true`) run on every route; named middlewares run when listed in a
+///   route's `use: ["auth", "csrf"]`. Response-phase middlewares (`after: true`) run in reverse weight order.
+/// - **Guards**: tag a route with `@web.Require(scope: "todos:write")` or `@web.Require(role: "admin")`
+///   to enforce authorization against `c.principal()`.
+///
+/// ```vex
+/// import std.http;
+/// import web;
+///
+/// @web.Get("/hello/:name")
+/// web.Resp hello(mut web.Ctx* c) {
+///     string name = c.param("name") ?? "world";
+///     return web.text(string.format(ctx.temp, "hello %.*s", name.len as int, name.ptr));
+/// }
+///
+/// test "routes by method and path" {
+///     web.Resp r = web.handle(http.Method.Get, "/hello/vex", "");
+///     assert_eq(r.status, 200);
+///     assert_eq(r.body, "hello vex");
+///     assert_eq(web.handle(http.Method.Post, "/hello/vex", "").status, 405);
+///     assert_eq(web.handle(http.Method.Get, "/nope", "").status, 404);
+/// }
+/// ```
+module web;
+
+import std.core.*;
+import std.http;
+import std.json as j;
+import std.mem.Allocator;
+import std.string as str;
+import std.string.builder;
+import std.string.builder.StringBuilder;
+import std.time;
+import web.outbox;
+import web.table;
+
+/// Maximum optimistic transaction conflict retries performed by `handle_with_store`.
+pub usize MAX_TX_RETRIES = 5;
+
+/// The most `:name` segments a route may have.
+pub usize MAX_PARAMS = 8;
+/// The most headers stored inline on a `Ctx` or `Resp`.
+pub usize MAX_HEADERS = 32;
+/// The most scopes or roles stored inline on a `Principal`.
+pub usize MAX_CLAIMS = 16;
+/// The most middleware functions collected in one service.
+pub usize MAX_MIDDLEWARE = 64;
+
+/// Errors returned by `web` helpers (JSON parsing, missing parameters, etc.).
+pub enum WebError {
+    BadJson,
+    InvalidBody,
+    NotFound,
+    Unauthorized,
+    Forbidden,
+    Conflict,
+    Internal,
+}
+
+/// One HTTP header name/value pair.
+pub struct Header {
+    pub string name;
+    pub string value;
+}
+
+/// A response: status code, media type, body, and extra headers.
+pub struct Resp {
+    pub u16 status;
+    pub string content_type;
+    pub string body;
+    pub Header[32] headers;
+    pub usize header_count;
+}
+
+/// One matched `:name` path segment.
+pub struct Param {
+    pub string name;
+    pub string value;
+}
+
+/// Authenticated caller identity populated by auth middleware (`c.set_principal(...)`).
+pub struct Principal {
+    pub bool authenticated;
+    pub string subject;
+    pub string issuer;
+    pub string[16] scopes;
+    pub usize scope_count;
+    pub string[16] roles;
+    pub usize role_count;
+}
+
+/// Control flow returned by a `@web.Middleware` function.
+pub enum Flow {
+    /// Continue to the next middleware and then the route handler.
+    Next,
+    /// Stop the chain and send `c.response` immediately (e.g. 401, 429, redirect).
+    Stop,
+}
+
+/// Replication consistency tier for `@web.Table`.
+pub enum Consistency {
+    /// Strongly consistent (Raft-replicated in cluster mode).
+    Strong,
+    /// Single-owner serialized entity.
+    Entity,
+    /// Eventually consistent (CRDT gossip in cluster mode).
+    Eventual,
+}
+
+/// What a handler or middleware sees: the request, matched params, headers, identity, and response scratch.
+pub struct Ctx {
+    pub http.Method method;
+    pub string path;
+    pub string query;
+    pub string body;
+    pub string route_pattern;
+    pub string request_id;
+    pub Header[32] req_headers;
+    pub usize req_header_count;
+    pub Header[32] resp_headers;
+    pub usize resp_header_count;
+    pub Principal principal_data;
+    /// Response written by a middleware before returning `Flow.Stop`, or inspected by `after` middleware.
+    pub Resp response;
+    /// Request-scoped allocator (defaults to `ctx.allocator`; server passes a per-request arena).
+    pub mut Allocator alloc;
+    /// Request-scoped optimistic transaction attached by `handle_with_store` (`null` without a store).
+    pub mut table.Tx? tx;
+    Param[8] params;
+    usize param_count;
+}
+
+// ----- Attributes -----
+
+/// Tags a function as the handler of `GET path`.
+pub attribute Get for fn(mut Ctx*) -> Resp {
+    string path;
+    string[] use;
+}
+
+/// Tags a function as the handler of `POST path`.
+pub attribute Post for fn(mut Ctx*) -> Resp {
+    string path;
+    string[] use;
+}
+
+/// Tags a function as the handler of `PUT path`.
+pub attribute Put for fn(mut Ctx*) -> Resp {
+    string path;
+    string[] use;
+}
+
+/// Tags a function as the handler of `DELETE path`.
+pub attribute Delete for fn(mut Ctx*) -> Resp {
+    string path;
+    string[] use;
+}
+
+/// Tags a function as an SSR HTML page route (`GET path`).
+pub attribute Page for fn(mut Ctx*) -> Resp {
+    string path;
+    string[] use;
+}
+
+/// Tags a function as a prerenderable static page route (`GET path`).
+pub attribute Static for fn(mut Ctx*) -> Resp {
+    string path;
+    string[] use;
+}
+
+/// Tags a function as an RPC endpoint served at `POST /_rpc/<name>`.
+pub attribute Rpc for fn(mut Ctx*) -> Resp {
+    string name;
+    string[] use;
+}
+
+/// Tags a function as a middleware in the request/response pipeline.
+///
+/// Set `global: true` to run on every route; otherwise reference `name` in a route's `use: [...]`.
+/// Set `after: true` to run after the route handler (in reverse `weight` order).
+pub attribute Middleware for fn(mut Ctx*) -> Flow {
+    string name;
+    i32 weight;
+    bool global;
+    bool after;
+}
+
+/// Declarative authorization guard attached to a route function.
+pub attribute Require for fn(mut Ctx*) -> Resp {
+    string scope;
+    string role;
+}
+
+/// Tags a custom error handler invoked when a route returns a 5xx response.
+pub attribute OnError for fn(mut Ctx*, Resp*) -> Resp;
+
+/// Declares a persistent typed table backed by `std.kv` (and Raft in cluster mode).
+pub attribute Table for struct {
+    Consistency consistency;
+    string name;
+}
+
+/// Marks the primary key field of a `@web.Table` struct.
+pub attribute Key;
+
+/// Marks a struct as a single-owner entity state.
+pub attribute Entity for struct {
+    string name;
+}
+
+/// Marks a struct as an eventually-consistent counter.
+pub attribute Counter for struct {
+    string name;
+}
+
+/// Tags a WebSocket route: the handler decides with `ws.upgrade_response(c, room)` whether (and into
+/// which room) to accept the upgrade. All sockets of a room live on the room's owner node.
+pub attribute Ws for fn(mut Ctx*) -> Resp {
+    string path;
+}
+
+/// Tags a UI-session event handler `fn(room, message)` invoked on the room's owner node for every
+/// message a client sends over a `@web.Ws` socket of that room.
+pub attribute Live for fn(string, string) -> void {
+    string topic;
+}
+
+/// Tags a scheduled cron job handler.
+pub attribute Cron for fn() -> void {
+    string schedule;
+}
+
+/// Tags a background queue consumer.
+pub attribute Queue for fn(string) -> void {
+    string topic;
+}
+
+/// Tags a schema migration step run in version order.
+pub attribute Migrate for fn() -> void {
+    u32 version;
+}
+
+// ----- Background jobs & live queries from handlers -----
+
+mut outbox.JobIds g_job_ids = outbox.JobIds { node_id: 1, seq: 0 };
+
+/// Sets this node's id (1-based) so job ids minted by `c.after` are unique across the cluster.
+pub void configure_node(u32 node_id) {
+    g_job_ids.node_id = node_id;
+}
+
+/// Name of the response header that marks a `subscribe` response (the node keeps it open).
+pub string SUBSCRIBE_HEADER = "X-Vex-Subscribe";
+
+/// Enqueues a background job for `@web.Queue(topic)` as part of this request's transaction
+/// (`c.tx`): the job exists if and only if the request commits (transactional outbox). Requires a
+/// store (`handle_with_store`); without one it returns `TxError.Storage`.
+pub Status<table.TxError> after(mut Ctx* self, string topic, string payload) {
+    return self.after_delayed(topic, payload, 0);
+}
+
+/// Like `after`, but the job only becomes due `delay_ms` milliseconds from now.
+pub Status<table.TxError> after_delayed(mut Ctx* self, string topic, string payload, u64 delay_ms) {
+    if (mut table.Tx* tx = self.tx) {
+        u64 now_ms = (time.unix_time().as_ms()) as u64;
+        return outbox.enqueue(tx, self.alloc, &mut g_job_ids, topic, payload, now_ms, delay_ms);
+    }
+    return Status.Err { error: table.TxError.Storage };
+}
+
+/// Returns the response of a live-query endpoint: the node keeps the connection open and streams
+/// every committed change of table `t` as Server-Sent Events (see `web.livequery`).
+pub Resp subscribe<T>(mut Ctx* self, table.Table<T> t) {
+    _ = self;
+    return Resp { status: 200, content_type: "text/event-stream", body: "" }
+        .with_header("Cache-Control", "no-cache")
+        .with_header(SUBSCRIBE_HEADER, t.name);
+}
+
+// ----- Ctx methods -----
+
+/// Returns the text matched by the `:name` segment of the route, if it has one.
+pub Option<string> param(Ctx* self, string name) {
+    for (i in 0..self.param_count) {
+        if (self.params[i].name == name) return some(self.params[i].value);
+    }
+    return none();
+}
+
+/// Returns the value of query parameter `name` from `c.query` (`a=1&b=2`), if present.
+pub Option<string> query_param(Ctx* self, string name) {
+    if (self.query.len == 0) return none();
+    mut str.SplitIter it = str.split(self.query, "&");
+    while (true) {
+        Option<string> pair_opt = it.next();
+        if (pair_opt.is_none()) break;
+        string pair = pair_opt.unwrap();
+        Option<usize> eq = str.find_byte(pair, '=');
+        if (eq.is_none()) {
+            if (pair == name) return some("");
+        } else {
+            usize at = eq.unwrap();
+            if (str.slice(pair, 0, at) == name) {
+                return some(str.slice(pair, at + 1, pair.len));
+            }
+        }
+    }
+    return none();
+}
+
+/// Case-insensitive lookup of a request header.
+pub Option<string> header(Ctx* self, string name) {
+    for (i in 0..self.req_header_count) {
+        if (eq_ignore_ascii_case(self.req_headers[i].name, name)) {
+            return some(self.req_headers[i].value);
+        }
+    }
+    return none();
+}
+
+/// Returns the value of cookie `name` from the `Cookie` request header, if present.
+pub Option<string> cookie(Ctx* self, string name) {
+    Option<string> hdr = self.header("cookie");
+    if (hdr.is_none()) return none();
+    mut str.SplitIter it = str.split(hdr.unwrap(), ";");
+    while (true) {
+        Option<string> part_opt = it.next();
+        if (part_opt.is_none()) break;
+        string part = str.trim(part_opt.unwrap());
+        Option<usize> eq = str.find_byte(part, '=');
+        if (eq.is_some()) {
+            usize at = eq.unwrap();
+            if (str.trim(str.slice(part, 0, at)) == name) {
+                return some(str.trim(str.slice(part, at + 1, part.len)));
+            }
+        }
+    }
+    return none();
+}
+
+/// Appends a header to be merged into the final HTTP response.
+pub void set_header(mut Ctx* self, string name, string value) {
+    if (self.resp_header_count < MAX_HEADERS) {
+        self.resp_headers[self.resp_header_count] = Header { name: name, value: value };
+        self.resp_header_count += 1;
+    }
+}
+
+/// Sets the authenticated principal for this request.
+pub void set_principal(mut Ctx* self, Principal p) {
+    self.principal_data = p;
+    self.principal_data.authenticated = true;
+}
+
+/// Returns the authenticated principal, or `none` if the request is unauthenticated.
+pub Option<Principal> principal(Ctx* self) {
+    if (!self.principal_data.authenticated) return none();
+    return some(self.principal_data);
+}
+
+/// Returns `true` if the authenticated principal has `scope`.
+pub bool require_scope(Ctx* self, string scope) {
+    if (!self.principal_data.authenticated) return false;
+    for (i in 0..self.principal_data.scope_count) {
+        if (self.principal_data.scopes[i] == scope) return true;
+    }
+    return false;
+}
+
+/// Returns `true` if the authenticated principal has `role`.
+pub bool require_role(Ctx* self, string role) {
+    if (!self.principal_data.authenticated) return false;
+    for (i in 0..self.principal_data.role_count) {
+        if (self.principal_data.roles[i] == role) return true;
+    }
+    return false;
+}
+
+/// Parses `c.body` as JSON into a value of type `T`, allocating strings/slices from `c.alloc`.
+pub Result<T, WebError> json_body<T>(mut Ctx* self) {
+    j.Value doc = j.parse(self.alloc, self.body) catch return err(WebError.BadJson);
+    mut T out;
+    j.decode<T>(&doc, &mut out, self.alloc) catch return err(WebError.InvalidBody);
+    return ok(out);
+}
+
+/// Serializes `value` as JSON using `c.alloc` and returns a `200 OK` `application/json` response.
+pub Resp json_resp<T>(mut Ctx* self, T* value) {
+    mut StringBuilder sb = builder.create(self.alloc);
+    mut j.Writer w = j.writer(&mut sb, 0);
+    w.encode<T>(value);
+    return json(sb.finish());
+}
+
+// ----- Principal helpers -----
+
+/// Builds an authenticated `Principal` with a subject and optional scopes/roles.
+pub Principal Principal.create(string subject, string[] scopes, string[] roles) {
+    mut Principal p = Principal { authenticated: true, subject: subject };
+    for (s in scopes) {
+        if (p.scope_count < MAX_CLAIMS) {
+            p.scopes[p.scope_count] = s;
+            p.scope_count += 1;
+        }
+    }
+    for (r in roles) {
+        if (p.role_count < MAX_CLAIMS) {
+            p.roles[p.role_count] = r;
+            p.role_count += 1;
+        }
+    }
+    return p;
+}
+
+// ----- Response builders -----
+
+/// A `text/plain` response with status 200.
+pub Resp text(string body) {
+    return Resp { status: 200, content_type: "text/plain; charset=utf-8", body: body };
+}
+
+/// A `text/html` response with status 200.
+pub Resp html(string body) {
+    return Resp { status: 200, content_type: "text/html; charset=utf-8", body: body };
+}
+
+/// An `application/json` response with status 200; `body` must already be JSON.
+pub Resp json(string body) {
+    return Resp { status: 200, content_type: "application/json", body: body };
+}
+
+/// An empty response with the given status code.
+pub Resp status(u16 code) {
+    return Resp { status: code };
+}
+
+/// A redirect response with `Location: location` and status `code` (e.g. 302, 303, 307).
+pub Resp redirect(string location, u16 code) {
+    mut Resp r = Resp { status: code };
+    r.headers[0] = Header { name: "Location", value: location };
+    r.header_count = 1;
+    return r;
+}
+
+/// Returns a copy of `self` with an updated HTTP status code.
+pub Resp with_status(Resp self, u16 code) {
+    mut Resp r = self;
+    r.status = code;
+    return r;
+}
+
+/// Returns a copy of `self` with an additional response header.
+pub Resp with_header(Resp self, string name, string value) {
+    mut Resp r = self;
+    if (r.header_count < MAX_HEADERS) {
+        r.headers[r.header_count] = Header { name: name, value: value };
+        r.header_count += 1;
+    }
+    return r;
+}
+
+/// Case-insensitive header lookup on a `Resp`.
+pub Option<string> header(Resp* self, string name) {
+    for (i in 0..self.header_count) {
+        if (eq_ignore_ascii_case(self.headers[i].name, name)) {
+            return some(self.headers[i].value);
+        }
+    }
+    return none();
+}
+
+// ----- Path matching & internal helpers -----
+
+bool eq_ignore_ascii_case(string a, string b) {
+    if (a.len != b.len) return false;
+    for (i in 0..a.len) {
+        mut u8 ca = a[i];
+        mut u8 cb = b[i];
+        if (ca >= 'A' && ca <= 'Z') ca += 32;
+        if (cb >= 'A' && cb <= 'Z') cb += 32;
+        if (ca != cb) return false;
+    }
+    return true;
+}
+
+bool match_path(string pattern, string path, mut Ctx* c) {
+    mut str.SplitIter pit = str.split(trim_slash(pattern), "/");
+    mut str.SplitIter sit = str.split(trim_slash(path), "/");
+    c.param_count = 0;
+    while (true) {
+        Option<string> pseg = pit.next();
+        Option<string> seg = sit.next();
+        if (pseg.is_none() && seg.is_none()) return true;
+        if (pseg.is_none() || seg.is_none()) return false;
+        string p = pseg.unwrap();
+        string s = seg.unwrap();
+        if (p.len > 1 && p[0] == ':') {
+            if (c.param_count == MAX_PARAMS) return false;
+            c.params[c.param_count] = Param { name: str.slice(p, 1, p.len), value: s };
+            c.param_count += 1;
+        } else if (p != s) {
+            return false;
+        }
+    }
+    return false;
+}
+
+string trim_slash(string s) {
+    if (s.len > 1) return str.strip_suffix(s, "/") ?? s;
+    return s;
+}
+
+bool list_contains(string[] xs, string target) {
+    for (x in xs) {
+        if (x == target) return true;
+    }
+    return false;
+}
+
+struct MwEntry {
+    fn(mut Ctx*) -> Flow func;
+    i32 weight;
+}
+
+void sort_mw_asc(mut MwEntry[] items) {
+    // Insertion sort preserves source order for equal weights.
+    for (i in 1..items.len) {
+        MwEntry key = items[i];
+        mut usize j = i;
+        while (j > 0 && items[j - 1].weight > key.weight) {
+            items[j] = items[j - 1];
+            j -= 1;
+        }
+        items[j] = key;
+    }
+}
+
+void sort_mw_desc(mut MwEntry[] items) {
+    for (i in 1..items.len) {
+        MwEntry key = items[i];
+        mut usize j = i;
+        while (j > 0 && items[j - 1].weight < key.weight) {
+            items[j] = items[j - 1];
+            j -= 1;
+        }
+        items[j] = key;
+    }
+}
+
+Resp merge_ctx_headers(Ctx* c, Resp r) {
+    mut Resp out = r;
+    for (i in 0..c.resp_header_count) {
+        if (out.header_count < MAX_HEADERS) {
+            out.headers[out.header_count] = c.resp_headers[i];
+            out.header_count += 1;
+        }
+    }
+    return out;
+}
+
+Resp run_route(mut Ctx* c, string handler_name, fn(mut Ctx*) -> Resp handler, string[] use_list) {
+    // 1. Collect applicable pre-handler and post-handler middlewares.
+    mut MwEntry[64] pre;
+    mut usize pre_count = 0;
+    mut MwEntry[64] post;
+    mut usize post_count = 0;
+
+    for (mw in @collect(Middleware)) {
+        bool active = mw.attr.global || list_contains(use_list, mw.attr.name);
+        if (!active) continue;
+        if (mw.attr.after) {
+            if (post_count < MAX_MIDDLEWARE) {
+                post[post_count] = MwEntry { func: mw.func, weight: mw.attr.weight };
+                post_count += 1;
+            }
+        } else {
+            if (pre_count < MAX_MIDDLEWARE) {
+                pre[pre_count] = MwEntry { func: mw.func, weight: mw.attr.weight };
+                pre_count += 1;
+            }
+        }
+    }
+
+    if (pre_count > 1) sort_mw_asc(@slice(&mut pre[0], pre_count));
+    if (post_count > 1) sort_mw_desc(@slice(&mut post[0], post_count));
+
+    // 2. Run pre-handler middlewares.
+    mut bool stopped = false;
+    for (i in 0..pre_count) {
+        Flow f = pre[i].func(c);
+        if (f == Flow.Stop) {
+            stopped = true;
+            break;
+        }
+    }
+
+    // 3. Enforce @web.Require guards if not stopped.
+    if (!stopped) {
+        for (req in @collect(Require)) {
+            if (req.name == handler_name) {
+                if (!c.principal_data.authenticated) {
+                    c.response = status(401).with_header("WWW-Authenticate", "Bearer");
+                    stopped = true;
+                    break;
+                }
+                if (req.attr.scope.len > 0 && !c.require_scope(req.attr.scope)) {
+                    c.response = status(403);
+                    stopped = true;
+                    break;
+                }
+                if (req.attr.role.len > 0 && !c.require_role(req.attr.role)) {
+                    c.response = status(403);
+                    stopped = true;
+                    break;
+                }
+            }
+        }
+    }
+
+    // 4. Invoke handler if not stopped.
+    if (!stopped) {
+        c.response = handler(c);
+    }
+
+    // 5. Invoke @web.OnError hook on 5xx responses.
+    if (c.response.status >= 500) {
+        for (eh in @collect(OnError)) {
+            Resp cur = c.response;
+            c.response = eh.func(c, &cur);
+            break;
+        }
+    }
+
+    // 6. Run post-handler middlewares in reverse weight order.
+    for (i in 0..post_count) {
+        _ = post[i].func(c);
+    }
+
+    return merge_ctx_headers(c, c.response);
+}
+
+/// Runs the route registered for `c.method` and `c.path` (with middleware and guards) and returns
+/// its response: `404` when no route has that path, `405` when only other methods do.
+pub Resp dispatch(mut Ctx* c) {
+    mut bool path_known = false;
+    for (r in @collect(Get)) {
+        if (match_path(r.attr.path, c.path, c)) {
+            if (c.method == http.Method.Get) {
+                c.route_pattern = r.attr.path;
+                return run_route(c, r.name, r.func, r.attr.use);
+            }
+            path_known = true;
+        }
+    }
+    for (r in @collect(Page)) {
+        if (match_path(r.attr.path, c.path, c)) {
+            if (c.method == http.Method.Get) {
+                c.route_pattern = r.attr.path;
+                return run_route(c, r.name, r.func, r.attr.use);
+            }
+            path_known = true;
+        }
+    }
+    for (r in @collect(Static)) {
+        if (match_path(r.attr.path, c.path, c)) {
+            if (c.method == http.Method.Get) {
+                c.route_pattern = r.attr.path;
+                return run_route(c, r.name, r.func, r.attr.use);
+            }
+            path_known = true;
+        }
+    }
+    for (r in @collect(Ws)) {
+        if (match_path(r.attr.path, c.path, c)) {
+            if (c.method == http.Method.Get) {
+                c.route_pattern = r.attr.path;
+                string[1] no_use = [""];
+                return run_route(c, r.name, r.func, no_use[0..0]);
+            }
+            path_known = true;
+        }
+    }
+    for (r in @collect(Post)) {
+        if (match_path(r.attr.path, c.path, c)) {
+            if (c.method == http.Method.Post) {
+                c.route_pattern = r.attr.path;
+                return run_route(c, r.name, r.func, r.attr.use);
+            }
+            path_known = true;
+        }
+    }
+    for (r in @collect(Put)) {
+        if (match_path(r.attr.path, c.path, c)) {
+            if (c.method == http.Method.Put) {
+                c.route_pattern = r.attr.path;
+                return run_route(c, r.name, r.func, r.attr.use);
+            }
+            path_known = true;
+        }
+    }
+    for (r in @collect(Delete)) {
+        if (match_path(r.attr.path, c.path, c)) {
+            if (c.method == http.Method.Delete) {
+                c.route_pattern = r.attr.path;
+                return run_route(c, r.name, r.func, r.attr.use);
+            }
+            path_known = true;
+        }
+    }
+    // RPC endpoints: POST /_rpc/<name>
+    if (str.starts_with(c.path, "/_rpc/")) {
+        string rpc_name = str.slice(c.path, 6, c.path.len);
+        for (r in @collect(Rpc)) {
+            if (r.attr.name == rpc_name) {
+                if (c.method == http.Method.Post) {
+                    c.route_pattern = c.path;
+                    return run_route(c, r.name, r.func, r.attr.use);
+                }
+                path_known = true;
+            }
+        }
+    }
+    if (path_known) return status(405);
+    return status(404);
+}
+
+/// Dispatches one request given as method, target (`/path?query`) and body.
+pub Resp handle(http.Method method, string target, string body) {
+    mut Header[1] empty;
+    return handle_with_headers(method, target, body, empty[0..0], ctx.allocator);
+}
+
+Ctx build_ctx(
+    http.Method method,
+    string target,
+    string body,
+    Header[] headers,
+    mut Allocator alloc
+) {
+    mut Ctx c = Ctx { method: method, body: body, alloc: alloc };
+    for (h in headers) {
+        if (c.req_header_count < MAX_HEADERS) {
+            c.req_headers[c.req_header_count] = h;
+            c.req_header_count += 1;
+        }
+    }
+    Option<usize> q = str.find_byte(target, '?');
+    if (q.is_none()) {
+        c.path = target;
+    } else {
+        usize at = q.unwrap();
+        c.path = str.slice(target, 0, at);
+        c.query = str.slice(target, at + 1, target.len);
+    }
+    return c;
+}
+
+/// Dispatches one request with explicit headers and request allocator.
+pub Resp handle_with_headers(
+    http.Method method,
+    string target,
+    string body,
+    Header[] headers,
+    mut Allocator alloc
+) {
+    mut Ctx c = build_ctx(method, target, body, headers, alloc);
+    return dispatch(&mut c);
+}
+
+/// Dispatches one request against `store`, attaching a fresh `web.table.Tx` to `c.tx`.
+///
+/// If the handler returns a status `< 500`, the transaction is committed automatically. On
+/// `TxError.Conflict`, the transaction is discarded and the request is retried up to
+/// `MAX_TX_RETRIES` times; if conflicts persist, returns `409 Conflict`.
+pub Resp handle_with_store(
+    mut table.Store* store,
+    http.Method method,
+    string target,
+    string body,
+    Header[] headers,
+    mut Allocator alloc
+) {
+    for (_ in 0..MAX_TX_RETRIES) {
+        mut table.Tx tx = table.begin(store) catch return status(500);
+        mut Ctx c = build_ctx(method, target, body, headers, alloc);
+        c.tx = &mut tx;
+        Resp r = dispatch(&mut c);
+        if (r.status < 500) {
+            Status<table.TxError> cr = tx.commit();
+            if (cr.is_err()) {
+                table.TxError e = cr.unwrap_err();
+                tx.destroy();
+                if (e == table.TxError.Conflict) {
+                    continue;
+                }
+                return status(500);
+            }
+        }
+        tx.destroy();
+        return r;
+    }
+    return status(409);
+}

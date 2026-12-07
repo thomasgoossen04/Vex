@@ -1,0 +1,95 @@
+/// Client-certificate (mTLS) identity and certificate-bound access tokens (RFC 8705).
+///
+/// A `std.tls` server configured with `client_ca_pem` + `require_client_cert` has already verified
+/// the chain by the time a handler runs; this module turns the verified leaf certificate into a
+/// `web.Principal` and checks RFC 8705 `cnf.x5t#S256` thumbprint bindings in JWTs.
+///
+/// ```vex
+/// import std.string;
+/// import web.auth.mtls;
+///
+/// test "thumbprints are base64url SHA-256 of the DER" {
+///     string t = mtls.thumbprint(ctx.allocator, string.as_bytes("abc"));
+///     assert_eq(t, "ungWv48Bz-pBQUDeXa4iI7ADYaOWF3qctBD_YfIAFa0");
+/// }
+/// ```
+module web.auth.mtls;
+
+import std.core.*;
+import std.crypto.sha256;
+import std.encoding.base64;
+import std.json;
+import std.mem.Allocator;
+import std.string as str;
+import std.tls;
+import web;
+import web.auth;
+
+/// Identity of a verified client certificate.
+pub struct Identity {
+    /// Subject Common Name (`""` when the certificate has none).
+    pub string common_name;
+    /// RFC 8705 thumbprint: base64url(SHA-256(DER certificate)).
+    pub string thumbprint;
+}
+
+/// Returns the RFC 8705 `x5t#S256` thumbprint of a DER certificate.
+pub string thumbprint(mut Allocator alloc, u8[] der) {
+    sha256.Digest d = sha256.hash(der);
+    return base64.encode_alloc(alloc, d.bytes[0..32], base64.Variant.UrlSafeNoPad).expect("oom");
+}
+
+/// Builds the `Identity` of the client certificate presented on `conn`, or `none` when the client
+/// sent no certificate. `cn_buf` backs the returned `common_name`.
+pub Option<Identity> identity_from_stream(mut Allocator alloc, tls.TlsStream* conn, mut u8[] cn_buf) {
+    u8[] der = conn.peer_certificate();
+    if (der.len == 0) return none<Identity>();
+    return some(Identity {
+        common_name: conn.peer_common_name(cn_buf),
+        thumbprint: thumbprint(alloc, der),
+    });
+}
+
+/// Marks the request's principal as the mTLS identity (`subject` = common name, `issuer` = `mtls`).
+pub void set_principal(mut web.Ctx* c, Identity* id) {
+    mut web.Principal p = web.Principal {};
+    p.authenticated = true;
+    p.subject = id.common_name;
+    p.issuer = "mtls";
+    c.set_principal(p);
+}
+
+/// Returns the `cnf.x5t#S256` confirmation thumbprint of a JWT payload (`""` when absent).
+pub string jwt_cnf_thumbprint(mut Allocator alloc, string token) {
+    Option<usize> d1 = str.find_byte(token, '.');
+    if (d1.is_none()) return "";
+    string rest = str.slice(token, d1.unwrap() + 1, token.len);
+    Option<usize> d2 = str.find_byte(rest, '.');
+    if (d2.is_none()) return "";
+    string payload_b64 = str.slice(rest, 0, d2.unwrap());
+    u8[] raw = base64.decode_alloc(alloc, payload_b64, base64.Variant.UrlSafeNoPad) catch return "";
+    json.Value doc = json.parse(alloc, str.from_bytes(raw)) catch return "";
+    return doc.get("cnf").get("x5t#S256").as_str() ?? "";
+}
+
+/// Returns `true` when `token` is bound to the presented client certificate (RFC 8705 section 3.1):
+/// its `cnf.x5t#S256` equals the certificate's thumbprint. A token without `cnf` is *not* bound.
+pub bool token_bound_to(mut Allocator alloc, string token, Identity* id) {
+    string want = jwt_cnf_thumbprint(alloc, token);
+    if (want.len == 0) return false;
+    return auth.const_time_eq(str.as_bytes(want), str.as_bytes(id.thumbprint));
+}
+
+test "cnf thumbprint binding accepts the matching certificate only" {
+    u8[] der = str.as_bytes("fake-der-bytes");
+    string tp = thumbprint(ctx.allocator, der);
+    Identity id = Identity { common_name: "alice", thumbprint: tp };
+    // {"cnf":{"x5t#S256":"<tp>"}}
+    string payload = string.format(ctx.temp, "{\"cnf\":{\"x5t#S256\":\"%.*s\"}}", tp.len as int, tp.ptr);
+    string p_b64 = base64.encode_alloc(ctx.allocator, str.as_bytes(payload), base64.Variant.UrlSafeNoPad).unwrap();
+    string tok = string.format(ctx.temp, "e30.%.*s.sig", p_b64.len as int, p_b64.ptr);
+    assert(token_bound_to(ctx.allocator, tok, &id));
+    Identity other = Identity { common_name: "mallory", thumbprint: thumbprint(ctx.allocator, str.as_bytes("other")) };
+    assert(!token_bound_to(ctx.allocator, tok, &other));
+    assert(!token_bound_to(ctx.allocator, "e30.e30.sig", &id));
+}

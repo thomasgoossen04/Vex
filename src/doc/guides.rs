@@ -62,6 +62,24 @@ pub const GUIDES: &[Guide] = &[
             ("frames-in-flight-and-tooling", "12-frames-in-flight-and-tooling.md"),
         ]),
     },
+    Guide {
+        slug: "web",
+        title: "Fullstack Web (WishBox)",
+        summary: "Build a complete fullstack wishlist & gift-coordination web app from scratch with auth, admin accounts, and SSR.",
+        lessons: guide_lessons!("web", [
+            ("how-the-web-works", "01-how-the-web-works.md"),
+            ("routing-and-json", "02-routing-and-json.md"),
+            ("storing-data-with-tables", "03-storing-data-with-tables.md"),
+            ("hiding-secrets-from-the-owner", "04-hiding-secrets-from-the-owner.md"),
+            ("authentication-and-passwords", "05-authentication-and-passwords.md"),
+            ("middleware-and-security", "06-middleware-and-security.md"),
+            ("admin-accounts-and-roles", "07-admin-accounts-and-roles.md"),
+            ("ssr-pages-and-hydration", "08-ssr-pages-and-hydration.md"),
+            ("running-and-observing", "09-running-and-observing.md"),
+            ("clustering-and-deploying-with-vexd", "10-clustering-and-deploying-with-vexd.md"),
+            ("realtime-and-scaling-out", "11-realtime-and-scaling-out.md"),
+        ]),
+    },
 ];
 
 /// Anchor of a package guide lesson page (`guide:<pkg>/<slug>`).

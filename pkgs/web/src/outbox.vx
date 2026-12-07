@@ -1,0 +1,56 @@
+/// Transactional outbox rows shared by `web.jobs` (the drain/cron side) and `web.Ctx.after`
+/// (the enqueue side, usable from any handler without importing the jobs runtime).
+module web.outbox;
+
+import std.core.*;
+import std.encoding.hex;
+import std.mem.Allocator;
+import web.table;
+
+/// Table holding queued jobs.
+pub string QUEUE_TABLE = "__web_queue";
+
+/// A queued job.
+pub struct JobRow {
+    /// Unique, sortable id (`<run_after_ms>-<node>-<seq>`).
+    pub string id;
+    pub string topic;
+    pub string payload;
+    pub u32 attempts;
+    pub u64 run_after_ms;
+    pub bool dead;
+}
+
+/// Identity used to mint unique job ids.
+pub struct JobIds {
+    pub u32 node_id;
+    pub u64 seq;
+}
+
+/// Enqueues a job as part of `tx` (runs after `tx` commits, never if it aborts or conflicts).
+/// `alloc` must outlive the transaction (use the request allocator, `c.alloc`).
+pub Status<table.TxError> enqueue(
+    mut table.Tx* tx,
+    mut Allocator alloc,
+    mut JobIds* ids,
+    string topic,
+    string payload,
+    u64 now_ms,
+    u64 delay_ms
+) {
+    ids.seq += 1;
+    mut u8[20] raw = [];
+    u8[8] a = table.encode_u64_key(now_ms + delay_ms);
+    u8[8] b = table.encode_u64_key(ids.seq);
+    for (i in 0..8 as usize) { raw[i] = a[i]; raw[12 + i] = b[i]; }
+    raw[8] = ((ids.node_id >> 24) & 0xff) as u8;
+    raw[9] = ((ids.node_id >> 16) & 0xff) as u8;
+    raw[10] = ((ids.node_id >> 8) & 0xff) as u8;
+    raw[11] = (ids.node_id & 0xff) as u8;
+    string id = hex.encode_alloc(alloc, raw[0..20]).expect("web.jobs: out of memory");
+    JobRow row = JobRow {
+        id: id, topic: topic, payload: payload, attempts: 0, run_after_ms: now_ms + delay_ms, dead: false,
+    };
+    return tx.put(table.define<JobRow>(QUEUE_TABLE), id, &row);
+}
+

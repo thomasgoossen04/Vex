@@ -1,0 +1,448 @@
+/// OpenID Connect (OIDC Core 1.0 / Discovery 1.0), OAuth 2.0 PKCE (RFC 7636), Authorization
+/// Server building blocks, provider presets, and WebAuthn/FIDO2 `clientDataJSON` verification.
+module web.oidc;
+
+import std.core.*;
+import std.crypto.sha256;
+import std.encoding.base64;
+import std.encoding.hex;
+import std.json;
+import std.mem.Allocator;
+import std.string as str;
+import std.string.builder;
+import std.string.builder.StringBuilder;
+import web.auth;
+import web.table;
+
+/// Errors returned by `web.oidc` parsing and verification functions.
+pub enum OidcError {
+    BadJson,
+    MissingField,
+    Expired,
+    ChallengeMismatch,
+    OriginMismatch,
+    TypeMismatch,
+}
+
+// ----- PKCE S256 (RFC 7636) -----
+
+/// Generates a 43-character RFC 7636 PKCE `code_verifier` from 32 bytes of OS entropy.
+pub string pkce_verifier(mut Allocator alloc) {
+    return auth.generate_opaque_token(alloc, 32);
+}
+
+/// Computes the RFC 7636 S256 `code_challenge`: `BASE64URL-NO-PAD(SHA256(verifier))`.
+pub string pkce_challenge_s256(mut Allocator alloc, string verifier) {
+    sha256.Digest d = sha256.hash(str.as_bytes(verifier));
+    return base64.encode_alloc(alloc, d.bytes[0..32], base64.Variant.UrlSafeNoPad)
+        .expect("web.oidc: out of memory");
+}
+
+/// Verifies `verifier` against `expected_challenge` (S256) in constant time.
+pub bool pkce_verify_s256(mut Allocator alloc, string verifier, string expected_challenge) {
+    if (verifier.len < 43 || verifier.len > 128) return false;
+    string computed = pkce_challenge_s256(alloc, verifier);
+    return auth.const_time_eq(str.as_bytes(computed), str.as_bytes(expected_challenge));
+}
+
+// ----- OIDC Discovery 1.0 -----
+
+/// OpenID Connect Discovery 1.0 provider metadata document.
+pub struct DiscoveryDoc {
+    pub string issuer;
+    pub string authorization_endpoint;
+    pub string token_endpoint;
+    pub string userinfo_endpoint;
+    pub string jwks_uri;
+    pub string end_session_endpoint;
+}
+
+/// Parses an OpenID Connect Discovery JSON document (`/.well-known/openid-configuration`).
+pub Result<DiscoveryDoc, OidcError> parse_discovery(mut Allocator alloc, string json_text) {
+    json.Value doc = json.parse(alloc, json_text) catch return err(OidcError.BadJson);
+    Option<string> iss = doc.get("issuer").as_str();
+    Option<string> auth_ep = doc.get("authorization_endpoint").as_str();
+    if (iss.is_none() || auth_ep.is_none()) {
+        return err(OidcError.MissingField);
+    }
+    return ok(DiscoveryDoc {
+        issuer: iss.unwrap(),
+        authorization_endpoint: auth_ep.unwrap(),
+        token_endpoint: doc.get("token_endpoint").as_str() ?? "",
+        userinfo_endpoint: doc.get("userinfo_endpoint").as_str() ?? "",
+        jwks_uri: doc.get("jwks_uri").as_str() ?? "",
+        end_session_endpoint: doc.get("end_session_endpoint").as_str() ?? "",
+    });
+}
+
+// ----- URL encoding & Authorization / Logout URL builders -----
+
+bool is_unreserved(u8 c) {
+    if (c >= 'A' && c <= 'Z') return true;
+    if (c >= 'a' && c <= 'z') return true;
+    if (c >= '0' && c <= '9') return true;
+    return c == '-' || c == '.' || c == '_' || c == '~';
+}
+
+void append_url_encoded(mut StringBuilder* sb, string s) {
+    string HEX = "0123456789ABCDEF";
+    for (c in s) {
+        if (is_unreserved(c)) {
+            _ = sb.append_byte(c);
+        } else {
+            _ = sb.append_byte('%');
+            _ = sb.append_byte(HEX[((c >> 4) & 0x0F) as usize]);
+            _ = sb.append_byte(HEX[(c & 0x0F) as usize]);
+        }
+    }
+}
+
+void append_query_param(mut StringBuilder* sb, mut bool* first, string key, string value) {
+    if (value.len == 0) return;
+    if (*first) {
+        _ = sb.append_byte('?');
+        *first = false;
+    } else {
+        _ = sb.append_byte('&');
+    }
+    _ = sb.append(key);
+    _ = sb.append_byte('=');
+    append_url_encoded(sb, value);
+}
+
+/// Parameters for building an OIDC / OAuth 2.0 authorization request URL.
+pub struct AuthorizeParams {
+    pub string authorization_endpoint;
+    pub string client_id;
+    pub string redirect_uri;
+    pub string scope;
+    pub string state;
+    pub string nonce;
+    pub string code_challenge;
+}
+
+/// Builds an OIDC / OAuth 2.0 Authorization Code + PKCE (S256) redirect URL.
+pub string authorize_url(mut Allocator alloc, AuthorizeParams* p) {
+    mut StringBuilder sb = builder.create(alloc);
+    _ = sb.append(p.authorization_endpoint);
+    mut bool first = str.find_byte(p.authorization_endpoint, '?').is_none();
+    append_query_param(&mut sb, &mut first, "response_type", "code");
+    append_query_param(&mut sb, &mut first, "client_id", p.client_id);
+    append_query_param(&mut sb, &mut first, "redirect_uri", p.redirect_uri);
+    append_query_param(&mut sb, &mut first, "scope", p.scope);
+    append_query_param(&mut sb, &mut first, "state", p.state);
+    append_query_param(&mut sb, &mut first, "nonce", p.nonce);
+    if (p.code_challenge.len > 0) {
+        append_query_param(&mut sb, &mut first, "code_challenge", p.code_challenge);
+        append_query_param(&mut sb, &mut first, "code_challenge_method", "S256");
+    }
+    return sb.finish();
+}
+
+/// Builds an OIDC RP-Initiated Logout URL (`end_session_endpoint`).
+pub string logout_url(
+    mut Allocator alloc,
+    string end_session_endpoint,
+    string id_token_hint,
+    string post_logout_redirect_uri,
+    string state
+) {
+    mut StringBuilder sb = builder.create(alloc);
+    _ = sb.append(end_session_endpoint);
+    mut bool first = str.find_byte(end_session_endpoint, '?').is_none();
+    append_query_param(&mut sb, &mut first, "id_token_hint", id_token_hint);
+    append_query_param(&mut sb, &mut first, "post_logout_redirect_uri", post_logout_redirect_uri);
+    append_query_param(&mut sb, &mut first, "state", state);
+    return sb.finish();
+}
+
+// ----- Provider presets -----
+
+/// Built-in OIDC / OAuth 2.0 identity provider presets.
+pub enum Preset {
+    Auth0,
+    Google,
+    Entra,
+    Okta,
+    GitHub,
+    Keycloak,
+    Generic,
+}
+
+string join2(mut Allocator alloc, string a, string b) {
+    mut StringBuilder sb = builder.create(alloc);
+    _ = sb.append(a);
+    _ = sb.append(b);
+    return sb.finish();
+}
+
+string join3(mut Allocator alloc, string a, string b, string c) {
+    mut StringBuilder sb = builder.create(alloc);
+    _ = sb.append(a);
+    _ = sb.append(b);
+    _ = sb.append(c);
+    return sb.finish();
+}
+
+/// Builds a `DiscoveryDoc` for a well-known identity provider preset.
+///
+/// `domain_or_tenant` is:
+/// - `Auth0` / `Okta`: tenant domain (e.g. `"my-org.us.auth0.com"`, `"dev-123.okta.com"`)
+/// - `Entra`: Azure AD tenant ID or `"common"`
+/// - `Keycloak`: realm base URL (e.g. `"https://sso.example.com/realms/main"`)
+/// - `Generic`: issuer base URL (e.g. `"https://id.example.com"`)
+/// - `Google` / `GitHub`: ignored (may be `""`)
+pub DiscoveryDoc preset_discovery(mut Allocator alloc, Preset p, string domain_or_tenant) {
+    match (p) {
+        Preset.Google => {
+            return DiscoveryDoc {
+                issuer: "https://accounts.google.com",
+                authorization_endpoint: "https://accounts.google.com/o/oauth2/v2/auth",
+                token_endpoint: "https://oauth2.googleapis.com/token",
+                userinfo_endpoint: "https://openidconnect.googleapis.com/v1/userinfo",
+                jwks_uri: "https://www.googleapis.com/oauth2/v3/certs",
+                end_session_endpoint: "",
+            };
+        },
+        Preset.GitHub => {
+            return DiscoveryDoc {
+                issuer: "https://github.com",
+                authorization_endpoint: "https://github.com/login/oauth/authorize",
+                token_endpoint: "https://github.com/login/oauth/access_token",
+                userinfo_endpoint: "https://api.github.com/user",
+                jwks_uri: "",
+                end_session_endpoint: "",
+            };
+        },
+        Preset.Auth0 => {
+            string base = join2(alloc, "https://", domain_or_tenant);
+            return DiscoveryDoc {
+                issuer: join2(alloc, base, "/"),
+                authorization_endpoint: join2(alloc, base, "/authorize"),
+                token_endpoint: join2(alloc, base, "/oauth/token"),
+                userinfo_endpoint: join2(alloc, base, "/userinfo"),
+                jwks_uri: join2(alloc, base, "/.well-known/jwks.json"),
+                end_session_endpoint: join2(alloc, base, "/v2/logout"),
+            };
+        },
+        Preset.Entra => {
+            string base = join3(alloc, "https://login.microsoftonline.com/", domain_or_tenant, "");
+            return DiscoveryDoc {
+                issuer: join2(alloc, base, "/v2.0"),
+                authorization_endpoint: join2(alloc, base, "/oauth2/v2.0/authorize"),
+                token_endpoint: join2(alloc, base, "/oauth2/v2.0/token"),
+                userinfo_endpoint: "https://graph.microsoft.com/oidc/userinfo",
+                jwks_uri: join2(alloc, base, "/discovery/v2.0/keys"),
+                end_session_endpoint: join2(alloc, base, "/oauth2/v2.0/logout"),
+            };
+        },
+        Preset.Okta => {
+            string base = join3(alloc, "https://", domain_or_tenant, "/oauth2/default");
+            return DiscoveryDoc {
+                issuer: base,
+                authorization_endpoint: join2(alloc, base, "/v1/authorize"),
+                token_endpoint: join2(alloc, base, "/v1/token"),
+                userinfo_endpoint: join2(alloc, base, "/v1/userinfo"),
+                jwks_uri: join2(alloc, base, "/v1/keys"),
+                end_session_endpoint: join2(alloc, base, "/v1/logout"),
+            };
+        },
+        Preset.Keycloak => {
+            string base = str.strip_suffix(domain_or_tenant, "/") ?? domain_or_tenant;
+            return DiscoveryDoc {
+                issuer: base,
+                authorization_endpoint: join2(alloc, base, "/protocol/openid-connect/auth"),
+                token_endpoint: join2(alloc, base, "/protocol/openid-connect/token"),
+                userinfo_endpoint: join2(alloc, base, "/protocol/openid-connect/userinfo"),
+                jwks_uri: join2(alloc, base, "/protocol/openid-connect/certs"),
+                end_session_endpoint: join2(alloc, base, "/protocol/openid-connect/logout"),
+            };
+        },
+        Preset.Generic => {
+            string base = str.strip_suffix(domain_or_tenant, "/") ?? domain_or_tenant;
+            return DiscoveryDoc {
+                issuer: base,
+                authorization_endpoint: join2(alloc, base, "/authorize"),
+                token_endpoint: join2(alloc, base, "/token"),
+                userinfo_endpoint: join2(alloc, base, "/userinfo"),
+                jwks_uri: join2(alloc, base, "/.well-known/jwks.json"),
+                end_session_endpoint: join2(alloc, base, "/logout"),
+            };
+        },
+    }
+}
+
+// ----- Authorization Server building blocks -----
+
+/// Configuration for serving `/.well-known/openid-configuration` as an OIDC provider.
+pub struct OidcServerConfig {
+    pub string issuer;
+    pub string authorization_endpoint;
+    pub string token_endpoint;
+    pub string userinfo_endpoint;
+    pub string jwks_uri;
+    pub string end_session_endpoint;
+}
+
+/// Renders a `/.well-known/openid-configuration` JSON document for `cfg`.
+pub string openid_configuration_json(mut Allocator alloc, OidcServerConfig* cfg) {
+    mut StringBuilder sb = builder.create(alloc);
+    mut json.Writer w = json.writer(&mut sb, 0);
+    w.begin_object();
+    w.key("issuer"); w.write_string(cfg.issuer);
+    w.key("authorization_endpoint"); w.write_string(cfg.authorization_endpoint);
+    w.key("token_endpoint"); w.write_string(cfg.token_endpoint);
+    if (cfg.userinfo_endpoint.len > 0) {
+        w.key("userinfo_endpoint"); w.write_string(cfg.userinfo_endpoint);
+    }
+    if (cfg.jwks_uri.len > 0) {
+        w.key("jwks_uri"); w.write_string(cfg.jwks_uri);
+    }
+    if (cfg.end_session_endpoint.len > 0) {
+        w.key("end_session_endpoint"); w.write_string(cfg.end_session_endpoint);
+    }
+    w.key("response_types_supported");
+    w.begin_array(); w.write_string("code"); w.end_array();
+    w.key("grant_types_supported");
+    w.begin_array(); w.write_string("authorization_code"); w.write_string("refresh_token"); w.end_array();
+    w.key("code_challenge_methods_supported");
+    w.begin_array(); w.write_string("S256"); w.end_array();
+    w.key("subject_types_supported");
+    w.begin_array(); w.write_string("public"); w.end_array();
+    w.key("id_token_signing_alg_values_supported");
+    w.begin_array(); w.write_string("HS256"); w.end_array();
+    w.end_object();
+    return sb.finish();
+}
+
+/// A single-use OAuth 2.0 / OIDC authorization code stored (hashed) in a `web.table.Table<AuthCode>`.
+pub struct AuthCode {
+    pub string code_hash;
+    pub string client_id;
+    pub string redirect_uri;
+    pub string subject;
+    pub string scope;
+    pub string nonce;
+    pub string code_challenge;
+    pub i64 expires_at;
+}
+
+/// Issues a single-use authorization code stored in `tbl` (hashed with SHA-256), returning the raw code.
+pub Result<string, table.TxError> issue_auth_code(
+    mut table.Tx* tx,
+    table.Table<AuthCode> tbl,
+    mut Allocator alloc,
+    string client_id,
+    string redirect_uri,
+    string subject,
+    string scope,
+    string nonce,
+    string code_challenge,
+    i64 now_unix,
+    i64 ttl_sec
+) {
+    string raw = auth.generate_opaque_token(alloc, 32);
+    sha256.Digest d = sha256.hash(str.as_bytes(raw));
+    string chash = hex.encode_alloc(alloc, d.bytes[0..32]).expect("web.oidc: out of memory");
+    AuthCode ac = AuthCode {
+        code_hash: chash,
+        client_id: client_id,
+        redirect_uri: redirect_uri,
+        subject: subject,
+        scope: scope,
+        nonce: nonce,
+        code_challenge: code_challenge,
+        expires_at: now_unix + ttl_sec,
+    };
+    try tx.put(tbl, chash, &ac);
+    return ok(raw);
+}
+
+/// Exchanges a single-use authorization code, validating `client_id`, `redirect_uri`, TTL, and PKCE S256.
+///
+/// The code is always deleted on lookup so it cannot be replayed.
+pub Result<Option<AuthCode>, table.TxError> exchange_auth_code(
+    mut table.Tx* tx,
+    table.Table<AuthCode> tbl,
+    mut Allocator alloc,
+    string raw_code,
+    string client_id,
+    string redirect_uri,
+    string code_verifier,
+    i64 now_unix
+) {
+    sha256.Digest d = sha256.hash(str.as_bytes(raw_code));
+    string chash = hex.encode_alloc(alloc, d.bytes[0..32]).expect("web.oidc: out of memory");
+    Option<AuthCode> got = try tx.get(tbl, chash);
+    if (got.is_none()) return ok(none<AuthCode>());
+    AuthCode ac = got.unwrap();
+    try tx.del(tbl, chash);
+
+    if (now_unix > ac.expires_at) return ok(none<AuthCode>());
+    if (ac.client_id != client_id) return ok(none<AuthCode>());
+    if (ac.redirect_uri != redirect_uri) return ok(none<AuthCode>());
+    if (ac.code_challenge.len > 0) {
+        if (!pkce_verify_s256(alloc, code_verifier, ac.code_challenge)) {
+            return ok(none<AuthCode>());
+        }
+    }
+    return ok(some(ac));
+}
+
+// ----- WebAuthn / FIDO2 challenge & clientDataJSON verification -----
+
+/// A pending WebAuthn ceremony challenge (registration or authentication).
+pub struct WebAuthnChallenge {
+    /// Base64url-encoded (no padding) 32-byte random challenge.
+    pub string challenge;
+    /// Expected relying-party origin (e.g. `"https://app.example.com"`).
+    pub string origin;
+    /// Expected ceremony type (`"webauthn.create"` or `"webauthn.get"`).
+    pub string expected_type;
+    /// Unix timestamp after which this challenge is expired.
+    pub i64 expires_at;
+}
+
+/// Generates a fresh 32-byte WebAuthn challenge for `origin` and `expected_type`.
+pub WebAuthnChallenge create_webauthn_challenge(
+    mut Allocator alloc,
+    string origin,
+    string expected_type,
+    i64 now_unix,
+    i64 ttl_sec
+) {
+    return WebAuthnChallenge {
+        challenge: auth.generate_opaque_token(alloc, 32),
+        origin: origin,
+        expected_type: expected_type,
+        expires_at: now_unix + ttl_sec,
+    };
+}
+
+/// Verifies a WebAuthn `clientDataJSON` payload against `expected` (`type`, `challenge`, `origin`, TTL).
+pub Status<OidcError> verify_client_data_json(
+    mut Allocator alloc,
+    string client_data_json,
+    WebAuthnChallenge* expected,
+    i64 now_unix
+) {
+    if (expected.expires_at > 0 && now_unix > expected.expires_at) {
+        return Status.Err { error: OidcError.Expired };
+    }
+    json.Value doc = json.parse(alloc, client_data_json)
+        catch return Status.Err { error: OidcError.BadJson };
+
+    Option<string> typ = doc.get("type").as_str();
+    if (typ.is_none() || typ.unwrap() != expected.expected_type) {
+        return Status.Err { error: OidcError.TypeMismatch };
+    }
+    Option<string> ch = doc.get("challenge").as_str();
+    if (ch.is_none() || !auth.const_time_eq(str.as_bytes(ch.unwrap()), str.as_bytes(expected.challenge))) {
+        return Status.Err { error: OidcError.ChallengeMismatch };
+    }
+    Option<string> orig = doc.get("origin").as_str();
+    if (orig.is_none() || orig.unwrap() != expected.origin) {
+        return Status.Err { error: OidcError.OriginMismatch };
+    }
+    return Status.Ok;
+}

@@ -2343,6 +2343,24 @@ impl<'a> Emitter<'a> {
         };
         let slice_ty = self.slice_type(elem_ty, mutable).unwrap_or(TypePool::ERROR);
         let sc = self.c_type(slice_ty);
+        if let ExprKind::ArrayLit(elems) = self.ast.expr(arr_expr).kind.clone() {
+            if elems.is_empty() {
+                return if self.const_ctx {
+                    "{ .ptr = NULL, .len = 0 }".into()
+                } else {
+                    format!("({sc}){{ .ptr = NULL, .len = 0 }}")
+                };
+            }
+            let ec = self.c_type(elem_ty);
+            let qual = if mutable { "" } else { " const" };
+            let parts: Vec<String> = elems.iter().map(|v| self.expr(*v)).collect();
+            let ptr = format!("({ec}{qual}[]){{ {} }}", parts.join(", "));
+            return if self.const_ctx {
+                format!("{{ .ptr = {ptr}, .len = {len} }}")
+            } else {
+                format!("({sc}){{ .ptr = {ptr}, .len = {len} }}")
+            };
+        }
         let base_s = self.expr_uncoerced(arr_expr);
         format!("({sc}){{ .ptr = ({base_s}).data, .len = {len} }}")
     }

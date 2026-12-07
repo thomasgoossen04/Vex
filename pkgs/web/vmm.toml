@@ -1,0 +1,7 @@
+[package]
+name = "web"
+version = "0.1.0"
+entry = "src/lib.vx"
+
+[module_kinds]
+web = { path = "emitter/main.vx" }

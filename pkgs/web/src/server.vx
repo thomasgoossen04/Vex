@@ -1,0 +1,325 @@
+/// A single-threaded HTTP/1.1 server over `std.net` that serves the routes tagged with `@web.Get`
+/// and friends, with a separate admin listener for `/_admin` observability endpoints.
+///
+/// One connection is read, answered and closed at a time (`Connection: close`). Public ingress
+/// (`serve_connection`, `serve_connection_with_store`, `serve_one`) never exposes `/_admin*`; bind
+/// a dedicated admin listener (default `127.0.0.1:9090`) and serve it with `serve_admin_one` /
+/// `serve_admin_connection`. Each request gets a fresh per-request `ArenaAllocator` (and `ctx.temp`
+/// is reset after every request), so handlers never free their responses.
+module web.server;
+
+import std.core.*;
+import std.fmt;
+import std.http;
+import std.io;
+import std.io.IoError;
+import std.mem.arena_allocator.ArenaAllocator;
+import std.net;
+import std.string as str;
+import std.time;
+import std.tls;
+import web;
+import web.auth;
+import web.obs;
+import web.table;
+
+/// Configuration for the separate `/_admin` observability listener.
+pub struct AdminConfig {
+    /// Bind address for the admin listener (default `"127.0.0.1"`).
+    pub string bind_addr;
+    /// Port for the admin listener (default `9090`).
+    pub u16 port;
+    /// Whether `/_admin*` endpoints are served (default `true`).
+    pub bool enabled;
+    /// Optional Bearer token required for `/_admin/*` endpoints (empty = open on local bind).
+    pub string token;
+}
+
+/// Default admin configuration (`127.0.0.1:9090`, enabled, no token).
+pub AdminConfig default_admin_config() {
+    return AdminConfig {
+        bind_addr: "127.0.0.1",
+        port: 9090,
+        enabled: true,
+        token: "",
+    };
+}
+
+/// Reads one public request from `conn`, runs its route and writes the response.
+///
+/// Does NOT serve `/_admin*`. A malformed request is answered with `400`; a body over the default
+/// limit with `413`.
+pub Status<http.HttpError> serve_connection(mut net.TcpStream* conn) {
+    mut obs.Metrics unused = obs.Metrics {};
+    return serve_connection_with_obs(conn, &mut unused);
+}
+
+/// Like `serve_connection`, but records request telemetry into `metrics`. Does NOT serve `/_admin*`.
+pub Status<http.HttpError> serve_connection_with_obs(
+    mut net.TcpStream* conn,
+    mut obs.Metrics* metrics
+) {
+    return serve_public_conn(conn, null, metrics);
+}
+
+/// Like `serve_connection_with_obs`, but attaches a `web.table.Store` transaction (`c.tx`) with
+/// automatic optimistic commit and conflict retry. Does NOT serve `/_admin*`.
+pub Status<http.HttpError> serve_connection_with_store(
+    mut net.TcpStream* conn,
+    mut table.Store* store,
+    mut obs.Metrics* metrics
+) {
+    return serve_public_conn(conn, store, metrics);
+}
+
+Status<http.HttpError> serve_public_conn(
+    mut net.TcpStream* conn,
+    mut table.Store? store_opt,
+    mut obs.Metrics* metrics
+) {
+    return serve_public_io(&mut *conn, &mut *conn, store_opt, metrics);
+}
+
+Status<http.HttpError> serve_public_io(
+    mut io.Reader rd,
+    mut io.Writer wr,
+    mut table.Store? store_opt,
+    mut obs.Metrics* metrics
+) {
+    time.Instant start = time.now();
+    http.Limits lim = http.default_limits();
+    Result<http.Request, http.HttpError> parsed = http.read_request(ctx.allocator, rd, lim);
+    if (parsed.is_err()) {
+        http.HttpError e = parsed.unwrap_err();
+        mut u16 code = 400;
+        if (e == http.HttpError.BodyTooLarge) code = 413;
+        web.Resp err_r = web.status(code);
+        metrics.record_request(code, start.elapsed().as_us() as u64, 0, 0);
+        return write_resp_to(wr, err_r);
+    }
+    mut http.Request req = parsed.unwrap();
+    defer req.destroy(ctx.allocator);
+
+    mut ArenaAllocator req_arena = ArenaAllocator { child: ctx.allocator };
+    defer req_arena.destroy();
+
+    mut web.Header[32] hdrs;
+    mut usize hcount = 0;
+    usize n = req.headers.len();
+    for (i in 0..n) {
+        if (hcount >= web.MAX_HEADERS) break;
+        http.Header h = req.headers.at(i);
+        hdrs[hcount] = web.Header { name: h.name, value: h.value };
+        hcount += 1;
+    }
+
+    mut web.Resp r;
+    if (mut table.Store* st = store_opt) {
+        r = web.handle_with_store(
+            st,
+            req.method,
+            req.target,
+            str.from_bytes(req.body),
+            hdrs[0..hcount],
+            &mut req_arena
+        );
+    } else {
+        r = web.handle_with_headers(
+            req.method,
+            req.target,
+            str.from_bytes(req.body),
+            hdrs[0..hcount],
+            &mut req_arena
+        );
+    }
+    u64 elapsed_us = start.elapsed().as_us() as u64;
+    metrics.record_request(r.status, elapsed_us, req.body.len, r.body.len);
+    return write_resp_to(wr, r);
+}
+
+/// Serves one admin connection on the dedicated admin listener (`/_admin`, `/_admin/metrics`,
+/// `/_admin/api/stats`), enforcing `admin_cfg.enabled` and optional Bearer `admin_cfg.token`.
+pub Status<http.HttpError> serve_admin_connection(
+    mut net.TcpStream* conn,
+    obs.Metrics* metrics,
+    AdminConfig* admin_cfg
+) {
+    http.Limits lim = http.default_limits();
+    Result<http.Request, http.HttpError> parsed = http.read_request(ctx.allocator, &mut *conn, lim);
+    if (parsed.is_err()) {
+        http.HttpError e = parsed.unwrap_err();
+        mut u16 code = 400;
+        if (e == http.HttpError.BodyTooLarge) code = 413;
+        return write_resp(conn, web.status(code));
+    }
+    mut http.Request req = parsed.unwrap();
+    defer req.destroy(ctx.allocator);
+
+    mut ArenaAllocator req_arena = ArenaAllocator { child: ctx.allocator };
+    defer req_arena.destroy();
+
+    mut web.Header[32] hdrs;
+    mut usize hcount = 0;
+    usize n = req.headers.len();
+    for (i in 0..n) {
+        if (hcount >= web.MAX_HEADERS) break;
+        http.Header h = req.headers.at(i);
+        hdrs[hcount] = web.Header { name: h.name, value: h.value };
+        hcount += 1;
+    }
+
+    web.Resp r = dispatch_admin(req.method, req.target, hdrs[0..hcount], &mut req_arena, metrics, admin_cfg);
+    return write_resp(conn, r);
+}
+
+web.Resp dispatch_admin(
+    http.Method method,
+    string target,
+    web.Header[] hdrs,
+    mut ArenaAllocator* req_arena,
+    obs.Metrics* metrics,
+    AdminConfig* admin_cfg
+) {
+    if (!admin_cfg.enabled) {
+        return web.status(404);
+    }
+    if (method != http.Method.Get) {
+        return web.status(405);
+    }
+    if (admin_cfg.token.len > 0) {
+        mut web.Ctx tmp = web.Ctx { method: method, path: target, alloc: req_arena };
+        for (h in hdrs) {
+            if (tmp.req_header_count < web.MAX_HEADERS) {
+                tmp.req_headers[tmp.req_header_count] = h;
+                tmp.req_header_count += 1;
+            }
+        }
+        Option<string> tok = auth.extract_bearer(&tmp);
+        if (tok.is_none() || !auth.const_time_eq(str.as_bytes(tok.unwrap()), str.as_bytes(admin_cfg.token))) {
+            return auth.bearer_error("invalid_token");
+        }
+    }
+    if (target == "/_admin/metrics") {
+        return web.Resp {
+            status: 200,
+            content_type: "text/plain; version=0.0.4; charset=utf-8",
+            body: metrics.render_prometheus(req_arena),
+        };
+    }
+    if (target == "/_admin/api/stats") {
+        return web.json(metrics.render_json(req_arena));
+    }
+    if (target == "/_admin" || target == "/_admin/") {
+        return web.html(metrics.render_dashboard_html(req_arena));
+    }
+    return web.status(404);
+}
+
+Status<http.HttpError> write_resp(mut net.TcpStream* conn, web.Resp r) {
+    return write_resp_to(&mut *conn, r);
+}
+
+Status<http.HttpError> write_resp_to(mut io.Writer w, web.Resp r) {
+    http.StatusCode code = http.StatusCode { code: r.status };
+    fmt.write(
+        w,
+        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n",
+        [fmt.u(r.status as u64), fmt.s(code.reason()), fmt.s(content_type(r)), fmt.u(r.body.len as u64)]
+    ) catch return Status.Err { error: http.HttpError.Io };
+    for (i in 0..r.header_count) {
+        fmt.write(
+            w,
+            "{}: {}\r\n",
+            [fmt.s(r.headers[i].name), fmt.s(r.headers[i].value)]
+        ) catch return Status.Err { error: http.HttpError.Io };
+    }
+    io.write_str(w, "\r\n") catch return Status.Err { error: http.HttpError.Io };
+    io.write_str(w, r.body) catch return Status.Err { error: http.HttpError.Io };
+    return Status.Ok;
+}
+
+string content_type(web.Resp r) {
+    if (r.content_type.len == 0) return "text/plain; charset=utf-8";
+    return r.content_type;
+}
+
+/// Accepts public connections on `listener` forever, answering each one in turn.
+///
+/// A failing `accept` or connection is skipped; call [serve_one] instead to stop after one request.
+pub void serve(net.TcpListener* listener) {
+    mut obs.Metrics metrics = obs.Metrics {};
+    while (true) {
+        _ = serve_one_with_obs(listener, &mut metrics);
+    }
+}
+
+/// Accepts one public connection, answers it and closes it.
+pub Status<IoError> serve_one(net.TcpListener* listener) {
+    mut net.TcpStream conn = try net.accept(listener);
+    defer conn.close();
+    _ = serve_connection(&mut conn);
+    ctx.temp.reset();
+    return Status.Ok;
+}
+
+/// Accepts one public connection, recording telemetry into `metrics`.
+pub Status<IoError> serve_one_with_obs(
+    net.TcpListener* listener,
+    mut obs.Metrics* metrics
+) {
+    mut net.TcpStream conn = try net.accept(listener);
+    defer conn.close();
+    _ = serve_connection_with_obs(&mut conn, metrics);
+    ctx.temp.reset();
+    return Status.Ok;
+}
+
+/// Accepts one public connection with a `web.table.Store` and telemetry recording.
+pub Status<IoError> serve_one_with_store(
+    net.TcpListener* listener,
+    mut table.Store* store,
+    mut obs.Metrics* metrics
+) {
+    mut net.TcpStream conn = try net.accept(listener);
+    defer conn.close();
+    _ = serve_connection_with_store(&mut conn, store, metrics);
+    ctx.temp.reset();
+    return Status.Ok;
+}
+
+/// Accepts one connection on the separate admin listener, serves `/_admin*`, and closes it.
+pub Status<IoError> serve_admin_one(
+    net.TcpListener* listener,
+    obs.Metrics* metrics,
+    AdminConfig* admin_cfg
+) {
+    mut net.TcpStream conn = try net.accept(listener);
+    defer conn.close();
+    _ = serve_admin_connection(&mut conn, metrics, admin_cfg);
+    ctx.temp.reset();
+    return Status.Ok;
+}
+
+/// Accepts one HTTPS connection on `listener` (TLS 1.2 via `std.tls`, optionally mTLS), answers it
+/// through `store` (when given) and closes it. A failed handshake only drops that connection.
+pub Status<IoError> serve_tls_one(
+    mut tls.TlsListener* listener,
+    mut table.Store? store,
+    mut obs.Metrics* metrics
+) {
+    mut tls.TlsStream conn = listener.accept() catch return Status.Err { error: IoError.InvalidInput };
+    defer conn.close();
+    _ = serve_public_io(&mut conn, &mut conn, store, metrics);
+    ctx.temp.reset();
+    return Status.Ok;
+}
+
+/// Serves public HTTPS on `listener` forever (`serve_tls_one` in a loop).
+///
+/// Build the listener with `tls.listen(addr, tls.ServerConfig { cert_pem, key_pem, .. })`; set
+/// `client_ca_pem` + `require_client_cert` to demand client certificates (mTLS).
+pub void serve_tls(mut tls.TlsListener* listener, mut obs.Metrics* metrics) {
+    while (true) {
+        _ = serve_tls_one(listener, null, metrics);
+    }
+}

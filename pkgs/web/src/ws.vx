@@ -1,0 +1,448 @@
+/// WebSockets (RFC 6455) and owner-routed rooms: the transport behind `@web.Ws` and `@web.Live`.
+///
+/// - `accept_key` / `handshake_response` implement the HTTP/1.1 upgrade.
+/// - `encode_frame` / `decode_frame` implement framing (text, binary, ping, pong, close; client
+///   frames are masked, server frames are not; fragmentation is reassembled).
+/// - [Hub] holds the upgraded connections of a node, grouped by *room key*. A room (a chat, a
+///   document, a game, a UI session) has exactly one **owner node** (see `web.entity.owner_of`):
+///   `route` answers `307` toward the owner when the request landed elsewhere, so all of a room's
+///   sockets, and the state they share, live on one node and are serialised there.
+///   `publish` sends a message to a room from any node: locally if this node owns it, otherwise it
+///   is forwarded to the owner over the peer link (`web.peer` channel `CHANNEL_LIVE`).
+///
+/// ```vex
+/// import web.ws;
+///
+/// test "the RFC 6455 handshake example" {
+///     string k = ws.accept_key(ctx.allocator, "dGhlIHNhbXBsZSBub25jZQ==");
+///     assert_eq(k, "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=");
+/// }
+/// ```
+module web.ws;
+
+import std.collections.list as lst;
+import std.collections.list.List;
+import std.core.*;
+import std.crypto.sha1;
+import std.encoding.base64;
+import std.fmt;
+import std.io;
+import std.mem;
+import std.mem.Allocator;
+import std.net;
+import std.string as str;
+import web;
+
+/// Magic GUID appended to `Sec-WebSocket-Key` (RFC 6455 section 1.3).
+pub string WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+
+/// Peer-link channel used to forward room messages to the owner node.
+pub u8 CHANNEL_LIVE = 2;
+
+/// Frame opcodes.
+pub u8 OP_CONT = 0;
+pub u8 OP_TEXT = 1;
+pub u8 OP_BINARY = 2;
+pub u8 OP_CLOSE = 8;
+pub u8 OP_PING = 9;
+pub u8 OP_PONG = 10;
+
+/// Computes `Sec-WebSocket-Accept` for a client key.
+pub string accept_key(mut Allocator alloc, string client_key) {
+    mut sha1.Sha1 h = sha1.create();
+    h.update_str(client_key);
+    h.update_str(WS_GUID);
+    sha1.Digest d = h.finish();
+    return base64.encode_alloc(alloc, d.bytes[0..20], base64.Variant.Standard).expect("oom");
+}
+
+/// Builds the `101 Switching Protocols` response head for `client_key`.
+pub string handshake_response(mut Allocator alloc, string client_key) {
+    string acc = accept_key(alloc, client_key);
+    return fmt.format(
+        alloc,
+        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {}\r\n\r\n",
+        [fmt.s(acc)]
+    ).expect("oom");
+}
+
+/// A decoded frame. `payload` points into the buffer given to `decode_frame` (already unmasked
+/// in place when the frame was masked).
+pub struct Frame {
+    pub bool fin;
+    pub u8 opcode;
+    pub u8[] payload;
+    /// Total bytes consumed from the input.
+    pub usize used;
+}
+
+/// Parse results.
+pub enum FrameError {
+    /// More bytes are needed.
+    Incomplete,
+    /// Protocol violation (reserved bits, oversized control frame, too large).
+    Invalid,
+}
+
+/// Largest accepted message payload (1 MiB).
+pub usize MAX_PAYLOAD = 1024 * 1024;
+
+/// Decodes one frame from `buf` (unmasking client frames in place).
+pub Result<Frame, FrameError> decode_frame(mut u8[] buf) {
+    if (buf.len < 2) return err(FrameError.Incomplete);
+    u8 b0 = buf[0];
+    u8 b1 = buf[1];
+    if ((b0 & 0x70) != 0) return err(FrameError.Invalid);
+    bool fin = (b0 & 0x80) != 0;
+    u8 op = b0 & 0x0f;
+    bool masked = (b1 & 0x80) != 0;
+    mut u64 len = (b1 & 0x7f) as u64;
+    mut usize pos = 2;
+    if (len == 126) {
+        if (buf.len < 4) return err(FrameError.Incomplete);
+        len = ((buf[2] as u64) << 8) | (buf[3] as u64);
+        pos = 4;
+    } else if (len == 127) {
+        if (buf.len < 10) return err(FrameError.Incomplete);
+        mut u64 v = 0;
+        for (i in 0..8 as usize) { v = (v << 8) | (buf[2 + i] as u64); }
+        len = v;
+        pos = 10;
+    }
+    if (len > MAX_PAYLOAD as u64) return err(FrameError.Invalid);
+    if (op >= 8 && (len > 125 || !fin)) return err(FrameError.Invalid);
+    mut usize mask_at = 0;
+    if (masked) {
+        if (buf.len < pos + 4) return err(FrameError.Incomplete);
+        mask_at = pos;
+        pos += 4;
+    }
+    usize n = len as usize;
+    if (buf.len < pos + n) return err(FrameError.Incomplete);
+    if (masked) {
+        for (i in 0..n) { buf[pos + i] = buf[pos + i] ^ buf[mask_at + (i % 4)]; }
+    }
+    return ok(Frame { fin: fin, opcode: op, payload: buf[pos..(pos + n)], used: pos + n });
+}
+
+/// Encodes an unmasked server frame.
+pub mut u8[] encode_frame(mut Allocator alloc, u8 opcode, u8[] payload) {
+    mut usize head = 2;
+    if (payload.len > 65535) head = 10;
+    else if (payload.len > 125) head = 4;
+    mut u8[] out = mem.alloc_slice<u8>(alloc, head + payload.len).expect("web.ws: out of memory");
+    out[0] = 0x80 | opcode;
+    if (head == 2) {
+        out[1] = payload.len as u8;
+    } else if (head == 4) {
+        out[1] = 126;
+        out[2] = ((payload.len >> 8) & 0xff) as u8;
+        out[3] = (payload.len & 0xff) as u8;
+    } else {
+        out[1] = 127;
+        for (i in 0..8 as usize) { out[2 + i] = (((payload.len as u64) >> ((7 - i) * 8)) & 0xff) as u8; }
+    }
+    for (i in 0..payload.len) { out[head + i] = payload[i]; }
+    return out;
+}
+
+/// Returns the room key a request belongs to (`?room=<key>`; empty = the default room).
+pub string room_of(web.Ctx* c) {
+    return c.query_param("room") ?? "";
+}
+
+/// Returns `true` when `c` is a WebSocket upgrade request.
+pub bool is_upgrade(web.Ctx* c) {
+    string up = c.header("Upgrade") ?? "";
+    return str.eq_ignore_ascii_case(up, "websocket") && c.header("Sec-WebSocket-Key").is_some();
+}
+
+/// Marker header a `@web.Ws` route returns (via [upgrade_response]) so the node adopts the socket.
+pub string UPGRADE_HEADER = "X-Vex-Ws-Upgrade";
+
+/// Response a `@web.Ws` handler returns to accept the upgrade into `room`.
+pub web.Resp upgrade_response(web.Ctx* c, string room) {
+    string key = c.header("Sec-WebSocket-Key") ?? "";
+    if (key.len == 0) return web.status(400);
+    return web.Resp { status: 101, content_type: "", body: "" }
+        .with_header(UPGRADE_HEADER, room)
+        .with_header("Sec-WebSocket-Key", key);
+}
+
+/// If `r` is an upgrade response, returns `(room, client_key)`.
+pub Option<string> upgrade_room(web.Resp* r) {
+    for (i in 0..r.header_count) {
+        if (r.headers[i].name == UPGRADE_HEADER) return some(r.headers[i].value);
+    }
+    return none<string>();
+}
+
+/// The `Sec-WebSocket-Key` stored on an upgrade response.
+pub string upgrade_client_key(web.Resp* r) {
+    for (i in 0..r.header_count) {
+        if (r.headers[i].name == "Sec-WebSocket-Key") return r.headers[i].value;
+    }
+    return "";
+}
+
+/// Redirect (`307`) to the owner node's public base URL for `path_and_query`, or `none` when this
+/// node is the owner. `base_urls[i]` is the public URL of node `i + 1`.
+pub Option<web.Resp> route(u32 owner, u32 self_id, string[] base_urls, string path_and_query) {
+    if (owner == self_id) return none<web.Resp>();
+    if (owner == 0 || owner as usize > base_urls.len) return some(web.status(503));
+    string loc = fmt.format(
+        ctx.allocator, "{}{}", [fmt.s(base_urls[(owner - 1) as usize]), fmt.s(path_and_query)]
+    ).expect("oom");
+    return some(web.redirect(loc, 307));
+}
+
+/// Handler invoked for each text/binary message a client sends: `(ctx, room, message)`.
+pub struct Handler {
+    pub (fn(mut u8*, string, u8[]) -> void)? on_message;
+    pub mut u8*? ctx;
+}
+
+/// One upgraded connection.
+struct Conn {
+    net.TcpStream stream;
+    string room;
+    mut u8[] inbuf;
+    usize inlen;
+}
+
+/// All WebSocket connections of a node.
+pub struct Hub {
+    List<Conn> conns;
+    pub Handler handler;
+    mut Allocator alloc;
+}
+
+/// Creates an empty hub.
+pub Hub create(mut Allocator alloc) {
+    return Hub { conns: lst.create<Conn>(alloc), handler: Handler { on_message: null, ctx: null }, alloc: alloc };
+}
+
+/// Connections currently open (all rooms).
+pub usize len(Hub* self) {
+    return self.conns.len();
+}
+
+/// Connections in `room`.
+pub usize room_len(Hub* self, string room) {
+    mut usize n = 0;
+    for (c in self.conns.items()) {
+        if (c.room == room) n += 1;
+    }
+    return n;
+}
+
+/// Closes everything and frees the hub.
+pub void destroy(mut Hub* self) {
+    mut Conn[] cs = self.conns.items_mut();
+    for (mut c* in cs) {
+        c.stream.close();
+        mem.free_slice(self.alloc, c.inbuf);
+    }
+    self.conns.destroy();
+}
+
+/// Completes the upgrade on `stream` (writes the 101 response) and joins `room`.
+pub Status<io.IoError> adopt(mut Hub* self, net.TcpStream stream, string room, string client_key) {
+    mut net.TcpStream s = stream;
+    string resp = handshake_response(self.alloc, client_key);
+    Status<io.IoError> w = io.write_str(&mut s, resp);
+    if (w.is_err()) {
+        s.close();
+        return w;
+    }
+    _ = s.set_nodelay(true);
+    mut u8[] buf = mem.alloc_slice<u8>(self.alloc, 4096).expect("web.ws: out of memory");
+    string owned = copy_str(self.alloc, room);
+    _ = self.conns.push(Conn { stream: s, room: owned, inbuf: buf, inlen: 0 });
+    return Status.Ok;
+}
+
+string copy_str(mut Allocator alloc, string s) {
+    if (s.len == 0) return s;
+    mut u8[] c = mem.alloc_slice<u8>(alloc, s.len).expect("web.ws: out of memory");
+    for (i in 0..s.len) { c[i] = str.as_bytes(s)[i]; }
+    return str.from_bytes(c);
+}
+
+/// Sends a text message to every connection in `room` on this node; returns how many received it.
+pub usize broadcast_local(mut Hub* self, string room, string text) {
+    mut usize sent = 0;
+    mut usize i = 0;
+    u8[] payload = str.as_bytes(text);
+    while (i < self.conns.len()) {
+        if (self.conns.items()[i].room != room) { i += 1; continue; }
+        mut u8[] frame = encode_frame(self.alloc, OP_TEXT, payload);
+        Status<io.IoError> w = io.write_all(&mut self.conns.items_mut()[i].stream, frame);
+        mem.free_slice(self.alloc, frame);
+        if (w.is_err()) {
+            drop_conn(self, i);
+        } else {
+            sent += 1;
+            i += 1;
+        }
+    }
+    return sent;
+}
+
+void drop_conn(mut Hub* self, usize i) {
+    self.conns.items_mut()[i].stream.close();
+    mem.free_slice(self.alloc, self.conns.items()[i].inbuf);
+    _ = self.conns.remove(i);
+}
+
+/// Reads and dispatches client messages, answers pings, and drops closed connections. Non-blocking.
+pub void pump(mut Hub* self) {
+    mut usize i = 0;
+    while (i < self.conns.len()) {
+        mut bool drop = false;
+        _ = self.conns.items_mut()[i].stream.set_nonblocking(true);
+        usize used = self.conns.items()[i].inlen;
+        mut u8[] room_buf = self.conns.items()[i].inbuf;
+        if (used < room_buf.len) {
+            Result<usize, io.IoError> r = self.conns.items_mut()[i].stream.read(room_buf[used..room_buf.len]);
+            if (r.is_ok()) {
+                if (r.unwrap() == 0) drop = true;
+                self.conns.items_mut()[i].inlen = used + r.unwrap();
+            } else if (r.unwrap_err() != io.IoError.WouldBlock) {
+                drop = true;
+            }
+        }
+        // Parse as many complete frames as are buffered.
+        while (!drop) {
+            usize have = self.conns.items()[i].inlen;
+            if (have == 0) break;
+            Result<Frame, FrameError> fr = decode_frame(room_buf[0..have]);
+            if (fr.is_err()) {
+                if (fr.unwrap_err() == FrameError.Invalid) drop = true;
+                break;
+            }
+            Frame f = fr.unwrap();
+            if (f.opcode == OP_TEXT || f.opcode == OP_BINARY) {
+                if (fn(mut u8*, string, u8[]) -> void cb = self.handler.on_message) {
+                    if (mut u8* cctx = self.handler.ctx) { cb(cctx, self.conns.items()[i].room, f.payload); }
+                }
+            } else if (f.opcode == OP_PING) {
+                mut u8[] pong = encode_frame(self.alloc, OP_PONG, f.payload);
+                _ = io.write_all(&mut self.conns.items_mut()[i].stream, pong);
+                mem.free_slice(self.alloc, pong);
+            } else if (f.opcode == OP_CLOSE) {
+                mut u8[2] none_payload = [0x03, 0xe8];
+                mut u8[] closef = encode_frame(self.alloc, OP_CLOSE, none_payload[0..2]);
+                _ = io.write_all(&mut self.conns.items_mut()[i].stream, closef);
+                mem.free_slice(self.alloc, closef);
+                drop = true;
+            }
+            // Shift the remaining bytes down.
+            usize rest = have - f.used;
+            for (k in 0..rest) { room_buf[k] = room_buf[f.used + k]; }
+            self.conns.items_mut()[i].inlen = rest;
+            if (drop) break;
+        }
+        if (drop) {
+            drop_conn(self, i);
+        } else {
+            i += 1;
+        }
+    }
+}
+
+// ----- tests -----
+
+test "frames encode, mask, decode and reassemble boundaries" {
+    mut u8[] msg = encode_frame(ctx.allocator, OP_TEXT, str.as_bytes("hello"));
+    defer mem.free_slice(ctx.allocator, msg);
+    Frame f = decode_frame(msg).unwrap();
+    assert(f.fin);
+    assert_eq(f.opcode, OP_TEXT);
+    assert_eq(str.from_bytes(f.payload), "hello");
+    assert_eq(f.used, msg.len);
+
+    // A masked client frame (RFC 6455 section 5.7): "Hello" with mask 37 fa 21 3d.
+    mut u8[11] masked = [0x81, 0x85, 0x37, 0xfa, 0x21, 0x3d, 0x7f, 0x9f, 0x4d, 0x51, 0x58];
+    Frame m = decode_frame(masked[0..11]).unwrap();
+    assert_eq(str.from_bytes(m.payload), "Hello");
+
+    // Truncated input needs more bytes; a 16-bit length frame round-trips.
+    var inc = decode_frame(msg[0..3]);
+    assert_eq(inc.unwrap_err(), FrameError.Incomplete);
+    mut u8[300] big = [];
+    for (i in 0..300 as usize) { big[i] = (i % 251) as u8; }
+    mut u8[] bf = encode_frame(ctx.allocator, OP_BINARY, big[0..300]);
+    defer mem.free_slice(ctx.allocator, bf);
+    Frame back = decode_frame(bf).unwrap();
+    assert_eq(back.payload.len, 300 as usize);
+    assert_eq(back.payload[299], 48 as u8);
+    // Reserved bits are a protocol error.
+    mut u8[2] rsv = [0xf1, 0x00];
+    var bad = decode_frame(rsv[0..2]);
+    assert_eq(bad.unwrap_err(), FrameError.Invalid);
+}
+
+mut u32 test_msgs = 0;
+
+void test_on_message(mut u8* raw, string room, u8[] text) {
+    _ = raw;
+    if (room == "lobby" && str.from_bytes(text) == "ping-from-client") test_msgs += 1;
+}
+
+test "hub: handshake over TCP, room broadcast, client message dispatch and ping/pong" {
+    mut net.TcpListener l = net.listen(net.socket_addr(net.localhost_v4(), 0)).unwrap();
+    defer l.close();
+    net.SocketAddr addr = l.local_addr().unwrap();
+    mut net.TcpStream client = net.connect(addr).unwrap();
+    defer client.close();
+    mut net.TcpStream server_side = net.accept(&l).unwrap();
+
+    mut Hub hub = create(ctx.allocator);
+    defer hub.destroy();
+    mut u8 dummy = 0;
+    hub.handler = Handler { on_message: test_on_message, ctx: &mut dummy };
+    hub.adopt(server_side, "lobby", "dGhlIHNhbXBsZSBub25jZQ==").unwrap();
+    assert_eq(hub.room_len("lobby"), 1 as usize);
+    assert_eq(hub.room_len("other"), 0 as usize);
+
+    // Client reads the 101 response.
+    mut u8[256] head = [];
+    usize hn = client.read(&mut head).unwrap();
+    string resp = str.from_bytes(head[0..hn]);
+    assert(str.starts_with(resp, "HTTP/1.1 101"));
+    assert(str.contains(resp, "Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo="));
+
+    // Server broadcast reaches the client as a text frame.
+    usize sent_lobby = hub.broadcast_local("lobby", "hello room");
+    usize sent_other = hub.broadcast_local("other", "nobody");
+    assert_eq(sent_lobby, 1 as usize);
+    assert_eq(sent_other, 0 as usize);
+    mut u8[64] rx = [];
+    usize rn = client.read(&mut rx).unwrap();
+    Frame got = decode_frame(rx[0..rn]).unwrap();
+    assert_eq(str.from_bytes(got.payload), "hello room");
+
+    // Client sends a masked text frame ("ping-from-client") and a ping; the hub dispatches and pongs.
+    string text = "ping-from-client";
+    mut u8[32] cf = [];
+    cf[0] = 0x81;
+    cf[1] = 0x80 | (text.len as u8);
+    cf[2] = 1; cf[3] = 2; cf[4] = 3; cf[5] = 4;
+    for (i in 0..text.len) { cf[6 + i] = str.as_bytes(text)[i] ^ cf[2 + (i % 4)]; }
+    io.write_all(&mut client, cf[0..(6 + text.len)]).unwrap();
+    mut u8[6] ping = [0x89, 0x80, 9, 9, 9, 9];
+    io.write_all(&mut client, ping[0..6]).unwrap();
+    for (_ in 0..50 as u32) { hub.pump(); }
+    assert_eq(test_msgs, 1 as u32);
+    mut u8[16] pr = [];
+    usize pn = client.read(&mut pr).unwrap();
+    Frame pong = decode_frame(pr[0..pn]).unwrap();
+    assert_eq(pong.opcode, OP_PONG);
+
+    // Client closes: the hub echoes close and drops the connection.
+    mut u8[6] close = [0x88, 0x80, 1, 1, 1, 1];
+    io.write_all(&mut client, close[0..6]).unwrap();
+    for (_ in 0..50 as u32) { hub.pump(); }
+    assert_eq(hub.len(), 0 as usize);
+}

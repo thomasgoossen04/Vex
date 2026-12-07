@@ -1,0 +1,199 @@
+/// The `web` module kind (`web module app;`): enforces the single-threaded, side-effect-controlled
+/// service model and checks route paths, `:param` uses, and `@web.Table` declarations at compile time.
+///
+/// Rules enforced on a `web module`:
+/// - No `spawn`, `parallel for`, `Mutex<T>`, `atomic<T>`, or `@c_import`.
+/// - No direct I/O via `std.fs.*`, `std.net.*`, `std.process.*`, or `std.thread.*`.
+/// - No mutable globals (state belongs in a `@web.Table` or request `web.Ctx`).
+/// - Route paths (`@web.Get`, `@web.Post`, `@web.Put`, `@web.Delete`, `@web.Page`, `@web.Static`, `@web.Ws`)
+///   must start with `/`, have no duplicate `:param` names, and have at most 8 `:param` segments.
+/// - Literal `c.param("name")` calls inside a route handler are checked against the route's `:param`
+///   segments at compile time.
+/// - `@web.Table` structs must tag exactly one field with `@web.Key`.
+module web_emitter;
+
+import std.core.*;
+import std.emit as em;
+import std.emit.*;
+import std.string as str;
+
+struct WebKind : ModuleEmitter {}
+
+string[4] DENY = ["std.fs.*", "std.net.*", "std.process.*", "std.thread.*"];
+
+KindInfo info(WebKind* self) {
+    mut SubsetPolicy p = em.permissive();
+    p.allow_threads = false;
+    p.allow_c_import = false;
+    p.deny = DENY;
+    return KindInfo { mode: EmitMode.COnly, policy: p, prelude: "web" };
+}
+
+bool is_route_attr(string name) {
+    return name == "Get" || name == "Post" || name == "Put" || name == "Delete"
+        || name == "Page" || name == "Static" || name == "Ws";
+}
+
+Option<string> route_path(AttrIR[] attrs) {
+    for (a in attrs) {
+        if (is_route_attr(a.name)) {
+            for (arg in a.args) {
+                if (arg.field == "path") return some(arg.value);
+            }
+        }
+    }
+    return none();
+}
+
+struct ParamList {
+    string[8] names;
+    usize count;
+}
+
+bool has_param(ParamList* self, string name) {
+    for (i in 0..self.count) {
+        if (self.names[i] == name) return true;
+    }
+    return false;
+}
+
+void check_expr(ModuleIR* m, u32 eid, ParamList* params, mut EmitCtx* ec, u32 depth) {
+    if (depth > 64 || (eid as usize) >= m.exprs.len) return;
+    ExprIR* e = m.expr_at(eid);
+    u32 next = depth + 1;
+    match (e.kind) {
+        ExprKindIR.Call => {
+            // Method call `c.param("id")` on `web.Ctx`: check literal param name against route.
+            if (e.text == "param" && e.owner == "web" && e.args.len >= 2) {
+                u32 arg_id = e.args[1];
+                if ((arg_id as usize) < m.exprs.len) {
+                    ExprIR* arg = m.expr_at(arg_id);
+                    if (arg.kind == ExprKindIR.Str && !params.has_param(arg.text)) {
+                        string msg = string.format(
+                            ctx.temp,
+                            "route does not declare path parameter `:%.*s`",
+                            arg.text.len as int, arg.text.ptr
+                        );
+                        ec.error(arg.span, msg);
+                    }
+                }
+            }
+            for (a in e.args) {
+                if (a != eid) check_expr(m, a, params, ec, next);
+            }
+        };
+        ExprKindIR.Unary => { if (e.lhs != eid) check_expr(m, e.lhs, params, ec, next); };
+        ExprKindIR.AddrOf => { if (e.lhs != eid) check_expr(m, e.lhs, params, ec, next); };
+        ExprKindIR.Cast => { if (e.lhs != eid) check_expr(m, e.lhs, params, ec, next); };
+        ExprKindIR.Field => { if (e.lhs != eid) check_expr(m, e.lhs, params, ec, next); };
+        ExprKindIR.Binary => {
+            if (e.lhs != eid) check_expr(m, e.lhs, params, ec, next);
+            if (e.rhs != eid) check_expr(m, e.rhs, params, ec, next);
+        };
+        ExprKindIR.Assign => {
+            if (e.lhs != eid) check_expr(m, e.lhs, params, ec, next);
+            if (e.rhs != eid) check_expr(m, e.rhs, params, ec, next);
+        };
+        ExprKindIR.Index => {
+            if (e.lhs != eid) check_expr(m, e.lhs, params, ec, next);
+            if (e.rhs != eid) check_expr(m, e.rhs, params, ec, next);
+        };
+        ExprKindIR.Slice => {
+            if (e.lhs != eid) check_expr(m, e.lhs, params, ec, next);
+            if (e.rhs != eid) check_expr(m, e.rhs, params, ec, next);
+            if (e.extra != eid) check_expr(m, e.extra, params, ec, next);
+        };
+        ExprKindIR.StructLit => {
+            for (a in e.args) { if (a != eid) check_expr(m, a, params, ec, next); }
+        };
+        ExprKindIR.ArrayLit => {
+            for (a in e.args) { if (a != eid) check_expr(m, a, params, ec, next); }
+        };
+        else => {}
+    }
+}
+
+void check_stmt(ModuleIR* m, i64 sid, ParamList* params, mut EmitCtx* ec, u32 depth) {
+    if (depth > 64 || sid < 0 || (sid as usize) >= m.stmts.len) return;
+    StmtIR* s = m.stmt_at(sid as u32);
+    u32 next = depth + 1;
+    if (s.expr >= 0) check_expr(m, s.expr as u32, params, ec, next);
+    if (s.expr2 >= 0) check_expr(m, s.expr2 as u32, params, ec, next);
+    if (s.body >= 0 && s.body != sid) check_stmt(m, s.body, params, ec, next);
+    if (s.other_stmt >= 0 && s.other_stmt != sid) check_stmt(m, s.other_stmt, params, ec, next);
+    for (child in s.stmts) {
+        if ((child as i64) != sid) check_stmt(m, child as i64, params, ec, next);
+    }
+    for (arm in s.arms) {
+        if ((arm.body as i64) != sid) check_stmt(m, arm.body as i64, params, ec, next);
+    }
+}
+
+void check(mut WebKind* self, ModuleIR* m, mut EmitCtx* ec) {
+    // 1. Disallow mutable globals in web modules.
+    for (g in m.globals) {
+        if (g.mutable) {
+            ec.error(g.span, "web modules cannot declare mutable globals; store state in a @web.Table or web.Ctx");
+        }
+    }
+
+    // 2. Check @web.Table structs have exactly one @web.Key field.
+    for (s in m.structs) {
+        mut bool is_table = false;
+        for (a in s.attrs) {
+            if (a.name == "Table") is_table = true;
+        }
+        if (is_table) {
+            mut usize key_count = 0;
+            for (f in s.fields) {
+                for (fa in f.attrs) {
+                    if (fa.name == "Key") key_count += 1;
+                }
+            }
+            if (key_count == 0) {
+                ec.error(s.span, "@web.Table struct must tag one field with @web.Key");
+            } else if (key_count > 1) {
+                ec.error(s.span, "@web.Table struct may tag at most one field with @web.Key");
+            }
+        }
+    }
+
+    // 3. Check route paths and literal `c.param("...")` calls inside handlers.
+    for (f in m.funcs) {
+        Option<string> p_opt = route_path(f.attrs);
+        if (p_opt.is_none()) continue;
+        string path = p_opt.unwrap();
+        if (path.len == 0 || path[0] != '/') {
+            ec.error(f.span, "route path must start with `/`");
+            continue;
+        }
+        mut ParamList params = ParamList {};
+        mut str.SplitIter it = str.split(path, "/");
+        while (true) {
+            Option<string> seg_opt = it.next();
+            if (seg_opt.is_none()) break;
+            string seg = seg_opt.unwrap();
+            if (seg.len > 1 && seg[0] == ':') {
+                string pname = str.slice(seg, 1, seg.len);
+                if (params.has_param(pname)) {
+                    ec.error(f.span, "duplicate path parameter in route");
+                } else if (params.count >= 8) {
+                    ec.error(f.span, "route declares more than 8 path parameters");
+                } else {
+                    params.names[params.count] = pname;
+                    params.count += 1;
+                }
+            }
+        }
+        if (f.body >= 0) {
+            check_stmt(m, f.body, &params, ec, 0);
+        }
+    }
+}
+
+void emit(mut WebKind* self, ModuleIR* m, mut EmitCtx* ec) {}
+
+int main() {
+    mut WebKind k = WebKind {};
+    return em.run(&mut k);
+}

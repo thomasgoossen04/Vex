@@ -1,0 +1,265 @@
+/// Live queries: push table changes to subscribers over Server-Sent Events, driven directly by each
+/// replica's Raft apply stream.
+///
+/// Every committed mutation (plain puts/deletes and the writes of a validated `c.tx`) lands in the
+/// replica's change feed (`kv_store.PersistentRaftKv.changes`) in log order. A handler returns
+/// `c.subscribe(Table<T>)`: the server then keeps that connection open, and the node's event loop
+/// calls `Hub.pump` so each new change is streamed as
+///
+/// ```text
+/// id: 42
+/// event: change
+/// data: {"seq":42,"table":"wishes","key":"w1","deleted":false,"value":"<base64 std.pack row>"}
+/// ```
+///
+/// Because the feed is the apply stream, a subscriber sees exactly the changes that committed on a
+/// quorum, in the same order on every node, no matter which node it is connected to. Clients
+/// reconnect with `Last-Event-ID` (`Subscription.cursor`) and resume without gaps as long as the
+/// change is still within `CHANGE_BACKLOG`.
+///
+/// ```vex
+/// import web.kv_store;
+/// import web.livequery;
+///
+/// test "a subscription sees only newer changes of its table" {
+///     mut kv_store.PersistentRaftKv rkv = kv_store.PersistentRaftKv.open_memory(ctx.allocator, 1, 1, 3, 1).unwrap();
+///     defer rkv.close();
+///     mut livequery.Subscription sub = livequery.subscribe(&rkv, "wishes", false);
+///     assert_eq(sub.table, "wishes");
+/// }
+/// ```
+module web.livequery;
+
+import std.collections.list as lst;
+import std.collections.list.List;
+import std.core.*;
+import std.encoding.base64;
+import std.fmt;
+import std.io;
+import std.mem.Allocator;
+import std.mem.arena_allocator.ArenaAllocator;
+import std.net;
+import std.string as str;
+import std.string.builder;
+import std.string.builder.StringBuilder;
+import web;
+import web.kv_store;
+
+/// A subscriber's position in one table's change stream.
+pub struct Subscription {
+    pub string table;
+    /// Sequence number of the last change delivered.
+    pub u64 cursor;
+}
+
+/// Starts a subscription to `table`. With `replay` the retained backlog is delivered first;
+/// otherwise only changes applied after this call are.
+pub Subscription subscribe(kv_store.PersistentRaftKv* rkv, string table, bool replay) {
+    mut u64 start = rkv.change_seq;
+    if (replay) start = 0;
+    return Subscription { table: table, cursor: start };
+}
+
+/// Resumes a subscription from a client's `Last-Event-ID`.
+pub Subscription resume(string table, u64 last_event_id) {
+    return Subscription { table: table, cursor: last_event_id };
+}
+
+void json_str(mut StringBuilder* sb, string s) {
+    _ = sb.append_byte('"');
+    for (c in str.as_bytes(s)) {
+        if (c == '"' || c == '\\') {
+            _ = sb.append_byte('\\');
+            _ = sb.append_byte(c);
+        } else if (c < 0x20) {
+            _ = sb.append_byte(' ');
+        } else {
+            _ = sb.append_byte(c);
+        }
+    }
+    _ = sb.append_byte('"');
+}
+
+/// Formats one change as an SSE `change` event.
+pub string format_event(mut Allocator alloc, kv_store.Change* c) {
+    mut StringBuilder sb = builder.create(alloc);
+    _ = fmt.write(&mut sb, "id: {}\nevent: change\ndata: {{\"seq\":{},\"table\":", [fmt.u(c.seq), fmt.u(c.seq)]);
+    json_str(&mut sb, c.table);
+    _ = sb.append(",\"key\":");
+    json_str(&mut sb, str.from_bytes(c.key));
+    _ = sb.append(",\"deleted\":");
+    if (c.is_delete) { _ = sb.append("true"); } else { _ = sb.append("false"); }
+    _ = sb.append(",\"value\":");
+    string b64 = base64.encode_alloc(alloc, c.value, base64.Variant.Standard).expect("oom");
+    json_str(&mut sb, b64);
+    _ = sb.append("}\n\n");
+    return sb.finish();
+}
+
+/// Returns the SSE text for every change since the subscription's cursor (`""` when none) and
+/// advances the cursor.
+pub Result<string, kv_store.KvStoreError> poll(
+    mut Subscription* sub,
+    kv_store.PersistentRaftKv* rkv,
+    mut Allocator alloc
+) {
+    kv_store.Change[] fresh = try kv_store.changes_since(rkv, sub.cursor, sub.table, alloc);
+    if (fresh.len == 0) return ok("");
+    mut StringBuilder sb = builder.create(alloc);
+    for (c in fresh) {
+        string ev = format_event(alloc, &c);
+        _ = sb.append(ev);
+        sub.cursor = c.seq;
+    }
+    // Skip past changes of other tables too so the cursor never rescans them.
+    if (rkv.change_seq > sub.cursor) {
+        mut bool pending_for_us = false;
+        for (c in rkv.changes.items()) {
+            if (c.seq > sub.cursor && c.table == sub.table) { pending_for_us = true; break; }
+        }
+        if (!pending_for_us) sub.cursor = rkv.change_seq;
+    }
+    return ok(sb.finish());
+}
+
+/// Header carried by a `c.subscribe` response so the node knows to keep the connection open.
+pub string SUBSCRIBE_HEADER = "X-Vex-Subscribe";
+
+/// Builds the response for a live-query endpoint: `text/event-stream`, never cached, tagged with the
+/// table to stream. The node's server turns this into a held connection (see `Hub.adopt`).
+pub web.Resp subscribe_response(string table_name) {
+    return web.Resp { status: 200, content_type: "text/event-stream", body: "" }
+        .with_header("Cache-Control", "no-cache")
+        .with_header(SUBSCRIBE_HEADER, table_name);
+}
+
+/// Returns the table named by a subscribe response, if `r` is one.
+pub Option<string> subscribed_table(web.Resp* r) {
+    for (i in 0..r.header_count) {
+        if (r.headers[i].name == SUBSCRIBE_HEADER) return some(r.headers[i].value);
+    }
+    return none<string>();
+}
+
+/// One held SSE connection.
+struct Client {
+    net.TcpStream stream;
+    Subscription sub;
+}
+
+/// The set of held live-query connections of a node.
+pub struct Hub {
+    List<Client> clients;
+    mut Allocator alloc;
+}
+
+/// Creates an empty hub.
+pub Hub create(mut Allocator alloc) {
+    return Hub { clients: lst.create<Client>(alloc), alloc: alloc };
+}
+
+/// Number of connected subscribers.
+pub usize len(Hub* self) {
+    return self.clients.len();
+}
+
+/// Closes every subscriber and frees the hub.
+pub void destroy(mut Hub* self) {
+    mut Client[] cs = self.clients.items_mut();
+    for (mut c* in cs) { c.stream.close(); }
+    self.clients.destroy();
+}
+
+/// Takes ownership of `stream`: writes the SSE response head and streams `sub`'s changes from now on.
+/// `table` and the stream must stay valid; the hub closes the stream when the client goes away.
+pub Status<io.IoError> adopt(mut Hub* self, net.TcpStream stream, Subscription sub) {
+    mut net.TcpStream s = stream;
+    _ = s.set_nodelay(true);
+    Status<io.IoError> head = io.write_str(
+        &mut s,
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n: connected\n\n"
+    );
+    if (head.is_err()) {
+        s.close();
+        return head;
+    }
+    _ = self.clients.push(Client { stream: s, sub: sub });
+    return Status.Ok;
+}
+
+/// Streams every subscriber's new changes; drops subscribers whose connection broke. Call from the
+/// node's event loop after applying committed entries.
+pub void pump(mut Hub* self, kv_store.PersistentRaftKv* rkv) {
+    mut usize i = 0;
+    while (i < self.clients.len()) {
+        mut ArenaAllocator arena = ArenaAllocator { child: self.alloc };
+        defer arena.destroy();
+        mut bool drop = false;
+        mut Subscription sub = self.clients.items()[i].sub;
+        Result<string, kv_store.KvStoreError> text = poll(&mut sub, rkv, &mut arena);
+        if (text.is_err()) {
+            drop = true;
+        } else if (text.unwrap().len > 0) {
+            Status<io.IoError> w = io.write_str(&mut self.clients.items_mut()[i].stream, text.unwrap());
+            if (w.is_err()) drop = true;
+            self.clients.items_mut()[i].sub = sub;
+        }
+        if (drop) {
+            self.clients.items_mut()[i].stream.close();
+            _ = self.clients.remove(i);
+        } else {
+            i += 1;
+        }
+    }
+}
+
+// ----- tests -----
+
+test "changes stream in apply order, only for the subscribed table, and resume from a cursor" {
+    mut kv_store.PersistentRaftKv rkv = kv_store.PersistentRaftKv.open_memory(ctx.allocator, 1, 1, 3, 1).unwrap();
+    defer rkv.close();
+    // Single node: elect itself.
+    for (_ in 0..8 as u32) { _ = rkv.tick(); }
+    mut Subscription live = subscribe(&rkv, "wishes", false);
+    mut Subscription other = subscribe(&rkv, "other", false);
+
+    _ = rkv.put("wishes", str.as_bytes("w1"), str.as_bytes("moon")).unwrap();
+    _ = rkv.put("other", str.as_bytes("o1"), str.as_bytes("x")).unwrap();
+    _ = rkv.put("wishes", str.as_bytes("w2"), str.as_bytes("sun")).unwrap();
+    _ = rkv.del("wishes", str.as_bytes("w1")).unwrap();
+    _ = rkv.apply_committed().unwrap();
+
+    mut ArenaAllocator arena = ArenaAllocator { child: ctx.allocator };
+    defer arena.destroy();
+    string text = poll(&mut live, &rkv, &mut arena).unwrap();
+    assert(str.contains(text, "\"key\":\"w1\",\"deleted\":false"));
+    assert(str.contains(text, "\"key\":\"w2\""));
+    assert(str.contains(text, "\"deleted\":true"));
+    assert(!str.contains(text, "o1"));
+    // Order: w1 put before w2 put before w1 delete.
+    Option<usize> p1 = str.find(text, "\"key\":\"w1\",\"deleted\":false");
+    Option<usize> p2 = str.find(text, "\"key\":\"w2\"");
+    assert(p1.unwrap() < p2.unwrap());
+    // Polling again yields nothing new.
+    string again = poll(&mut live, &rkv, &mut arena).unwrap();
+    assert_eq(again.len, 0 as usize);
+
+    // The other subscriber saw only its own table.
+    string other_text = poll(&mut other, &rkv, &mut arena).unwrap();
+    assert(str.contains(other_text, "o1"));
+    assert(!str.contains(other_text, "w2"));
+
+    // A reconnecting client resumes after the first change of the table (Last-Event-ID).
+    mut Subscription resumed = resume("wishes", 1);
+    string tail = poll(&mut resumed, &rkv, &mut arena).unwrap();
+    assert(!str.contains(tail, "\"key\":\"w1\",\"deleted\":false"));
+    assert(str.contains(tail, "w2"));
+}
+
+test "subscribe responses carry the table name for the server to hold open" {
+    web.Resp r = subscribe_response("wishes");
+    assert_eq(r.content_type, "text/event-stream");
+    assert_eq(subscribed_table(&r).unwrap(), "wishes");
+    web.Resp plain = web.text("hi");
+    assert(subscribed_table(&plain).is_none());
+}

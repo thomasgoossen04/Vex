@@ -1,5 +1,6 @@
 /target
 /pkgs/*/target
+/pkgs/**/target
 /examples/*/target
 /std/target
 /hello

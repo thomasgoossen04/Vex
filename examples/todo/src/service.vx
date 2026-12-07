@@ -1,0 +1,228 @@
+/// Fullstack todo service written as a `web module`:
+/// - Compiler-enforced single-threaded, no mutable globals, no direct fs/net/thread I/O.
+/// - `web` prelude is auto-imported by the `web` module kind.
+/// - Handlers read and write through `c.tx`; the host commits and retries on conflict.
+/// - Compile-time verification of route `:param` usage and `@web.Table` `@web.Key` fields.
+web module service;
+
+import std.core.*;
+import std.crypto.ed25519;
+import std.encoding.base64;
+import std.http;
+import std.mem.arena_allocator.ArenaAllocator;
+import std.string as str;
+import web.auth;
+import web.jwks;
+import web.mw;
+import web.oidc;
+import web.page;
+import web.table;
+
+@web.Table(consistency: web.Consistency.Strong, name: "todos")
+pub struct Todo {
+    @web.Key pub u64 id;
+    pub string title;
+    pub bool done;
+}
+
+struct CreateTodo {
+    string title;
+}
+
+struct TodoList {
+    Todo[] items;
+}
+
+table.Table<Todo> TODOS = table.Table<Todo> { name: "todos" };
+
+@web.Middleware("request_id", weight: 1, global: true)
+web.Flow req_id(mut web.Ctx* c) {
+    return mw.request_id(c);
+}
+
+@web.Middleware("security", weight: 5, global: true)
+web.Flow sec_headers(mut web.Ctx* c) {
+    return mw.security_headers(c);
+}
+
+@web.Page("/")
+web.Resp home(mut web.Ctx* c) {
+    if (mut table.Tx* tx = c.tx) {
+        Todo[] items = tx.list(TODOS) catch return web.status(500);
+        TodoList state = TodoList { items: items };
+        string body = string.format(ctx.temp, "<h1>Vex Todos (%zu)</h1>", items.len);
+        return page.render_with_state<TodoList>(c, "Vex Todos", "", body, &state, "/client.js")
+            catch return web.status(500);
+    }
+    return web.status(500);
+}
+
+@web.Get("/api/todos")
+web.Resp list_todos(mut web.Ctx* c) {
+    if (mut table.Tx* tx = c.tx) {
+        Todo[] items = tx.list(TODOS) catch return web.status(500);
+        TodoList out = TodoList { items: items };
+        return c.json_resp<TodoList>(&out);
+    }
+    return web.status(500);
+}
+
+@web.Post("/api/todos")
+web.Resp add_todo(mut web.Ctx* c) {
+    CreateTodo req = c.json_body<CreateTodo>() catch return web.status(400);
+    if (mut table.Tx* tx = c.tx) {
+        Todo[] existing = tx.list(TODOS) catch return web.status(500);
+        u64 next_id = (existing.len as u64) + 1;
+        Todo item = Todo { id: next_id, title: req.title, done: false };
+        tx.put_u64(TODOS, next_id, &item) catch return web.status(500);
+        return c.json_resp<Todo>(&item).with_status(201);
+    }
+    return web.status(500);
+}
+
+@web.Get("/api/todos/:id")
+web.Resp get_todo(mut web.Ctx* c) {
+    string raw_id = c.param("id") ?? "";
+    u64 id = str.parse_u64(raw_id, 10) catch return web.status(400);
+    if (mut table.Tx* tx = c.tx) {
+        Option<Todo> got = tx.get_u64(TODOS, id) catch return web.status(500);
+        if (got.is_none()) return web.status(404);
+        Todo item = got.unwrap();
+        return c.json_resp<Todo>(&item);
+    }
+    return web.status(500);
+}
+
+@web.Delete("/api/todos/:id")
+web.Resp delete_todo(mut web.Ctx* c) {
+    string raw_id = c.param("id") ?? "";
+    u64 id = str.parse_u64(raw_id, 10) catch return web.status(400);
+    if (mut table.Tx* tx = c.tx) {
+        tx.del_u64(TODOS, id) catch return web.status(500);
+        return web.status(204);
+    }
+    return web.status(500);
+}
+
+string MOCK_IDP_DISCOVERY = "{\"issuer\":\"https://idp.example.test\",\"authorization_endpoint\":\"https://idp.example.test/authorize\",\"token_endpoint\":\"https://idp.example.test/oauth/token\",\"jwks_uri\":\"https://idp.example.test/.well-known/jwks.json\"}";
+
+@web.Get("/auth/login")
+web.Resp auth_login(mut web.Ctx* c) {
+    oidc.DiscoveryDoc doc = oidc.parse_discovery(c.alloc, MOCK_IDP_DISCOVERY)
+        catch return web.status(500);
+    string verifier = oidc.pkce_verifier(c.alloc);
+    string challenge = oidc.pkce_challenge_s256(c.alloc, verifier);
+    string state = auth.generate_opaque_token(c.alloc, 16);
+    oidc.AuthorizeParams params = oidc.AuthorizeParams {
+        authorization_endpoint: doc.authorization_endpoint,
+        client_id: "vex-todo-app",
+        redirect_uri: "https://todo.example.test/auth/callback",
+        scope: "openid profile todos:write",
+        state: state,
+        nonce: "n-1",
+        code_challenge: challenge,
+    };
+    string url = oidc.authorize_url(c.alloc, &params);
+    return web.status(302).with_header("Location", url);
+}
+
+test "oidc login discovery pkce and eddsa jwt guard" {
+    mut ArenaAllocator arena = ArenaAllocator { child: ctx.allocator };
+    defer arena.destroy();
+
+    // 1. Parse mock IdP discovery document and verify /auth/login issues PKCE S256 redirect.
+    oidc.DiscoveryDoc doc = oidc.parse_discovery(&mut arena, MOCK_IDP_DISCOVERY).unwrap();
+    assert_eq(doc.issuer, "https://idp.example.test");
+    assert_eq(doc.authorization_endpoint, "https://idp.example.test/authorize");
+
+    mut table.Store store = table.open_memory(ctx.allocator).expect("open memory kv");
+    defer store.close();
+    mut web.Header[1] empty;
+    web.Resp login_resp = web.handle_with_store(
+        &mut store,
+        http.Method.Get,
+        "/auth/login",
+        "",
+        empty[0..0],
+        &mut arena
+    );
+    assert_eq(login_resp.status, 302 as u16);
+    mut string loc = "";
+    for (i in 0..login_resp.header_count) {
+        if (str.eq_ignore_ascii_case(login_resp.headers[i].name, "location")) {
+            loc = login_resp.headers[i].value;
+        }
+    }
+    assert(str.starts_with(loc, "https://idp.example.test/authorize?"));
+    assert(str.contains(loc, "code_challenge_method=S256"));
+    assert(str.contains(loc, "client_id=vex-todo-app"));
+
+    // 2. PKCE S256 verifier/challenge round-trip.
+    string verifier = oidc.pkce_verifier(&mut arena);
+    string challenge = oidc.pkce_challenge_s256(&mut arena, verifier);
+    bool pkce_ok = oidc.pkce_verify_s256(&mut arena, verifier, challenge);
+    assert(pkce_ok);
+    bool pkce_bad = oidc.pkce_verify_s256(&mut arena, "wrong-verifier-value-that-is-at-least-43-chars-long", challenge);
+    assert(!pkce_bad);
+
+    // 3. Mock IdP signs an EdDSA JWT, published via JWKS, and verified by jwt_bearer_guard_eddsa.
+    mut u8[32] seed = [];
+    for (i in 0..32 as usize) { seed[i] = (i + 19) as u8; }
+    ed25519.KeyPair kp = ed25519.from_seed(seed);
+    string x_b64 = base64.encode_alloc(&mut arena, kp.public[0..32], base64.Variant.UrlSafeNoPad).unwrap();
+    string jwks_json = string.format(
+        ctx.temp,
+        "{\"keys\":[{\"kty\":\"OKP\",\"crv\":\"Ed25519\",\"kid\":\"idp-k1\",\"alg\":\"EdDSA\",\"x\":\"%.*s\"}]}",
+        x_b64.len as int, x_b64.ptr
+    );
+    jwks.JwksCache cache = jwks.parse_jwks(&mut arena, jwks_json, 1000, 3600, 60).unwrap();
+
+    auth.JwtClaims claims = auth.JwtClaims {
+        sub: "alice",
+        iss: doc.issuer,
+        aud: "vex-todo-app",
+        exp: 2000,
+        nbf: 900,
+        iat: 1000,
+        scope: "todos:read todos:write",
+        role: "member",
+    };
+    string id_token = auth.jwt_sign_eddsa_kid(&mut arena, &claims, kp.secret, "idp-k1").unwrap();
+    auth.JwtVerifyOpts opts = auth.JwtVerifyOpts {
+        expected_iss: doc.issuer,
+        expected_aud: "vex-todo-app",
+        now_unix: 1100,
+        clock_skew_sec: 30,
+    };
+
+    // Verify via JWKS cache lookup
+    auth.JwtClaims verified = cache.verify_jwt_eddsa(&mut arena, id_token, &opts).unwrap();
+    assert_eq(verified.sub, "alice");
+
+    // Verify Bearer guard populates principal on valid token and blocks missing token
+    jwks.Jwk pub_jwk = cache.find_by_kid("idp-k1").unwrap();
+    string bearer = string.format(ctx.temp, "Bearer %.*s", id_token.len as int, id_token.ptr);
+    mut web.Ctx authed_ctx = web.Ctx {
+        method: http.Method.Get,
+        path: "/api/todos",
+        alloc: &mut arena,
+    };
+    authed_ctx.req_headers[0] = web.Header { name: "Authorization", value: bearer };
+    authed_ctx.req_header_count = 1;
+    web.Flow allowed = auth.jwt_bearer_guard_eddsa(&mut authed_ctx, pub_jwk.ed25519_pub, &opts);
+    assert_eq(allowed, web.Flow.Next);
+    Option<web.Principal> p_opt = authed_ctx.principal();
+    assert(p_opt.is_some());
+    web.Principal p = p_opt.unwrap();
+    assert(p.authenticated);
+    assert_eq(p.subject, "alice");
+
+    mut web.Ctx anon_ctx = web.Ctx {
+        method: http.Method.Get,
+        path: "/api/todos",
+        alloc: &mut arena,
+    };
+    web.Flow blocked = auth.jwt_bearer_guard_eddsa(&mut anon_ctx, pub_jwk.ed25519_pub, &opts);
+    assert_eq(blocked, web.Flow.Stop);
+    assert_eq(anon_ctx.response.status, 401 as u16);
+}

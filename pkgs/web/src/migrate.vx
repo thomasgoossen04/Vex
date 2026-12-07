@@ -1,0 +1,194 @@
+/// Schema migrations (`web.migrate`): collects `@web.Migrate(version)` functions at compile time,
+/// orders them by version ascending, and executes each pending migration exactly once while
+/// advancing `schema_version` atomically in a `std.kv.Db` (`__web_migrations` table).
+module web.migrate;
+
+import std.collections.list as lst;
+import std.collections.list.List;
+import std.core.*;
+import std.kv;
+import std.kv.Db;
+import std.sort;
+import web;
+
+/// Internal `std.kv` table storing migration metadata (`"schema_version"`).
+pub string MIGRATIONS_TABLE = "__web_migrations";
+/// Key inside `MIGRATIONS_TABLE` holding the highest applied schema version.
+pub string SCHEMA_VERSION_KEY = "schema_version";
+
+/// Errors returned by migration runner operations.
+pub enum MigrateError {
+    Storage,
+    DuplicateVersion,
+    OutOfMemory,
+}
+
+/// One registered migration step: its monotonic version number and callback function.
+pub struct MigrationStep {
+    pub u32 version;
+    pub fn() -> void func;
+}
+
+bool step_less(MigrationStep* a, MigrationStep* b) {
+    return a.version < b.version;
+}
+
+/// Returns the current applied schema version recorded in `db` (`0` if no migrations have run).
+pub Result<u32, MigrateError> current_version(Db* db) {
+    mut kv.ReadTxn r = db.begin_read() catch return err(MigrateError.Storage);
+    defer r.end();
+    var meta = r.table(kv.define<string, u64>(MIGRATIONS_TABLE, kv.string_codec(), kv.u64_codec())) catch (e) {
+        match (e) {
+            kv.KvError.TableNotFound => return ok(0 as u32);
+            else => return err(MigrateError.Storage);
+        }
+    };
+    Option<u64> v = r.get(meta, SCHEMA_VERSION_KEY) catch return err(MigrateError.Storage);
+    return ok((v ?? 0) as u32);
+}
+
+/// Persists `version` atomically into `__web_migrations["schema_version"]`.
+Status<MigrateError> record_version(mut Db* db, u32 version) {
+    mut kv.WriteTxn tx = db.begin_write() catch return Status.Err { error: MigrateError.Storage };
+    defer tx.abort();
+    var meta = tx.open_table(kv.define<string, u64>(MIGRATIONS_TABLE, kv.string_codec(), kv.u64_codec()))
+        catch return Status.Err { error: MigrateError.Storage };
+    tx.put(meta, SCHEMA_VERSION_KEY, version as u64)
+        catch return Status.Err { error: MigrateError.Storage };
+    tx.commit() catch return Status.Err { error: MigrateError.Storage };
+    return Status.Ok;
+}
+
+/// Sorts `steps` by `version` ascending and runs every step whose version is strictly greater
+/// than `current_version(db)`, advancing `schema_version` atomically after each step.
+///
+/// Returns the number of migrations executed. Re-running when up to date executes `0` steps.
+pub Result<usize, MigrateError> run_steps(mut Db* db, MigrationStep[] steps) {
+    if (steps.len == 0) return ok(0 as usize);
+
+    mut List<MigrationStep> ordered = lst.with_capacity<MigrationStep>(ctx.allocator, steps.len)
+        catch return err(MigrateError.OutOfMemory);
+    defer ordered.destroy();
+    for (s in steps) {
+        ordered.push(s) catch return err(MigrateError.OutOfMemory);
+    }
+    sort.sort_by<MigrationStep>(ordered.items_mut(), step_less);
+
+    MigrationStep[] sorted = ordered.items();
+    for (i in 1..sorted.len) {
+        if (sorted[i].version == sorted[i - 1].version) {
+            return err(MigrateError.DuplicateVersion);
+        }
+    }
+
+    mut u32 cur = try current_version(db);
+    mut usize ran = 0;
+    for (step in sorted) {
+        if (step.version <= cur) continue;
+        step.func();
+        try record_version(db, step.version);
+        cur = step.version;
+        ran += 1;
+    }
+    return ok(ran);
+}
+
+/// Collects all `@web.Migrate(version)` functions in the program, sorts them by `version`
+/// ascending, and runs each pending migration exactly once in version order.
+///
+/// Returns the number of migrations executed (`0` when already up to date).
+pub Result<usize, MigrateError> run_pending(mut Db* db) {
+    mut List<MigrationStep> steps = lst.create<MigrationStep>(ctx.allocator);
+    defer steps.destroy();
+    for (m in @collect(web.Migrate)) {
+        steps.push(MigrationStep {
+            version: m.attr.version,
+            func: m.func,
+        }) catch return err(MigrateError.OutOfMemory);
+    }
+    return run_steps(db, steps.items());
+}
+
+// ===== Tests =====
+
+mut u32[8] test_mig_order;
+mut usize test_mig_count = 0;
+
+void reset_test_mig_log() {
+    test_mig_count = 0;
+}
+
+void test_mig_v3() {
+    test_mig_order[test_mig_count] = 3;
+    test_mig_count += 1;
+}
+
+void test_mig_v1() {
+    test_mig_order[test_mig_count] = 1;
+    test_mig_count += 1;
+}
+
+void test_mig_v2() {
+    test_mig_order[test_mig_count] = 2;
+    test_mig_count += 1;
+}
+
+void extra_mig_v4() {
+    test_mig_order[test_mig_count] = 4;
+    test_mig_count += 1;
+}
+
+test "migrate runs steps once in ascending version order and is idempotent" {
+    reset_test_mig_log();
+    mut Db db = kv.open_memory(ctx.allocator, kv.default_options()).unwrap();
+    defer db.close();
+
+    assert_eq(current_version(&db).unwrap(), 0 as u32);
+    // `@collect(web.Migrate)` with no registered migrations is a clean no-op.
+    usize pending_none = run_pending(&mut db).unwrap();
+    assert_eq(pending_none, 0 as usize);
+
+    MigrationStep[3] unordered = [
+        MigrationStep { version: 3, func: test_mig_v3 },
+        MigrationStep { version: 1, func: test_mig_v1 },
+        MigrationStep { version: 2, func: test_mig_v2 },
+    ];
+    usize first_run = run_steps(&mut db, unordered).unwrap();
+    assert_eq(first_run, 3 as usize);
+    assert_eq(current_version(&db).unwrap(), 3 as u32);
+    assert_eq(test_mig_count, 3 as usize);
+    assert_eq(test_mig_order[0], 1 as u32);
+    assert_eq(test_mig_order[1], 2 as u32);
+    assert_eq(test_mig_order[2], 3 as u32);
+
+    // Re-running is idempotent: 0 migrations run and version stays at 3.
+    usize second_run = run_steps(&mut db, unordered).unwrap();
+    assert_eq(second_run, 0 as usize);
+    assert_eq(current_version(&db).unwrap(), 3 as u32);
+    assert_eq(test_mig_count, 3 as usize);
+
+    // Adding a higher version only executes the new migration.
+    MigrationStep[2] more = [
+        MigrationStep { version: 2, func: test_mig_v2 },
+        MigrationStep { version: 4, func: extra_mig_v4 },
+    ];
+    usize third_run = run_steps(&mut db, more).unwrap();
+    assert_eq(third_run, 1 as usize);
+    assert_eq(current_version(&db).unwrap(), 4 as u32);
+    assert_eq(test_mig_count, 4 as usize);
+    assert_eq(test_mig_order[3], 4 as u32);
+}
+
+test "migrate rejects duplicate migration versions" {
+    mut Db db = kv.open_memory(ctx.allocator, kv.default_options()).unwrap();
+    defer db.close();
+
+    MigrationStep[2] dup = [
+        MigrationStep { version: 1, func: test_mig_v1 },
+        MigrationStep { version: 1, func: test_mig_v2 },
+    ];
+    Result<usize, MigrateError> res = run_steps(&mut db, dup);
+    assert(res.is_err(), "duplicate version must fail");
+    assert_eq(res.unwrap_err(), MigrateError.DuplicateVersion);
+    assert_eq(current_version(&db).unwrap(), 0 as u32);
+}

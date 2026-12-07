@@ -1,0 +1,118 @@
+/// SSR (`@web.Page`) and static (`@web.Static`) HTML page rendering with `std.pack` state hydration.
+///
+/// A page route builds HTML (either directly or via `ui.backend.web`) and calls `page.document` or
+/// `page.render_with_state<T>` to wrap it in an HTML5 document with a base64-encoded `std.pack`
+/// state blob (`<script id="__vex_state" type="application/vex-pack">`). A wasm32 client calls
+/// `page.decode_state<T>` to hydrate the exact same Vex struct without writing a JSON parser.
+module web.page;
+
+import std.core.*;
+import std.encoding.base64;
+import std.mem.Allocator;
+import std.pack;
+import std.string as str;
+import std.string.builder;
+import std.string.builder.StringBuilder;
+import web;
+
+/// Why page state encoding or decoding failed.
+pub enum PageError {
+    EncodeFailed,
+    DecodeFailed,
+    InvalidBase64,
+}
+
+/// Encodes `state` with `std.pack` and base64-encodes it for embedding in an SSR HTML document.
+pub Result<string, PageError> encode_state<T>(mut Allocator alloc, T* state) {
+    mut pack.Buffer buf = pack.buffer(alloc);
+    pack.encode<T>(&mut buf, state) catch return err(PageError.EncodeFailed);
+    string b64 = base64.encode_alloc(alloc, buf.view(), base64.Variant.Standard) catch return err(PageError.EncodeFailed);
+    return ok(b64);
+}
+
+/// Decodes a base64-encoded `std.pack` state blob back into `T` (used by wasm hydration and tests).
+pub Result<T, PageError> decode_state<T>(mut Allocator alloc, string b64) {
+    u8[] raw = base64.decode_alloc(alloc, b64, base64.Variant.Standard) catch return err(PageError.InvalidBase64);
+    mut T out;
+    pack.decode<T>(raw, &mut out, alloc) catch return err(PageError.DecodeFailed);
+    return ok(out);
+}
+
+void append_escaped(mut StringBuilder* sb, string s) {
+    for (i in 0..s.len) {
+        u8 ch = s[i];
+        if (ch == '&') { _ = sb.append("&amp;"); }
+        else if (ch == '<') { _ = sb.append("&lt;"); }
+        else if (ch == '>') { _ = sb.append("&gt;"); }
+        else if (ch == '"') { _ = sb.append("&quot;"); }
+        else { _ = sb.append_byte(ch); }
+    }
+}
+
+/// Builds a complete HTML5 document wrapping `body_html`, optional `head_extra` (CSS/meta),
+/// optional base64-encoded `state_b64`, and optional `wasm_script` URL.
+pub string document(
+    mut Allocator alloc,
+    string title,
+    string head_extra,
+    string body_html,
+    string state_b64,
+    string wasm_script
+) {
+    mut StringBuilder sb = builder.create(alloc);
+    _ = sb.append("<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n");
+    _ = sb.append("<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\n<title>");
+    append_escaped(&mut sb, title);
+    _ = sb.append("</title>\n");
+    if (head_extra.len > 0) {
+        _ = sb.append(head_extra);
+        _ = sb.append("\n");
+    }
+    _ = sb.append("</head>\n<body>\n");
+    _ = sb.append(body_html);
+    _ = sb.append("\n");
+    if (state_b64.len > 0) {
+        _ = sb.append("<script id=\"__vex_state\" type=\"application/vex-pack\">");
+        _ = sb.append(state_b64);
+        _ = sb.append("</script>\n");
+    }
+    if (wasm_script.len > 0) {
+        _ = sb.append("<script type=\"module\" src=\"");
+        append_escaped(&mut sb, wasm_script);
+        _ = sb.append("\"></script>\n");
+    }
+    _ = sb.append("</body>\n</html>\n");
+    return sb.finish();
+}
+
+/// Renders an SSR HTML response with an embedded `std.pack` state blob for hydration.
+pub Result<web.Resp, PageError> render_with_state<T>(
+    mut web.Ctx* c,
+    string title,
+    string head_extra,
+    string body_html,
+    T* state,
+    string wasm_script
+) {
+    string b64 = try encode_state<T>(c.alloc, state);
+    string html = document(c.alloc, title, head_extra, body_html, b64, wasm_script);
+    return ok(web.html(html));
+}
+
+/// Renders a static HTML response (`@web.Static`) with an immutable cache header.
+pub web.Resp static_html(mut web.Ctx* c, string title, string head_extra, string body_html) {
+    string html = document(c.alloc, title, head_extra, body_html, "", "");
+    return web.html(html).with_header("Cache-Control", "public, max-age=3600");
+}
+
+/// Extracts the base64 payload from `<script id="__vex_state" type="application/vex-pack">...</script>`.
+pub Option<string> extract_state_b64(string html) {
+    string open_tag = "<script id=\"__vex_state\" type=\"application/vex-pack\">";
+    Option<usize> start_opt = str.find(html, open_tag);
+    if (start_opt.is_none()) return none();
+    usize start = start_opt.unwrap() + open_tag.len;
+    string rest = str.slice(html, start, html.len);
+    Option<usize> end_opt = str.find(rest, "</script>");
+    if (end_opt.is_none()) return none();
+    return some(str.slice(rest, 0, end_opt.unwrap()));
+}

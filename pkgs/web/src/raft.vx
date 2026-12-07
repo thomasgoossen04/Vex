@@ -1,0 +1,639 @@
+/// Deterministic Raft consensus state machine (`web.raft`) for replicated `std.kv` tables and
+/// cluster control-plane state.
+///
+/// The core is pure state + message envelopes (no sockets or timers), so it runs identically over
+/// real transports in `vexd` and under deterministic simulated networks (partitions, message loss,
+/// restarts) in tests.
+module web.raft;
+
+import std.bytes;
+import std.collections.list;
+import std.collections.list.List;
+import std.core.*;
+import std.mem;
+import std.mem.Allocator;
+
+/// Maximum number of nodes supported in a single Raft group.
+pub usize MAX_NODES = 9;
+
+/// Role of a Raft node in the current term.
+pub enum Role {
+    Follower,
+    Candidate,
+    Leader,
+}
+
+/// Errors returned by Raft client operations.
+pub enum RaftError {
+    NotLeader,
+    OutOfMemory,
+}
+
+/// One replicated log entry (1-based `index`; index 0 is the empty sentinel).
+pub struct LogEntry {
+    pub u64 term;
+    pub u64 index;
+    pub u8[] data;
+}
+
+/// Raft RPC payload exchanged between nodes.
+pub enum Msg {
+    RequestVote {
+        u64 term,
+        u32 candidate_id,
+        u64 last_log_index,
+        u64 last_log_term
+    },
+    RequestVoteResp {
+        u64 term,
+        bool vote_granted
+    },
+    AppendEntries {
+        u64 term,
+        u32 leader_id,
+        u64 prev_log_index,
+        u64 prev_log_term,
+        u64 leader_commit,
+        LogEntry[] entries
+    },
+    AppendEntriesResp {
+        u64 term,
+        bool success,
+        u64 match_index
+    },
+    InstallSnapshot {
+        u64 term,
+        u32 leader_id,
+        u64 last_included_index,
+        u64 last_included_term,
+        u8[] data
+    },
+    InstallSnapshotResp {
+        u64 term,
+        bool success,
+        u64 last_included_index
+    },
+}
+
+/// A pending linearizable read-index request tracked by the leader.
+pub struct PendingRead {
+    pub u64 id;
+    pub u64 read_index;
+    pub u64 term;
+    bool[9] acks;
+    pub bool confirmed;
+}
+
+/// Directed message envelope emitted by a `Node`.
+pub struct Envelope {
+    pub u32 from;
+    pub u32 to;
+    pub Msg msg;
+}
+
+/// A single Raft consensus node.
+pub struct Node {
+    pub u32 id;
+    pub u32 cluster_size;
+    pub u64 current_term;
+    /// `0` means no vote cast in `current_term`; node IDs are `1..=cluster_size`.
+    pub u32 voted_for;
+    pub Role role;
+    pub u32 leader_id;
+    pub List<LogEntry> log;
+    /// Last log index compacted into the latest snapshot (`0` if no snapshot exists).
+    pub u64 snapshot_index;
+    /// Term of the entry at `snapshot_index` (`0` if no snapshot exists).
+    pub u64 snapshot_term;
+    /// Latest serialized snapshot payload retained for lagging peers.
+    pub mut u8[] snapshot_data;
+    /// Set to `true` when an `InstallSnapshot` RPC installs a newer snapshot that the state
+    /// machine should restore.
+    pub bool pending_snapshot;
+    pub u64 commit_index;
+    pub u64 last_applied;
+    pub u64 election_timeout;
+    pub u64 heartbeat_interval;
+    pub u64 ticks_since_contact;
+    pub u64 ticks_since_heartbeat;
+    bool[9] votes;
+    u64[9] next_index;
+    u64[9] match_index;
+    u64 next_read_id;
+    pub List<PendingRead> pending_reads;
+    pub List<Envelope> outbox;
+    pub mut Allocator alloc;
+}
+
+/// Creates a follower node with 1-based `id` in a cluster of `cluster_size` nodes.
+pub Node Node.create(
+    mut Allocator alloc,
+    u32 id,
+    u32 cluster_size,
+    u64 election_timeout,
+    u64 heartbeat_interval
+) {
+    assert(id >= 1 && (id as usize) <= MAX_NODES, "raft: invalid node id");
+    assert(cluster_size >= 1 && (cluster_size as usize) <= MAX_NODES, "raft: invalid cluster size");
+    mut Node n = Node {
+        id: id,
+        cluster_size: cluster_size,
+        role: Role.Follower,
+        log: list.create<LogEntry>(alloc),
+        pending_reads: list.create<PendingRead>(alloc),
+        election_timeout: election_timeout,
+        heartbeat_interval: heartbeat_interval,
+        outbox: list.create<Envelope>(alloc),
+        alloc: alloc,
+    };
+    return n;
+}
+
+/// Releases buffers owned by `self`.
+pub void destroy(mut Node* self) {
+    if (self.snapshot_data.len > 0) {
+        mem.free_slice(self.alloc, self.snapshot_data);
+    }
+    self.log.destroy();
+    self.pending_reads.destroy();
+    self.outbox.destroy();
+}
+
+/// Returns the 1-based index of the last log entry (0 when empty and no snapshot).
+pub u64 last_log_index(Node* self) {
+    return self.snapshot_index + (self.log.len() as u64);
+}
+
+/// Returns the term of the last log entry (`snapshot_term` when log is empty).
+pub u64 last_log_term(Node* self) {
+    usize n = self.log.len();
+    if (n == 0) return self.snapshot_term;
+    return self.log.items()[n - 1].term;
+}
+
+/// Returns the term of the entry at 1-based `index` (0 for index 0, compacted entries, or out of bounds).
+pub u64 term_at(Node* self, u64 index) {
+    if (index == 0) return 0;
+    if (index == self.snapshot_index) return self.snapshot_term;
+    if (index < self.snapshot_index) return 0;
+    u64 offset = index - self.snapshot_index;
+    if ((offset as usize) > self.log.len()) return 0;
+    return self.log.items()[(offset - 1) as usize].term;
+}
+
+u32 quorum(Node* self) {
+    return (self.cluster_size / 2) + 1;
+}
+
+void send(mut Node* self, u32 to, Msg msg) {
+    _ = self.outbox.push(Envelope { from: self.id, to: to, msg: msg });
+}
+
+void become_follower(mut Node* self, u64 term) {
+    self.current_term = term;
+    self.role = Role.Follower;
+    self.voted_for = 0;
+    self.leader_id = 0;
+    self.ticks_since_contact = 0;
+    self.pending_reads.clear();
+}
+
+void start_election(mut Node* self) {
+    self.current_term += 1;
+    self.role = Role.Candidate;
+    self.voted_for = self.id;
+    self.leader_id = 0;
+    self.ticks_since_contact = 0;
+    self.pending_reads.clear();
+    for (i in 0..MAX_NODES) { self.votes[i] = false; }
+    self.votes[(self.id - 1) as usize] = true;
+
+    if (quorum(self) == 1) {
+        become_leader(self);
+        return;
+    }
+
+    u64 lli = self.last_log_index();
+    u64 llt = self.last_log_term();
+    for (peer in 1..(self.cluster_size + 1)) {
+        if (peer == self.id) continue;
+        send(self, peer, Msg.RequestVote {
+            term: self.current_term,
+            candidate_id: self.id,
+            last_log_index: lli,
+            last_log_term: llt,
+        });
+    }
+}
+
+void become_leader(mut Node* self) {
+    self.role = Role.Leader;
+    self.leader_id = self.id;
+    self.ticks_since_heartbeat = 0;
+    u64 next = self.last_log_index() + 1;
+    for (i in 0..MAX_NODES) {
+        self.next_index[i] = next;
+        self.match_index[i] = 0;
+    }
+    self.match_index[(self.id - 1) as usize] = self.last_log_index();
+    broadcast_append(self);
+}
+
+void send_append_to(mut Node* self, u32 peer) {
+    usize idx = (peer - 1) as usize;
+    u64 ni = self.next_index[idx];
+    if (self.snapshot_index > 0 && ni <= self.snapshot_index) {
+        send(self, peer, Msg.InstallSnapshot {
+            term: self.current_term,
+            leader_id: self.id,
+            last_included_index: self.snapshot_index,
+            last_included_term: self.snapshot_term,
+            data: self.snapshot_data,
+        });
+        return;
+    }
+    u64 prev_idx = if_gt_zero(ni);
+    u64 prev_term = self.term_at(prev_idx);
+    LogEntry[] all = self.log.items();
+    usize start = (prev_idx - self.snapshot_index) as usize;
+    LogEntry[] slice = all[start..all.len];
+    send(self, peer, Msg.AppendEntries {
+        term: self.current_term,
+        leader_id: self.id,
+        prev_log_index: prev_idx,
+        prev_log_term: prev_term,
+        leader_commit: self.commit_index,
+        entries: slice,
+    });
+}
+
+u64 if_gt_zero(u64 x) {
+    if (x > 0) return x - 1;
+    return 0;
+}
+
+void broadcast_append(mut Node* self) {
+    for (peer in 1..(self.cluster_size + 1)) {
+        if (peer == self.id) continue;
+        send_append_to(self, peer);
+    }
+}
+
+void advance_commit(mut Node* self) {
+    if (self.role != Role.Leader) return;
+    u64 last = self.last_log_index();
+    mut u64 n = last;
+    while (n > self.commit_index) {
+        if (self.term_at(n) == self.current_term) {
+            mut u32 count = 0;
+            for (peer in 1..(self.cluster_size + 1)) {
+                if (self.match_index[(peer - 1) as usize] >= n) {
+                    count += 1;
+                }
+            }
+            if (count >= quorum(self)) {
+                self.commit_index = n;
+                break;
+            }
+        }
+        n -= 1;
+    }
+}
+
+/// Advances the logical clock by one tick (triggers elections on followers/candidates and
+/// heartbeats on the leader).
+pub void tick(mut Node* self) {
+    if (self.role == Role.Leader) {
+        self.ticks_since_heartbeat += 1;
+        if (self.ticks_since_heartbeat >= self.heartbeat_interval) {
+            self.ticks_since_heartbeat = 0;
+            broadcast_append(self);
+        }
+        return;
+    }
+    self.ticks_since_contact += 1;
+    if (self.ticks_since_contact >= self.election_timeout) {
+        start_election(self);
+    }
+}
+
+mut u8[] copy_bytes_owned(mut Allocator alloc, u8[] src) {
+    if (src.len == 0) {
+        mut u8[] empty;
+        return empty;
+    }
+    mut u8[] dst = mem.alloc_slice<u8>(alloc, src.len).expect("raft: out of memory");
+    _ = bytes.copy(dst, src);
+    return dst;
+}
+
+void record_read_ack(mut Node* self, u32 peer) {
+    usize pidx = (peer - 1) as usize;
+    u32 q = quorum(self);
+    mut PendingRead[] reads = self.pending_reads.items_mut();
+    for (mut pr* in reads) {
+        if (pr.confirmed || pr.term != self.current_term) continue;
+        pr.acks[pidx] = true;
+        mut u32 count = 0;
+        for (i in 0..(self.cluster_size as usize)) {
+            if (pr.acks[i]) count += 1;
+        }
+        if (count >= q) {
+            pr.confirmed = true;
+        }
+    }
+}
+
+/// Drops log entries `<= up_to_index`, updates `snapshot_index` / `snapshot_term`, and stores
+/// `snapshot_data` so lagging peers receive `InstallSnapshot` automatically when
+/// `next_index <= snapshot_index`.
+pub void compact_log(mut Node* self, u64 up_to_index, u8[] snapshot_data) {
+    if (up_to_index <= self.snapshot_index || up_to_index > self.last_log_index()) return;
+    u64 snap_term = self.term_at(up_to_index);
+    usize drop_count = (up_to_index - self.snapshot_index) as usize;
+
+    mut List<LogEntry> kept = list.create<LogEntry>(self.alloc);
+    LogEntry[] cur = self.log.items();
+    for (i in drop_count..cur.len) {
+        _ = kept.push(cur[i]);
+    }
+    self.log.destroy();
+    self.log = kept;
+
+    if (self.snapshot_data.len > 0) {
+        mem.free_slice(self.alloc, self.snapshot_data);
+    }
+    self.snapshot_data = copy_bytes_owned(self.alloc, snapshot_data);
+    self.snapshot_index = up_to_index;
+    self.snapshot_term = snap_term;
+    if (self.commit_index < up_to_index) {
+        self.commit_index = up_to_index;
+    }
+    if (self.last_applied < up_to_index) {
+        self.last_applied = up_to_index;
+    }
+}
+
+/// Initiates a linearizable `.fresh` read-index barrier on the leader.
+///
+/// Records `self.commit_index`, broadcasts a heartbeat to confirm leadership with a quorum, and
+/// returns a `read_id` to poll with `is_read_ready`. Returns `RaftError.NotLeader` on non-leaders.
+pub Result<u64, RaftError> begin_read_index(mut Node* self) {
+    if (self.role != Role.Leader) return err(RaftError.NotLeader);
+    self.next_read_id += 1;
+    u64 rid = self.next_read_id;
+    mut PendingRead pr = PendingRead {
+        id: rid,
+        read_index: self.commit_index,
+        term: self.current_term,
+        confirmed: false,
+    };
+    pr.acks[(self.id - 1) as usize] = true;
+    if (quorum(self) == 1) {
+        pr.confirmed = true;
+    }
+    self.pending_reads.push(pr) catch return err(RaftError.OutOfMemory);
+    if (!pr.confirmed) {
+        broadcast_append(self);
+    }
+    return ok(rid);
+}
+
+/// Returns `true` when `read_id` has been confirmed by a quorum heartbeat in the current term
+/// and the local state machine has applied through `read_index`.
+pub bool is_read_ready(Node* self, u64 read_id) {
+    if (self.role != Role.Leader) return false;
+    for (pr in self.pending_reads.items()) {
+        if (pr.id == read_id) {
+            return pr.confirmed && pr.term == self.current_term && self.last_applied >= pr.read_index;
+        }
+    }
+    return false;
+}
+
+/// Proposes a new command on the leader. Returns the assigned 1-based log index, or `NotLeader`.
+pub Result<u64, RaftError> propose(mut Node* self, u8[] data) {
+    if (self.role != Role.Leader) return err(RaftError.NotLeader);
+    mut u8[] copy = mem.alloc_slice<u8>(self.alloc, data.len) catch return err(RaftError.OutOfMemory);
+    for (i in 0..data.len) { copy[i] = data[i]; }
+    u64 idx = self.last_log_index() + 1;
+    self.log.push(LogEntry { term: self.current_term, index: idx, data: copy })
+        catch return err(RaftError.OutOfMemory);
+    self.match_index[(self.id - 1) as usize] = idx;
+    advance_commit(self);
+    broadcast_append(self);
+    return ok(idx);
+}
+
+/// Processes one incoming `Envelope` and appends any replies to `self.outbox`.
+pub void step(mut Node* self, Envelope* env) {
+    match (&env.msg) {
+        Msg.RequestVote { term, candidate_id, last_log_index, last_log_term } => {
+            if (*term > self.current_term) {
+                become_follower(self, *term);
+            }
+            mut bool granted = false;
+            if (*term == self.current_term && (self.voted_for == 0 || self.voted_for == *candidate_id)) {
+                u64 my_llt = self.last_log_term();
+                u64 my_lli = self.last_log_index();
+                bool up_to_date = (*last_log_term > my_llt)
+                    || (*last_log_term == my_llt && *last_log_index >= my_lli);
+                if (up_to_date) {
+                    self.voted_for = *candidate_id;
+                    self.ticks_since_contact = 0;
+                    granted = true;
+                }
+            }
+            send(self, env.from, Msg.RequestVoteResp { term: self.current_term, vote_granted: granted });
+        };
+        Msg.RequestVoteResp { term, vote_granted } => {
+            if (*term > self.current_term) {
+                become_follower(self, *term);
+                return;
+            }
+            if (self.role != Role.Candidate || *term != self.current_term) return;
+            if (*vote_granted) {
+                self.votes[(env.from - 1) as usize] = true;
+                mut u32 tally = 0;
+                for (i in 0..(self.cluster_size as usize)) {
+                    if (self.votes[i]) tally += 1;
+                }
+                if (tally >= quorum(self)) {
+                    become_leader(self);
+                }
+            }
+        };
+        Msg.AppendEntries { term, leader_id, prev_log_index, prev_log_term, leader_commit, entries } => {
+            if (*term < self.current_term) {
+                send(self, env.from, Msg.AppendEntriesResp {
+                    term: self.current_term,
+                    success: false,
+                    match_index: 0,
+                });
+                return;
+            }
+            if (*term > self.current_term || self.role != Role.Follower) {
+                become_follower(self, *term);
+            }
+            self.leader_id = *leader_id;
+            self.ticks_since_contact = 0;
+
+            // Check log consistency at prev_log_index (entries <= snapshot_index are already committed).
+            if (*prev_log_index > 0 && *prev_log_index >= self.snapshot_index) {
+                if (*prev_log_index > self.last_log_index() || self.term_at(*prev_log_index) != *prev_log_term) {
+                    send(self, env.from, Msg.AppendEntriesResp {
+                        term: self.current_term,
+                        success: false,
+                        match_index: self.last_log_index(),
+                    });
+                    return;
+                }
+            }
+
+            // Truncate conflicting suffix and append new entries.
+            for (e in *entries) {
+                if (e.index <= self.snapshot_index) continue;
+                if (e.index <= self.last_log_index()) {
+                    if (self.term_at(e.index) != e.term) {
+                        while (self.last_log_index() >= e.index) {
+                            _ = self.log.pop();
+                        }
+                        mut u8[] copied = copy_bytes_owned(self.alloc, e.data);
+                        _ = self.log.push(LogEntry { term: e.term, index: e.index, data: copied });
+                    }
+                } else {
+                    mut u8[] copied = copy_bytes_owned(self.alloc, e.data);
+                    _ = self.log.push(LogEntry { term: e.term, index: e.index, data: copied });
+                }
+            }
+
+            if (*leader_commit > self.commit_index) {
+                u64 lli = self.last_log_index();
+                if (*leader_commit < lli) {
+                    self.commit_index = *leader_commit;
+                } else {
+                    self.commit_index = lli;
+                }
+            }
+
+            send(self, env.from, Msg.AppendEntriesResp {
+                term: self.current_term,
+                success: true,
+                match_index: self.last_log_index(),
+            });
+        };
+        Msg.AppendEntriesResp { term, success, match_index } => {
+            if (*term > self.current_term) {
+                become_follower(self, *term);
+                return;
+            }
+            if (self.role != Role.Leader || *term != self.current_term) return;
+            record_read_ack(self, env.from);
+            usize idx = (env.from - 1) as usize;
+            if (*success) {
+                if (*match_index > self.match_index[idx]) {
+                    self.match_index[idx] = *match_index;
+                }
+                self.next_index[idx] = self.match_index[idx] + 1;
+                advance_commit(self);
+            } else {
+                if (self.next_index[idx] > 1) {
+                    if (*match_index + 1 < self.next_index[idx]) {
+                        self.next_index[idx] = *match_index + 1;
+                    } else {
+                        self.next_index[idx] -= 1;
+                    }
+                }
+                send_append_to(self, env.from);
+            }
+        };
+        Msg.InstallSnapshot { term, leader_id, last_included_index, last_included_term, data } => {
+            if (*term < self.current_term) {
+                send(self, env.from, Msg.InstallSnapshotResp {
+                    term: self.current_term,
+                    success: false,
+                    last_included_index: self.snapshot_index,
+                });
+                return;
+            }
+            if (*term > self.current_term || self.role != Role.Follower) {
+                become_follower(self, *term);
+            }
+            self.leader_id = *leader_id;
+            self.ticks_since_contact = 0;
+
+            if (*last_included_index <= self.snapshot_index) {
+                send(self, env.from, Msg.InstallSnapshotResp {
+                    term: self.current_term,
+                    success: true,
+                    last_included_index: self.snapshot_index,
+                });
+                return;
+            }
+
+            // Retain any log suffix that matches the snapshot boundary; otherwise discard the log.
+            mut List<LogEntry> kept = list.create<LogEntry>(self.alloc);
+            if (*last_included_index < self.last_log_index() && self.term_at(*last_included_index) == *last_included_term) {
+                usize drop_count = (*last_included_index - self.snapshot_index) as usize;
+                LogEntry[] cur = self.log.items();
+                for (i in drop_count..cur.len) {
+                    _ = kept.push(cur[i]);
+                }
+            }
+            self.log.destroy();
+            self.log = kept;
+
+            if (self.snapshot_data.len > 0) {
+                mem.free_slice(self.alloc, self.snapshot_data);
+            }
+            self.snapshot_data = copy_bytes_owned(self.alloc, *data);
+            self.snapshot_index = *last_included_index;
+            self.snapshot_term = *last_included_term;
+            self.pending_snapshot = true;
+            if (self.commit_index < *last_included_index) {
+                self.commit_index = *last_included_index;
+            }
+            if (self.last_applied < *last_included_index) {
+                self.last_applied = *last_included_index;
+            }
+
+            send(self, env.from, Msg.InstallSnapshotResp {
+                term: self.current_term,
+                success: true,
+                last_included_index: *last_included_index,
+            });
+        };
+        Msg.InstallSnapshotResp { term, success, last_included_index } => {
+            if (*term > self.current_term) {
+                become_follower(self, *term);
+                return;
+            }
+            if (self.role != Role.Leader || *term != self.current_term) return;
+            record_read_ack(self, env.from);
+            usize idx = (env.from - 1) as usize;
+            if (*success) {
+                if (*last_included_index > self.match_index[idx]) {
+                    self.match_index[idx] = *last_included_index;
+                }
+                if (self.next_index[idx] <= *last_included_index) {
+                    self.next_index[idx] = *last_included_index + 1;
+                }
+                advance_commit(self);
+                if (self.last_log_index() > *last_included_index) {
+                    send_append_to(self, env.from);
+                }
+            }
+        };
+    }
+}
+
+/// Returns the next committed log entry ready to apply to the state machine, or `none`.
+pub Option<LogEntry> poll_committed(mut Node* self) {
+    if (self.last_applied < self.snapshot_index) {
+        self.last_applied = self.snapshot_index;
+    }
+    if (self.last_applied >= self.commit_index) return none();
+    self.last_applied += 1;
+    usize idx = (self.last_applied - self.snapshot_index - 1) as usize;
+    return some(self.log.items()[idx]);
+}

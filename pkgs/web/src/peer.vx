@@ -1,0 +1,1008 @@
+/// Live Raft peer networking for a `vexd` node: ticks the Raft clock, exchanges framed
+/// `raft.Envelope`s with the other nodes over TCP, drains committed entries into the replicated
+/// `std.kv` store, and forwards `web.table` transactions from followers to the current leader.
+///
+/// `PeerNet` is a non-blocking, single-threaded poller: call [pump] from the node's event loop
+/// (every few milliseconds). It never blocks longer than a few milliseconds per call, so the same
+/// loop can keep serving HTTP. Wire format: every message is a 4-byte big-endian length followed
+/// by a one-byte kind (`FRAME_ENVELOPE`, `FRAME_TX`, `FRAME_TX_REPLY`) and the body.
+///
+/// ```vex
+/// import std.net;
+/// import web.kv_store;
+/// import web.peer;
+///
+/// test "a single node elects itself and commits through PeerNet" {
+///     mut kv_store.PersistentRaftKv rkv = kv_store.PersistentRaftKv.open_memory(ctx.allocator, 1, 1, 3, 1).unwrap();
+///     defer rkv.close();
+///     mut peer.PeerNet pn = peer.PeerNet.open(
+///         ctx.allocator, &mut rkv, net.socket_addr(net.localhost_v4(), 0), 1
+///     ).unwrap();
+///     defer pn.close();
+///     bool led = pn.wait_for_leader(2000);
+///     assert(led);
+/// }
+/// ```
+module web.peer;
+
+import std.bytes;
+import std.collections.list as lst;
+import std.collections.list.List;
+import std.core.*;
+import std.crypto;
+import std.crypto.aead;
+import std.crypto.hkdf;
+import std.io;
+import std.mem;
+import std.mem.Allocator;
+import std.mem.arena_allocator.ArenaAllocator;
+import std.net;
+import std.pack;
+import std.string as str;
+import std.time;
+import web.cluster;
+import web.eventual;
+import web.kv_store;
+import web.raft;
+import web.secrets;
+import web.table;
+
+/// Frame kind: a `raft.Envelope` (`std.pack`).
+pub u8 FRAME_ENVELOPE = 0;
+/// Frame kind: a follower forwarding an encoded `table.TxPayload` to the leader.
+pub u8 FRAME_TX = 1;
+/// Frame kind: the leader's one-byte `table.REMOTE_*` answer to a `FRAME_TX`.
+pub u8 FRAME_TX_REPLY = 2;
+
+/// Frame kind: a `raft.Envelope` of a secondary shard group (`u32` shard id, then `std.pack`).
+pub u8 FRAME_SHARD = 3;
+/// Frame kind: a forwarded transaction for a secondary shard group (`u32` shard id, then payload).
+pub u8 FRAME_SHARD_TX = 4;
+/// Frame kind: a forwarded two-phase-commit step (`u32` shard, `u8` op 1=prepare 2=commit 3=abort, payload).
+pub u8 FRAME_SHARD_OP = 7;
+/// Frame kind: an eventual-tier gossip snapshot (`web.eventual`).
+pub u8 FRAME_GOSSIP = 5;
+/// Frame kind: an application message (`u8` channel, then payload) for entity and live routing.
+pub u8 FRAME_APP = 6;
+
+/// Static address of one remote node.
+pub struct PeerAddr {
+    pub u32 id;
+    pub net.SocketAddr addr;
+}
+
+struct OutConn {
+    u32 id;
+    net.TcpStream stream;
+}
+
+/// An accepted inbound connection; after a `FRAME_TX` it becomes a pending forwarded transaction.
+struct InConn {
+    net.TcpStream stream;
+    bool forwarding;
+    u64 index;
+    u64 started_ms;
+    u32 shard;
+}
+
+/// A secondary Raft group (a shard) served by this node. `members[i]` is the physical node id of
+/// the group's local id `i + 1`; envelopes carry local ids.
+pub struct ExtraGroup {
+    pub u32 shard;
+    pub mut kv_store.PersistentRaftKv* rkv;
+    pub u32[9] members;
+    pub usize member_count;
+}
+
+/// An outbound `FRAME_TX` awaiting the leader's reply.
+struct FwdConn {
+    u64 ticket;
+    net.TcpStream stream;
+}
+
+/// Handle for an in-flight transaction submitted with [submit_tx].
+pub struct TxTicket {
+    pub u64 id;
+    /// `true` when forwarded to a remote leader; `false` when proposed on this node.
+    pub bool forwarded;
+    /// Raft log index of a locally proposed transaction.
+    pub u64 index;
+    pub u64 started_ms;
+    /// Shard group the transaction was submitted to (`1` = the primary group).
+    pub u32 shard;
+}
+
+/// Peer networking state for one node. Create with `PeerNet.open`, then `add_peer` each other node.
+pub struct PeerNet {
+    pub mut kv_store.PersistentRaftKv* rkv;
+    pub net.TcpListener listener;
+    pub List<PeerAddr> peers;
+    List<OutConn> outs;
+    List<InConn> ins;
+    List<FwdConn> fwds;
+    /// Secondary shard groups.
+    pub List<ExtraGroup> groups;
+    /// Optional eventual-tier replica gossiped to every peer every `gossip_ms`.
+    pub mut eventual.Eventual*? gossip;
+    pub u64 gossip_ms;
+    u64 last_gossip_ms;
+    /// Optional handler for `FRAME_APP` messages: `(ctx, channel, from_peer_unknown=0, payload)`.
+    pub (fn(mut u8*, u8, u8[]) -> void)? app_handler;
+    pub mut u8*? app_ctx;
+    /// Milliseconds per Raft tick.
+    pub u64 tick_ms;
+    /// Give up on a transaction after this many milliseconds (default `3000`).
+    pub u64 tx_timeout_ms;
+    time.Instant last_tick;
+    time.Instant epoch;
+    u64 next_ticket;
+    pub mut Allocator alloc;
+}
+
+/// Opens the peer listener on `listen` (use port `0` for an ephemeral port) and wraps `rkv`.
+pub Result<PeerNet, cluster.ClusterError> PeerNet.open(
+    mut Allocator alloc,
+    mut kv_store.PersistentRaftKv* rkv,
+    net.SocketAddr listen,
+    u64 tick_ms
+) {
+    mut net.TcpListener l = net.listen(listen) catch return err(cluster.ClusterError.Io);
+    l.set_nonblocking(true) catch {
+        l.close();
+        return err(cluster.ClusterError.Io);
+    };
+    return ok(PeerNet {
+        rkv: rkv,
+        listener: l,
+        peers: lst.create<PeerAddr>(alloc),
+        outs: lst.create<OutConn>(alloc),
+        ins: lst.create<InConn>(alloc),
+        fwds: lst.create<FwdConn>(alloc),
+        groups: lst.create<ExtraGroup>(alloc),
+        gossip: null,
+        gossip_ms: 500,
+        last_gossip_ms: 0,
+        app_handler: null,
+        app_ctx: null,
+        tick_ms: tick_ms,
+        tx_timeout_ms: 3000,
+        last_tick: time.now(),
+        epoch: time.now(),
+        next_ticket: 1,
+        alloc: alloc,
+    });
+}
+
+/// Address the peer listener is bound to (useful after binding port `0`).
+pub net.SocketAddr local_addr(PeerNet* self) {
+    return self.listener.local_addr().unwrap();
+}
+
+/// Registers the peer-port address of node `id`.
+pub void add_peer(mut PeerNet* self, u32 id, net.SocketAddr addr) {
+    for (p in self.peers.items()) {
+        if (p.id == id) return;
+    }
+    _ = self.peers.push(PeerAddr { id: id, addr: addr });
+}
+
+/// Closes every connection and the listener.
+pub void close(mut PeerNet* self) {
+    mut OutConn[] os = self.outs.items_mut();
+    for (mut o* in os) { o.stream.close(); }
+    mut InConn[] is = self.ins.items_mut();
+    for (mut i* in is) { i.stream.close(); }
+    mut FwdConn[] fs = self.fwds.items_mut();
+    for (mut f* in fs) { f.stream.close(); }
+    self.outs.destroy();
+    self.ins.destroy();
+    self.fwds.destroy();
+    self.groups.destroy();
+    self.peers.destroy();
+    self.listener.close();
+}
+
+u64 now_ms(PeerNet* self) {
+    return self.epoch.elapsed().as_ms() as u64;
+}
+
+// ----- framing -----
+
+struct Seal {
+    bool on;
+    u8[32] key;
+}
+
+mut Seal g_seal = Seal { on: false };
+
+/// Largest clock difference (milliseconds) tolerated between sealed-frame timestamps.
+pub u64 SEAL_WINDOW_MS = 60000;
+
+/// Encrypts and authenticates every peer frame with a key derived from `cluster_key`
+/// (XChaCha20-Poly1305, random 24-byte nonce, timestamp inside the sealed data so frames older
+/// than `SEAL_WINDOW_MS` are rejected). All nodes must use the same key; with no key the link is
+/// plain TCP, so bind peer ports to a private network. Call before `pump`.
+pub Status<cluster.ClusterError> set_cluster_key(u8[] cluster_key) {
+    if (cluster_key.len < 16) return Status.Err { error: cluster.ClusterError.InvalidState };
+    hkdf.derive_sha256(str.as_bytes("vex-web-peer-v1"), cluster_key, str.as_bytes("frame-key"), &mut g_seal.key)
+        catch return Status.Err { error: cluster.ClusterError.InvalidState };
+    g_seal.on = true;
+    return Status.Ok;
+}
+
+u64 wall_ms() {
+    return time.unix_time().as_ms() as u64;
+}
+
+Status<cluster.ClusterError> send_kind(
+    mut net.TcpStream* s,
+    mut Allocator alloc,
+    u8 kind,
+    u8[] body
+) {
+    _ = s.set_write_timeout(some(time.from_ms(200)));
+    if (!g_seal.on) {
+        mut u8[] buf = mem.alloc_slice<u8>(alloc, body.len + 1) catch return Status.Err { error: cluster.ClusterError.OutOfMemory };
+        defer mem.free_slice(alloc, buf);
+        buf[0] = kind;
+        for (i in 0..body.len) { buf[i + 1] = body[i]; }
+        return cluster.write_frame(&mut *s, buf);
+    }
+    // Sealed: nonce(24) || ciphertext(ts(8) || kind || body) || tag(16)
+    usize plen = 8 + 1 + body.len;
+    mut u8[] plain = mem.alloc_slice<u8>(alloc, plen) catch return Status.Err { error: cluster.ClusterError.OutOfMemory };
+    defer mem.free_slice(alloc, plain);
+    u64 ts = wall_ms();
+    for (i in 0..8 as usize) { plain[i] = ((ts >> ((7 - i) * 8)) & 0xff) as u8; }
+    plain[8] = kind;
+    for (i in 0..body.len) { plain[9 + i] = body[i]; }
+    mut u8[] wire = mem.alloc_slice<u8>(alloc, 24 + plen + 16) catch return Status.Err { error: cluster.ClusterError.OutOfMemory };
+    defer mem.free_slice(alloc, wire);
+    mut u8[24] nonce = [];
+    crypto.fill_random(&mut nonce) catch return Status.Err { error: cluster.ClusterError.Io };
+    for (i in 0..24 as usize) { wire[i] = nonce[i]; }
+    mut u8[16] tag = [];
+    aead.xchacha20_poly1305_seal(g_seal.key, nonce, str.as_bytes("vex-peer"), plain, wire[24..(24 + plen)], &mut tag)
+        catch return Status.Err { error: cluster.ClusterError.Codec };
+    for (i in 0..16 as usize) { wire[24 + plen + i] = tag[i]; }
+    return cluster.write_frame(&mut *s, wire);
+}
+
+/// Polls `s` for one complete frame: `none` when nothing is waiting, an error when the connection
+/// broke. Once the first byte arrives the rest is read with a 500 ms timeout. With a cluster key
+/// the frame is opened and verified here (a forged or stale frame is an error and the caller drops
+/// the connection).
+Result<Option<mut u8[]>, cluster.ClusterError> try_recv(mut net.TcpStream* s, mut Allocator alloc) {
+    Result<Option<mut u8[]>, cluster.ClusterError> raw = try_recv_raw(s, alloc);
+    if (!g_seal.on || raw.is_err()) return raw;
+    Option<mut u8[]> got = raw.unwrap();
+    if (got.is_none()) return ok(got);
+    u8[] wire = got.unwrap();
+    if (wire.len < 24 + 9 + 16) return err(cluster.ClusterError.Codec);
+    usize plen = wire.len - 24 - 16;
+    mut u8[24] nonce = [];
+    for (i in 0..24 as usize) { nonce[i] = wire[i]; }
+    mut u8[16] tag = [];
+    for (i in 0..16 as usize) { tag[i] = wire[24 + plen + i]; }
+    mut u8[] plain = mem.alloc_slice<u8>(alloc, plen) catch return err(cluster.ClusterError.OutOfMemory);
+    aead.xchacha20_poly1305_open(g_seal.key, nonce, str.as_bytes("vex-peer"), wire[24..(24 + plen)], tag, plain)
+        catch return err(cluster.ClusterError.Codec);
+    mut u64 ts = 0;
+    for (i in 0..8 as usize) { ts = (ts << 8) | (plain[i] as u64); }
+    u64 now = wall_ms();
+    mut u64 skew = now - ts;
+    if (ts > now) skew = ts - now;
+    if (skew > SEAL_WINDOW_MS) return err(cluster.ClusterError.InvalidState);
+    mut u8[] inner = plain[8..plen];
+    return ok(some(inner));
+}
+
+/// Polls `s` for one complete frame: `none` when nothing is waiting, an error when the connection
+/// broke. Once the first byte arrives the rest is read with a 500 ms timeout.
+Result<Option<mut u8[]>, cluster.ClusterError> try_recv_raw(mut net.TcpStream* s, mut Allocator alloc) {
+    s.set_nonblocking(true) catch return err(cluster.ClusterError.Io);
+    mut u8[4] hdr;
+    Result<usize, io.IoError> r = s.read(hdr[0..1]);
+    if (r.is_err()) {
+        if (r.unwrap_err() == io.IoError.WouldBlock) return ok(none<mut u8[]>());
+        return err(cluster.ClusterError.Io);
+    }
+    if (r.unwrap() == 0) return err(cluster.ClusterError.Io);
+    s.set_nonblocking(false) catch return err(cluster.ClusterError.Io);
+    _ = s.set_read_timeout(some(time.from_ms(500)));
+    io.read_exact(&mut *s, hdr[1..4]) catch return err(cluster.ClusterError.Io);
+    usize plen = bytes.get_u32_be(hdr[0..4]) as usize;
+    if (plen == 0 || plen > cluster.MAX_FRAME_BYTES) return err(cluster.ClusterError.FrameTooLarge);
+    mut u8[] payload = mem.alloc_slice<u8>(alloc, plen) catch return err(cluster.ClusterError.OutOfMemory);
+    io.read_exact(&mut *s, payload) catch {
+        mem.free_slice(alloc, payload);
+        return err(cluster.ClusterError.Io);
+    };
+    return ok(some(payload));
+}
+
+Option<PeerAddr> find_peer(PeerNet* self, u32 id) {
+    for (p in self.peers.items()) {
+        if (p.id == id) return some(p);
+    }
+    return none<PeerAddr>();
+}
+
+/// Sends one frame to physical node `id` over a cached outbound connection (dropped on failure;
+/// Raft retransmits on the next heartbeat and gossip on the next round).
+pub void send_frame_to(mut PeerNet* self, u32 id, u8 kind, u8[] body) {
+    mut ArenaAllocator arena = ArenaAllocator { child: self.alloc };
+    defer arena.destroy();
+    mut usize slot = self.outs.len();
+    for (i in 0..self.outs.len()) {
+        if (self.outs.items()[i].id == id) { slot = i; break; }
+    }
+    if (slot == self.outs.len()) {
+        Option<PeerAddr> pa = find_peer(self, id);
+        if (pa.is_none()) return;
+        Result<net.TcpStream, io.IoError> c = net.connect_timeout(pa.unwrap().addr, time.from_ms(50));
+        if (c.is_err()) return;
+        mut net.TcpStream cs = c.unwrap();
+        _ = cs.set_nodelay(true);
+        _ = self.outs.push(OutConn { id: id, stream: cs });
+    }
+    Status<cluster.ClusterError> sent = send_kind(&mut self.outs.items_mut()[slot].stream, &mut arena, kind, body);
+    if (sent.is_err()) {
+        self.outs.items_mut()[slot].stream.close();
+        _ = self.outs.remove(slot);
+    }
+}
+
+/// Sends an application message on `channel` to physical node `id`.
+pub void send_app(mut PeerNet* self, u32 id, u8 channel, u8[] payload) {
+    mut ArenaAllocator arena = ArenaAllocator { child: self.alloc };
+    defer arena.destroy();
+    mut u8[] body = mem.alloc_slice<u8>(&mut arena, payload.len + 1).expect("web.peer: out of memory");
+    body[0] = channel;
+    for (i in 0..payload.len) { body[i + 1] = payload[i]; }
+    send_frame_to(self, id, FRAME_APP, body);
+}
+
+/// Registers a secondary Raft group so this node ticks, applies and routes it. `members[i]` is
+/// the physical id of the group's local id `i + 1`.
+pub void add_group(mut PeerNet* self, u32 shard, mut kv_store.PersistentRaftKv* rkv, u32[] members) {
+    mut ExtraGroup g = ExtraGroup { shard: shard, rkv: rkv, member_count: members.len };
+    for (i in 0..members.len) {
+        if (i < 9) g.members[i] = members[i];
+    }
+    _ = self.groups.push(g);
+}
+
+/// Returns the group serving `shard` (`0` and `1` are the primary group).
+mut kv_store.PersistentRaftKv*? rkv_for(mut PeerNet* self, u32 shard) {
+    if (shard <= 1) return self.rkv;
+    mut ExtraGroup[] gs = self.groups.items_mut();
+    for (mut g* in gs) {
+        if (g.shard == shard) return g.rkv;
+    }
+    return null;
+}
+
+void flush_outbox(mut PeerNet* self) {
+    mut ArenaAllocator arena = ArenaAllocator { child: self.alloc };
+    defer arena.destroy();
+    {
+        mut List<raft.Envelope> drained = lst.create<raft.Envelope>(&mut arena);
+        for (e in self.rkv.node.outbox.items()) { _ = drained.push(e); }
+        self.rkv.node.outbox.clear();
+        for (e in drained.items()) {
+            raft.Envelope env = e;
+            mut pack.Buffer buf = pack.buffer(&mut arena);
+            pack.encode(&mut buf, &env) catch continue;
+            send_frame_to(self, env.to, FRAME_ENVELOPE, buf.view());
+        }
+    }
+    for (gi in 0..self.groups.len()) {
+        mut List<raft.Envelope> drained = lst.create<raft.Envelope>(&mut arena);
+        u32 shard = self.groups.items()[gi].shard;
+        u32[9] members = self.groups.items()[gi].members;
+        usize member_count = self.groups.items()[gi].member_count;
+        {
+            mut ExtraGroup[] gs = self.groups.items_mut();
+            for (e in gs[gi].rkv.node.outbox.items()) { _ = drained.push(e); }
+            gs[gi].rkv.node.outbox.clear();
+        }
+        for (e in drained.items()) {
+            raft.Envelope env = e;
+            if (env.to == 0 || env.to as usize > member_count) continue;
+            u32 phys = members[(env.to - 1) as usize];
+            mut pack.Buffer buf = pack.buffer(&mut arena);
+            pack.encode(&mut buf, &env) catch continue;
+            u8[] v = buf.view();
+            mut u8[] body = mem.alloc_slice<u8>(&mut arena, v.len + 4).expect("web.peer: out of memory");
+            body[0] = ((shard >> 24) & 0xff) as u8;
+            body[1] = ((shard >> 16) & 0xff) as u8;
+            body[2] = ((shard >> 8) & 0xff) as u8;
+            body[3] = (shard & 0xff) as u8;
+            for (i in 0..v.len) { body[4 + i] = v[i]; }
+            send_frame_to(self, phys, FRAME_SHARD, body);
+        }
+    }
+}
+
+u32 read_u32(u8[] b) {
+    return ((b[0] as u32) << 24) | ((b[1] as u32) << 16) | ((b[2] as u32) << 8) | (b[3] as u32);
+}
+
+// ----- the poll loop -----
+
+void handle_frame(mut PeerNet* self, usize ci, u8[] frame) {
+    u8 kind = frame[0];
+    u8[] body = frame[1..frame.len];
+    if (kind == FRAME_ENVELOPE) {
+        mut ArenaAllocator arena = ArenaAllocator { child: self.alloc };
+        defer arena.destroy();
+        mut raft.Envelope env;
+        pack.decode(body, &mut env, &mut arena) catch return;
+        _ = self.rkv.step(&env);
+        return;
+    }
+    if (kind == FRAME_SHARD && body.len > 4) {
+        mut kv_store.PersistentRaftKv*? target = rkv_for(self, read_u32(body));
+        if (mut kv_store.PersistentRaftKv* gr = target) {
+            mut ArenaAllocator arena = ArenaAllocator { child: self.alloc };
+            defer arena.destroy();
+            mut raft.Envelope env;
+            pack.decode(body[4..body.len], &mut env, &mut arena) catch return;
+            _ = gr.step(&env);
+        }
+        return;
+    }
+    if (kind == FRAME_GOSSIP) {
+        if (mut eventual.Eventual* ev = self.gossip) { _ = ev.merge_bytes(body); }
+        return;
+    }
+    if (kind == FRAME_APP && body.len >= 1) {
+        if (fn(mut u8*, u8, u8[]) -> void h = self.app_handler) {
+            if (mut u8* actx = self.app_ctx) { h(actx, body[0], body[1..body.len]); }
+        }
+        return;
+    }
+    if (kind == FRAME_TX || (kind == FRAME_SHARD_TX && body.len > 4) || (kind == FRAME_SHARD_OP && body.len > 5)) {
+        mut u32 shard = 1;
+        mut usize off = 0;
+        mut u8 which = 0;
+        if (kind == FRAME_SHARD_TX) {
+            shard = read_u32(body);
+            off = 4;
+        }
+        if (kind == FRAME_SHARD_OP) {
+            shard = read_u32(body);
+            which = body[4];
+            off = 5;
+        }
+        u8[] txbody = body[off..body.len];
+        mut u8[1] code = [table.REMOTE_UNAVAILABLE];
+        mut kv_store.PersistentRaftKv*? tgt = rkv_for(self, shard);
+        if (mut kv_store.PersistentRaftKv* gr = tgt) {
+          if (gr.node.role == raft.Role.Leader) {
+            Result<u64, kv_store.KvStoreError> idx = propose_kind(gr, which, txbody);
+            if (idx.is_ok()) {
+                u64 started = now_ms(self);
+                self.ins.items_mut()[ci].forwarding = true;
+                self.ins.items_mut()[ci].index = idx.unwrap();
+                self.ins.items_mut()[ci].started_ms = started;
+                self.ins.items_mut()[ci].shard = shard;
+                return;
+            }
+          }
+        }
+        // Not the leader (or the proposal failed): tell the follower to retry elsewhere.
+        mut ArenaAllocator arena = ArenaAllocator { child: self.alloc };
+        defer arena.destroy();
+        _ = send_kind(&mut self.ins.items_mut()[ci].stream, &mut arena, FRAME_TX_REPLY, code[0..1]);
+        self.ins.items_mut()[ci].stream.close();
+    }
+}
+
+void pump_inbound(mut PeerNet* self) {
+    for (_ in 0..8) {
+        Result<net.TcpStream, io.IoError> a = net.accept(&self.listener);
+        if (a.is_err()) break;
+        mut net.TcpStream ns = a.unwrap();
+        _ = ns.set_nodelay(true);
+        _ = self.ins.push(InConn { stream: ns, forwarding: false, index: 0, started_ms: 0, shard: 1 });
+    }
+
+    mut usize i = 0;
+    while (i < self.ins.len()) {
+        mut bool drop = false;
+        if (!self.ins.items()[i].forwarding) {
+            for (_ in 0..32) {
+                mut ArenaAllocator arena = ArenaAllocator { child: self.alloc };
+                defer arena.destroy();
+                Result<Option<mut u8[]>, cluster.ClusterError> fr = try_recv(&mut self.ins.items_mut()[i].stream, &mut arena);
+                if (fr.is_err()) { drop = true; break; }
+                Option<mut u8[]> got = fr.unwrap();
+                if (got.is_none()) break;
+                handle_frame(self, i, got.unwrap());
+                if (self.ins.items()[i].forwarding || !self.ins.items()[i].stream.is_open()) break;
+            }
+            if (!self.ins.items()[i].stream.is_open()) drop = true;
+        }
+        if (drop) {
+            self.ins.items_mut()[i].stream.close();
+            _ = self.ins.remove(i);
+        } else {
+            i += 1;
+        }
+    }
+}
+
+/// Runs one non-blocking iteration: Raft tick (when due), accept and read peer frames, apply
+/// committed entries to the store, answer forwarded transactions, and send queued Raft messages.
+pub void pump(mut PeerNet* self) {
+    if (self.last_tick.elapsed().as_ms() as u64 >= self.tick_ms) {
+        _ = self.rkv.tick();
+        for (gi in 0..self.groups.len()) {
+            mut ExtraGroup[] gs = self.groups.items_mut();
+            _ = gs[gi].rkv.tick();
+        }
+        self.last_tick = time.now();
+    }
+    pump_inbound(self);
+    _ = self.rkv.apply_committed();
+    for (gi in 0..self.groups.len()) {
+        mut ExtraGroup[] gs = self.groups.items_mut();
+        _ = gs[gi].rkv.apply_committed();
+    }
+    pump_replies(self);
+    flush_outbox(self);
+    pump_gossip(self);
+}
+
+/// Sends this node's eventual-tier snapshot to every peer every `gossip_ms`.
+void pump_gossip(mut PeerNet* self) {
+    mut eventual.Eventual*? ev_opt = self.gossip;
+    if (mut eventual.Eventual* ev = ev_opt) {
+        u64 now = now_ms(self);
+        if (now - self.last_gossip_ms < self.gossip_ms) return;
+        self.last_gossip_ms = now;
+        mut ArenaAllocator arena = ArenaAllocator { child: self.alloc };
+        defer arena.destroy();
+        mut u8[] snap = ev.encode(&mut arena) catch return;
+        for (i in 0..self.peers.len()) {
+            send_frame_to(self, self.peers.items()[i].id, FRAME_GOSSIP, snap);
+        }
+    }
+}
+
+/// Answers forwarded transactions whose Raft entry has applied (or timed out).
+void pump_replies(mut PeerNet* self) {
+    mut usize i = 0;
+    while (i < self.ins.len()) {
+        if (!self.ins.items()[i].forwarding) { i += 1; continue; }
+        mut kv_store.PersistentRaftKv*? rk = rkv_for(self, self.ins.items()[i].shard);
+        mut Result<Option<u8>, kv_store.KvStoreError> res = err(kv_store.KvStoreError.Storage);
+        if (mut kv_store.PersistentRaftKv* gr = rk) { res = gr.tx_result(self.ins.items()[i].index); }
+        mut bool timed_out = now_ms(self) - self.ins.items()[i].started_ms > self.tx_timeout_ms;
+        if ((res.is_ok() && res.unwrap().is_some()) || timed_out) {
+            mut u8[1] code = [table.REMOTE_UNAVAILABLE];
+            if (res.is_ok() && res.unwrap().is_some()) code[0] = res.unwrap().unwrap();
+            mut ArenaAllocator arena = ArenaAllocator { child: self.alloc };
+            defer arena.destroy();
+            _ = send_kind(&mut self.ins.items_mut()[i].stream, &mut arena, FRAME_TX_REPLY, code[0..1]);
+            self.ins.items_mut()[i].stream.close();
+            _ = self.ins.remove(i);
+        } else {
+            i += 1;
+        }
+    }
+}
+
+/// Pumps until this node is leader or follows a known leader (or `timeout_ms` passes).
+pub bool wait_for_leader(mut PeerNet* self, u64 timeout_ms) {
+    u64 start = now_ms(self);
+    while (now_ms(self) - start < timeout_ms) {
+        pump(self);
+        if (self.rkv.node.role == raft.Role.Leader || self.rkv.node.leader_id != 0) return true;
+        time.sleep(time.from_ms(1));
+    }
+    return false;
+}
+
+// ----- transactions -----
+
+/// Proposes `payload` on `gr` as a plain transaction (`which == 0`) or a two-phase-commit step.
+Result<u64, kv_store.KvStoreError> propose_kind(mut kv_store.PersistentRaftKv* gr, u8 which, u8[] payload) {
+    if (which == 0) return gr.propose_tx(payload);
+    if (which == 1) return gr.propose_2pc(kv_store.PREPARE_TABLE, payload);
+    if (which == 2) return gr.propose_2pc(kv_store.COMMIT_TABLE, payload);
+    return gr.propose_2pc(kv_store.ABORT_TABLE, payload);
+}
+
+/// Starts committing an encoded `table.TxPayload` on the primary group: proposes it locally when
+/// this node is the leader, otherwise forwards it to the leader's peer port. Poll with [poll_tx].
+pub Result<TxTicket, cluster.ClusterError> submit_tx(mut PeerNet* self, u8[] payload) {
+    return submit_tx_shard(self, 1, payload);
+}
+
+/// Like [submit_tx] for secondary shard group `shard` (`1` = primary group).
+pub Result<TxTicket, cluster.ClusterError> submit_tx_shard(mut PeerNet* self, u32 shard, u8[] payload) {
+    return submit_op(self, shard, 0, payload);
+}
+
+/// Submits a transaction (`which == 0`) or a two-phase-commit step (`1` prepare, `2` commit,
+/// `3` abort) to the leader of `shard`; poll the outcome with [poll_tx].
+pub Result<TxTicket, cluster.ClusterError> submit_op(mut PeerNet* self, u32 shard, u8 which, u8[] payload) {
+    u64 id = self.next_ticket;
+    self.next_ticket += 1;
+    mut kv_store.PersistentRaftKv*? tgt = rkv_for(self, shard);
+    mut kv_store.PersistentRaftKv* gr = tgt ?? self.rkv;
+    if (rkv_for(self, shard) == null) return err(cluster.ClusterError.NotFound);
+    if (gr.node.role == raft.Role.Leader) {
+        u64 idx = propose_kind(gr, which, payload) catch return err(cluster.ClusterError.NotLeader);
+        return ok(TxTicket { id: id, forwarded: false, index: idx, started_ms: now_ms(self), shard: shard });
+    }
+    u32 leader_local = gr.node.leader_id;
+    if (leader_local == 0) return err(cluster.ClusterError.NotLeader);
+    mut u32 leader = leader_local;
+    mut usize gi_found = self.groups.len();
+    if (shard > 1) {
+        for (gi in 0..self.groups.len()) {
+            if (self.groups.items()[gi].shard == shard) gi_found = gi;
+        }
+        if (gi_found < self.groups.len() && leader_local as usize <= self.groups.items()[gi_found].member_count) {
+            leader = self.groups.items()[gi_found].members[(leader_local - 1) as usize];
+        }
+    }
+    Option<PeerAddr> pa = find_peer(self, leader);
+    if (pa.is_none()) return err(cluster.ClusterError.NotFound);
+    mut net.TcpStream s = net.connect_timeout(pa.unwrap().addr, time.from_ms(200)) catch return err(cluster.ClusterError.Io);
+    mut ArenaAllocator arena = ArenaAllocator { child: self.alloc };
+    defer arena.destroy();
+    mut Status<cluster.ClusterError> sent = Status.Ok;
+    if (which != 0) {
+        mut u8[] body = mem.alloc_slice<u8>(&mut arena, payload.len + 5).expect("web.peer: out of memory");
+        body[0] = ((shard >> 24) & 0xff) as u8;
+        body[1] = ((shard >> 16) & 0xff) as u8;
+        body[2] = ((shard >> 8) & 0xff) as u8;
+        body[3] = (shard & 0xff) as u8;
+        body[4] = which;
+        for (i in 0..payload.len) { body[5 + i] = payload[i]; }
+        sent = send_kind(&mut s, &mut arena, FRAME_SHARD_OP, body);
+    } else if (shard > 1) {
+        mut u8[] body = mem.alloc_slice<u8>(&mut arena, payload.len + 4).expect("web.peer: out of memory");
+        body[0] = ((shard >> 24) & 0xff) as u8;
+        body[1] = ((shard >> 16) & 0xff) as u8;
+        body[2] = ((shard >> 8) & 0xff) as u8;
+        body[3] = (shard & 0xff) as u8;
+        for (i in 0..payload.len) { body[4 + i] = payload[i]; }
+        sent = send_kind(&mut s, &mut arena, FRAME_SHARD_TX, body);
+    } else {
+        sent = send_kind(&mut s, &mut arena, FRAME_TX, payload);
+    }
+    if (sent.is_err()) {
+        s.close();
+        return err(cluster.ClusterError.Io);
+    }
+    _ = self.fwds.push(FwdConn { ticket: id, stream: s });
+    return ok(TxTicket { id: id, forwarded: true, index: 0, started_ms: now_ms(self), shard: shard });
+}
+
+/// Returns the `table.REMOTE_*` outcome of a submitted transaction once known, or `none` while it
+/// is still in flight. Times out to `REMOTE_UNAVAILABLE` after `tx_timeout_ms`.
+pub Option<u8> poll_tx(mut PeerNet* self, TxTicket* t) {
+    if (!t.forwarded) {
+        mut kv_store.PersistentRaftKv*? rk = rkv_for(self, t.shard);
+        if (mut kv_store.PersistentRaftKv* gr = rk) {
+            Result<Option<u8>, kv_store.KvStoreError> res = gr.tx_result(t.index);
+            if (res.is_ok() && res.unwrap().is_some()) return res.unwrap();
+        }
+    } else {
+        for (i in 0..self.fwds.len()) {
+            if (self.fwds.items()[i].ticket != t.id) continue;
+            mut ArenaAllocator arena = ArenaAllocator { child: self.alloc };
+            defer arena.destroy();
+            Result<Option<mut u8[]>, cluster.ClusterError> fr = try_recv(&mut self.fwds.items_mut()[i].stream, &mut arena);
+            if (fr.is_err()) {
+                self.fwds.items_mut()[i].stream.close();
+                _ = self.fwds.remove(i);
+                return some(table.REMOTE_UNAVAILABLE);
+            }
+            Option<mut u8[]> got = fr.unwrap();
+            if (got.is_some()) {
+                u8[] f = got.unwrap();
+                mut u8 code = table.REMOTE_UNAVAILABLE;
+                if (f.len >= 2 && f[0] == FRAME_TX_REPLY) code = f[1];
+                self.fwds.items_mut()[i].stream.close();
+                _ = self.fwds.remove(i);
+                return some(code);
+            }
+            break;
+        }
+    }
+    if (now_ms(self) - t.started_ms > self.tx_timeout_ms) {
+        if (t.forwarded) {
+            for (i in 0..self.fwds.len()) {
+                if (self.fwds.items()[i].ticket == t.id) {
+                    self.fwds.items_mut()[i].stream.close();
+                    _ = self.fwds.remove(i);
+                    break;
+                }
+            }
+        }
+        return some(table.REMOTE_UNAVAILABLE);
+    }
+    return none<u8>();
+}
+
+/// Blocking commit of an encoded `table.TxPayload` through Raft: pumps this node until the
+/// outcome is known. Retries the submit while no leader is known. Returns a `table.REMOTE_*` code.
+///
+/// Only this node is pumped, so the other nodes must be running in their own processes/threads.
+pub u8 commit_tx(mut PeerNet* self, u8[] payload) {
+    u64 start = now_ms(self);
+    while (now_ms(self) - start < self.tx_timeout_ms) {
+        pump(self);
+        Result<TxTicket, cluster.ClusterError> tk = submit_tx(self, payload);
+        if (tk.is_err()) {
+            time.sleep(time.from_ms(2));
+            continue;
+        }
+        mut TxTicket ticket = tk.unwrap();
+        while (true) {
+            pump(self);
+            Option<u8> r = poll_tx(self, &mut ticket);
+            if (r.is_some()) {
+                u8 code = r.unwrap();
+                // A follower whose leader changed mid-flight may retry; real outcomes return.
+                if (code != table.REMOTE_UNAVAILABLE) return code;
+                break;
+            }
+            time.sleep(time.from_ms(1));
+        }
+    }
+    return table.REMOTE_UNAVAILABLE;
+}
+
+/// `Store.remote_commit` hook: `ctx` is a `mut PeerNet*`. Install with [attach_store].
+u8 remote_commit_hook(mut u8* ctx, u8[] payload) {
+    mut PeerNet* pn = ctx as mut PeerNet*;
+    return commit_tx(pn, payload);
+}
+
+/// Routes every `c.tx` commit on `store` through Raft (forwarding to the leader when needed).
+///
+/// `store.db` must be the same `std.kv` database as `self.rkv.db`, so applied transactions are
+/// visible to snapshot reads.
+pub void attach_store(mut PeerNet* self, mut table.Store* store) {
+    store.remote_commit = remote_commit_hook;
+    store.remote_ctx = self as mut u8*;
+}
+
+// ----- tests -----
+
+void pump_all(mut PeerNet[] nodes, usize rounds) {
+    for (_ in 0..rounds) {
+        for (i in 0..nodes.len) { pump(&mut nodes[i]); }
+        time.sleep(time.from_ms(1));
+    }
+}
+
+usize leader_of(mut PeerNet[] nodes) {
+    for (i in 0..nodes.len) {
+        if (nodes[i].rkv.node.role == raft.Role.Leader) return i;
+    }
+    return 99;
+}
+
+u8[] put_payload(mut ArenaAllocator* arena, string key, string val, u64 seen) {
+    table.ReadEntry[1] reads = [table.ReadEntry { table_name: "wishes", key: str.as_bytes(key), seen_version: seen }];
+    table.WriteEntry[1] writes = [
+        table.WriteEntry { table_name: "wishes", key: str.as_bytes(key), value: str.as_bytes(val), is_delete: false },
+    ];
+    table.TxPayload p = table.TxPayload { reads: reads[0..1], writes: writes[0..1] };
+    mut pack.Buffer buf = pack.buffer(arena);
+    pack.encode(&mut buf, &p).unwrap();
+    u8[] v = buf.view();
+    mut u8[] out = mem.alloc_slice<u8>(arena, v.len).unwrap();
+    for (i in 0..v.len) { out[i] = v[i]; }
+    return out;
+}
+
+test "3 nodes elect a leader over TCP and replicate forwarded transactions" {
+    mut kv_store.PersistentRaftKv[3] rkvs = [
+        kv_store.PersistentRaftKv.open_memory(ctx.allocator, 1, 3, 4, 1).unwrap(),
+        kv_store.PersistentRaftKv.open_memory(ctx.allocator, 2, 3, 7, 1).unwrap(),
+        kv_store.PersistentRaftKv.open_memory(ctx.allocator, 3, 3, 10, 1).unwrap(),
+    ];
+    defer { for (i in 0..3 as usize) { rkvs[i].close(); } }
+    net.SocketAddr any = net.socket_addr(net.localhost_v4(), 0);
+    mut PeerNet[3] nodes = [
+        PeerNet.open(ctx.allocator, &mut rkvs[0], any, 1).unwrap(),
+        PeerNet.open(ctx.allocator, &mut rkvs[1], any, 1).unwrap(),
+        PeerNet.open(ctx.allocator, &mut rkvs[2], any, 1).unwrap(),
+    ];
+    defer { for (i in 0..3 as usize) { nodes[i].close(); } }
+    for (i in 0..3 as usize) {
+        for (j in 0..3 as usize) {
+            if (i != j) nodes[i].add_peer((j + 1) as u32, nodes[j].local_addr());
+        }
+    }
+
+    pump_all(&mut nodes, 400);
+    usize li = leader_of(&mut nodes);
+    assert(li < 3);
+    usize fi = (li + 1) % 3;
+
+    mut ArenaAllocator arena = ArenaAllocator { child: ctx.allocator };
+    defer arena.destroy();
+
+    // Follower -> leader forwarding: commit a fresh key (seen version 0).
+    mut TxTicket t1 = nodes[fi].submit_tx(put_payload(&mut arena, "w1", "moon", 0)).unwrap();
+    assert(t1.forwarded);
+    mut Option<u8> r1 = none<u8>();
+    for (_ in 0..500) {
+        pump_all(&mut nodes, 1);
+        r1 = nodes[fi].poll_tx(&mut t1);
+        if (r1.is_some()) break;
+    }
+    assert(r1.is_some());
+    assert_eq(r1.unwrap(), table.REMOTE_OK);
+    pump_all(&mut nodes, 50);
+
+    // Every replica applied the write.
+    for (i in 0..3 as usize) {
+        Option<mut u8[]> v = rkvs[i].get_local(ctx.allocator, "wishes", str.as_bytes("w1")).unwrap();
+        assert(v.is_some());
+        assert_eq(str.from_bytes(v.unwrap()), "moon");
+    }
+
+    // A stale read set (seen version 0 again) must conflict on the leader and report it back.
+    mut TxTicket t2 = nodes[fi].submit_tx(put_payload(&mut arena, "w1", "sun", 0)).unwrap();
+    mut Option<u8> r2 = none<u8>();
+    for (_ in 0..500) {
+        pump_all(&mut nodes, 1);
+        r2 = nodes[fi].poll_tx(&mut t2);
+        if (r2.is_some()) break;
+    }
+    assert(r2.is_some());
+    assert_eq(r2.unwrap(), table.REMOTE_CONFLICT);
+}
+
+struct TestCluster {
+    mut PeerNet[] nodes;
+    usize idx;
+}
+
+/// Test hook: commits through node `idx` while pumping every node of the in-process cluster.
+u8 cluster_hook(mut u8* raw, u8[] payload) {
+    mut TestCluster* tc = raw as mut TestCluster*;
+    Result<TxTicket, cluster.ClusterError> tk = submit_tx(&mut tc.nodes[tc.idx], payload);
+    if (tk.is_err()) return table.REMOTE_UNAVAILABLE;
+    mut TxTicket t = tk.unwrap();
+    for (_ in 0..600) {
+        pump_all(tc.nodes, 1);
+        Option<u8> r = poll_tx(&mut tc.nodes[tc.idx], &mut t);
+        if (r.is_some()) return r.unwrap();
+    }
+    return table.REMOTE_UNAVAILABLE;
+}
+
+test "web.secrets replicates encrypted rows and audit entries through Raft" {
+    mut kv_store.PersistentRaftKv[3] rkvs = [
+        kv_store.PersistentRaftKv.open_memory(ctx.allocator, 1, 3, 4, 1).unwrap(),
+        kv_store.PersistentRaftKv.open_memory(ctx.allocator, 2, 3, 7, 1).unwrap(),
+        kv_store.PersistentRaftKv.open_memory(ctx.allocator, 3, 3, 10, 1).unwrap(),
+    ];
+    defer { for (i in 0..3 as usize) { rkvs[i].close(); } }
+    net.SocketAddr any = net.socket_addr(net.localhost_v4(), 0);
+    mut PeerNet[3] nodes = [
+        PeerNet.open(ctx.allocator, &mut rkvs[0], any, 1).unwrap(),
+        PeerNet.open(ctx.allocator, &mut rkvs[1], any, 1).unwrap(),
+        PeerNet.open(ctx.allocator, &mut rkvs[2], any, 1).unwrap(),
+    ];
+    defer { for (i in 0..3 as usize) { nodes[i].close(); } }
+    for (i in 0..3 as usize) {
+        for (j in 0..3 as usize) {
+            if (i != j) nodes[i].add_peer((j + 1) as u32, nodes[j].local_addr());
+        }
+    }
+    pump_all(&mut nodes, 400);
+    usize li = leader_of(&mut nodes);
+    assert(li < 3);
+    usize fi = (li + 1) % 3;
+
+    mut TestCluster tc = TestCluster { nodes: &mut nodes, idx: fi };
+    u8[] key = str.as_bytes("cluster-master-key");
+    mut secrets.SecretStore writer = secrets.open_db(ctx.allocator, rkvs[fi].db, key).unwrap();
+    writer.enable_replication((fi + 1) as u32, cluster_hook, (&mut tc) as mut u8*);
+    writer.put("db_password", "hunter2", "alice", 1000).unwrap();
+
+    // The row is replicated as ciphertext; any node with the master key can decrypt it.
+    pump_all(&mut nodes, 60);
+    mut ArenaAllocator a = ArenaAllocator { child: ctx.allocator };
+    defer a.destroy();
+    for (i in 0..3 as usize) {
+        mut secrets.SecretStore reader = secrets.open_db(ctx.allocator, rkvs[i].db, key).unwrap();
+        string got = reader.get(&mut a, "db_password", "bob", 1001).unwrap();
+        assert_eq(got, "hunter2");
+        // The raw stored bytes never contain the plaintext.
+        Option<mut u8[]> raw = rkvs[i].get_local(&mut a, "__web_secrets", str.as_bytes("db_password")).unwrap();
+        assert(raw.is_some());
+        assert(!str.contains(str.from_bytes(raw.unwrap()), "hunter2"));
+    }
+}
+
+test "eventual tier gossips counters and registers between nodes" {
+    mut kv_store.PersistentRaftKv[2] rkvs = [
+        kv_store.PersistentRaftKv.open_memory(ctx.allocator, 1, 1, 3, 1).unwrap(),
+        kv_store.PersistentRaftKv.open_memory(ctx.allocator, 1, 1, 3, 1).unwrap(),
+    ];
+    defer { for (i in 0..2 as usize) { rkvs[i].close(); } }
+    net.SocketAddr any = net.socket_addr(net.localhost_v4(), 0);
+    mut PeerNet[2] nets = [
+        PeerNet.open(ctx.allocator, &mut rkvs[0], any, 1).unwrap(),
+        PeerNet.open(ctx.allocator, &mut rkvs[1], any, 1).unwrap(),
+    ];
+    defer { for (i in 0..2 as usize) { nets[i].close(); } }
+    nets[0].add_peer(2, nets[1].local_addr());
+    nets[1].add_peer(1, nets[0].local_addr());
+    mut eventual.Eventual a = eventual.create(ctx.allocator, 1);
+    mut eventual.Eventual b = eventual.create(ctx.allocator, 2);
+    defer a.destroy();
+    defer b.destroy();
+    nets[0].gossip = &mut a;
+    nets[1].gossip = &mut b;
+    nets[0].gossip_ms = 1;
+    nets[1].gossip_ms = 1;
+    a.incr("visits", 5);
+    b.incr("visits", 7);
+    b.set("motd", "gossip works", 100);
+    pump_all(&mut nets, 60);
+    assert_eq(a.count("visits"), 12 as i64);
+    assert_eq(b.count("visits"), 12 as i64);
+    assert_eq(a.get("motd").unwrap(), "gossip works");
+}
+
+test "sealed peer links elect a leader and drop unauthenticated frames" {
+    set_cluster_key(str.as_bytes("a-shared-cluster-secret")).unwrap();
+    defer { g_seal.on = false; }
+    mut kv_store.PersistentRaftKv[3] rkvs = [
+        kv_store.PersistentRaftKv.open_memory(ctx.allocator, 1, 3, 4, 1).unwrap(),
+        kv_store.PersistentRaftKv.open_memory(ctx.allocator, 2, 3, 7, 1).unwrap(),
+        kv_store.PersistentRaftKv.open_memory(ctx.allocator, 3, 3, 10, 1).unwrap(),
+    ];
+    defer { for (i in 0..3 as usize) { rkvs[i].close(); } }
+    net.SocketAddr any = net.socket_addr(net.localhost_v4(), 0);
+    mut PeerNet[3] nodes = [
+        PeerNet.open(ctx.allocator, &mut rkvs[0], any, 1).unwrap(),
+        PeerNet.open(ctx.allocator, &mut rkvs[1], any, 1).unwrap(),
+        PeerNet.open(ctx.allocator, &mut rkvs[2], any, 1).unwrap(),
+    ];
+    defer { for (i in 0..3 as usize) { nodes[i].close(); } }
+    for (i in 0..3 as usize) {
+        for (j in 0..3 as usize) {
+            if (i != j) nodes[i].add_peer((j + 1) as u32, nodes[j].local_addr());
+        }
+    }
+    pump_all(&mut nodes, 400);
+    usize li = leader_of(&mut nodes);
+    assert(li < 3);
+    u64 term_before = rkvs[li].node.current_term;
+
+    // An attacker without the key injects a plaintext RequestVote for a far-future term.
+    raft.Envelope forged = raft.Envelope {
+        from: 3, to: (li + 1) as u32,
+        msg: raft.Msg.RequestVote { term: 999, candidate_id: 3, last_log_index: 99, last_log_term: 99 },
+    };
+    mut ArenaAllocator arena = ArenaAllocator { child: ctx.allocator };
+    defer arena.destroy();
+    mut pack.Buffer buf = pack.buffer(&mut arena);
+    pack.encode(&mut buf, &forged).unwrap();
+    mut u8[] body = mem.alloc_slice<u8>(&mut arena, buf.view().len + 1).unwrap();
+    body[0] = FRAME_ENVELOPE;
+    for (i in 0..buf.view().len) { body[i + 1] = buf.view()[i]; }
+    mut net.TcpStream evil = net.connect(nodes[li].local_addr()).unwrap();
+    defer evil.close();
+    cluster.write_frame(&mut evil, body).unwrap();
+    pump_all(&mut nodes, 60);
+    assert_eq(rkvs[li].node.current_term, term_before);
+    assert(rkvs[li].node.role == raft.Role.Leader);
+}

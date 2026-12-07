@@ -1,0 +1,466 @@
+/// WebAuthn / FIDO2 relying-party verification: CBOR attestation objects, authenticator data,
+/// COSE public keys, attestation statements (`none`, `packed` self-attestation and `packed` with an
+/// `x5c` P-256 leaf) and assertion signature verification (ES256, RS256, EdDSA), with the
+/// `signCount` clone check.
+///
+/// Challenges and `clientDataJSON` are validated by `web.oidc.verify_client_data_json`; this module
+/// verifies everything that comes from the authenticator. All returned slices point into the input
+/// buffers, so keep those alive (or copy) for as long as the result is used.
+///
+/// ```vex
+/// import web.webauthn;
+///
+/// test "garbage attestation objects are rejected" {
+///     u8[3] junk = [0xff, 0x00, 0x01];
+///     var r = webauthn.parse_attestation_object(junk[0..3]);
+///     assert(r.is_err());
+/// }
+/// ```
+module web.webauthn;
+
+import std.core.*;
+import std.crypto.ed25519;
+import std.crypto.pki;
+import std.crypto.sha256;
+import std.encoding.hex;
+import std.string as str;
+
+/// Errors from WebAuthn verification.
+pub enum WebAuthnError {
+    BadCbor,
+    BadAuthData,
+    RpIdMismatch,
+    UserNotPresent,
+    UserNotVerified,
+    NoCredential,
+    UnsupportedFormat,
+    UnsupportedAlgorithm,
+    BadSignature,
+    CounterRegression,
+}
+
+/// COSE algorithm identifier for ES256 (ECDSA P-256 + SHA-256).
+pub i64 COSE_ES256 = -7;
+/// COSE algorithm identifier for EdDSA.
+pub i64 COSE_EDDSA = -8;
+/// COSE algorithm identifier for RS256 (RSASSA-PKCS1-v1_5 + SHA-256).
+pub i64 COSE_RS256 = -257;
+
+// ----- minimal CBOR (RFC 8949) reader -----
+
+struct Cur {
+    u8[] b;
+    usize pos;
+    bool bad;
+}
+
+struct Head {
+    u8 major;
+    u64 arg;
+}
+
+Head read_head(mut Cur* c) {
+    if (c.pos >= c.b.len) { c.bad = true; return Head { major: 0, arg: 0 }; }
+    u8 ib = c.b[c.pos];
+    c.pos += 1;
+    u8 major = ib >> 5;
+    u8 info = ib & 0x1f;
+    if (info < 24) return Head { major: major, arg: info as u64 };
+    mut usize n = 0;
+    if (info == 24) n = 1;
+    else if (info == 25) n = 2;
+    else if (info == 26) n = 4;
+    else if (info == 27) n = 8;
+    else { c.bad = true; return Head { major: major, arg: 0 }; }   // indefinite lengths are not used by CTAP2
+    if (c.pos + n > c.b.len) { c.bad = true; return Head { major: major, arg: 0 }; }
+    mut u64 v = 0;
+    for (i in 0..n) { v = (v << 8) | (c.b[c.pos + i] as u64); }
+    c.pos += n;
+    return Head { major: major, arg: v };
+}
+
+u8[] read_payload(mut Cur* c, u64 len) {
+    if (len > (c.b.len - c.pos) as u64) { c.bad = true; return c.b[0..0]; }
+    usize n = len as usize;
+    u8[] out = c.b[c.pos..(c.pos + n)];
+    c.pos += n;
+    return out;
+}
+
+void skip_item(mut Cur* c, u32 depth) {
+    if (depth > 8) { c.bad = true; return; }
+    Head h = read_head(c);
+    if (c.bad) return;
+    if (h.major == 2 || h.major == 3) { _ = read_payload(c, h.arg); return; }
+    if (h.major == 4) {
+        for (_ in 0..h.arg) { skip_item(c, depth + 1); if (c.bad) return; }
+        return;
+    }
+    if (h.major == 5) {
+        for (_ in 0..h.arg) { skip_item(c, depth + 1); skip_item(c, depth + 1); if (c.bad) return; }
+        return;
+    }
+    if (h.major == 6) { skip_item(c, depth + 1); }
+}
+
+i64 head_int(Head h) {
+    if (h.major == 0) return h.arg as i64;
+    return -1 - (h.arg as i64);
+}
+
+// ----- COSE keys -----
+
+/// A credential public key in COSE form. For EC2 `x`/`y` are the coordinates; for RSA `x` = modulus
+/// `n` and `y` = exponent `e`; for OKP `x` is the Ed25519 public key.
+pub struct CoseKey {
+    pub i64 kty;
+    pub i64 alg;
+    pub i64 crv;
+    pub u8[] x;
+    pub u8[] y;
+}
+
+/// Parses a COSE_Key map (RFC 9052) starting at `cur.pos`.
+CoseKey read_cose_key(mut Cur* c) {
+    mut CoseKey k = CoseKey {};
+    Head h = read_head(c);
+    if (c.bad || h.major != 5) { c.bad = true; return k; }
+    for (_ in 0..h.arg) {
+        Head kh = read_head(c);
+        if (c.bad || (kh.major != 0 && kh.major != 1)) { c.bad = true; return k; }
+        i64 label = head_int(kh);
+        Head vh = read_head(c);
+        if (c.bad) return k;
+        if (vh.major == 0 || vh.major == 1) {
+            i64 val = head_int(vh);
+            if (label == 1) k.kty = val;
+            else if (label == 3) k.alg = val;
+            else if (label == -1) k.crv = val;
+        } else if (vh.major == 2) {
+            u8[] bytes = read_payload(c, vh.arg);
+            if (k.kty == 3) {
+                if (label == -1) k.x = bytes;        // RSA n
+                else if (label == -2) k.y = bytes;   // RSA e
+            } else {
+                if (label == -2) k.x = bytes;        // EC2 / OKP x
+                else if (label == -3) k.y = bytes;   // EC2 y
+            }
+        } else {
+            c.bad = true;
+            return k;
+        }
+    }
+    return k;
+}
+
+/// Parses a standalone COSE_Key.
+pub Result<CoseKey, WebAuthnError> parse_cose_key(u8[] data) {
+    mut Cur c = Cur { b: data, pos: 0, bad: false };
+    CoseKey k = read_cose_key(&mut c);
+    if (c.bad) return err(WebAuthnError.BadCbor);
+    return ok(k);
+}
+
+// ----- authenticator data -----
+
+/// Parsed authenticator data (WebAuthn section 6.1).
+pub struct AuthData {
+    pub u8[32] rp_id_hash;
+    pub u8 flags;
+    pub u32 sign_count;
+    pub bool has_credential;
+    pub u8[] credential_id;
+    pub CoseKey key;
+}
+
+/// Flag: user present.
+pub u8 FLAG_UP = 0x01;
+/// Flag: user verified.
+pub u8 FLAG_UV = 0x04;
+/// Flag: attested credential data included.
+pub u8 FLAG_AT = 0x40;
+
+/// Parses authenticator data; with the `AT` flag also the attested credential id and COSE key.
+pub Result<AuthData, WebAuthnError> parse_auth_data(u8[] d) {
+    if (d.len < 37) return err(WebAuthnError.BadAuthData);
+    mut AuthData out = AuthData {};
+    for (i in 0..32 as usize) { out.rp_id_hash[i] = d[i]; }
+    out.flags = d[32];
+    out.sign_count = ((d[33] as u32) << 24) | ((d[34] as u32) << 16) | ((d[35] as u32) << 8) | (d[36] as u32);
+    if ((out.flags & FLAG_AT) != 0) {
+        if (d.len < 55) return err(WebAuthnError.BadAuthData);
+        usize id_len = ((d[53] as usize) << 8) | (d[54] as usize);
+        if (d.len < 55 + id_len) return err(WebAuthnError.BadAuthData);
+        out.credential_id = d[55..(55 + id_len)];
+        mut Cur c = Cur { b: d[(55 + id_len)..d.len], pos: 0, bad: false };
+        out.key = read_cose_key(&mut c);
+        if (c.bad) return err(WebAuthnError.BadCbor);
+        out.has_credential = true;
+    }
+    return ok(out);
+}
+
+// ----- attestation object -----
+
+/// Parsed attestation object (`fmt`, `authData`, and the statement fields this module verifies).
+pub struct AttestationObject {
+    pub string fmt;
+    pub u8[] auth_data;
+    pub i64 alg;
+    pub u8[] sig;
+    pub u8[] x5c_leaf;
+}
+
+/// Parses a CBOR attestation object (`{fmt, attStmt, authData}`).
+pub Result<AttestationObject, WebAuthnError> parse_attestation_object(u8[] data) {
+    mut Cur c = Cur { b: data, pos: 0, bad: false };
+    mut AttestationObject o = AttestationObject {};
+    Head top = read_head(&mut c);
+    if (c.bad || top.major != 5) return err(WebAuthnError.BadCbor);
+    for (_ in 0..top.arg) {
+        Head kh = read_head(&mut c);
+        if (c.bad || kh.major != 3) return err(WebAuthnError.BadCbor);
+        string key = str.from_bytes(read_payload(&mut c, kh.arg));
+        if (c.bad) return err(WebAuthnError.BadCbor);
+        if (key == "fmt") {
+            Head vh = read_head(&mut c);
+            if (c.bad || vh.major != 3) return err(WebAuthnError.BadCbor);
+            o.fmt = str.from_bytes(read_payload(&mut c, vh.arg));
+        } else if (key == "authData") {
+            Head vh = read_head(&mut c);
+            if (c.bad || vh.major != 2) return err(WebAuthnError.BadCbor);
+            o.auth_data = read_payload(&mut c, vh.arg);
+        } else if (key == "attStmt") {
+            Head mh = read_head(&mut c);
+            if (c.bad || mh.major != 5) return err(WebAuthnError.BadCbor);
+            for (_ in 0..mh.arg) {
+                Head sk = read_head(&mut c);
+                if (c.bad || sk.major != 3) return err(WebAuthnError.BadCbor);
+                string name = str.from_bytes(read_payload(&mut c, sk.arg));
+                if (name == "alg") {
+                    Head ah = read_head(&mut c);
+                    if (c.bad || (ah.major != 0 && ah.major != 1)) return err(WebAuthnError.BadCbor);
+                    o.alg = head_int(ah);
+                } else if (name == "sig") {
+                    Head bh = read_head(&mut c);
+                    if (c.bad || bh.major != 2) return err(WebAuthnError.BadCbor);
+                    o.sig = read_payload(&mut c, bh.arg);
+                } else if (name == "x5c") {
+                    Head arr = read_head(&mut c);
+                    if (c.bad || arr.major != 4) return err(WebAuthnError.BadCbor);
+                    for (i in 0..arr.arg) {
+                        Head bh = read_head(&mut c);
+                        if (c.bad || bh.major != 2) return err(WebAuthnError.BadCbor);
+                        u8[] cert = read_payload(&mut c, bh.arg);
+                        if (i == 0) o.x5c_leaf = cert;
+                    }
+                } else {
+                    skip_item(&mut c, 0);
+                }
+                if (c.bad) return err(WebAuthnError.BadCbor);
+            }
+        } else {
+            skip_item(&mut c, 0);
+        }
+        if (c.bad) return err(WebAuthnError.BadCbor);
+    }
+    if (o.fmt.len == 0 || o.auth_data.len == 0) return err(WebAuthnError.BadCbor);
+    return ok(o);
+}
+
+// ----- signatures -----
+
+/// Converts an ASN.1 DER ECDSA signature (`SEQUENCE { INTEGER r, INTEGER s }`) into 64 raw bytes.
+pub bool der_to_raw_p256(u8[] der, mut u8[] out) {
+    if (out.len < 64 || der.len < 8 || der[0] != 0x30) return false;
+    mut usize pos = 2;
+    if (der[1] >= 0x80) {
+        if (der[1] != 0x81 || der.len < 3) return false;
+        pos = 3;
+    }
+    for (i in 0..64 as usize) { out[i] = 0; }
+    for (part in 0..2 as usize) {
+        if (pos + 2 > der.len || der[pos] != 0x02) return false;
+        usize l = der[pos + 1] as usize;
+        pos += 2;
+        if (pos + l > der.len) return false;
+        mut usize start = pos;
+        mut usize len = l;
+        while (len > 0 && der[start] == 0) { start += 1; len -= 1; }
+        if (len > 32) return false;
+        for (i in 0..len) { out[part * 32 + (32 - len) + i] = der[start + i]; }
+        pos += l;
+    }
+    return true;
+}
+
+bool verify_with_key(CoseKey* key, i64 alg, u8[] msg, u8[] sig) {
+    if (alg == COSE_ES256) {
+        if (key.kty != 2 || key.crv != 1) return false;
+        mut u8[64] raw = [];
+        if (!der_to_raw_p256(sig, &mut raw)) return false;
+        return pki.ecdsa_p256_sha256_verify(key.x, key.y, msg, raw[0..64]);
+    }
+    if (alg == COSE_RS256) {
+        if (key.kty != 3) return false;
+        return pki.rsa_sha256_verify(key.x, key.y, msg, sig);
+    }
+    if (alg == COSE_EDDSA) {
+        if (key.kty != 1 || key.x.len != 32 || sig.len != 64) return false;
+        mut u8[32] pk = [];
+        mut u8[64] sg = [];
+        for (i in 0..32 as usize) { pk[i] = key.x[i]; }
+        for (i in 0..64 as usize) { sg[i] = sig[i]; }
+        return ed25519.verify(pk, msg, sg);
+    }
+    return false;
+}
+
+// ----- registration & authentication ceremonies -----
+
+/// A verified credential to store for the user.
+pub struct Credential {
+    pub u8[] id;
+    pub CoseKey key;
+    pub u32 sign_count;
+    pub bool user_verified;
+    pub string fmt;
+}
+
+/// Verifies a registration response: RP ID hash, user presence (and, when `require_uv`, user
+/// verification), the attested credential and the attestation statement (`none`, `packed`).
+///
+/// `client_data_json` must already have passed `oidc.verify_client_data_json`.
+pub Result<Credential, WebAuthnError> verify_registration(
+    u8[] attestation_object,
+    u8[] client_data_json,
+    string rp_id,
+    bool require_uv
+) {
+    AttestationObject ao = try parse_attestation_object(attestation_object);
+    AuthData ad = try parse_auth_data(ao.auth_data);
+    sha256.Digest rp = sha256.hash(str.as_bytes(rp_id));
+    if (!sha256.eq(sha256.Digest { bytes: ad.rp_id_hash }, rp)) return err(WebAuthnError.RpIdMismatch);
+    if ((ad.flags & FLAG_UP) == 0) return err(WebAuthnError.UserNotPresent);
+    if (require_uv && (ad.flags & FLAG_UV) == 0) return err(WebAuthnError.UserNotVerified);
+    if (!ad.has_credential) return err(WebAuthnError.NoCredential);
+
+    if (ao.fmt == "packed") {
+        sha256.Digest ch = sha256.hash(client_data_json);
+        Msg m = join_msg(ao.auth_data, ch.bytes[0..32]);
+        if (m.len == 0) return err(WebAuthnError.BadAuthData);
+        u8[] msg = m.data[0..m.len];
+        if (ao.x5c_leaf.len > 0) {
+            // Attestation certificate: signature made with the leaf's P-256 key.
+            mut u8[32] x = [];
+            mut u8[32] y = [];
+            if (!pki.cert_p256_public_key(ao.x5c_leaf, &mut x, &mut y)) return err(WebAuthnError.UnsupportedAlgorithm);
+            CoseKey att = CoseKey { kty: 2, alg: COSE_ES256, crv: 1, x: x[0..32], y: y[0..32] };
+            if (ao.alg != COSE_ES256 || !verify_with_key(&att, ao.alg, msg, ao.sig)) {
+                return err(WebAuthnError.BadSignature);
+            }
+        } else {
+            // Self attestation: signed by the credential's own key with the declared algorithm.
+            if (ao.alg != ad.key.alg || !verify_with_key(&ad.key, ao.alg, msg, ao.sig)) {
+                return err(WebAuthnError.BadSignature);
+            }
+        }
+    } else if (ao.fmt != "none") {
+        return err(WebAuthnError.UnsupportedFormat);
+    }
+    return ok(Credential {
+        id: ad.credential_id,
+        key: ad.key,
+        sign_count: ad.sign_count,
+        user_verified: (ad.flags & FLAG_UV) != 0,
+        fmt: ao.fmt,
+    });
+}
+
+/// Verifies an authentication assertion against a stored credential key and returns the new
+/// signature counter to store. A non-zero counter that does not increase signals a cloned
+/// authenticator (`CounterRegression`).
+pub Result<u32, WebAuthnError> verify_assertion(
+    u8[] authenticator_data,
+    u8[] client_data_json,
+    u8[] signature,
+    CoseKey* key,
+    string rp_id,
+    u32 stored_sign_count,
+    bool require_uv
+) {
+    AuthData ad = try parse_auth_data(authenticator_data);
+    sha256.Digest rp = sha256.hash(str.as_bytes(rp_id));
+    if (!sha256.eq(sha256.Digest { bytes: ad.rp_id_hash }, rp)) return err(WebAuthnError.RpIdMismatch);
+    if ((ad.flags & FLAG_UP) == 0) return err(WebAuthnError.UserNotPresent);
+    if (require_uv && (ad.flags & FLAG_UV) == 0) return err(WebAuthnError.UserNotVerified);
+    sha256.Digest ch = sha256.hash(client_data_json);
+    Msg m = join_msg(authenticator_data, ch.bytes[0..32]);
+    if (m.len == 0) return err(WebAuthnError.BadAuthData);
+    u8[] msg = m.data[0..m.len];
+    if (!verify_with_key(key, key.alg, msg, signature)) return err(WebAuthnError.BadSignature);
+    if ((ad.sign_count != 0 || stored_sign_count != 0) && ad.sign_count <= stored_sign_count) {
+        return err(WebAuthnError.CounterRegression);
+    }
+    return ok(ad.sign_count);
+}
+
+/// Fixed-size scratch for `authenticatorData || clientDataHash` (no allocation needed).
+struct Msg {
+    u8[2048] data;
+    usize len;
+}
+
+/// Builds `a || b`; `len == 0` when it does not fit (authenticator data is a few hundred bytes).
+Msg join_msg(u8[] a, u8[] b) {
+    mut Msg m = Msg {};
+    if (a.len + b.len > 2048) return m;
+    for (i in 0..a.len) { m.data[i] = a[i]; }
+    for (i in 0..b.len) { m.data[a.len + i] = b[i]; }
+    m.len = a.len + b.len;
+    return m;
+}
+
+// ----- tests (vectors generated with OpenSSL: P-256 credential key, CBOR built by hand) -----
+
+u8[] hx(string h) {
+    return hex.decode_alloc(ctx.allocator, h).unwrap();
+}
+
+test "registration: none, packed self-attestation and packed x5c verify; tampering is rejected" {
+    u8[] cd = str.as_bytes("{\"type\": \"webauthn.create\", \"challenge\": \"cmVnaXN0cmF0aW9uLWNoYWxsZW5nZS0wMTIzNDU2Nzg5\", \"origin\": \"https://example.com\"}");
+    Credential none_c = verify_registration(hx("a363666d74646e6f6e656761747453746d74a06861757468446174615894a379a6f6eeafb9a55e378c118034e2751e682fab9f2d30ab13d2125586ce194745000000000000000000000000000000000000000000100102030405060708090a0b0c0d0e0f10a5010203262001215820fb746c1910319ca74b7c841d945ca766862dbe5dde7772676b9c48d01316e57c225820e21404addd128736d9a61df00ada36cf26e1a2b5e847f9670e5fbb2e9590d1b8"), cd, "example.com", true).unwrap();
+    assert_eq(none_c.fmt, "none");
+    assert_eq(none_c.id.len, 16 as usize);
+    assert(none_c.user_verified);
+    assert_eq(none_c.key.kty, 2 as i64);
+    assert_eq(none_c.key.alg, COSE_ES256);
+    assert_eq(none_c.key.x.len, 32 as usize);
+
+    Credential packed = verify_registration(hx("a363666d74667061636b65646761747453746d74a263616c67266373696758473045022100aee445bcb6410779346ccc5dfc1e7707c3af2730c4224c96dbff164d84741fb2022029c4d3972d48ef2649d57818b23e09f01319a9c58ebad4d2518f654e4dfb111a6861757468446174615894a379a6f6eeafb9a55e378c118034e2751e682fab9f2d30ab13d2125586ce194745000000000000000000000000000000000000000000100102030405060708090a0b0c0d0e0f10a5010203262001215820fb746c1910319ca74b7c841d945ca766862dbe5dde7772676b9c48d01316e57c225820e21404addd128736d9a61df00ada36cf26e1a2b5e847f9670e5fbb2e9590d1b8"), cd, "example.com", true).unwrap();
+    assert_eq(packed.fmt, "packed");
+
+    Credential x5c = verify_registration(hx("a363666d74667061636b65646761747453746d74a363616c6726637369675846304402201560e68f486eb72d9c23eebfc5b29520b7bc9f9936ecaf296b41919cb9f1191802203e23e5636849fde0a7de197edcb4b95b69d9dc4aba845bcf445975bdf7b037ea6378356381590138308201343081dba00302010202146407cf14e87372105f570207c5b78c5eb4da5b0e300a06082a8648ce3d04030230123110300e06035504030c07546573742043413020170d3236313230363233313135395a180f32313236313131323233313135395a3010310e300c06035504030c05616c6963653059301306072a8648ce3d020106082a8648ce3d0301070342000410e71cfa7414a91cb10a87832ca38d47411e1d6bcd5779a5785930faf68b99d574cf62c3f44509ce2b016b28221b6fad37b0c4a7a354fe43ea9b235dbf953202a30f300d300b0603551d0f040403020780300a06082a8648ce3d0403020348003045022065ac4f8d92e881d82acd299ef5a9f12659813584686681d1249c1d4747828226022100f59eacae311058449cb5150210a6102ca300d99f5c582ad0433ef88bbb56b6626861757468446174615894a379a6f6eeafb9a55e378c118034e2751e682fab9f2d30ab13d2125586ce194745000000000000000000000000000000000000000000100102030405060708090a0b0c0d0e0f10a5010203262001215820fb746c1910319ca74b7c841d945ca766862dbe5dde7772676b9c48d01316e57c225820e21404addd128736d9a61df00ada36cf26e1a2b5e847f9670e5fbb2e9590d1b8"), cd, "example.com", true).unwrap();
+    assert_eq(x5c.fmt, "packed");
+
+    var wrong_rp = verify_registration(hx("a363666d74667061636b65646761747453746d74a263616c67266373696758473045022100aee445bcb6410779346ccc5dfc1e7707c3af2730c4224c96dbff164d84741fb2022029c4d3972d48ef2649d57818b23e09f01319a9c58ebad4d2518f654e4dfb111a6861757468446174615894a379a6f6eeafb9a55e378c118034e2751e682fab9f2d30ab13d2125586ce194745000000000000000000000000000000000000000000100102030405060708090a0b0c0d0e0f10a5010203262001215820fb746c1910319ca74b7c841d945ca766862dbe5dde7772676b9c48d01316e57c225820e21404addd128736d9a61df00ada36cf26e1a2b5e847f9670e5fbb2e9590d1b8"), cd, "evil.example", true);
+    assert_eq(wrong_rp.unwrap_err(), WebAuthnError.RpIdMismatch);
+    var wrong_cd = verify_registration(hx("a363666d74667061636b65646761747453746d74a263616c67266373696758473045022100aee445bcb6410779346ccc5dfc1e7707c3af2730c4224c96dbff164d84741fb2022029c4d3972d48ef2649d57818b23e09f01319a9c58ebad4d2518f654e4dfb111a6861757468446174615894a379a6f6eeafb9a55e378c118034e2751e682fab9f2d30ab13d2125586ce194745000000000000000000000000000000000000000000100102030405060708090a0b0c0d0e0f10a5010203262001215820fb746c1910319ca74b7c841d945ca766862dbe5dde7772676b9c48d01316e57c225820e21404addd128736d9a61df00ada36cf26e1a2b5e847f9670e5fbb2e9590d1b8"), str.as_bytes("{}"), "example.com", true);
+    assert_eq(wrong_cd.unwrap_err(), WebAuthnError.BadSignature);
+}
+
+test "assertion: ES256 DER signature verifies and signCount must increase" {
+    Credential c = verify_registration(
+        hx("a363666d74646e6f6e656761747453746d74a06861757468446174615894a379a6f6eeafb9a55e378c118034e2751e682fab9f2d30ab13d2125586ce194745000000000000000000000000000000000000000000100102030405060708090a0b0c0d0e0f10a5010203262001215820fb746c1910319ca74b7c841d945ca766862dbe5dde7772676b9c48d01316e57c225820e21404addd128736d9a61df00ada36cf26e1a2b5e847f9670e5fbb2e9590d1b8"), str.as_bytes("{\"type\": \"webauthn.create\", \"challenge\": \"cmVnaXN0cmF0aW9uLWNoYWxsZW5nZS0wMTIzNDU2Nzg5\", \"origin\": \"https://example.com\"}"), "example.com", false
+    ).unwrap();
+    u8[] ad = hx("a379a6f6eeafb9a55e378c118034e2751e682fab9f2d30ab13d2125586ce19470500000005");
+    u8[] cd = str.as_bytes("{\"type\": \"webauthn.get\", \"challenge\": \"YXNzZXJ0aW9uLWNoYWxsZW5nZS1hYmNkZWZnaGlqa2xt\", \"origin\": \"https://example.com\"}");
+    u8[] sig = hx("30440220301ecbba13a8eee385d3dc8a71e57b34e6625f0ccefc1b49c3d19787e78a3f37022033f4f5be6699834c43733182dac33da22a0472e76de53ae97018cbe0834084ca");
+    u32 n = verify_assertion(ad, cd, sig, &c.key, "example.com", 4, true).unwrap();
+    assert_eq(n, 5 as u32);
+
+    var replay = verify_assertion(ad, cd, sig, &c.key, "example.com", 5, true);
+    assert_eq(replay.unwrap_err(), WebAuthnError.CounterRegression);
+    var forged = verify_assertion(ad, str.as_bytes("{}"), sig, &c.key, "example.com", 4, true);
+    assert_eq(forged.unwrap_err(), WebAuthnError.BadSignature);
+}

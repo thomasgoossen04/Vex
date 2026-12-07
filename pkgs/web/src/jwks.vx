@@ -1,0 +1,357 @@
+/// JSON Web Key (JWK) and JSON Web Key Set (JWKS) parser and cache (RFC 7517 / RFC 8037).
+///
+/// Supports `OKP` (`Ed25519`) public keys and `oct` symmetric keys, `kid` lookup, and a
+/// rate-limited refresh window to prevent JWKS endpoint stampedes on unknown key IDs.
+module web.jwks;
+
+import std.collections.list;
+import std.collections.list.List;
+import std.core.*;
+import std.crypto.ed25519;
+import std.encoding.base64;
+import std.json;
+import std.mem.Allocator;
+import std.mem.arena_allocator.ArenaAllocator;
+import std.string as str;
+import web.auth;
+
+/// Errors returned when parsing a JWK or JWKS JSON document.
+pub enum JwksError {
+    BadJson,
+    MissingKeys,
+    InvalidKey,
+    UnsupportedKeyType,
+}
+
+/// Supported JWK key types (`kty`).
+pub enum KeyType {
+    /// RFC 8037 Octet Key Pair with `crv: "Ed25519"`.
+    OkpEd25519,
+    /// RFC 7517 symmetric octet sequence (`kty: "oct"`).
+    Oct,
+    /// RFC 7518 RSA public key (`kty: "RSA"`, for RS256).
+    Rsa,
+    /// RFC 7518 elliptic-curve public key on `P-256` (`kty: "EC"`, for ES256).
+    EcP256,
+}
+
+/// A parsed JSON Web Key (RFC 7517).
+pub struct Jwk {
+    pub string kid;
+    pub KeyType kty;
+    pub string alg;
+    pub string key_use;
+    pub u8[32] ed25519_pub;
+    pub u8[] oct_key;
+    pub u8[] rsa_n;
+    pub u8[] rsa_e;
+    pub u8[] ec_x;
+    pub u8[] ec_y;
+}
+
+/// In-memory JWKS cache with TTL and a rate-limited refresh window.
+pub struct JwksCache {
+    pub Jwk[] keys;
+    pub i64 fetched_at_sec;
+    pub i64 ttl_sec;
+    pub i64 min_refresh_interval_sec;
+}
+
+/// Parses a single JWK JSON object (`OKP`/`Ed25519` or `oct`).
+pub Result<Jwk, JwksError> parse_jwk_value(mut Allocator alloc, json.Value* v) {
+    Option<string> kty_opt = v.get("kty").as_str();
+    if (kty_opt.is_none()) return err(JwksError.InvalidKey);
+    string kty = kty_opt.unwrap();
+    string kid = v.get("kid").as_str() ?? "";
+    string alg = v.get("alg").as_str() ?? "";
+    string key_use = v.get("use").as_str() ?? "";
+
+    if (kty == "OKP") {
+        Option<string> crv = v.get("crv").as_str();
+        if (crv.is_none() || crv.unwrap() != "Ed25519") {
+            return err(JwksError.UnsupportedKeyType);
+        }
+        Option<string> x_b64 = v.get("x").as_str();
+        if (x_b64.is_none()) return err(JwksError.InvalidKey);
+        u8[] raw = base64.decode_alloc(alloc, x_b64.unwrap(), base64.Variant.UrlSafeNoPad)
+            catch return err(JwksError.InvalidKey);
+        if (raw.len != 32) return err(JwksError.InvalidKey);
+        mut u8[32] pk;
+        for (i in 0..32 as usize) {
+            pk[i] = raw[i];
+        }
+        return ok(Jwk {
+            kid: kid,
+            kty: KeyType.OkpEd25519,
+            alg: alg,
+            key_use: key_use,
+            ed25519_pub: pk,
+        });
+    }
+
+    if (kty == "RSA") {
+        Option<string> n_b64 = v.get("n").as_str();
+        Option<string> e_b64 = v.get("e").as_str();
+        if (n_b64.is_none() || e_b64.is_none()) return err(JwksError.InvalidKey);
+        u8[] n = base64.decode_alloc(alloc, n_b64.unwrap(), base64.Variant.UrlSafeNoPad)
+            catch return err(JwksError.InvalidKey);
+        u8[] e = base64.decode_alloc(alloc, e_b64.unwrap(), base64.Variant.UrlSafeNoPad)
+            catch return err(JwksError.InvalidKey);
+        if (n.len < 128 && n.len != 32) return err(JwksError.InvalidKey);
+        if (e.len == 0) return err(JwksError.InvalidKey);
+        return ok(Jwk { kid: kid, kty: KeyType.Rsa, alg: alg, key_use: key_use, rsa_n: n, rsa_e: e });
+    }
+
+    if (kty == "EC") {
+        Option<string> crv = v.get("crv").as_str();
+        if (crv.is_none() || crv.unwrap() != "P-256") return err(JwksError.UnsupportedKeyType);
+        Option<string> x_b64 = v.get("x").as_str();
+        Option<string> y_b64 = v.get("y").as_str();
+        if (x_b64.is_none() || y_b64.is_none()) return err(JwksError.InvalidKey);
+        u8[] x = base64.decode_alloc(alloc, x_b64.unwrap(), base64.Variant.UrlSafeNoPad)
+            catch return err(JwksError.InvalidKey);
+        u8[] y = base64.decode_alloc(alloc, y_b64.unwrap(), base64.Variant.UrlSafeNoPad)
+            catch return err(JwksError.InvalidKey);
+        if (x.len != 32 || y.len != 32) return err(JwksError.InvalidKey);
+        return ok(Jwk { kid: kid, kty: KeyType.EcP256, alg: alg, key_use: key_use, ec_x: x, ec_y: y });
+    }
+
+    if (kty == "oct") {
+        Option<string> k_b64 = v.get("k").as_str();
+        if (k_b64.is_none()) return err(JwksError.InvalidKey);
+        u8[] raw = base64.decode_alloc(alloc, k_b64.unwrap(), base64.Variant.UrlSafeNoPad)
+            catch return err(JwksError.InvalidKey);
+        if (raw.len == 0) return err(JwksError.InvalidKey);
+        return ok(Jwk {
+            kid: kid,
+            kty: KeyType.Oct,
+            alg: alg,
+            key_use: key_use,
+            oct_key: raw,
+        });
+    }
+
+    return err(JwksError.UnsupportedKeyType);
+}
+
+/// Parses an RFC 7517 JWKS JSON document (`{"keys":[...]}`) into a `JwksCache`.
+///
+/// Unsupported key types in the set (for example RSA keys alongside Ed25519 keys) are skipped;
+/// malformed `OKP`/`Ed25519` or `oct` entries return `JwksError.InvalidKey`.
+pub Result<JwksCache, JwksError> parse_jwks(
+    mut Allocator alloc,
+    string json_text,
+    i64 now_sec,
+    i64 ttl_sec,
+    i64 min_refresh_interval_sec
+) {
+    json.Value doc = json.parse(alloc, json_text) catch return err(JwksError.BadJson);
+    json.Value* keys_val = doc.get("keys");
+    match (keys_val) {
+        json.Value.Array => {}
+        else => return err(JwksError.MissingKeys),
+    }
+    usize n = keys_val.len();
+
+    mut List<Jwk> parsed = list.create<Jwk>(alloc);
+    for (i in 0..n) {
+        json.Value* item = keys_val.at(i);
+        Result<Jwk, JwksError> r = parse_jwk_value(alloc, item);
+        if (r.is_ok()) {
+            _ = parsed.push(r.unwrap());
+        } else {
+            JwksError e = r.unwrap_err();
+            if (e != JwksError.UnsupportedKeyType) {
+                return err(e);
+            }
+        }
+    }
+
+    Jwk[] keys_slice = parsed.take_items() catch return err(JwksError.BadJson);
+    return ok(JwksCache {
+        keys: keys_slice,
+        fetched_at_sec: now_sec,
+        ttl_sec: ttl_sec,
+        min_refresh_interval_sec: min_refresh_interval_sec,
+    });
+}
+
+/// Looks up a key by `kid`. If `kid` is empty and the set has exactly one key, returns that key.
+pub Option<Jwk> find_by_kid(JwksCache* self, string kid) {
+    if (kid.len == 0) {
+        if (self.keys.len == 1) return some(self.keys[0]);
+        return none();
+    }
+    for (k in self.keys) {
+        if (k.kid == kid) return some(k);
+    }
+    return none();
+}
+
+/// Returns `true` when the cache is eligible for a refresh at `now_sec`.
+///
+/// Enforces the rate-limited refresh window (`min_refresh_interval_sec`) so repeated unknown
+/// `kid` lookups cannot trigger a JWKS fetch storm, while allowing refresh once the TTL expires
+/// (or when the cache is empty).
+pub bool should_refresh(JwksCache* self, i64 now_sec) {
+    if (self.keys.len == 0) {
+        if (self.fetched_at_sec == 0) return true;
+        return now_sec >= self.fetched_at_sec + self.min_refresh_interval_sec;
+    }
+    if (now_sec < self.fetched_at_sec + self.min_refresh_interval_sec) {
+        return false;
+    }
+    if (self.ttl_sec > 0 && now_sec < self.fetched_at_sec + self.ttl_sec) {
+        return false;
+    }
+    return true;
+}
+
+/// Returns `true` if a forced refresh (e.g. on an unknown `kid`) is permitted by the rate limit.
+pub bool can_refresh_on_miss(JwksCache* self, i64 now_sec) {
+    return now_sec >= self.fetched_at_sec + self.min_refresh_interval_sec;
+}
+
+/// Verifies an EdDSA JWT using the matching `OKP`/`Ed25519` key in `self` (selected by `kid`).
+pub Result<auth.JwtClaims, auth.AuthError> verify_jwt_eddsa(
+    JwksCache* self,
+    mut Allocator alloc,
+    string token,
+    auth.JwtVerifyOpts* opts
+) {
+    string kid = auth.jwt_extract_kid(alloc, token) ?? "";
+    Option<Jwk> key_opt = self.find_by_kid(kid);
+    if (key_opt.is_none()) return err(auth.AuthError.InvalidSignature);
+    Jwk k = key_opt.unwrap();
+    if (k.kty != KeyType.OkpEd25519) return err(auth.AuthError.UnsupportedAlgorithm);
+    return auth.jwt_verify_eddsa(alloc, token, k.ed25519_pub, opts);
+}
+
+/// Verifies an RS256 or ES256 JWT using the matching `RSA`/`EC` key in `self` (selected by `kid`).
+///
+/// The token's `alg` must agree with the key type (an RS256 token never validates against an EC
+/// key and vice versa), which blocks algorithm-confusion attacks.
+pub Result<auth.JwtClaims, auth.AuthError> verify_jwt(
+    JwksCache* self,
+    mut Allocator alloc,
+    string token,
+    auth.JwtVerifyOpts* opts
+) {
+    string kid = auth.jwt_extract_kid(alloc, token) ?? "";
+    Option<Jwk> key_opt = self.find_by_kid(kid);
+    if (key_opt.is_none()) return err(auth.AuthError.InvalidSignature);
+    Jwk k = key_opt.unwrap();
+    if (k.kty == KeyType.Rsa) return auth.jwt_verify_rs256(alloc, token, k.rsa_n, k.rsa_e, opts);
+    if (k.kty == KeyType.EcP256) return auth.jwt_verify_es256(alloc, token, k.ec_x, k.ec_y, opts);
+    if (k.kty == KeyType.OkpEd25519) return auth.jwt_verify_eddsa(alloc, token, k.ed25519_pub, opts);
+    return err(auth.AuthError.UnsupportedAlgorithm);
+}
+
+// ----- Unit tests -----
+
+test "jwks parses OKP Ed25519 and oct keys and supports kid lookup" {
+    mut ArenaAllocator arena = ArenaAllocator { child: ctx.allocator };
+    defer arena.destroy();
+
+    mut u8[32] seed = [];
+    for (i in 0..32 as usize) { seed[i] = (i + 7) as u8; }
+    ed25519.KeyPair kp = ed25519.from_seed(seed);
+    string x_b64 = base64.encode_alloc(&mut arena, kp.public[0..32], base64.Variant.UrlSafeNoPad).unwrap();
+    string k_b64 = base64.encode_alloc(&mut arena, str.as_bytes("super-secret-hmac-key"), base64.Variant.UrlSafeNoPad).unwrap();
+
+    string doc = string.format(
+        ctx.temp,
+        "{\"keys\":[{\"kty\":\"OKP\",\"crv\":\"Ed25519\",\"kid\":\"ed-1\",\"alg\":\"EdDSA\",\"use\":\"sig\",\"x\":\"%.*s\"},{\"kty\":\"oct\",\"kid\":\"hs-1\",\"alg\":\"HS256\",\"k\":\"%.*s\"}]}",
+        x_b64.len as int, x_b64.ptr,
+        k_b64.len as int, k_b64.ptr
+    );
+
+    JwksCache cache = parse_jwks(&mut arena, doc, 1000, 3600, 60).unwrap();
+    assert_eq(cache.keys.len, 2 as usize);
+
+    Option<Jwk> ed_k = cache.find_by_kid("ed-1");
+    assert(ed_k.is_some());
+    assert_eq(ed_k.unwrap().kty, KeyType.OkpEd25519);
+    assert(auth.const_time_eq(ed_k.unwrap().ed25519_pub[0..32], kp.public[0..32]));
+
+    Option<Jwk> oct_k = cache.find_by_kid("hs-1");
+    assert(oct_k.is_some());
+    assert_eq(oct_k.unwrap().kty, KeyType.Oct);
+    assert_eq(str.from_bytes(oct_k.unwrap().oct_key), "super-secret-hmac-key");
+
+    assert(cache.find_by_kid("missing").is_none());
+
+    // Rate-limited refresh window & TTL
+    assert(!cache.should_refresh(1010));
+    assert(!cache.can_refresh_on_miss(1059));
+    assert(cache.can_refresh_on_miss(1060));
+    assert(!cache.should_refresh(4599));
+    assert(cache.should_refresh(4600));
+
+    // End-to-end EdDSA JWT sign + verify through JwksCache
+    auth.JwtClaims claims = auth.JwtClaims {
+        sub: "user-42",
+        iss: "https://idp.example",
+        aud: "vex-api",
+        exp: 2000,
+        nbf: 900,
+        iat: 1000,
+        scope: "todos:read todos:write",
+        role: "admin",
+    };
+    string tok = auth.jwt_sign_eddsa_kid(&mut arena, &claims, kp.secret, "ed-1").unwrap();
+    auth.JwtVerifyOpts opts = auth.JwtVerifyOpts {
+        expected_iss: "https://idp.example",
+        expected_aud: "vex-api",
+        now_unix: 1050,
+        clock_skew_sec: 30,
+    };
+    auth.JwtClaims verified = cache.verify_jwt_eddsa(&mut arena, tok, &opts).unwrap();
+    assert_eq(verified.sub, "user-42");
+    assert_eq(verified.role, "admin");
+
+    // Algorithm confusion check: HS256 token rejected by EdDSA verifier
+    string hs_tok = auth.jwt_sign_hs256(&mut arena, &claims, str.as_bytes("super-secret-hmac-key")).unwrap();
+    var bad_alg = auth.jwt_verify_eddsa(&mut arena, hs_tok, kp.public, &opts);
+    assert(bad_alg.is_err());
+    assert_eq(bad_alg.unwrap_err(), auth.AuthError.UnsupportedAlgorithm);
+
+    // Expired token check
+    auth.JwtVerifyOpts late = auth.JwtVerifyOpts {
+        expected_iss: "https://idp.example",
+        expected_aud: "vex-api",
+        now_unix: 2031,
+        clock_skew_sec: 30,
+    };
+    var expired = cache.verify_jwt_eddsa(&mut arena, tok, &late);
+    assert(expired.is_err());
+    assert_eq(expired.unwrap_err(), auth.AuthError.Expired);
+}
+
+test "jwks verifies RS256 and ES256 JWTs generated by OpenSSL and blocks algorithm confusion" {
+    mut ArenaAllocator arena = ArenaAllocator { child: ctx.allocator };
+    defer arena.destroy();
+    string doc = "{\"keys\": [{\"kty\": \"RSA\", \"kid\": \"rsa-1\", \"alg\": \"RS256\", \"use\": \"sig\", \"n\": \"zdLTlIp8_zc_PhKSkWDxGgrY5ZT0Y9LIel5fgbwxF48OGG7x03y1DEQdl_kLwV91rshyJKAyaxgXMddi8fHP9fykYNZHMCCT3gXIaX8OpNRJ8NcZUR7mtzzfB4wlRTMaR4uwDuDc6kHhMMt9J_eqPf8QFY6AMJTLir0JaERmsmXvD2jDKMwefQCfKyYvcyR2cRRl5LYowN_G4En9O368CuwKY657v_EzwMapCycCrCQmPFkiQQShNFS6U1_4Cvdy2A447mPZtqcoUikj7fi2dCk9wvFAI56JY-ZkCTHy_ISAgBGRK9p6OV2l8TPXbKSEP-gxOq24NW8cl8ZgdCD0Dw\", \"e\": \"AQAB\"}, {\"kty\": \"EC\", \"crv\": \"P-256\", \"kid\": \"ec-1\", \"alg\": \"ES256\", \"use\": \"sig\", \"x\": \"-3RsGRAxnKdLfIQdlFynZoYtvl3ed3Jna5xI0BMW5Xw\", \"y\": \"4hQErd0ShzbZph3wCto2zybhorXoR_lnDl-7LpWQ0bg\"}]}";
+    string rs_tok = "eyJhbGciOiAiUlMyNTYiLCAidHlwIjogIkpXVCIsICJraWQiOiAicnNhLTEifQ.eyJzdWIiOiAidXNlci05IiwgImlzcyI6ICJodHRwczovL2lkcC5leGFtcGxlIiwgImF1ZCI6ICJ2ZXgtYXBpIiwgImV4cCI6IDQxMDI0NDQ4MDAsICJuYmYiOiAwLCAiaWF0IjogMTAwMCwgInNjb3BlIjogInRvZG9zOnJlYWQiLCAicm9sZSI6ICJhZG1pbiJ9.gOQnP1ESS1RNzRup65NgnzlT0KKpubltZnYKSnyU-u76qIS9wvBSWBwgT_lQ_QQ7xw9-HgcD3DHsLNw45xhcPMKfzTc2MqI8hP48qz5__AGhxyddvDqW6EZz8E3wva3elQVj8LQv8EwAf5cJEEiVp6FhrpR30q_1qQN4vxktAuVLyjGSa6mb54yWuwQMArv5Xwia1j0unO925hK5W8awx7k_r28_0oR61OrC_q-ZqEW2hMGK9uH55sDiddkyoYKYTgEsVOtKZ0nR5Anf3mHj80o6giYF6_Gc7cE7gUinm90_Py5Ig-qoavMHHmz9zvJFP_0g-iLy5C_aikzQOdwA_A";
+    string es_tok = "eyJhbGciOiAiRVMyNTYiLCAidHlwIjogIkpXVCIsICJraWQiOiAiZWMtMSJ9.eyJzdWIiOiAidXNlci05IiwgImlzcyI6ICJodHRwczovL2lkcC5leGFtcGxlIiwgImF1ZCI6ICJ2ZXgtYXBpIiwgImV4cCI6IDQxMDI0NDQ4MDAsICJuYmYiOiAwLCAiaWF0IjogMTAwMCwgInNjb3BlIjogInRvZG9zOnJlYWQiLCAicm9sZSI6ICJhZG1pbiJ9.n6RdyBUQz0mE_tMwrdsdG4N1h893ONOlpr7vyaUpdNNhUxo1ORLhhs3HROxMJ9f_IXOdQNbl4WASN2GrXnd4dQ";
+    JwksCache cache = parse_jwks(&mut arena, doc, 1000, 3600, 60).unwrap();
+    assert_eq(cache.keys.len, 2 as usize);
+    auth.JwtVerifyOpts opts = auth.JwtVerifyOpts {
+        expected_iss: "https://idp.example", expected_aud: "vex-api", now_unix: 2000, clock_skew_sec: 30,
+    };
+    auth.JwtClaims a = cache.verify_jwt(&mut arena, rs_tok, &opts).unwrap();
+    assert_eq(a.sub, "user-9");
+    assert_eq(a.role, "admin");
+    auth.JwtClaims b = cache.verify_jwt(&mut arena, es_tok, &opts).unwrap();
+    assert_eq(b.sub, "user-9");
+
+    // Tampered payload (flip one signature character) is rejected.
+    string bad = string.format(ctx.temp, "%.*sA", (es_tok.len - 1) as int, es_tok.ptr);
+    var tampered = cache.verify_jwt(&mut arena, bad, &opts);
+    assert(tampered.is_err());
+
+    // An RS256 token cannot be verified as ES256 (and vice versa).
+    Jwk ec = cache.find_by_kid("ec-1").unwrap();
+    var confused = auth.jwt_verify_es256(&mut arena, rs_tok, ec.ec_x, ec.ec_y, &opts);
+    assert_eq(confused.unwrap_err(), auth.AuthError.UnsupportedAlgorithm);
+}

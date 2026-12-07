@@ -1,0 +1,208 @@
+/// HKDF (HMAC-based Extract-and-Expand Key Derivation Function, RFC 5869) over
+/// SHA-256, SHA-384, and SHA-512.
+///
+/// ```vex
+/// import std.crypto.hkdf;
+/// import std.string;
+///
+/// mut u8[32] okm = [];
+/// hkdf.derive_sha256(string.as_bytes("salt"), string.as_bytes("ikm"), string.as_bytes("info"), &mut okm).unwrap();
+/// ```
+module std.crypto.hkdf;
+
+import std.core.*;
+import std.crypto;
+import std.crypto.hmac;
+import std.crypto.sha256;
+import std.crypto.sha512;
+
+/// Errors returned by HKDF expansion.
+pub enum HkdfError {
+    /// Requested output length exceeds `255 * HashLen` or PRK is shorter than `HashLen`.
+    InvalidLength,
+}
+
+/// HKDF-Extract using HMAC-SHA256: derives a 32-byte pseudorandom key (PRK) from `salt` and `ikm`.
+/// An empty `salt` is treated as 32 zero bytes per RFC 5869 §2.2.
+pub sha256.Digest extract_sha256(u8[] salt, u8[] ikm) {
+    if (salt.len == 0) {
+        u8[32] zeros = [];
+        return hmac.sha256(zeros, ikm);
+    }
+    return hmac.sha256(salt, ikm);
+}
+
+/// HKDF-Expand using HMAC-SHA256: expands `prk` (at least 32 bytes) and context `info` into `out`
+/// (up to `255 * 32 = 8160` bytes).
+pub Status<HkdfError> expand_sha256(u8[] prk, u8[] info, mut u8[] out) {
+    if ((prk.len < 32) || (out.len > 255 * 32)) return Status.Err { error: HkdfError.InvalidLength };
+    if (out.len == 0) return Status.Ok;
+
+    mut u8[32] prev = [];
+    mut usize pos = 0;
+    mut u8 counter = 1;
+    while (pos < out.len) {
+        mut hmac.HmacSha256 m = hmac.create_sha256(prk);
+        if (counter > 1) m.update(prev);
+        m.update(info);
+        u8[1] cbyte = [counter];
+        m.update(cbyte);
+        sha256.Digest t = m.finish();
+        for (i in 0..32 as usize) { prev[i] = t.bytes[i]; }
+        usize rem = out.len - pos;
+        mut usize take = 32;
+        if (rem < take) take = rem;
+        for (i in 0..take) { out[pos + i] = t.bytes[i]; }
+        pos += take;
+        if (pos < out.len) counter += 1;
+    }
+    crypto.secure_zero(&mut prev);
+    return Status.Ok;
+}
+
+/// One-shot HKDF-SHA256 (Extract + Expand).
+pub Status<HkdfError> derive_sha256(u8[] salt, u8[] ikm, u8[] info, mut u8[] out) {
+    mut sha256.Digest prk = extract_sha256(salt, ikm);
+    Status<HkdfError> res = expand_sha256(prk.bytes, info, out);
+    crypto.secure_zero(&mut prk.bytes);
+    return res;
+}
+
+/// HKDF-Extract using HMAC-SHA384: derives a 48-byte PRK from `salt` and `ikm`.
+pub sha512.Digest384 extract_sha384(u8[] salt, u8[] ikm) {
+    if (salt.len == 0) {
+        u8[48] zeros = [];
+        return sha512.hmac_sha384(zeros, ikm);
+    }
+    return sha512.hmac_sha384(salt, ikm);
+}
+
+/// HKDF-Expand using HMAC-SHA384: expands `prk` (at least 48 bytes) and `info` into `out`
+/// (up to `255 * 48 = 12240` bytes).
+pub Status<HkdfError> expand_sha384(u8[] prk, u8[] info, mut u8[] out) {
+    if ((prk.len < 48) || (out.len > 255 * 48)) return Status.Err { error: HkdfError.InvalidLength };
+    if (out.len == 0) return Status.Ok;
+
+    mut u8[48] prev = [];
+    mut usize pos = 0;
+    mut u8 counter = 1;
+    // Build HMAC input in stack buffer when info fits, else stream via SHA-384 HMAC pad.
+    mut u8[128] kblock = [];
+    if (prk.len > 128) {
+        sha512.Digest384 kd = sha512.hash384(prk);
+        for (i in 0..48 as usize) { kblock[i] = kd.bytes[i]; }
+    } else {
+        for (i, b in prk) { kblock[i] = b; }
+    }
+    mut u8[128] ipad = [];
+    mut u8[128] opad = [];
+    for (i in 0..128 as usize) {
+        ipad[i] = kblock[i] ^ 0x36;
+        opad[i] = kblock[i] ^ 0x5c;
+    }
+
+    while (pos < out.len) {
+        mut sha512.Sha384 inner = sha512.create384();
+        inner.update(ipad);
+        if (counter > 1) inner.update(prev);
+        inner.update(info);
+        u8[1] cbyte = [counter];
+        inner.update(cbyte);
+        sha512.Digest384 ih = inner.finish();
+
+        mut sha512.Sha384 outer = sha512.create384();
+        outer.update(opad);
+        outer.update(ih.bytes);
+        sha512.Digest384 t = outer.finish();
+
+        for (i in 0..48 as usize) { prev[i] = t.bytes[i]; }
+        usize rem = out.len - pos;
+        mut usize take = 48;
+        if (rem < take) take = rem;
+        for (i in 0..take) { out[pos + i] = t.bytes[i]; }
+        pos += take;
+        if (pos < out.len) counter += 1;
+    }
+    crypto.secure_zero(&mut prev);
+    crypto.secure_zero(&mut kblock);
+    crypto.secure_zero(&mut ipad);
+    crypto.secure_zero(&mut opad);
+    return Status.Ok;
+}
+
+/// One-shot HKDF-SHA384 (Extract + Expand).
+pub Status<HkdfError> derive_sha384(u8[] salt, u8[] ikm, u8[] info, mut u8[] out) {
+    mut sha512.Digest384 prk = extract_sha384(salt, ikm);
+    Status<HkdfError> res = expand_sha384(prk.bytes, info, out);
+    crypto.secure_zero(&mut prk.bytes);
+    return res;
+}
+
+/// HKDF-Extract using HMAC-SHA512: derives a 64-byte PRK from `salt` and `ikm`.
+pub sha512.Digest extract_sha512(u8[] salt, u8[] ikm) {
+    if (salt.len == 0) {
+        u8[64] zeros = [];
+        return sha512.hmac_sha512(zeros, ikm);
+    }
+    return sha512.hmac_sha512(salt, ikm);
+}
+
+/// HKDF-Expand using HMAC-SHA512: expands `prk` (at least 64 bytes) and `info` into `out`
+/// (up to `255 * 64 = 16320` bytes).
+pub Status<HkdfError> expand_sha512(u8[] prk, u8[] info, mut u8[] out) {
+    if ((prk.len < 64) || (out.len > 255 * 64)) return Status.Err { error: HkdfError.InvalidLength };
+    if (out.len == 0) return Status.Ok;
+
+    mut u8[64] prev = [];
+    mut u8[128] kblock = [];
+    if (prk.len > 128) {
+        sha512.Digest kd = sha512.hash(prk);
+        for (i in 0..64 as usize) { kblock[i] = kd.bytes[i]; }
+    } else {
+        for (i, b in prk) { kblock[i] = b; }
+    }
+    mut u8[128] ipad = [];
+    mut u8[128] opad = [];
+    for (i in 0..128 as usize) {
+        ipad[i] = kblock[i] ^ 0x36;
+        opad[i] = kblock[i] ^ 0x5c;
+    }
+
+    mut usize pos = 0;
+    mut u8 counter = 1;
+    while (pos < out.len) {
+        mut sha512.Sha512 inner = sha512.create();
+        inner.update(ipad);
+        if (counter > 1) inner.update(prev);
+        inner.update(info);
+        u8[1] cbyte = [counter];
+        inner.update(cbyte);
+        sha512.Digest ih = inner.finish();
+
+        mut sha512.Sha512 outer = sha512.create();
+        outer.update(opad);
+        outer.update(ih.bytes);
+        sha512.Digest t = outer.finish();
+
+        for (i in 0..64 as usize) { prev[i] = t.bytes[i]; }
+        usize rem = out.len - pos;
+        mut usize take = 64;
+        if (rem < take) take = rem;
+        for (i in 0..take) { out[pos + i] = t.bytes[i]; }
+        pos += take;
+        if (pos < out.len) counter += 1;
+    }
+    crypto.secure_zero(&mut prev);
+    crypto.secure_zero(&mut kblock);
+    crypto.secure_zero(&mut ipad);
+    crypto.secure_zero(&mut opad);
+    return Status.Ok;
+}
+
+/// One-shot HKDF-SHA512 (Extract + Expand).
+pub Status<HkdfError> derive_sha512(u8[] salt, u8[] ikm, u8[] info, mut u8[] out) {
+    mut sha512.Digest prk = extract_sha512(salt, ikm);
+    Status<HkdfError> res = expand_sha512(prk.bytes, info, out);
+    crypto.secure_zero(&mut prk.bytes);
+    return res;
+}

@@ -1,0 +1,947 @@
+/// Authentication and authorization building blocks (`web.auth`).
+///
+/// Implements RFC-grounded mechanisms using `std.crypto` (`sha256`, `hmac`, `sha1`) and
+/// `std.encoding.base64`:
+/// - Constant-time comparison (`const_time_eq`)
+/// - Bearer token extraction and `WWW-Authenticate` errors (RFC 6750)
+/// - HTTP Basic authentication (RFC 7617)
+/// - JWT HS256 signing and verification with `alg` allow-list, `iss`/`aud`/`exp`/`nbf` checks
+///   and clock skew (RFC 7515 / RFC 7519 / RFC 8725)
+/// - HMAC webhook signature verification
+/// - TOTP / HOTP one-time passwords (RFC 4226 / RFC 6238)
+/// - Signed session cookies (RFC 6265bis) and hashed API keys
+/// - Password hashing with PBKDF2-HMAC-SHA256 (RFC 8018)
+/// - `Table`-backed server-side sessions with idle + absolute timeouts and rotation
+/// - `Table`-backed single-use magic-link tokens with TTL
+module web.auth;
+
+import std.core.*;
+import std.crypto.ed25519;
+import std.crypto.pki;
+import std.crypto.hmac;
+import std.crypto.sha1;
+import std.crypto.sha256;
+import std.encoding.base64;
+import std.encoding.hex;
+import std.json;
+import std.mem;
+import std.mem.Allocator;
+import std.rand;
+import std.string as str;
+import std.string.builder;
+import std.string.builder.StringBuilder;
+import web;
+import web.table;
+
+/// Why authentication or token verification failed.
+pub enum AuthError {
+    MalformedToken,
+    UnsupportedAlgorithm,
+    InvalidSignature,
+    Expired,
+    NotYetValid,
+    InvalidIssuer,
+    InvalidAudience,
+    InvalidEncoding,
+}
+
+/// Constant-time comparison of two byte slices (prevents timing side channels).
+pub bool const_time_eq(u8[] a, u8[] b) {
+    if (a.len != b.len) return false;
+    mut u8 diff = 0;
+    for (i in 0..a.len) {
+        diff |= a[i] ^ b[i];
+    }
+    return diff == 0;
+}
+
+// ----- Bearer (RFC 6750) -----
+
+/// Extracts the token from `Authorization: Bearer <token>`.
+pub Option<string> extract_bearer(web.Ctx* c) {
+    Option<string> hdr = c.header("authorization");
+    if (hdr.is_none()) return none();
+    string v = hdr.unwrap();
+    if (v.len <= 7) return none();
+    string prefix = str.slice(v, 0, 7);
+    if (prefix != "Bearer " && prefix != "bearer ") return none();
+    string tok = str.trim(str.slice(v, 7, v.len));
+    if (tok.len == 0) return none();
+    return some(tok);
+}
+
+/// Builds an RFC 6750 `401 Unauthorized` response with `WWW-Authenticate: Bearer ...`.
+pub web.Resp bearer_error(string err_code) {
+    string hdr = string.format(ctx.temp, "Bearer error=\"%.*s\"", err_code.len as int, err_code.ptr);
+    return web.status(401).with_header("WWW-Authenticate", hdr);
+}
+
+// ----- HTTP Basic (RFC 7617) -----
+
+/// Decoded HTTP Basic username and password.
+pub struct BasicCreds {
+    pub string username;
+    pub string password;
+}
+
+/// Extracts and base64-decodes `Authorization: Basic <b64>` into `BasicCreds`.
+pub Option<BasicCreds> extract_basic(mut web.Ctx* c) {
+    Option<string> hdr = c.header("authorization");
+    if (hdr.is_none()) return none();
+    string v = hdr.unwrap();
+    if (v.len <= 6) return none();
+    string prefix = str.slice(v, 0, 6);
+    if (prefix != "Basic " && prefix != "basic ") return none();
+    string b64 = str.trim(str.slice(v, 6, v.len));
+    u8[] raw = base64.decode_alloc(c.alloc, b64, base64.Variant.Standard) catch return none();
+    string decoded = str.from_bytes(raw);
+    Option<usize> colon = str.find_byte(decoded, ':');
+    if (colon.is_none()) return none();
+    usize at = colon.unwrap();
+    return some(BasicCreds {
+        username: str.slice(decoded, 0, at),
+        password: str.slice(decoded, at + 1, decoded.len),
+    });
+}
+
+// ----- JWT HS256 (RFC 7515 / RFC 7519 / RFC 8725) -----
+
+/// Standard JWT claims payload.
+pub struct JwtClaims {
+    pub string sub;
+    pub string iss;
+    pub string aud;
+    pub i64 exp;
+    pub i64 nbf;
+    pub i64 iat;
+    pub string scope;
+    pub string role;
+}
+
+/// Validation policy for `jwt_verify_hs256`.
+pub struct JwtVerifyOpts {
+    pub string expected_iss;
+    pub string expected_aud;
+    pub i64 now_unix;
+    pub i64 clock_skew_sec;
+}
+
+/// Signs `claims` as a compact HS256 JWS (`header.payload.signature`).
+pub Result<string, AuthError> jwt_sign_hs256(mut Allocator alloc, JwtClaims* claims, u8[] secret) {
+    string hdr_json = "{\"alg\":\"HS256\",\"typ\":\"JWT\"}";
+    string hdr_b64 = base64.encode_alloc(alloc, str.as_bytes(hdr_json), base64.Variant.UrlSafeNoPad)
+        catch return err(AuthError.InvalidEncoding);
+
+    mut StringBuilder payload_sb = builder.create(alloc);
+    mut json.Writer w = json.writer(&mut payload_sb, 0);
+    w.encode<JwtClaims>(claims);
+    string payload_json = payload_sb.finish();
+    string payload_b64 = base64.encode_alloc(alloc, str.as_bytes(payload_json), base64.Variant.UrlSafeNoPad)
+        catch return err(AuthError.InvalidEncoding);
+
+    mut StringBuilder signing_input = builder.create(alloc);
+    _ = signing_input.append(hdr_b64);
+    _ = signing_input.append(".");
+    _ = signing_input.append(payload_b64);
+    string si = signing_input.finish();
+
+    sha256.Digest mac = hmac.sha256(secret, str.as_bytes(si));
+    string sig_b64 = base64.encode_alloc(alloc, mac.bytes[0..32], base64.Variant.UrlSafeNoPad)
+        catch return err(AuthError.InvalidEncoding);
+
+    mut StringBuilder out = builder.create(alloc);
+    _ = out.append(si);
+    _ = out.append(".");
+    _ = out.append(sig_b64);
+    return ok(out.finish());
+}
+
+/// Verifies a compact HS256 JWT, enforcing `alg == "HS256"`, constant-time signature check,
+/// `exp`/`nbf` time bounds (with `clock_skew_sec`), and optional `iss`/`aud`.
+pub Result<JwtClaims, AuthError> jwt_verify_hs256(
+    mut Allocator alloc,
+    string token,
+    u8[] secret,
+    JwtVerifyOpts* opts
+) {
+    Option<usize> dot1_opt = str.find_byte(token, '.');
+    if (dot1_opt.is_none()) return err(AuthError.MalformedToken);
+    usize dot1 = dot1_opt.unwrap();
+    string rest = str.slice(token, dot1 + 1, token.len);
+    Option<usize> dot2_opt = str.find_byte(rest, '.');
+    if (dot2_opt.is_none()) return err(AuthError.MalformedToken);
+    usize dot2 = dot1 + 1 + dot2_opt.unwrap();
+
+    string hdr_b64 = str.slice(token, 0, dot1);
+    string payload_b64 = str.slice(token, dot1 + 1, dot2);
+    string sig_b64 = str.slice(token, dot2 + 1, token.len);
+    if (str.find_byte(sig_b64, '.').is_some()) return err(AuthError.MalformedToken);
+
+    // 1. Parse and check header alg == "HS256" (rejects "none" and algorithm confusion).
+    u8[] hdr_bytes = base64.decode_alloc(alloc, hdr_b64, base64.Variant.UrlSafeNoPad)
+        catch return err(AuthError.InvalidEncoding);
+    json.Value hdr_val = json.parse(alloc, str.from_bytes(hdr_bytes))
+        catch return err(AuthError.MalformedToken);
+    Option<string> alg = hdr_val.get("alg").as_str();
+    if (alg.is_none() || alg.unwrap() != "HS256") {
+        return err(AuthError.UnsupportedAlgorithm);
+    }
+
+    // 2. Constant-time HMAC-SHA256 verification.
+    u8[] sig_bytes = base64.decode_alloc(alloc, sig_b64, base64.Variant.UrlSafeNoPad)
+        catch return err(AuthError.InvalidSignature);
+    string signing_input = str.slice(token, 0, dot2);
+    sha256.Digest expected = hmac.sha256(secret, str.as_bytes(signing_input));
+    if (!const_time_eq(sig_bytes, expected.bytes[0..32])) {
+        return err(AuthError.InvalidSignature);
+    }
+
+    // 3. Decode claims and enforce iss/aud/exp/nbf.
+    u8[] payload_bytes = base64.decode_alloc(alloc, payload_b64, base64.Variant.UrlSafeNoPad)
+        catch return err(AuthError.InvalidEncoding);
+    json.Value payload_val = json.parse(alloc, str.from_bytes(payload_bytes))
+        catch return err(AuthError.MalformedToken);
+    mut JwtClaims claims;
+    json.decode<JwtClaims>(&payload_val, &mut claims, alloc)
+        catch return err(AuthError.MalformedToken);
+
+    if (claims.exp > 0 && opts.now_unix > claims.exp + opts.clock_skew_sec) {
+        return err(AuthError.Expired);
+    }
+    if (claims.nbf > 0 && opts.now_unix + opts.clock_skew_sec < claims.nbf) {
+        return err(AuthError.NotYetValid);
+    }
+    if (opts.expected_iss.len > 0 && claims.iss != opts.expected_iss) {
+        return err(AuthError.InvalidIssuer);
+    }
+    if (opts.expected_aud.len > 0 && claims.aud != opts.expected_aud) {
+        return err(AuthError.InvalidAudience);
+    }
+    return ok(claims);
+}
+
+/// Middleware helper: verifies `Authorization: Bearer <jwt>` and populates `c.principal()`.
+pub web.Flow jwt_bearer_guard(mut web.Ctx* c, u8[] secret, JwtVerifyOpts* opts) {
+    Option<string> tok = extract_bearer(c);
+    if (tok.is_none()) {
+        c.response = bearer_error("invalid_token");
+        return web.Flow.Stop;
+    }
+    Result<JwtClaims, AuthError> res = jwt_verify_hs256(c.alloc, tok.unwrap(), secret, opts);
+    if (res.is_err()) {
+        c.response = bearer_error("invalid_token");
+        return web.Flow.Stop;
+    }
+    JwtClaims cl = res.unwrap();
+    mut web.Principal p = web.Principal {
+        authenticated: true,
+        subject: cl.sub,
+        issuer: cl.iss,
+    };
+    if (cl.scope.len > 0) {
+        mut str.SplitIter it = str.split(cl.scope, " ");
+        while (true) {
+            Option<string> s_opt = it.next();
+            if (s_opt.is_none()) break;
+            string s = str.trim(s_opt.unwrap());
+            if (s.len > 0 && p.scope_count < web.MAX_CLAIMS) {
+                p.scopes[p.scope_count] = s;
+                p.scope_count += 1;
+            }
+        }
+    }
+    if (cl.role.len > 0) {
+        p.roles[0] = cl.role;
+        p.role_count = 1;
+    }
+    c.set_principal(p);
+    return web.Flow.Next;
+}
+
+// ----- JWT EdDSA / Ed25519 (RFC 8037 / RFC 7515 / RFC 8725) -----
+
+Result<JwtClaims, AuthError> verify_jwt_claims(
+    mut Allocator alloc,
+    string payload_b64,
+    JwtVerifyOpts* opts
+) {
+    u8[] payload_bytes = base64.decode_alloc(alloc, payload_b64, base64.Variant.UrlSafeNoPad)
+        catch return err(AuthError.InvalidEncoding);
+    json.Value payload_val = json.parse(alloc, str.from_bytes(payload_bytes))
+        catch return err(AuthError.MalformedToken);
+    mut JwtClaims claims;
+    json.decode<JwtClaims>(&payload_val, &mut claims, alloc)
+        catch return err(AuthError.MalformedToken);
+
+    if (claims.exp > 0 && opts.now_unix > claims.exp + opts.clock_skew_sec) {
+        return err(AuthError.Expired);
+    }
+    if (claims.nbf > 0 && opts.now_unix + opts.clock_skew_sec < claims.nbf) {
+        return err(AuthError.NotYetValid);
+    }
+    if (opts.expected_iss.len > 0 && claims.iss != opts.expected_iss) {
+        return err(AuthError.InvalidIssuer);
+    }
+    if (opts.expected_aud.len > 0 && claims.aud != opts.expected_aud) {
+        return err(AuthError.InvalidAudience);
+    }
+    return ok(claims);
+}
+
+/// Extracts the optional `kid` (Key ID) claim from a compact JWT's JOSE header without verifying.
+pub Option<string> jwt_extract_kid(mut Allocator alloc, string token) {
+    Option<usize> dot1_opt = str.find_byte(token, '.');
+    if (dot1_opt.is_none()) return none();
+    string hdr_b64 = str.slice(token, 0, dot1_opt.unwrap());
+    u8[] hdr_bytes = base64.decode_alloc(alloc, hdr_b64, base64.Variant.UrlSafeNoPad)
+        catch return none();
+    json.Value hdr_val = json.parse(alloc, str.from_bytes(hdr_bytes))
+        catch return none();
+    return hdr_val.get("kid").as_str();
+}
+
+/// Signs `claims` as a compact EdDSA (Ed25519, RFC 8037) JWS with an optional `kid` header.
+pub Result<string, AuthError> jwt_sign_eddsa_kid(
+    mut Allocator alloc,
+    JwtClaims* claims,
+    u8[64] secret_key,
+    string kid
+) {
+    mut StringBuilder hdr_sb = builder.create(alloc);
+    if (kid.len > 0) {
+        _ = hdr_sb.append("{\"alg\":\"EdDSA\",\"typ\":\"JWT\",\"kid\":\"");
+        _ = hdr_sb.append(kid);
+        _ = hdr_sb.append("\"}");
+    } else {
+        _ = hdr_sb.append("{\"alg\":\"EdDSA\",\"typ\":\"JWT\"}");
+    }
+    string hdr_json = hdr_sb.finish();
+    string hdr_b64 = base64.encode_alloc(alloc, str.as_bytes(hdr_json), base64.Variant.UrlSafeNoPad)
+        catch return err(AuthError.InvalidEncoding);
+
+    mut StringBuilder payload_sb = builder.create(alloc);
+    mut json.Writer w = json.writer(&mut payload_sb, 0);
+    w.encode<JwtClaims>(claims);
+    string payload_json = payload_sb.finish();
+    string payload_b64 = base64.encode_alloc(alloc, str.as_bytes(payload_json), base64.Variant.UrlSafeNoPad)
+        catch return err(AuthError.InvalidEncoding);
+
+    mut StringBuilder signing_input = builder.create(alloc);
+    _ = signing_input.append(hdr_b64);
+    _ = signing_input.append(".");
+    _ = signing_input.append(payload_b64);
+    string si = signing_input.finish();
+
+    u8[64] sig = ed25519.sign(secret_key, str.as_bytes(si));
+    string sig_b64 = base64.encode_alloc(alloc, sig[0..64], base64.Variant.UrlSafeNoPad)
+        catch return err(AuthError.InvalidEncoding);
+
+    mut StringBuilder out = builder.create(alloc);
+    _ = out.append(si);
+    _ = out.append(".");
+    _ = out.append(sig_b64);
+    return ok(out.finish());
+}
+
+/// Signs `claims` as a compact EdDSA (Ed25519, RFC 8037) JWS (`header.payload.signature`).
+pub Result<string, AuthError> jwt_sign_eddsa(
+    mut Allocator alloc,
+    JwtClaims* claims,
+    u8[64] secret_key
+) {
+    return jwt_sign_eddsa_kid(alloc, claims, secret_key, "");
+}
+
+/// Verifies a compact EdDSA (Ed25519, RFC 8037) JWT, enforcing `alg == "EdDSA"`,
+/// Ed25519 signature verification, `exp`/`nbf` bounds with clock skew, and optional `iss`/`aud`.
+pub Result<JwtClaims, AuthError> jwt_verify_eddsa(
+    mut Allocator alloc,
+    string token,
+    u8[32] public_key,
+    JwtVerifyOpts* opts
+) {
+    Option<usize> dot1_opt = str.find_byte(token, '.');
+    if (dot1_opt.is_none()) return err(AuthError.MalformedToken);
+    usize dot1 = dot1_opt.unwrap();
+    string rest = str.slice(token, dot1 + 1, token.len);
+    Option<usize> dot2_opt = str.find_byte(rest, '.');
+    if (dot2_opt.is_none()) return err(AuthError.MalformedToken);
+    usize dot2 = dot1 + 1 + dot2_opt.unwrap();
+
+    string hdr_b64 = str.slice(token, 0, dot1);
+    string payload_b64 = str.slice(token, dot1 + 1, dot2);
+    string sig_b64 = str.slice(token, dot2 + 1, token.len);
+    if (str.find_byte(sig_b64, '.').is_some()) return err(AuthError.MalformedToken);
+
+    // 1. Strict `alg == "EdDSA"` allow-list (rejects "none", "HS256", etc.).
+    u8[] hdr_bytes = base64.decode_alloc(alloc, hdr_b64, base64.Variant.UrlSafeNoPad)
+        catch return err(AuthError.InvalidEncoding);
+    json.Value hdr_val = json.parse(alloc, str.from_bytes(hdr_bytes))
+        catch return err(AuthError.MalformedToken);
+    Option<string> alg = hdr_val.get("alg").as_str();
+    if (alg.is_none() || alg.unwrap() != "EdDSA") {
+        return err(AuthError.UnsupportedAlgorithm);
+    }
+
+    // 2. Ed25519 signature verification.
+    u8[] sig_bytes = base64.decode_alloc(alloc, sig_b64, base64.Variant.UrlSafeNoPad)
+        catch return err(AuthError.InvalidSignature);
+    if (sig_bytes.len != 64) return err(AuthError.InvalidSignature);
+    mut u8[64] sig;
+    for (i in 0..64 as usize) {
+        sig[i] = sig_bytes[i];
+    }
+    string signing_input = str.slice(token, 0, dot2);
+    if (!ed25519.verify(public_key, str.as_bytes(signing_input), sig)) {
+        return err(AuthError.InvalidSignature);
+    }
+
+    // 3. Decode claims and enforce iss/aud/exp/nbf.
+    return verify_jwt_claims(alloc, payload_b64, opts);
+}
+
+/// Decoded parts of a compact JWS whose header `alg` matched the expected algorithm.
+struct JwsParts {
+    string signing_input;
+    string payload_b64;
+    u8[] sig;
+}
+
+/// Splits a compact JWS, enforces the `alg` allow-list (`expected_alg` only) and decodes the signature.
+Result<JwsParts, AuthError> split_jws(mut Allocator alloc, string token, string expected_alg) {
+    Option<usize> dot1_opt = str.find_byte(token, '.');
+    if (dot1_opt.is_none()) return err(AuthError.MalformedToken);
+    usize dot1 = dot1_opt.unwrap();
+    string rest = str.slice(token, dot1 + 1, token.len);
+    Option<usize> dot2_opt = str.find_byte(rest, '.');
+    if (dot2_opt.is_none()) return err(AuthError.MalformedToken);
+    usize dot2 = dot1 + 1 + dot2_opt.unwrap();
+    string sig_b64 = str.slice(token, dot2 + 1, token.len);
+    if (str.find_byte(sig_b64, '.').is_some()) return err(AuthError.MalformedToken);
+
+    u8[] hdr_bytes = base64.decode_alloc(alloc, str.slice(token, 0, dot1), base64.Variant.UrlSafeNoPad)
+        catch return err(AuthError.InvalidEncoding);
+    json.Value hdr_val = json.parse(alloc, str.from_bytes(hdr_bytes))
+        catch return err(AuthError.MalformedToken);
+    Option<string> alg = hdr_val.get("alg").as_str();
+    if (alg.is_none() || alg.unwrap() != expected_alg) return err(AuthError.UnsupportedAlgorithm);
+
+    u8[] sig = base64.decode_alloc(alloc, sig_b64, base64.Variant.UrlSafeNoPad)
+        catch return err(AuthError.InvalidSignature);
+    return ok(JwsParts {
+        signing_input: str.slice(token, 0, dot2),
+        payload_b64: str.slice(token, dot1 + 1, dot2),
+        sig: sig,
+    });
+}
+
+/// Verifies a compact RS256 JWT (RSASSA-PKCS1-v1_5 + SHA-256, RFC 7518 3.3) against the RSA public
+/// key (`n`, `e` big-endian), enforcing `alg == "RS256"` and the `exp`/`nbf`/`iss`/`aud` checks.
+pub Result<JwtClaims, AuthError> jwt_verify_rs256(
+    mut Allocator alloc,
+    string token,
+    u8[] n,
+    u8[] e,
+    JwtVerifyOpts* opts
+) {
+    JwsParts p = try split_jws(alloc, token, "RS256");
+    if (!pki.rsa_sha256_verify(n, e, str.as_bytes(p.signing_input), p.sig)) {
+        return err(AuthError.InvalidSignature);
+    }
+    return verify_jwt_claims(alloc, p.payload_b64, opts);
+}
+
+/// Verifies a compact ES256 JWT (ECDSA P-256 + SHA-256, raw `r||s` signature, RFC 7518 3.4) against
+/// the public key coordinates `x` and `y` (32 bytes each), enforcing `alg == "ES256"` and claims.
+pub Result<JwtClaims, AuthError> jwt_verify_es256(
+    mut Allocator alloc,
+    string token,
+    u8[] x,
+    u8[] y,
+    JwtVerifyOpts* opts
+) {
+    JwsParts p = try split_jws(alloc, token, "ES256");
+    if (!pki.ecdsa_p256_sha256_verify(x, y, str.as_bytes(p.signing_input), p.sig)) {
+        return err(AuthError.InvalidSignature);
+    }
+    return verify_jwt_claims(alloc, p.payload_b64, opts);
+}
+
+/// Middleware helper: verifies `Authorization: Bearer <jwt>` using EdDSA (Ed25519)
+/// and populates `c.principal()`.
+pub web.Flow jwt_bearer_guard_eddsa(mut web.Ctx* c, u8[32] public_key, JwtVerifyOpts* opts) {
+    Option<string> tok = extract_bearer(c);
+    if (tok.is_none()) {
+        c.response = bearer_error("invalid_token");
+        return web.Flow.Stop;
+    }
+    Result<JwtClaims, AuthError> res = jwt_verify_eddsa(c.alloc, tok.unwrap(), public_key, opts);
+    if (res.is_err()) {
+        c.response = bearer_error("invalid_token");
+        return web.Flow.Stop;
+    }
+    JwtClaims cl = res.unwrap();
+    mut web.Principal p = web.Principal {
+        authenticated: true,
+        subject: cl.sub,
+        issuer: cl.iss,
+    };
+    if (cl.scope.len > 0) {
+        mut str.SplitIter it = str.split(cl.scope, " ");
+        while (true) {
+            Option<string> s_opt = it.next();
+            if (s_opt.is_none()) break;
+            string s = str.trim(s_opt.unwrap());
+            if (s.len > 0 && p.scope_count < web.MAX_CLAIMS) {
+                p.scopes[p.scope_count] = s;
+                p.scope_count += 1;
+            }
+        }
+    }
+    if (cl.role.len > 0) {
+        p.roles[0] = cl.role;
+        p.role_count = 1;
+    }
+    c.set_principal(p);
+    return web.Flow.Next;
+}
+
+// ----- HMAC webhooks -----
+
+/// Computes lowercase hex HMAC-SHA256 of `payload` with `secret`.
+pub string hmac_sign_hex(mut Allocator alloc, u8[] secret, u8[] payload) {
+    sha256.Digest d = hmac.sha256(secret, payload);
+    return hex.encode_alloc(alloc, d.bytes[0..32]).expect("web.auth: out of memory");
+}
+
+/// Verifies a hex-encoded HMAC-SHA256 signature in constant time.
+pub bool hmac_verify_hex(u8[] secret, u8[] payload, string expected_hex) {
+    if (expected_hex.len != 64) return false;
+    sha256.Digest d = hmac.sha256(secret, payload);
+    mut u8[64] got_buf;
+    string got = hex.encode(d.bytes[0..32], &mut got_buf);
+    return const_time_eq(str.as_bytes(got), str.as_bytes(expected_hex));
+}
+
+// ----- TOTP / HOTP (RFC 4226 / RFC 6238) -----
+
+sha1.Digest hmac_sha1(u8[] key, u8[] msg) {
+    mut u8[64] block;
+    if (key.len > 64) {
+        sha1.Digest h = sha1.hash(key);
+        for (i in 0..20) { block[i] = h.bytes[i]; }
+    } else {
+        for (i in 0..key.len) { block[i] = key[i]; }
+    }
+    mut u8[64] ipad;
+    mut u8[64] opad;
+    for (i in 0..64) {
+        ipad[i] = block[i] ^ 0x36;
+        opad[i] = block[i] ^ 0x5c;
+    }
+    mut sha1.Sha1 inner = sha1.create();
+    inner.update(ipad);
+    inner.update(msg);
+    sha1.Digest inner_d = inner.finish();
+
+    mut sha1.Sha1 outer = sha1.create();
+    outer.update(opad);
+    outer.update(inner_d.bytes[0..20]);
+    return outer.finish();
+}
+
+/// Computes an RFC 4226 HOTP code (typically `digits = 6` or `8`).
+pub u32 hotp_sha1(u8[] key, u64 counter, u32 digits) {
+    mut u8[8] ctr;
+    ctr[0] = ((counter >> 56) & 0xFF) as u8;
+    ctr[1] = ((counter >> 48) & 0xFF) as u8;
+    ctr[2] = ((counter >> 40) & 0xFF) as u8;
+    ctr[3] = ((counter >> 32) & 0xFF) as u8;
+    ctr[4] = ((counter >> 24) & 0xFF) as u8;
+    ctr[5] = ((counter >> 16) & 0xFF) as u8;
+    ctr[6] = ((counter >> 8) & 0xFF) as u8;
+    ctr[7] = (counter & 0xFF) as u8;
+
+    sha1.Digest mac = hmac_sha1(key, ctr);
+    usize off = (mac.bytes[19] & 0x0F) as usize;
+    u32 bin = (((mac.bytes[off] & 0x7F) as u32) << 24)
+        | ((mac.bytes[off + 1] as u32) << 16)
+        | ((mac.bytes[off + 2] as u32) << 8)
+        | (mac.bytes[off + 3] as u32);
+    mut u32 mod_val = 1;
+    for (_ in 0..digits) { mod_val *= 10; }
+    return bin % mod_val;
+}
+
+/// Computes an RFC 6238 TOTP code for `unix_sec` with step `step_sec` (default 30).
+pub u32 totp_sha1(u8[] key, u64 unix_sec, u64 step_sec, u32 digits) {
+    return hotp_sha1(key, unix_sec / step_sec, digits);
+}
+
+/// Verifies a TOTP code allowing `window` time steps of clock drift in either direction.
+pub bool verify_totp_sha1(u8[] key, u64 unix_sec, u64 step_sec, u32 digits, u32 code, u64 window) {
+    u64 step = unix_sec / step_sec;
+    if (hotp_sha1(key, step, digits) == code) return true;
+    for (w in 1..(window + 1)) {
+        if (hotp_sha1(key, step + w, digits) == code) return true;
+        if (step >= w && hotp_sha1(key, step - w, digits) == code) return true;
+    }
+    return false;
+}
+
+// ----- Signed session cookies & API keys -----
+
+/// Signs a stateless cookie payload (`<payload_b64>.<sig_b64>`).
+pub Result<string, AuthError> sign_cookie_value(mut Allocator alloc, string payload, u8[] secret) {
+    string p_b64 = base64.encode_alloc(alloc, str.as_bytes(payload), base64.Variant.UrlSafeNoPad)
+        catch return err(AuthError.InvalidEncoding);
+    sha256.Digest mac = hmac.sha256(secret, str.as_bytes(p_b64));
+    string s_b64 = base64.encode_alloc(alloc, mac.bytes[0..32], base64.Variant.UrlSafeNoPad)
+        catch return err(AuthError.InvalidEncoding);
+    mut StringBuilder sb = builder.create(alloc);
+    _ = sb.append(p_b64);
+    _ = sb.append(".");
+    _ = sb.append(s_b64);
+    return ok(sb.finish());
+}
+
+/// Verifies a signed cookie value and returns the decoded payload.
+pub Result<string, AuthError> verify_cookie_value(mut Allocator alloc, string cookie_val, u8[] secret) {
+    Option<usize> dot_opt = str.find_byte(cookie_val, '.');
+    if (dot_opt.is_none()) return err(AuthError.MalformedToken);
+    usize dot = dot_opt.unwrap();
+    string p_b64 = str.slice(cookie_val, 0, dot);
+    string s_b64 = str.slice(cookie_val, dot + 1, cookie_val.len);
+    u8[] sig = base64.decode_alloc(alloc, s_b64, base64.Variant.UrlSafeNoPad)
+        catch return err(AuthError.InvalidSignature);
+    sha256.Digest expected = hmac.sha256(secret, str.as_bytes(p_b64));
+    if (!const_time_eq(sig, expected.bytes[0..32])) {
+        return err(AuthError.InvalidSignature);
+    }
+    u8[] raw = base64.decode_alloc(alloc, p_b64, base64.Variant.UrlSafeNoPad)
+        catch return err(AuthError.InvalidEncoding);
+    return ok(str.from_bytes(raw));
+}
+
+/// Builds a secure `Set-Cookie` header value (`HttpOnly; Secure; SameSite=Lax; Path=/`).
+pub string session_cookie_header(string name, string value, u64 max_age_sec) {
+    return string.format(
+        ctx.temp,
+        "%.*s=%.*s; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=%llu",
+        name.len as int, name.ptr,
+        value.len as int, value.ptr,
+        max_age_sec as u64
+    );
+}
+
+/// Hashes an API key with SHA-256 for safe storage in a `@web.Table`.
+pub sha256.Digest hash_api_key(string raw_key) {
+    return sha256.hash(str.as_bytes(raw_key));
+}
+
+/// Verifies a presented API key against its stored SHA-256 digest in constant time.
+pub bool verify_api_key(string raw_key, sha256.Digest expected) {
+    sha256.Digest got = sha256.hash(str.as_bytes(raw_key));
+    return const_time_eq(got.bytes[0..32], expected.bytes[0..32]);
+}
+
+// ----- Random tokens & PBKDF2-HMAC-SHA256 password hashing (RFC 8018) -----
+
+/// Default PBKDF2-HMAC-SHA256 iteration count for `hash_password`.
+pub u32 DEFAULT_PBKDF2_ITERATIONS = 100000;
+
+/// Fills `out` with random bytes drawn from the OS CSPRNG (`std.rand.os_seed`).
+pub void fill_random_bytes(mut u8[] out) {
+    mut usize i = 0;
+    while (i < out.len) {
+        u64 v = rand.os_seed();
+        for (b in 0..8) {
+            if (i >= out.len) break;
+            out[i] = ((v >> ((b * 8) as u64)) & 0xFF) as u8;
+            i += 1;
+        }
+    }
+}
+
+/// Generates a URL-safe base64 opaque random token with `num_bytes` of OS entropy.
+pub string generate_opaque_token(mut Allocator alloc, usize num_bytes) {
+    mut u8[] raw = mem.alloc_slice<u8>(alloc, num_bytes).expect("web.auth: out of memory");
+    fill_random_bytes(raw);
+    return base64.encode_alloc(alloc, raw, base64.Variant.UrlSafeNoPad)
+        .expect("web.auth: out of memory");
+}
+
+/// Derives `out.len` bytes using PBKDF2-HMAC-SHA256 (RFC 8018 Section 5.2).
+pub void pbkdf2_hmac_sha256(u8[] password, u8[] salt, u32 iterations, mut u8[] out) {
+    if (out.len == 0 || iterations == 0) return;
+    mut usize offset = 0;
+    mut u32 block_index = 1;
+    while (offset < out.len) {
+        mut u8[4] be_idx = [
+            ((block_index >> 24) & 0xFF) as u8,
+            ((block_index >> 16) & 0xFF) as u8,
+            ((block_index >> 8) & 0xFF) as u8,
+            (block_index & 0xFF) as u8,
+        ];
+        mut hmac.HmacSha256 h1 = hmac.create_sha256(password);
+        h1.update(salt);
+        h1.update(be_idx);
+        mut sha256.Digest u = h1.finish();
+        mut u8[32] t;
+        for (j in 0..32) { t[j] = u.bytes[j]; }
+
+        for (_ in 1..iterations) {
+            u = hmac.sha256(password, u.bytes[0..32]);
+            for (j in 0..32) { t[j] ^= u.bytes[j]; }
+        }
+
+        usize take = if_min(32, out.len - offset);
+        for (j in 0..take) {
+            out[offset + j] = t[j];
+        }
+        offset += take;
+        block_index += 1;
+    }
+}
+
+usize if_min(usize a, usize b) {
+    if (a < b) return a;
+    return b;
+}
+
+/// Hashes `password` with PBKDF2-HMAC-SHA256 using a fresh 16-byte random salt and `iterations`.
+///
+/// Format: `$pbkdf2-sha256$i=<iterations>$<salt_b64>$<hash_b64>`.
+pub Result<string, AuthError> hash_password_with_iters(
+    mut Allocator alloc,
+    string password,
+    u32 iterations
+) {
+    if (iterations == 0) return err(AuthError.MalformedToken);
+    mut u8[16] salt;
+    fill_random_bytes(&mut salt);
+    mut u8[32] dk;
+    pbkdf2_hmac_sha256(str.as_bytes(password), salt, iterations, &mut dk);
+
+    string salt_b64 = base64.encode_alloc(alloc, salt, base64.Variant.UrlSafeNoPad)
+        catch return err(AuthError.InvalidEncoding);
+    string dk_b64 = base64.encode_alloc(alloc, dk, base64.Variant.UrlSafeNoPad)
+        catch return err(AuthError.InvalidEncoding);
+
+    mut StringBuilder sb = builder.create(alloc);
+    string hdr = string.format(ctx.temp, "$pbkdf2-sha256$i=%u$", iterations);
+    _ = sb.append(hdr);
+    _ = sb.append(salt_b64);
+    _ = sb.append("$");
+    _ = sb.append(dk_b64);
+    return ok(sb.finish());
+}
+
+/// Hashes `password` with PBKDF2-HMAC-SHA256 using `DEFAULT_PBKDF2_ITERATIONS` and a random salt.
+pub Result<string, AuthError> hash_password(mut Allocator alloc, string password) {
+    return hash_password_with_iters(alloc, password, DEFAULT_PBKDF2_ITERATIONS);
+}
+
+struct ParsedPasswordHash {
+    u32 iterations;
+    string salt_b64;
+    string dk_b64;
+}
+
+Option<ParsedPasswordHash> parse_password_hash(string encoded) {
+    string prefix = "$pbkdf2-sha256$i=";
+    if (!str.starts_with(encoded, prefix)) return none();
+    string rest = str.slice(encoded, prefix.len, encoded.len);
+    Option<usize> d1_opt = str.find_byte(rest, '$');
+    if (d1_opt.is_none()) return none();
+    usize d1 = d1_opt.unwrap();
+    u64 iters = str.parse_u64(str.slice(rest, 0, d1), 10) catch return none();
+    if (iters == 0 || iters > 0xFFFFFFFF) return none();
+
+    string rest2 = str.slice(rest, d1 + 1, rest.len);
+    Option<usize> d2_opt = str.find_byte(rest2, '$');
+    if (d2_opt.is_none()) return none();
+    usize d2 = d2_opt.unwrap();
+    string salt_b64 = str.slice(rest2, 0, d2);
+    string dk_b64 = str.slice(rest2, d2 + 1, rest2.len);
+    if (salt_b64.len == 0 || dk_b64.len == 0) return none();
+    if (str.find_byte(dk_b64, '$').is_some()) return none();
+    return some(ParsedPasswordHash {
+        iterations: iters as u32,
+        salt_b64: salt_b64,
+        dk_b64: dk_b64,
+    });
+}
+
+/// Verifies `password` against an encoded `$pbkdf2-sha256$...` hash in constant time.
+pub bool verify_password(mut Allocator alloc, string password, string encoded) {
+    Option<ParsedPasswordHash> parsed_opt = parse_password_hash(encoded);
+    if (parsed_opt.is_none()) return false;
+    ParsedPasswordHash p = parsed_opt.unwrap();
+    u8[] salt = base64.decode_alloc(alloc, p.salt_b64, base64.Variant.UrlSafeNoPad)
+        catch return false;
+    u8[] expected_dk = base64.decode_alloc(alloc, p.dk_b64, base64.Variant.UrlSafeNoPad)
+        catch return false;
+    if (expected_dk.len != 32) return false;
+    mut u8[32] actual_dk;
+    pbkdf2_hmac_sha256(str.as_bytes(password), salt, p.iterations, &mut actual_dk);
+    return const_time_eq(actual_dk[0..32], expected_dk);
+}
+
+/// Returns `true` if `encoded` is malformed or uses fewer iterations than `target_iterations`.
+pub bool needs_rehash(string encoded, u32 target_iterations) {
+    Option<ParsedPasswordHash> parsed_opt = parse_password_hash(encoded);
+    if (parsed_opt.is_none()) return true;
+    return parsed_opt.unwrap().iterations < target_iterations;
+}
+
+// ----- Table-backed server-side sessions -----
+
+/// A server-side session stored in a `web.table.Table<Session>`.
+pub struct Session {
+    pub string id;
+    pub string subject;
+    pub string scopes;
+    pub string roles;
+    pub i64 created_at;
+    pub i64 last_seen_at;
+    pub i64 idle_timeout_sec;
+    pub i64 abs_timeout_sec;
+}
+
+/// Creates a new opaque-ID server-side session in `tbl` with idle and absolute timeouts.
+pub Result<Session, table.TxError> create_session(
+    mut table.Tx* tx,
+    table.Table<Session> tbl,
+    mut Allocator alloc,
+    string subject,
+    string scopes,
+    string roles,
+    i64 now_unix,
+    i64 idle_timeout_sec,
+    i64 abs_timeout_sec
+) {
+    string sid = generate_opaque_token(alloc, 32);
+    Session s = Session {
+        id: sid,
+        subject: subject,
+        scopes: scopes,
+        roles: roles,
+        created_at: now_unix,
+        last_seen_at: now_unix,
+        idle_timeout_sec: idle_timeout_sec,
+        abs_timeout_sec: abs_timeout_sec,
+    };
+    try tx.put(tbl, sid, &s);
+    return ok(s);
+}
+
+/// Looks up a session by ID, enforcing idle and absolute timeouts and updating `last_seen_at`.
+///
+/// Expired sessions are automatically removed from `tbl` and return `none`.
+pub Result<Option<Session>, table.TxError> get_session(
+    mut table.Tx* tx,
+    table.Table<Session> tbl,
+    string session_id,
+    i64 now_unix
+) {
+    Option<Session> got = try tx.get(tbl, session_id);
+    if (got.is_none()) return ok(none<Session>());
+    mut Session s = got.unwrap();
+    if (s.idle_timeout_sec > 0 && now_unix - s.last_seen_at > s.idle_timeout_sec) {
+        try tx.del(tbl, session_id);
+        return ok(none<Session>());
+    }
+    if (s.abs_timeout_sec > 0 && now_unix - s.created_at > s.abs_timeout_sec) {
+        try tx.del(tbl, session_id);
+        return ok(none<Session>());
+    }
+    s.last_seen_at = now_unix;
+    try tx.put(tbl, session_id, &s);
+    return ok(some(s));
+}
+
+/// Rotates an active session to a fresh opaque ID (preventing session fixation), deleting the old ID.
+pub Result<Option<Session>, table.TxError> rotate_session(
+    mut table.Tx* tx,
+    table.Table<Session> tbl,
+    mut Allocator alloc,
+    string old_session_id,
+    i64 now_unix
+) {
+    Option<Session> cur_opt = try get_session(tx, tbl, old_session_id, now_unix);
+    if (cur_opt.is_none()) return ok(none<Session>());
+    mut Session s = cur_opt.unwrap();
+    try tx.del(tbl, old_session_id);
+    s.id = generate_opaque_token(alloc, 32);
+    s.last_seen_at = now_unix;
+    try tx.put(tbl, s.id, &s);
+    return ok(some(s));
+}
+
+/// Revokes (deletes) a session from `tbl`.
+pub Status<table.TxError> revoke_session(
+    mut table.Tx* tx,
+    table.Table<Session> tbl,
+    string session_id
+) {
+    return tx.del(tbl, session_id);
+}
+
+// ----- Table-backed single-use magic-link tokens -----
+
+/// A single-use passwordless magic-link token stored (hashed) in `web.table.Table<MagicToken>`.
+pub struct MagicToken {
+    pub string token_hash;
+    pub string email;
+    pub i64 expires_at;
+}
+
+/// Creates a single-use magic-link token for `email` valid for `ttl_sec`, returning the raw token.
+///
+/// Only the SHA-256 hex digest is stored in `tbl`.
+pub Result<string, table.TxError> create_magic_token(
+    mut table.Tx* tx,
+    table.Table<MagicToken> tbl,
+    mut Allocator alloc,
+    string email,
+    i64 now_unix,
+    i64 ttl_sec
+) {
+    string raw = generate_opaque_token(alloc, 32);
+    sha256.Digest d = sha256.hash(str.as_bytes(raw));
+    string thash = hex.encode_alloc(alloc, d.bytes[0..32]).expect("web.auth: out of memory");
+    MagicToken tok = MagicToken {
+        token_hash: thash,
+        email: email,
+        expires_at: now_unix + ttl_sec,
+    };
+    try tx.put(tbl, thash, &tok);
+    return ok(raw);
+}
+
+/// Consumes a magic-link token if present and unexpired, deleting it immediately (single-use).
+///
+/// Returns `some(email)` on success, or `none` if invalid, already consumed, or expired.
+pub Result<Option<string>, table.TxError> consume_magic_token(
+    mut table.Tx* tx,
+    table.Table<MagicToken> tbl,
+    mut Allocator alloc,
+    string raw_token,
+    i64 now_unix
+) {
+    sha256.Digest d = sha256.hash(str.as_bytes(raw_token));
+    string thash = hex.encode_alloc(alloc, d.bytes[0..32]).expect("web.auth: out of memory");
+    Option<MagicToken> got = try tx.get(tbl, thash);
+    if (got.is_none()) return ok(none<string>());
+    MagicToken tok = got.unwrap();
+    // Always delete so expired or consumed tokens cannot be replayed.
+    try tx.del(tbl, thash);
+    if (now_unix > tok.expires_at) {
+        return ok(none<string>());
+    }
+    // Copy email into caller's allocator so it outlives tx.arena.
+    mut StringBuilder sb = builder.create(alloc);
+    _ = sb.append(tok.email);
+    return ok(some(sb.finish()));
+}

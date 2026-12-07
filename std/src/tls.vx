@@ -1,0 +1,385 @@
+/// TLS 1.2 client and server stream API over `std.net.TcpStream`, backed by vendored BearSSL 0.6.
+///
+/// The BearSSL C sources under `std/third_party/bearssl/` are compiled and linked on demand only
+/// when `std.tls` is imported, so programs that do not use TLS pay zero compile-time or binary-size
+/// overhead.
+module std.tls;
+
+import std.core.*;
+import std.io.IoError;
+import std.io.Reader;
+import std.io.Writer;
+import std.net;
+import std.net.SocketAddr;
+import std.net.TcpListener;
+import std.net.TcpStream;
+import std.rand;
+import std.string;
+
+@c_import("vx_tls.h") as br;
+
+/// Minimum or negotiated TLS protocol version.
+pub enum TlsVersion {
+    Tls12,
+    Tls13,
+}
+
+/// Errors returned by TLS configuration, handshakes, and stream I/O.
+pub enum TlsError {
+    /// Invalid configuration (for example, empty server name or missing certificate/key PEM).
+    InvalidConfig,
+    /// Underlying TCP or OS I/O failure.
+    Io { IoError error },
+    /// TLS handshake failed.
+    HandshakeFailed,
+    /// Peer certificate failed verification.
+    CertificateInvalid,
+    /// Peer closed the connection without a TLS `close_notify` alert.
+    UnexpectedEof,
+    /// No TLS backend is linked into this build.
+    NotAvailable,
+}
+
+/// Client TLS configuration.
+pub struct ClientConfig {
+    /// Server hostname for SNI and certificate verification (required unless `insecure_skip_verify` is set).
+    pub string server_name;
+    /// Optional PEM-encoded trusted root CA bundle.
+    pub string ca_cert_pem;
+    /// Optional PEM-encoded client certificate for mTLS.
+    pub string client_cert_pem;
+    /// Optional PEM-encoded client private key for mTLS.
+    pub string client_key_pem;
+    /// Minimum accepted protocol version (default `TlsVersion.Tls12`).
+    pub TlsVersion min_version;
+    /// Disables certificate verification. For local testing only; never enable in production.
+    pub bool insecure_skip_verify;
+}
+
+/// Server TLS configuration.
+pub struct ServerConfig {
+    /// PEM-encoded server certificate chain (required).
+    pub string cert_pem;
+    /// PEM-encoded server private key (required).
+    pub string key_pem;
+    /// Optional PEM-encoded client CA bundle for mTLS verification.
+    pub string client_ca_pem;
+    /// Minimum accepted protocol version (default `TlsVersion.Tls12`).
+    pub TlsVersion min_version;
+    /// Require and verify a client certificate (mTLS).
+    pub bool require_client_cert;
+}
+
+/// A TLS-encrypted stream over `std.net.TcpStream`, implementing `io.Reader` and `io.Writer`.
+pub struct TlsStream : Reader, Writer {
+    TcpStream tcp;
+    mut br.vx_tls_conn? conn;
+    TlsVersion version;
+    bool open;
+}
+
+/// A TLS server listener wrapping `std.net.TcpListener` and a `ServerConfig`.
+pub struct TlsListener {
+    TcpListener listener;
+    ServerConfig config;
+}
+
+/// Returns a default `ClientConfig` targeting `server_name` with TLS 1.2+ and certificate verification enabled.
+pub ClientConfig ClientConfig.for_host(string server_name) {
+    return ClientConfig {
+        server_name: server_name,
+        min_version: TlsVersion.Tls12,
+        insecure_skip_verify: false,
+    };
+}
+
+/// Validates a `ClientConfig` before attempting a handshake.
+pub Status<TlsError> validate(ClientConfig* self) {
+    if (!self.insecure_skip_verify && self.server_name.len == 0) {
+        return Status.Err { error: TlsError.InvalidConfig };
+    }
+    if ((self.client_cert_pem.len == 0) != (self.client_key_pem.len == 0)) {
+        return Status.Err { error: TlsError.InvalidConfig };
+    }
+    return Status.Ok;
+}
+
+/// Validates a `ServerConfig` before binding or accepting connections.
+pub Status<TlsError> validate(ServerConfig* self) {
+    if ((self.cert_pem.len == 0) || (self.key_pem.len == 0)) {
+        return Status.Err { error: TlsError.InvalidConfig };
+    }
+    if (self.require_client_cert && self.client_ca_pem.len == 0) {
+        return Status.Err { error: TlsError.InvalidConfig };
+    }
+    return Status.Ok;
+}
+
+/// Returns `true` if a compiled TLS backend is available in this build.
+pub bool backend_available() {
+    return true;
+}
+
+void fill_entropy(mut u8[] out) {
+    mut usize i = 0;
+    while (i < out.len) {
+        u64 r = rand.os_seed();
+        for (b in 0..8 as usize) {
+            if (i >= out.len) break;
+            out[i] = ((r >> ((b * 8) as u64)) & 0xFF) as u8;
+            i += 1;
+        }
+    }
+}
+
+int tls_tcp_read(mut void? ctx_ptr, mut u8? data, usize len) {
+    if (mut void* p = ctx_ptr) {
+        if (mut u8* buf_ptr = data) {
+            mut TcpStream* s = p as mut TcpStream*;
+            mut u8[] slice = @slice(buf_ptr, len);
+            Result<usize, IoError> r = s.read(slice);
+            if (r.is_err()) return -1;
+            usize n = r.unwrap();
+            if (n == 0) return -1;
+            return n as int;
+        }
+    }
+    return -1;
+}
+
+int tls_tcp_write(mut void? ctx_ptr, u8? data, usize len) {
+    if (mut void* p = ctx_ptr) {
+        if (u8* buf_ptr = data) {
+            mut TcpStream* s = p as mut TcpStream*;
+            u8[] slice = @slice(buf_ptr, len);
+            Result<usize, IoError> r = s.write(slice);
+            if (r.is_err()) return -1;
+            usize n = r.unwrap();
+            if (n == 0) return -1;
+            return n as int;
+        }
+    }
+    return -1;
+}
+
+TlsError map_handshake_err(int rc) {
+    if (rc == 1) return TlsError.InvalidConfig;
+    if (rc == 2) return TlsError.CertificateInvalid;
+    if (rc == 4) return TlsError.Io { error: IoError.Other };
+    return TlsError.HandshakeFailed;
+}
+
+/// Wraps an already-connected `TcpStream` as a TLS client and performs the handshake.
+pub Result<TlsStream, TlsError> wrap_client(TcpStream stream, ClientConfig* cfg) {
+    try cfg.validate();
+    mut TcpStream s = stream;
+    if (cfg.min_version == TlsVersion.Tls13) {
+        s.close();
+        return err(TlsError.HandshakeFailed);
+    }
+
+    mut u8[32] seed = [];
+    fill_entropy(&mut seed);
+
+    u8[] sni = string.as_bytes(cfg.server_name);
+    u8[] ca = string.as_bytes(cfg.ca_cert_pem);
+    u8? sni_ptr = if_slice_ptr(sni);
+    u8? ca_ptr = if_slice_ptr(ca);
+
+    mut br.vx_tls_conn? raw_conn = null;
+    int rc = br.vx_tls_client_handshake(
+        &mut raw_conn,
+        (&mut s) as mut void*,
+        tls_tcp_read,
+        tls_tcp_write,
+        sni_ptr,
+        sni.len,
+        ca_ptr,
+        ca.len,
+        cfg.insecure_skip_verify,
+        if_slice_ptr(string.as_bytes(cfg.client_cert_pem)),
+        cfg.client_cert_pem.len,
+        if_slice_ptr(string.as_bytes(cfg.client_key_pem)),
+        cfg.client_key_pem.len,
+        &seed[0]
+    );
+    if (rc != 0) {
+        s.close();
+        return err(map_handshake_err(rc));
+    }
+    return ok(TlsStream {
+        tcp: s,
+        conn: raw_conn,
+        version: TlsVersion.Tls12,
+        open: true,
+    });
+}
+
+/// Wraps an already-accepted `TcpStream` as a TLS server and performs the handshake.
+pub Result<TlsStream, TlsError> wrap_server(TcpStream stream, ServerConfig* cfg) {
+    try cfg.validate();
+    mut TcpStream s = stream;
+    if (cfg.min_version == TlsVersion.Tls13) {
+        s.close();
+        return err(TlsError.HandshakeFailed);
+    }
+
+    mut u8[32] seed = [];
+    fill_entropy(&mut seed);
+
+    u8[] cert = string.as_bytes(cfg.cert_pem);
+    u8[] key = string.as_bytes(cfg.key_pem);
+
+    mut br.vx_tls_conn? raw_conn = null;
+    int rc = br.vx_tls_server_handshake(
+        &mut raw_conn,
+        (&mut s) as mut void*,
+        tls_tcp_read,
+        tls_tcp_write,
+        &cert[0],
+        cert.len,
+        &key[0],
+        key.len,
+        if_slice_ptr(string.as_bytes(cfg.client_ca_pem)),
+        cfg.client_ca_pem.len,
+        cfg.require_client_cert,
+        &seed[0]
+    );
+    if (rc != 0) {
+        s.close();
+        return err(map_handshake_err(rc));
+    }
+    return ok(TlsStream {
+        tcp: s,
+        conn: raw_conn,
+        version: TlsVersion.Tls12,
+        open: true,
+    });
+}
+
+u8? if_slice_ptr(u8[] s) {
+    if (s.len == 0) return null;
+    return &s[0];
+}
+
+/// Connects to `addr` over TCP and performs a TLS client handshake.
+pub Result<TlsStream, TlsError> connect(SocketAddr addr, ClientConfig* cfg) {
+    try cfg.validate();
+    TcpStream tcp = net.connect(addr) catch (e) return err(TlsError.Io { error: e });
+    return wrap_client(tcp, cfg);
+}
+
+/// Resolves `host:port`, connects over TCP, and performs a TLS client handshake with SNI set to `host`.
+pub Result<TlsStream, TlsError> connect_host(string host, u16 port) {
+    ClientConfig cfg = ClientConfig.for_host(host);
+    try cfg.validate();
+    TcpStream tcp = net.connect_host(host, port) catch (e) return err(TlsError.Io { error: e });
+    return wrap_client(tcp, &cfg);
+}
+
+/// Binds a `TlsListener` on `addr` using `cfg`.
+pub Result<TlsListener, TlsError> listen(SocketAddr addr, ServerConfig cfg) {
+    try cfg.validate();
+    TcpListener l = net.listen(addr) catch (e) return err(TlsError.Io { error: e });
+    return ok(TlsListener { listener: l, config: cfg });
+}
+
+/// Accepts one incoming TCP connection and performs the TLS server handshake.
+pub Result<TlsStream, TlsError> accept(mut TlsListener* self) {
+    TcpStream tcp = self.listener.accept() catch (e) return err(TlsError.Io { error: e });
+    return wrap_server(tcp, &self.config);
+}
+
+/// Switches the listener to non-blocking accepts: `accept` then fails with `TlsError.Io { WouldBlock }`
+/// when no connection is waiting (the handshake of an accepted connection is still blocking).
+pub Status<IoError> set_nonblocking(mut TlsListener* self, bool on) {
+    return self.listener.set_nonblocking(on);
+}
+
+/// Closes the underlying TCP listener.
+pub void close(mut TlsListener* self) {
+    self.listener.close();
+}
+
+/// Returns the local bound socket address of `self`.
+pub Result<SocketAddr, IoError> local_addr(TlsListener* self) {
+    return self.listener.local_addr();
+}
+
+/// Returns the negotiated TLS protocol version of `self`.
+pub TlsVersion negotiated_version(TlsStream* self) {
+    return self.version;
+}
+
+/// Returns the DER-encoded leaf certificate presented by the client on an mTLS server stream
+/// (`ServerConfig.client_ca_pem` set), or an empty slice when there is none.
+pub u8[] peer_certificate(TlsStream* self) {
+    if (mut br.vx_tls_conn* c = self.conn) {
+        mut usize n = 0;
+        if (u8* p = br.vx_tls_peer_cert(c, &mut n)) {
+            if (n > 0) return @slice(p, n);
+        }
+    }
+    return string.as_bytes("");
+}
+
+/// Returns the Common Name of the client certificate on an mTLS server stream (`""` when absent).
+/// The result is copied into `buf`.
+pub string peer_common_name(TlsStream* self, mut u8[] buf) {
+    u8[] der = self.peer_certificate();
+    if (der.len == 0 || buf.len == 0) return "";
+    int n = br.vx_x509_subject_cn(&der[0], der.len, &mut buf[0], buf.len);
+    if (n <= 0) return "";
+    return string.from_bytes(buf[0..(n as usize)]);
+}
+
+/// Returns the remote peer address of the underlying TCP connection.
+pub Result<SocketAddr, IoError> peer_addr(TlsStream* self) {
+    return self.tcp.peer_addr();
+}
+
+/// Reads decrypted bytes into `buf` (implements `io.Reader`).
+pub Result<usize, IoError> read(mut TlsStream* self, mut u8[] buf) {
+    if (!self.open) return err(IoError.NotConnected);
+    if (buf.len == 0) return ok(0 as usize);
+    if (mut br.vx_tls_conn* c = self.conn) {
+        i64 n = br.vx_tls_read(c, (&mut self.tcp) as mut void*, &mut buf[0], buf.len);
+        if (n < 0) return err(IoError.ConnectionReset);
+        return ok(n as usize);
+    }
+    return err(IoError.NotConnected);
+}
+
+/// Encrypts and writes `data` (implements `io.Writer`).
+pub Result<usize, IoError> write(mut TlsStream* self, u8[] data) {
+    if (!self.open) return err(IoError.NotConnected);
+    if (data.len == 0) return ok(0 as usize);
+    if (mut br.vx_tls_conn* c = self.conn) {
+        i64 n = br.vx_tls_write(c, (&mut self.tcp) as mut void*, &data[0], data.len);
+        if (n < 0) return err(IoError.BrokenPipe);
+        return ok(n as usize);
+    }
+    return err(IoError.NotConnected);
+}
+
+/// Flushes pending TLS output (implements `io.Writer`).
+pub Status<IoError> flush(mut TlsStream* self) {
+    if (!self.open) return Status.Err { error: IoError.NotConnected };
+    if (mut br.vx_tls_conn* c = self.conn) {
+        if (br.vx_tls_flush(c, (&mut self.tcp) as mut void*) < 0) {
+            return Status.Err { error: IoError.BrokenPipe };
+        }
+        return self.tcp.flush();
+    }
+    return Status.Err { error: IoError.NotConnected };
+}
+
+/// Sends TLS `close_notify` (when active) and closes the underlying TCP stream.
+pub void close(mut TlsStream* self) {
+    if (mut br.vx_tls_conn* c = self.conn) {
+        br.vx_tls_close(c, (&mut self.tcp) as mut void*);
+        self.conn = null;
+    }
+    self.open = false;
+    self.tcp.close();
+}

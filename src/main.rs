@@ -10,6 +10,8 @@ use vex::embed::EmbedPaths;
 use vex::progress::{self, Progress, ProgressOptions};
 use vex::toolchain::{self, CcJob, IncrementalJob, Toolchain};
 
+mod web_cli;
+
 #[derive(Args, Clone, Copy, Default)]
 struct FeedbackArgs {
     /// Suppress status and progress output
@@ -121,6 +123,8 @@ enum Cmd {
         #[arg(long)]
         check: bool,
     },
+    /// Build, deploy, inspect, and manage Vex web services and `vexd` clusters
+    Web(web_cli::WebArgs),
     /// Show or install the C toolchain (zig) used to build generated C
     Toolchain {
         #[command(subcommand)]
@@ -706,6 +710,7 @@ fn main() -> ExitCode {
                 }
             };
         }
+        Cmd::Web(args) => return web_cli::run(&args, &progress),
         Cmd::Toolchain { action, cc, target } => return toolchain_cmd(action, cc, target),
         Cmd::Doc(args) => return doc_cmd(&args, args.open),
         Cmd::Docs(args) => return doc_cmd(&args, true),

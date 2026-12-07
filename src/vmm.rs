@@ -139,6 +139,8 @@ pub struct CConfig {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub cflags: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub c_sources: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pkg_config: Vec<String>,
 }
 
@@ -148,6 +150,7 @@ impl CConfig {
             && self.lib_dirs.is_empty()
             && self.libs.is_empty()
             && self.cflags.is_empty()
+            && self.c_sources.is_empty()
             && self.pkg_config.is_empty()
     }
 }
@@ -203,6 +206,7 @@ pub struct MergedCConfig {
     pub lib_dirs: Vec<PathBuf>,
     pub libs: Vec<String>,
     pub cflags: Vec<String>,
+    pub c_sources: Vec<PathBuf>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -325,6 +329,9 @@ impl Manifest {
             }
             if !self.c.cflags.is_empty() {
                 out.push_str(&format!("cflags = {:?}\n", self.c.cflags));
+            }
+            if !self.c.c_sources.is_empty() {
+                out.push_str(&format!("c_sources = {:?}\n", self.c.c_sources));
             }
             if !self.c.pkg_config.is_empty() {
                 out.push_str(&format!("pkg_config = {:?}\n", self.c.pkg_config));
@@ -1065,6 +1072,12 @@ fn merge_c_config(merged: &mut MergedCConfig, c: &CConfig, pkg_root: &Path) -> R
             merged.cflags.push(flag.clone());
         }
     }
+    for src in &c.c_sources {
+        let p = pkg_root.join(src);
+        if !merged.c_sources.contains(&p) {
+            merged.c_sources.push(p);
+        }
+    }
     for pc in &c.pkg_config {
         query_pkg_config(pc, merged)?;
     }
@@ -1298,6 +1311,10 @@ fn compute_build_fingerprint(out: &Output, c_code: &str, proj: &ResolvedProject,
         buf.extend_from_slice(flag.as_bytes());
         buf.push(0);
     }
+    for src in &proj.c_config.c_sources {
+        buf.extend_from_slice(src.to_string_lossy().as_bytes());
+        buf.push(0);
+    }
     if let Some(shim) = &out.cpp_shim {
         buf.extend_from_slice(shim.as_bytes());
         buf.push(0);
@@ -1460,6 +1477,149 @@ fn bundle_runtime_libs(proj: &ResolvedProject, tc: &Toolchain, exe: &Path) -> Re
     Ok(())
 }
 
+/// Compiled static archives for `[c] c_sources` entries, cached per target and profile.
+struct CompiledCSources {
+    lib_dir: Option<PathBuf>,
+    libs: Vec<String>,
+    rebuilt: bool,
+}
+
+/// Discovers the vendored BearSSL directory next to `std/src/vx_tls.h` when `std.tls` is used.
+fn find_std_bearssl_dir(include_dirs: &[PathBuf]) -> Option<PathBuf> {
+    for dir in include_dirs {
+        if dir.join("vx_tls.h").exists()
+            && let Some(parent) = dir.parent()
+        {
+            let bearssl = parent.join("third_party/bearssl");
+            if bearssl.join("inc/bearssl.h").exists() {
+                return Some(bearssl);
+            }
+        }
+    }
+    None
+}
+
+/// Compiles every `.c` file listed in `proj.c_config.c_sources` (plus vendored BearSSL unity TUs
+/// on demand when `std.tls` is imported) to cached per-target static archives under
+/// `target/cache/c_sources/<target>-<profile>/` using `tc`.
+fn compile_c_sources(
+    proj: &ResolvedProject,
+    tc: &Toolchain,
+    release: bool,
+    include_dirs: &[PathBuf],
+    uses_std_tls: bool,
+) -> Result<CompiledCSources, String> {
+    let mut entries: Vec<(PathBuf, Vec<PathBuf>, Vec<String>)> = proj
+        .c_config
+        .c_sources
+        .iter()
+        .map(|p| (p.clone(), Vec::new(), proj.c_config.cflags.clone()))
+        .collect();
+    let user_count = entries.len();
+    if uses_std_tls && let Some(bearssl_dir) = find_std_bearssl_dir(include_dirs) {
+        let mut unity_files: Vec<PathBuf> = std::fs::read_dir(&bearssl_dir)
+            .map_err(|e| format!("cannot read `{}`: {e}", bearssl_dir.display()))?
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with("br_u") && n.ends_with(".c"))
+            })
+            .collect();
+        unity_files.sort();
+        let br_inc = vec![bearssl_dir.join("inc"), bearssl_dir.join("src")];
+        let br_flags = vec![
+            "-Wno-unused-parameter".to_string(),
+            "-Wno-sign-compare".to_string(),
+            "-Wno-missing-field-initializers".to_string(),
+            "-Wno-macro-redefined".to_string(),
+        ];
+        for f in unity_files {
+            entries.push((f, br_inc.clone(), br_flags.clone()));
+        }
+    }
+    if entries.is_empty() {
+        return Ok(CompiledCSources { lib_dir: None, libs: Vec::new(), rebuilt: false });
+    }
+    let obj_dir = proj.root.join("target/cache/c_sources").join(format!(
+        "{}-{}",
+        tc.target_name(),
+        if release { "release" } else { "debug" }
+    ));
+    std::fs::create_dir_all(&obj_dir).map_err(|e| format!("cannot create `{}`: {e}", obj_dir.display()))?;
+    let mut libs = Vec::with_capacity(entries.len());
+    let mut tls_libs = Vec::new();
+    let mut rebuilt = false;
+    for (idx, (c_src, extra_inc, cflags)) in entries.iter().enumerate() {
+        if !c_src.exists() {
+            return Err(format!("C source `{}` in `[c] c_sources` does not exist", c_src.display()));
+        }
+        let abs_src = std::fs::canonicalize(c_src).unwrap_or_else(|_| c_src.clone());
+        let mut key = Vec::new();
+        for part in [
+            abs_src.to_string_lossy().as_ref(),
+            &tc.cache_tag(),
+            if release { "release" } else { "debug" },
+        ] {
+            key.extend_from_slice(part.as_bytes());
+            key.push(0);
+        }
+        for inc in extra_inc.iter().chain(include_dirs.iter()) {
+            key.extend_from_slice(inc.to_string_lossy().as_bytes());
+            key.push(0);
+        }
+        for flag in cflags {
+            key.extend_from_slice(flag.as_bytes());
+            key.push(0);
+        }
+        let stem = format!("vx_csrc_{idx}_{:016x}", fnv1a_64(&key));
+        let wrapper_c = obj_dir.join(format!("{stem}.c"));
+        let lib_file = obj_dir.join(format!("lib{stem}.a"));
+        let dep = crate::toolchain::dep_file(&wrapper_c);
+        let escaped = abs_src.to_string_lossy().replace('\\', "\\\\").replace('"', "\\\"");
+        let wrapper_code = format!("#include \"{escaped}\"\n");
+        if std::fs::read_to_string(&wrapper_c).ok().as_deref() != Some(wrapper_code.as_str()) {
+            std::fs::write(&wrapper_c, &wrapper_code)
+                .map_err(|e| format!("cannot write `{}`: {e}", wrapper_c.display()))?;
+        }
+        if !crate::toolchain::object_fresh(&lib_file, &dep) {
+            let mut src_includes = Vec::new();
+            if let Some(parent) = abs_src.parent() {
+                src_includes.push(parent.to_path_buf());
+            }
+            for inc in extra_inc.iter().chain(include_dirs.iter()) {
+                if !src_includes.contains(inc) {
+                    src_includes.push(inc.clone());
+                }
+            }
+            tc.compile_static_lib(&CcJob {
+                c_file: &wrapper_c,
+                exe: &lib_file,
+                release,
+                include_dirs: src_includes,
+                lib_dirs: Vec::new(),
+                libs: Vec::new(),
+                cflags: cflags.clone(),
+                cpp_shim: None,
+                progress: proj.progress.clone(),
+            })?;
+            rebuilt = true;
+        }
+        if idx < user_count {
+            libs.push(stem);
+        } else {
+            tls_libs.push(stem);
+        }
+    }
+    // Repeat BearSSL unity archives twice so single-pass linkers (GNU ld / MinGW) resolve
+    // cross-archive calls between SSL core and crypto primitives without --start-group.
+    if !tls_libs.is_empty() {
+        libs.extend(tls_libs.iter().cloned());
+        libs.extend(tls_libs);
+    }
+    Ok(CompiledCSources { lib_dir: Some(obj_dir), libs, rebuilt })
+}
+
 /// Builds the executable (or test runner) of `proj`; `build_project` adds runtime-library bundling.
 fn build_executable(proj: &ResolvedProject, tc: &Toolchain, release: bool, test_mode: bool) -> Result<BuildArtifact, String> {
     let tc = tc.clone();
@@ -1492,10 +1652,13 @@ fn build_executable(proj: &ResolvedProject, tc: &Toolchain, release: bool, test_
     include_dirs.extend(out.package_roots.iter().cloned());
     include_dirs.extend(proj.c_config.include_dirs.iter().cloned());
 
+    let uses_std_tls = c_code.contains("vx_tls.h");
+    let c_sources = compile_c_sources(proj, &tc, release, &include_dirs, uses_std_tls)?;
     let fingerprint = compute_build_fingerprint(&out, &c_code, proj, &tc, release, test_mode);
     driver::write_kind_files(&out.kind_files, &profile_dir)?;
     // The fingerprint covers the C code; the `-MMD` dep file catches edits to the C headers it includes.
-    if exe_file.exists()
+    if !c_sources.rebuilt
+        && exe_file.exists()
         && c_file.exists()
         && std::fs::read_to_string(&hash_file).ok().as_deref() == Some(fingerprint.as_str())
         && crate::toolchain::object_fresh(&exe_file, &crate::toolchain::dep_file(&c_file))
@@ -1514,12 +1677,22 @@ fn build_executable(proj: &ResolvedProject, tc: &Toolchain, release: bool, test_
     write_compile_commands(proj, &tc, std::slice::from_ref(&c_file), release, &include_dirs)?;
 
     let mut lib_dirs = proj.c_config.lib_dirs.clone();
+    if let Some(dir) = c_sources.lib_dir
+        && !lib_dirs.contains(&dir)
+    {
+        lib_dirs.push(dir);
+    }
     for d in &proj.cpp_config.lib_dirs {
         if !lib_dirs.contains(d) {
             lib_dirs.push(d.clone());
         }
     }
-    let mut libs = proj.c_config.libs.clone();
+    let mut libs = c_sources.libs;
+    for l in &proj.c_config.libs {
+        if !libs.contains(l) {
+            libs.push(l.clone());
+        }
+    }
     for l in &proj.cpp_config.libs {
         if !libs.contains(l) {
             libs.push(l.clone());
@@ -1652,13 +1825,29 @@ fn build_incremental(proj: &ResolvedProject, tc: &Toolchain) -> Result<BuildArti
     let mut include_dirs = vec![proj.entry_file.parent().unwrap_or(Path::new(".")).to_path_buf()];
     include_dirs.extend(out.package_roots.iter().cloned());
     include_dirs.extend(proj.c_config.include_dirs.iter().cloned());
+    let uses_std_tls = split.header.contains("vx_tls.h")
+        || split.units.iter().any(|(_, code)| code.contains("vx_tls.h"));
+    let c_sources = compile_c_sources(proj, tc, false, &include_dirs, uses_std_tls)?;
+    if c_sources.rebuilt {
+        let _ = std::fs::remove_file(build_dir.join("link.stamp"));
+    }
     let mut lib_dirs = proj.c_config.lib_dirs.clone();
+    if let Some(dir) = c_sources.lib_dir
+        && !lib_dirs.contains(&dir)
+    {
+        lib_dirs.push(dir);
+    }
     for d in &proj.cpp_config.lib_dirs {
         if !lib_dirs.contains(d) {
             lib_dirs.push(d.clone());
         }
     }
-    let mut libs = proj.c_config.libs.clone();
+    let mut libs = c_sources.libs;
+    for l in &proj.c_config.libs {
+        if !libs.contains(l) {
+            libs.push(l.clone());
+        }
+    }
     for l in &proj.cpp_config.libs {
         if !libs.contains(l) {
             libs.push(l.clone());
@@ -1902,13 +2091,25 @@ pub fn build_doc_tests(proj: &ResolvedProject, release: bool, filter: Option<&st
     let mut include_dirs = vec![src];
     include_dirs.extend(out.package_roots.iter().cloned());
     include_dirs.extend(proj.c_config.include_dirs.iter().cloned());
+    let uses_std_tls = out.c_code.as_deref().unwrap_or_default().contains("vx_tls.h");
+    let c_sources = compile_c_sources(proj, &tc, release, &include_dirs, uses_std_tls)?;
     let mut lib_dirs = proj.c_config.lib_dirs.clone();
+    if let Some(dir) = c_sources.lib_dir
+        && !lib_dirs.contains(&dir)
+    {
+        lib_dirs.push(dir);
+    }
     for d in &proj.cpp_config.lib_dirs {
         if !lib_dirs.contains(d) {
             lib_dirs.push(d.clone());
         }
     }
-    let mut libs = proj.c_config.libs.clone();
+    let mut libs = c_sources.libs;
+    for l in &proj.c_config.libs {
+        if !libs.contains(l) {
+            libs.push(l.clone());
+        }
+    }
     for l in &proj.cpp_config.libs {
         if !libs.contains(l) {
             libs.push(l.clone());
@@ -1969,5 +2170,113 @@ mod build_lock_tests {
         drop(first);
         assert!(other.try_lock().is_ok());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod c_sources_tests {
+    use super::*;
+
+    fn unique_temp_dir(label: &str) -> PathBuf {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("vmm-{label}-{}-{id}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn c_sources_parses_and_roundtrips_toml() {
+        let toml_text = r#"
+[package]
+name = "demo"
+version = "0.1.0"
+
+[c]
+include_dirs = ["c_inc"]
+c_sources = ["c_src/a.c", "c_src/b.c"]
+"#;
+        let m: Manifest = toml::from_str(toml_text).unwrap();
+        assert!(!m.c.is_empty());
+        assert_eq!(m.c.c_sources, vec!["c_src/a.c".to_string(), "c_src/b.c".to_string()]);
+        let serialized = m.to_toml_string();
+        assert!(serialized.contains("c_sources = [\"c_src/a.c\", \"c_src/b.c\"]"), "serialized:\n{serialized}");
+        let reparsed: Manifest = toml::from_str(&serialized).unwrap();
+        assert_eq!(reparsed.c, m.c);
+    }
+
+    #[test]
+    fn c_sources_merges_across_transitive_deps() {
+        let root = unique_temp_dir("csources-merge");
+        let leaf = root.join("leaf");
+        let mid = root.join("mid");
+        let app = root.join("app");
+        for d in [&leaf, &mid, &app] {
+            std::fs::create_dir_all(d.join("src")).unwrap();
+        }
+        std::fs::write(leaf.join("vmm.toml"), "[package]\nname = \"leaf\"\nversion = \"0.1.0\"\n[c]\nc_sources = [\"c/leaf.c\"]\n").unwrap();
+        std::fs::write(leaf.join("src/lib.vx"), "module leaf;\npub int x() { return 1; }\n").unwrap();
+        std::fs::write(mid.join("vmm.toml"), "[package]\nname = \"mid\"\nversion = \"0.1.0\"\n[dependencies]\nleaf = { path = \"../leaf\" }\n[c]\nc_sources = [\"c/mid.c\"]\n").unwrap();
+        std::fs::write(mid.join("src/lib.vx"), "module mid;\nimport leaf;\npub int y() { return leaf.x(); }\n").unwrap();
+        std::fs::write(app.join("vmm.toml"), "[package]\nname = \"app\"\nversion = \"0.1.0\"\n[dependencies]\nmid = { path = \"../mid\" }\n[c]\nc_sources = [\"c/app.c\"]\n").unwrap();
+        std::fs::write(app.join("src/main.vx"), "module main;\nimport mid;\nint main() { return mid.y() - 1; }\n").unwrap();
+
+        let proj = resolve_project(&app, false).unwrap();
+        assert_eq!(
+            proj.c_config.c_sources,
+            vec![
+                app.join("../mid/../leaf/c/leaf.c"),
+                app.join("../mid/c/mid.c"),
+                app.join("c/app.c"),
+            ]
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn c_sources_compiles_links_and_caches_helper() {
+        let root = unique_temp_dir("csources-build");
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::create_dir_all(root.join("c")).unwrap();
+        std::fs::write(
+            root.join("c/helper.h"),
+            "#pragma once\nint vx_test_add_mul(int a, int b);\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("c/helper.c"),
+            "#include \"helper.h\"\nint vx_test_add_mul(int a, int b) { return (a + b) * 7; }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("vmm.toml"),
+            "[package]\nname = \"csrc_demo\"\nversion = \"0.1.0\"\n\n[c]\ninclude_dirs = [\"c\"]\nc_sources = [\"c/helper.c\"]\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("src/main.vx"),
+            "module main;\nimport std.fmt;\n@c_import(\"helper.h\") as c;\nint main() {\n    int r = c.vx_test_add_mul(2, 4);\n    fmt.println(\"{}\", [fmt.i(r as i64)]);\n    return 0;\n}\n",
+        )
+        .unwrap();
+
+        let proj = resolve_project(&root, false).unwrap();
+        // Debug (incremental) build
+        let dbg1 = build_project(&proj, false, false).unwrap();
+        let out = Command::new(&dbg1.exe_file).output().unwrap();
+        assert!(out.status.success(), "debug exe failed: {}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "42");
+        let dbg2 = build_project(&proj, false, false).unwrap();
+        assert!(dbg2.cached, "second debug build should be cached");
+
+        // Release (single-TU) build
+        let rel1 = build_project(&proj, true, false).unwrap();
+        let out = Command::new(&rel1.exe_file).output().unwrap();
+        assert!(out.status.success(), "release exe failed: {}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "42");
+        let rel2 = build_project(&proj, true, false).unwrap();
+        assert!(rel2.cached, "second release build should be cached");
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

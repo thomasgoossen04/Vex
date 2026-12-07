@@ -1,0 +1,5 @@
+#include "src/ec/ec_prime_i31.c"
+#include "src/hash/sha1.c"
+#include "src/int/i32_ninv32.c"
+#include "src/ssl/ssl_server_minv2g.c"
+#include "src/symcipher/aes_common.c"

@@ -25,3 +25,12 @@ browse the lessons directly:
 17. [GPU compute (`compute module`)](../tutorial/17-gpu-compute.md)
 18. [Testing, docs, and tooling](../tutorial/18-testing-and-tooling.md)
 19. [Error handling (`try`, `catch`, `??`, `errdefer`)](../tutorial/19-error-handling.md)
+
+## Package guides
+
+Opt-in packages have their own multi-lesson guides under [`guides/`](../guides/), also compiled into
+`vex docs`:
+
+- **Fullstack Web (WishBox)** ([`guides/web/`](../guides/web/)): routing, tables, auth (passwords, JWT, mTLS,
+  passkeys), middleware, SSR, clustering and deploying with `vexd`, realtime and sharding.
+- **GPU & 3D Graphics** ([`guides/gpu/`](../guides/gpu/)): windows, shaders, compute and raytracing.

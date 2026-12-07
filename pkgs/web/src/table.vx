@@ -1,0 +1,448 @@
+/// Optimistic transactional tables over `std.kv` + `std.pack`.
+///
+/// Every request runs against a fixed `std.kv.ReadTxn` snapshot, records its read set and buffers
+/// writes in memory, and validates + applies them atomically on `commit()`. If another transaction
+/// modified a key in the read set between snapshot and commit, `commit()` returns `TxError.Conflict`
+/// so the caller (or host) can re-run the handler cleanly.
+///
+/// Values are serialized with `@schema` + `std.pack`, so structs need no hand-written codecs.
+module web.table;
+
+import std.collections.list as lst;
+import std.collections.list.List;
+import std.core.*;
+import std.kv;
+import std.kv.Db;
+import std.kv.KvError;
+import std.mem;
+import std.mem.Allocator;
+import std.mem.arena_allocator.ArenaAllocator;
+import std.pack;
+import std.string as str;
+
+/// Why a table or transaction operation failed.
+pub enum TxError {
+    /// Another transaction modified a key this transaction read before commit.
+    Conflict,
+    /// Value encoding or decoding via `std.pack` failed.
+    Codec,
+    /// Underlying `std.kv` storage error.
+    Storage,
+    /// Out of memory.
+    OutOfMemory,
+}
+
+/// A typed table descriptor: names the table in `std.kv`.
+pub struct Table<V> {
+    pub string name;
+}
+
+/// Declares a typed table handle for struct `V`.
+pub Table<V> define<V>(string name) {
+    return Table<V> { name: name };
+}
+
+/// A persistent transactional store backed by `std.kv`.
+pub struct Store {
+    pub Db db;
+    pub u64 version;
+    pub mut Allocator alloc;
+    /// Optional replication hook: receives an encoded `TxPayload`, returns a `REMOTE_*` code.
+    pub (fn(mut u8*, u8[]) -> u8)? remote_commit;
+    /// Opaque context passed to `remote_commit`.
+    pub mut u8*? remote_ctx;
+}
+
+/// Opens a file-backed store at `path`.
+pub Result<Store, KvError> open(mut Allocator alloc, string path) {
+    mut Db db = try kv.open(alloc, path, kv.default_options());
+    u64 ver = read_store_version(&db);
+    return ok(Store { db: db, version: ver, alloc: alloc, remote_commit: null, remote_ctx: null });
+}
+
+/// Opens an in-memory store (useful for tests and ephemeral services).
+pub Result<Store, KvError> open_memory(mut Allocator alloc) {
+    mut Db db = try kv.open_memory(alloc, kv.default_options());
+    return ok(Store { db: db, version: 0, alloc: alloc, remote_commit: null, remote_ctx: null });
+}
+
+/// Closes the underlying `std.kv` database.
+pub void close(mut Store* self) {
+    self.db.close();
+}
+
+u64 read_store_version(Db* db) {
+    mut kv.ReadTxn r = db.begin_read() catch return 0;
+    defer r.end();
+    var meta = r.table(kv.define<string, u64>("__web_meta", kv.string_codec(), kv.u64_codec())) catch return 0;
+    Option<u64> v = r.get(meta, "version") catch return 0;
+    return v ?? 0;
+}
+
+/// One recorded read in a transaction's optimistic read set.
+pub struct ReadEntry {
+    pub string table_name;
+    pub u8[] key;
+    pub u64 seen_version;
+}
+
+/// One buffered mutation in a transaction's write set.
+pub struct WriteEntry {
+    pub string table_name;
+    pub u8[] key;
+    pub u8[] value;
+    pub bool is_delete;
+}
+
+/// A single-request optimistic transaction: reads from a snapshot, buffers writes, commits atomically.
+pub struct Tx {
+    mut Store* store;
+    kv.ReadTxn snap;
+    bool snap_open;
+    pub u64 base_version;
+    pub List<ReadEntry> reads;
+    pub List<WriteEntry> writes;
+    ArenaAllocator arena;
+}
+
+/// Begins a new optimistic transaction against a snapshot of `store`.
+pub Result<Tx, TxError> begin(mut Store* store) {
+    kv.ReadTxn snap = store.db.begin_read() catch return err(TxError.Storage);
+    return ok(Tx {
+        store: store,
+        snap: snap,
+        snap_open: true,
+        base_version: store.version,
+        reads: lst.create<ReadEntry>(store.alloc),
+        writes: lst.create<WriteEntry>(store.alloc),
+        arena: ArenaAllocator { child: store.alloc },
+    });
+}
+
+/// Ends the snapshot (if still open) and frees all transaction-scoped memory.
+pub void destroy(mut Tx* self) {
+    if (self.snap_open) {
+        self.snap.end();
+        self.snap_open = false;
+    }
+    self.reads.destroy();
+    self.writes.destroy();
+    self.arena.destroy();
+}
+
+/// Encodes a `u64` key in big-endian so `std.kv` byte order matches numeric order.
+pub u8[8] encode_u64_key(u64 k) {
+    mut u8[8] out;
+    out[0] = ((k >> 56) & 0xFF) as u8;
+    out[1] = ((k >> 48) & 0xFF) as u8;
+    out[2] = ((k >> 40) & 0xFF) as u8;
+    out[3] = ((k >> 32) & 0xFF) as u8;
+    out[4] = ((k >> 24) & 0xFF) as u8;
+    out[5] = ((k >> 16) & 0xFF) as u8;
+    out[6] = ((k >> 8) & 0xFF) as u8;
+    out[7] = (k & 0xFF) as u8;
+    return out;
+}
+
+/// Decodes a big-endian 8-byte key back to `u64`.
+pub u64 decode_u64_key(u8[] b) {
+    if (b.len < 8) return 0;
+    return ((b[0] as u64) << 56)
+        | ((b[1] as u64) << 48)
+        | ((b[2] as u64) << 40)
+        | ((b[3] as u64) << 32)
+        | ((b[4] as u64) << 24)
+        | ((b[5] as u64) << 16)
+        | ((b[6] as u64) << 8)
+        | (b[7] as u64);
+}
+
+u8[] clone_bytes(mut ArenaAllocator* arena, u8[] src) {
+    mut u8[] dst = mem.alloc_slice<u8>(arena, src.len).expect("web.table: out of memory");
+    for (i in 0..src.len) {
+        dst[i] = src[i];
+    }
+    return dst;
+}
+
+u8[] make_version_key(mut ArenaAllocator* arena, string table_name, u8[] key) {
+    usize n = table_name.len + 1 + key.len;
+    mut u8[] out = mem.alloc_slice<u8>(arena, n).expect("web.table: out of memory");
+    u8[] tb = str.as_bytes(table_name);
+    for (i in 0..tb.len) { out[i] = tb[i]; }
+    out[tb.len] = 0;
+    for (i in 0..key.len) { out[tb.len + 1 + i] = key[i]; }
+    return out;
+}
+
+u64 snap_key_version(Tx* self, u8[] vkey) {
+    var vt = self.snap.table(kv.define<u8[], u64>("__web_versions", kv.bytes_codec(), kv.u64_codec())) catch return 0;
+    Option<u64> v = self.snap.get(vt, vkey) catch return 0;
+    return v ?? 0;
+}
+
+bool bytes_eq(u8[] a, u8[] b) {
+    if (a.len != b.len) return false;
+    for (i in 0..a.len) {
+        if (a[i] != b[i]) return false;
+    }
+    return true;
+}
+
+/// Reads a raw key from `table_name`, checking buffered writes first and recording in the read set.
+pub Result<Option<u8[]>, TxError> get_raw(mut Tx* self, string table_name, u8[] key) {
+    // 1. Read-your-writes: walk buffered writes in reverse order.
+    WriteEntry[] ws = self.writes.items();
+    mut usize i = ws.len;
+    while (i > 0) {
+        i -= 1;
+        if (ws[i].table_name == table_name && bytes_eq(ws[i].key, key)) {
+            if (ws[i].is_delete) return ok(none<u8[]>());
+            return ok(some(ws[i].value));
+        }
+    }
+
+    // 2. Record read version from snapshot.
+    u8[] key_copy = clone_bytes(&mut self.arena, key);
+    u8[] vkey = make_version_key(&mut self.arena, table_name, key_copy);
+    u64 seen = snap_key_version(self, vkey);
+    self.reads.push(ReadEntry { table_name: table_name, key: key_copy, seen_version: seen })
+        catch return err(TxError.OutOfMemory);
+
+    // 3. Read from snapshot table (missing table simply means no rows yet).
+    var t = self.snap.table(kv.bytes_table(table_name)) catch return ok(none<u8[]>());
+    Option<u8[]> got = self.snap.get(t, key) catch return err(TxError.Storage);
+    if (got.is_none()) return ok(none<u8[]>());
+    return ok(some(clone_bytes(&mut self.arena, got.unwrap())));
+}
+
+/// Buffers a raw put in this transaction's write set.
+pub Status<TxError> put_raw(mut Tx* self, string table_name, u8[] key, u8[] value) {
+    u8[] k = clone_bytes(&mut self.arena, key);
+    u8[] v = clone_bytes(&mut self.arena, value);
+    self.writes.push(WriteEntry { table_name: table_name, key: k, value: v, is_delete: false })
+        catch return Status.Err { error: TxError.OutOfMemory };
+    return Status.Ok;
+}
+
+/// Buffers a raw delete in this transaction's write set.
+pub Status<TxError> del_raw(mut Tx* self, string table_name, u8[] key) {
+    u8[] k = clone_bytes(&mut self.arena, key);
+    mut u8[1] empty;
+    self.writes.push(WriteEntry { table_name: table_name, key: k, value: empty[0..0], is_delete: true })
+        catch return Status.Err { error: TxError.OutOfMemory };
+    return Status.Ok;
+}
+
+/// Reads a typed row by string key.
+pub Result<Option<V>, TxError> get<V>(mut Tx* self, Table<V> t, string key) {
+    Option<u8[]> raw = try self.get_raw(t.name, str.as_bytes(key));
+    if (raw.is_none()) return ok(none<V>());
+    mut V out;
+    pack.decode<V>(raw.unwrap(), &mut out, &mut self.arena) catch return err(TxError.Codec);
+    return ok(some(out));
+}
+
+/// Reads a typed row by `u64` key.
+pub Result<Option<V>, TxError> get_u64<V>(mut Tx* self, Table<V> t, u64 key) {
+    u8[8] kb = encode_u64_key(key);
+    Option<u8[]> raw = try self.get_raw(t.name, kb);
+    if (raw.is_none()) return ok(none<V>());
+    mut V out;
+    pack.decode<V>(raw.unwrap(), &mut out, &mut self.arena) catch return err(TxError.Codec);
+    return ok(some(out));
+}
+
+/// Buffers a typed row write by string key.
+pub Status<TxError> put<V>(mut Tx* self, Table<V> t, string key, V* value) {
+    mut pack.Buffer buf = pack.buffer(&mut self.arena);
+    pack.encode<V>(&mut buf, value) catch return Status.Err { error: TxError.Codec };
+    return self.put_raw(t.name, str.as_bytes(key), buf.view());
+}
+
+/// Buffers a typed row write by `u64` key.
+pub Status<TxError> put_u64<V>(mut Tx* self, Table<V> t, u64 key, V* value) {
+    u8[8] kb = encode_u64_key(key);
+    mut pack.Buffer buf = pack.buffer(&mut self.arena);
+    pack.encode<V>(&mut buf, value) catch return Status.Err { error: TxError.Codec };
+    return self.put_raw(t.name, kb, buf.view());
+}
+
+/// Buffers a row deletion by string key.
+pub Status<TxError> del<V>(mut Tx* self, Table<V> t, string key) {
+    return self.del_raw(t.name, str.as_bytes(key));
+}
+
+/// Buffers a row deletion by `u64` key.
+pub Status<TxError> del_u64<V>(mut Tx* self, Table<V> t, u64 key) {
+    u8[8] kb = encode_u64_key(key);
+    return self.del_raw(t.name, kb);
+}
+
+/// Returns all rows currently in `t` (snapshot merged with this transaction's buffered writes).
+pub Result<V[], TxError> list<V>(mut Tx* self, Table<V> t) {
+    mut List<V> out = lst.create<V>(&mut self.arena);
+    // 1. Scan snapshot, skipping keys overwritten or deleted in this tx.
+    Result<kv.Table<u8[], u8[]>, KvError> tbl_res = self.snap.table(kv.bytes_table(t.name));
+    if (tbl_res.is_ok()) {
+        mut kv.Cursor<u8[], u8[]> cur = self.snap.scan(tbl_res.unwrap());
+        while (cur.next()) {
+            u8[] k = cur.key();
+            mut bool overridden = false;
+            for (w in self.writes.items()) {
+                if (w.table_name == t.name && bytes_eq(w.key, k)) {
+                    overridden = true;
+                    break;
+                }
+            }
+            if (!overridden) {
+                mut V row;
+                u8[] raw_val = cur.value() catch return err(TxError.Storage);
+                u8[] val_copy = clone_bytes(&mut self.arena, raw_val);
+                pack.decode<V>(val_copy, &mut row, &mut self.arena) catch return err(TxError.Codec);
+                out.push(row) catch return err(TxError.OutOfMemory);
+            }
+        }
+    }
+    // 2. Append latest non-deleted writes for this table.
+    WriteEntry[] ws = self.writes.items();
+    for (i in 0..ws.len) {
+        if (ws[i].table_name != t.name) continue;
+        // Check if a later write in this tx supersedes index i.
+        mut bool superseded = false;
+        for (j in (i + 1)..ws.len) {
+            if (ws[j].table_name == t.name && bytes_eq(ws[j].key, ws[i].key)) {
+                superseded = true;
+                break;
+            }
+        }
+        if (superseded || ws[i].is_delete) continue;
+        mut V row;
+        pack.decode<V>(ws[i].value, &mut row, &mut self.arena) catch return err(TxError.Codec);
+        out.push(row) catch return err(TxError.OutOfMemory);
+    }
+    return ok(out.items());
+}
+
+/// A transaction's read set and write set as shipped to a Raft leader (`std.pack`-encodable).
+pub struct TxPayload {
+    pub ReadEntry[] reads;
+    pub WriteEntry[] writes;
+}
+
+/// Result code of a `Store.remote_commit` hook: committed.
+pub u8 REMOTE_OK = 0;
+/// Result code of a `Store.remote_commit` hook: a read was stale (maps to `TxError.Conflict`).
+pub u8 REMOTE_CONFLICT = 1;
+/// Result code of a `Store.remote_commit` hook: no leader, timeout or storage failure.
+pub u8 REMOTE_UNAVAILABLE = 2;
+
+/// Validates `payload.reads` against the committed key versions inside `wtx` and, when every read
+/// is still current, applies `payload.writes` stamping each key with version `next_ver`.
+///
+/// Deterministic, so it doubles as the Raft state-machine apply step (`next_ver` = log index).
+/// Returns `TxError.Conflict` on a stale read, before any write is applied.
+pub Status<TxError> apply_payload(
+    mut kv.WriteTxn* wtx,
+    mut ArenaAllocator* arena,
+    TxPayload* payload,
+    u64 next_ver
+) {
+    var versions = wtx.open_table(kv.define<u8[], u64>("__web_versions", kv.bytes_codec(), kv.u64_codec()))
+        catch return Status.Err { error: TxError.Storage };
+
+    for (r in payload.reads) {
+        u8[] vkey = make_version_key(arena, r.table_name, r.key);
+        Option<u64> cur = wtx.get(versions, vkey) catch return Status.Err { error: TxError.Storage };
+        if ((cur ?? 0) != r.seen_version) {
+            return Status.Err { error: TxError.Conflict };
+        }
+    }
+
+    for (w in payload.writes) {
+        var tbl = wtx.open_table(kv.bytes_table(w.table_name))
+            catch return Status.Err { error: TxError.Storage };
+        if (w.is_delete) {
+            _ = wtx.delete(tbl, w.key) catch return Status.Err { error: TxError.Storage };
+        } else {
+            wtx.put(tbl, w.key, w.value) catch return Status.Err { error: TxError.Storage };
+        }
+        u8[] vkey = make_version_key(arena, w.table_name, w.key);
+        wtx.put(versions, vkey, next_ver) catch return Status.Err { error: TxError.Storage };
+    }
+
+    var meta = wtx.open_table(kv.define<string, u64>("__web_meta", kv.string_codec(), kv.u64_codec()))
+        catch return Status.Err { error: TxError.Storage };
+    wtx.put(meta, "version", next_ver) catch return Status.Err { error: TxError.Storage };
+    return Status.Ok;
+}
+
+/// Validates only the read set of `payload` against the committed versions in `wtx` (no writes).
+/// Used by two-phase commit's prepare step; returns `TxError.Conflict` on a stale read.
+pub Status<TxError> check_payload(mut kv.WriteTxn* wtx, mut ArenaAllocator* arena, TxPayload* payload) {
+    var versions = wtx.open_table(kv.define<u8[], u64>("__web_versions", kv.bytes_codec(), kv.u64_codec()))
+        catch return Status.Err { error: TxError.Storage };
+    for (r in payload.reads) {
+        u8[] vkey = make_version_key(arena, r.table_name, r.key);
+        Option<u64> cur = wtx.get(versions, vkey) catch return Status.Err { error: TxError.Storage };
+        if ((cur ?? 0) != r.seen_version) return Status.Err { error: TxError.Conflict };
+    }
+    return Status.Ok;
+}
+
+/// The key under which `table_name`/`key` is tracked in version and lock tables.
+pub u8[] lock_key(mut ArenaAllocator* arena, string table_name, u8[] key) {
+    return make_version_key(arena, table_name, key);
+}
+
+/// Encodes this transaction's read and write sets (`TxPayload`) into a buffer allocated from `alloc`.
+pub Result<mut u8[], TxError> encode_payload(Tx* self, mut Allocator alloc) {
+    TxPayload p = TxPayload { reads: self.reads.items(), writes: self.writes.items() };
+    mut pack.Buffer buf = pack.buffer(alloc);
+    defer buf.destroy();
+    pack.encode(&mut buf, &p) catch return err(TxError.Storage);
+    u8[] v = buf.view();
+    mut u8[] out = mem.alloc_slice<u8>(alloc, v.len) catch return err(TxError.Storage);
+    for (i in 0..v.len) { out[i] = v[i]; }
+    return ok(out);
+}
+
+/// Validates the optimistic read set and atomically applies all buffered writes.
+///
+/// With a `Store.remote_commit` hook (replicated stores) the read and write sets are shipped to the
+/// Raft leader instead, which validates and commits them through quorum.
+/// Returns `TxError.Conflict` if any key read by this transaction was modified since the snapshot.
+pub Status<TxError> commit(mut Tx* self) {
+    // End read snapshot before acquiring the write transaction to keep reader slots free.
+    if (self.snap_open) {
+        self.snap.end();
+        self.snap_open = false;
+    }
+    if (self.writes.len() == 0) {
+        return Status.Ok;
+    }
+
+    if (fn(mut u8*, u8[]) -> u8 hook = self.store.remote_commit) {
+        u8[] payload = try encode_payload(self, &mut self.arena);
+        mut u8 code = REMOTE_UNAVAILABLE;
+        if (mut u8* rctx = self.store.remote_ctx) {
+            code = hook(rctx, payload);
+        }
+        if (code == REMOTE_OK) return Status.Ok;
+        if (code == REMOTE_CONFLICT) return Status.Err { error: TxError.Conflict };
+        return Status.Err { error: TxError.Storage };
+    }
+
+    mut kv.WriteTxn wtx = self.store.db.begin_write() catch return Status.Err { error: TxError.Storage };
+    mut bool committed = false;
+    defer { if (!committed) wtx.abort(); }
+
+    u64 next_ver = self.store.version + 1;
+    TxPayload p = TxPayload { reads: self.reads.items(), writes: self.writes.items() };
+    try apply_payload(&mut wtx, &mut self.arena, &p, next_ver);
+
+    wtx.commit() catch return Status.Err { error: TxError.Storage };
+    committed = true;
+    self.store.version = next_ver;
+    return Status.Ok;
+}

@@ -1,0 +1,97 @@
+/// The pieces of a running node that handlers and the daemon share: the replicated store, peer
+/// networking, the eventual tier, entities, WebSocket rooms, live queries and background jobs.
+///
+/// `Runtime.pump` is the node's single event-loop step; `vexd` calls it between requests. The
+/// peer link's application channel is routed here (`on_app`) so entity messages (channels 1 and 3)
+/// and room messages (channel 2) share one handler.
+///
+/// ```vex
+/// import web.runtime;
+///
+/// test "app channels are routed" {
+///     assert_eq(runtime.CHANNEL_ENTITY_REQUEST, 1 as u8);
+/// }
+/// ```
+module web.runtime;
+
+import std.collections.list.List;
+import std.mem.arena_allocator.ArenaAllocator;
+import web.entity;
+import web.eventual;
+import web.jobs;
+import web.kv_store;
+import web.live;
+import web.livequery;
+import web.peer;
+import web.raft;
+import web.shard;
+import web.table;
+import web.ws;
+
+/// Channel ids on the peer link's application frame.
+pub u8 CHANNEL_ENTITY_REQUEST = 1;
+/// Room messages forwarded to the owner.
+pub u8 CHANNEL_ROOM = 2;
+/// Entity replies.
+pub u8 CHANNEL_ENTITY_RESPONSE = 3;
+
+/// A node's runtime. Fields are optional: leave a tier `null` when the service does not use it.
+pub struct Runtime {
+    pub u32 node_id;
+    pub u32 cluster_size;
+    pub mut kv_store.PersistentRaftKv* rkv;
+    pub mut table.Store* store;
+    pub mut peer.PeerNet* net;
+    pub mut entity.Host*? entities;
+    pub mut live.Live*? sessions;
+    pub mut ws.Hub*? sockets;
+    pub mut livequery.Hub*? streams;
+    pub mut eventual.Eventual*? eventual;
+    pub mut shard.ShardedStore*? shards;
+    pub jobs.CronMode cron_mode;
+    pub u64 last_jobs_ms;
+}
+
+/// Routes `FRAME_APP` messages to the entity host or the live-session runtime by channel.
+pub void on_app(mut u8* raw, u8 channel, u8[] payload) {
+    mut Runtime* rt = raw as mut Runtime*;
+    if (channel == CHANNEL_ROOM) {
+        if (mut live.Live* lv = rt.sessions) { live.on_app((lv as mut u8*), channel, payload); }
+        return;
+    }
+    if (mut entity.Host* eh = rt.entities) { entity.on_app((eh as mut u8*), channel, payload); }
+}
+
+/// Wires the peer link's handlers and gossip to this runtime. Call once after the fields are set.
+pub void attach(mut Runtime* self) {
+    self.net.app_handler = on_app;
+    self.net.app_ctx = self as mut u8*;
+    if (mut eventual.Eventual* ev = self.eventual) { self.net.gossip = ev; }
+    self.net.attach_store(self.store);
+    if (mut entity.Host* eh = self.entities) { eh.net = self.net; }
+    if (mut live.Live* lv = self.sessions) { lv.net = self.net; }
+}
+
+/// One event-loop step: peer networking and Raft, shard bookkeeping, WebSocket and SSE pumps.
+pub void pump(mut Runtime* self) {
+    self.net.pump();
+    if (mut shard.ShardedStore* sh = self.shards) { sh.sync(); }
+    if (mut ws.Hub* hub = self.sockets) { hub.pump(); }
+    if (mut livequery.Hub* st = self.streams) { st.pump(self.rkv); }
+}
+
+/// Runs due queue jobs and cron jobs (call every second or so). Only the group leader drains the
+/// queue; cron ownership follows `cron_mode`. Returns the number of jobs executed.
+pub usize run_background(mut Runtime* self, u64 now_ms) {
+    bool is_leader = self.rkv.node.role == raft.Role.Leader;
+    mut usize ran = 0;
+    mut ArenaAllocator tmp = ArenaAllocator { child: self.store.alloc };
+    defer tmp.destroy();
+    if (is_leader) {
+        mut List<jobs.QueueHandler> hs = jobs.collect_handlers(&mut tmp);
+        ran += jobs.drain(self.store, hs.items(), now_ms, 64) ?? 0;
+    }
+    mut List<jobs.CronJob> cs = jobs.collect_cron(&mut tmp);
+    ran += jobs.run_cron(self.store, cs.items(), self.cron_mode, self.node_id, self.cluster_size, is_leader, now_ms) ?? 0;
+    return ran;
+}

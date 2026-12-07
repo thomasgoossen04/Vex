@@ -1,0 +1,531 @@
+module tests.crypto_tls_test;
+
+import std.crypto;
+import std.crypto.aead;
+import std.crypto.aead.AeadError;
+import std.crypto.argon2;
+import std.crypto.argon2.Argon2Error;
+import std.crypto.ed25519;
+import std.crypto.hkdf;
+import std.crypto.hkdf.HkdfError;
+import std.crypto.pbkdf2;
+import std.crypto.pbkdf2.Pbkdf2Error;
+import std.crypto.sha512;
+import std.crypto.pki;
+import std.encoding.hex;
+import std.io;
+import std.net;
+import std.string;
+import std.thread;
+import std.tls;
+
+void assert_hex(u8[] data, string expected) {
+    mut u8[512] buf = [];
+    string got = hex.encode(data, &mut buf);
+    assert_eq(got, expected);
+}
+
+// ---- SHA-512 & SHA-384 (FIPS 180-4) ----
+
+test "sha512 FIPS 180-4 vectors and streaming" {
+    var d_empty = sha512.hash_str("");
+    assert_hex(
+        d_empty.bytes,
+        "cf83e1357eefb8bdf1542850d66d8007d620e4050b5715dc83f4a921d36ce9ce47d0d13c5d85f2b0ff8318d2877eec2f63b931bd47417a81a538327af927da3e"
+    );
+
+    var d_abc = sha512.hash_str("abc");
+    assert_hex(
+        d_abc.bytes,
+        "ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f"
+    );
+
+    mut var st = sha512.create();
+    st.update_str("a");
+    st.update_str("bc");
+    assert(st.finish().eq(d_abc));
+}
+
+test "sha384 FIPS 180-4 vectors and streaming" {
+    var d_empty = sha512.hash384_str("");
+    assert_hex(
+        d_empty.bytes,
+        "38b060a751ac96384cd9327eb1b1e36a21fdb71114be07434c0cc7bf63f6e1da274edebfe76f65fbd51ad2f14898b95b"
+    );
+
+    var d_abc = sha512.hash384_str("abc");
+    assert_hex(
+        d_abc.bytes,
+        "cb00753f45a35e8bb5a03d699ac65007272c32ab0eded1631a8b605a43ff5bed8086072ba1e7cc2358baeca134c825a7"
+    );
+
+    mut var st = sha512.create384();
+    st.update_str("a");
+    st.update_str("bc");
+    assert(st.finish().eq(d_abc));
+}
+
+// ---- HMAC-SHA384 & HMAC-SHA512 (RFC 4231) ----
+
+test "hmac sha384 and sha512 RFC 4231 test cases 1 and 2" {
+    mut u8[20] key1 = [];
+    for (i in 0..20 as usize) { key1[i] = 0x0b; }
+    u8[] data1 = string.as_bytes("Hi There");
+
+    var tag384_1 = sha512.hmac_sha384(key1, data1);
+    assert_hex(
+        tag384_1.bytes,
+        "afd03944d84895626b0825f4ab46907f15f9dadbe4101ec682aa034c7cebc59cfaea9ea9076ede7f4af152e8b2fa9cb6"
+    );
+    assert(sha512.verify_hmac_sha384(key1, data1, tag384_1.bytes));
+    assert(sha512.verify_hmac_sha384(key1, data1, tag384_1.bytes[0..16]));
+    assert(!sha512.verify_hmac_sha384(key1, data1, tag384_1.bytes[0..15]));
+
+    var tag512_1 = sha512.hmac_sha512(key1, data1);
+    assert_hex(
+        tag512_1.bytes,
+        "87aa7cdea5ef619d4ff0b4241a1d6cb02379f4e2ce4ec2787ad0b30545e17cdedaa833b7d6b8a702038b274eaea3f4e4be9d914eeb61f1702e696c203a126854"
+    );
+    assert(sha512.verify_hmac_sha512(key1, data1, tag512_1.bytes));
+
+    u8[] key2 = string.as_bytes("Jefe");
+    u8[] data2 = string.as_bytes("what do ya want for nothing?");
+    var tag384_2 = sha512.hmac_sha384(key2, data2);
+    assert_hex(
+        tag384_2.bytes,
+        "af45d2e376484031617f78d2b58a6b1b9c7ef464f5a01b47e42ec3736322445e8e2240ca5e69e2c78b3239ecfab21649"
+    );
+    var tag512_2 = sha512.hmac_sha512(key2, data2);
+    assert_hex(
+        tag512_2.bytes,
+        "164b7a7bfcf819e2e395fbe73b56e0a387bd64222e831fd610270cd7ea2505549758bf75c05a994a6d034f65f8f0e6fdcaeab1a34d4a6b4b636e070a38bce737"
+    );
+}
+
+// ---- HKDF (RFC 5869) ----
+
+test "hkdf sha256 RFC 5869 test case 1" {
+    mut u8[22] ikm = [];
+    for (i in 0..22 as usize) { ikm[i] = 0x0b; }
+    u8[13] salt = [0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c];
+    u8[10] info = [0xf0, 0xf1, 0xf2, 0xf3, 0xf4, 0xf5, 0xf6, 0xf7, 0xf8, 0xf9];
+
+    var prk = hkdf.extract_sha256(salt, ikm);
+    assert_hex(prk.bytes, "077709362c2e32df0ddc3f0dc47bba6390b6c73bb50f9c3122ec844ad7c2b3e5");
+
+    mut u8[42] okm = [];
+    hkdf.derive_sha256(salt, ikm, info, &mut okm).unwrap();
+    assert_hex(okm, "3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf34007208d5b887185865");
+}
+
+test "hkdf sha256 RFC 5869 test case 3 empty salt and info" {
+    mut u8[22] ikm = [];
+    for (i in 0..22 as usize) { ikm[i] = 0x0b; }
+    u8[1] dummy = [];
+    u8[] empty = dummy[0..0];
+
+    mut u8[42] okm = [];
+    hkdf.derive_sha256(empty, ikm, empty, &mut okm).unwrap();
+    assert_hex(okm, "8da4e775a563c18f715f802a063c5a31b8a11f5c5ee1879ec3454e5f3c738d2d9d201395faa4b61a96c8");
+
+    // Reject short PRK
+    u8[16] short_prk = [];
+    var bad = hkdf.expand_sha256(short_prk, empty, &mut okm);
+    assert(bad.is_err());
+    assert_eq(bad.unwrap_err(), HkdfError.InvalidLength);
+}
+
+test "hkdf sha384 and sha512 derive distinct keys" {
+    u8[] salt = string.as_bytes("salt");
+    u8[] ikm = string.as_bytes("input key material");
+    u8[] info = string.as_bytes("context");
+    mut u8[64] out384 = [];
+    mut u8[64] out512 = [];
+    hkdf.derive_sha384(salt, ikm, info, &mut out384).unwrap();
+    hkdf.derive_sha512(salt, ikm, info, &mut out512).unwrap();
+    assert(!crypto.constant_time_eq(out384, out512));
+}
+
+// ---- PBKDF2 (RFC 8018 / RFC 7914) ----
+
+test "pbkdf2 sha256 and sha512 RFC vectors" {
+    u8[] pass = string.as_bytes("password");
+    u8[] salt = string.as_bytes("salt");
+
+    mut u8[32] dk1 = [];
+    pbkdf2.derive_sha256(pass, salt, 1, &mut dk1).unwrap();
+    assert_hex(dk1, "120fb6cffcf8b32c43e7225256c4f837a86548c92ccc35480805987cb70be17b");
+
+    mut u8[32] dk2 = [];
+    pbkdf2.derive_sha256(pass, salt, 2, &mut dk2).unwrap();
+    assert_hex(dk2, "ae4d0c95af6b46d32d0adff928f06dd02a303f8ef3c251dfd6e2d85a95474c43");
+
+    mut u8[64] dk512 = [];
+    pbkdf2.derive_sha512(pass, salt, 1, &mut dk512).unwrap();
+    assert_hex(
+        dk512,
+        "867f70cf1ade02cff3752599a3a53dc4af34c7a669815ae5d513554e1c8cf252c02d470a285a0501bad999bfe943c08f050235d7d68b1da55e63f73b60a57fce"
+    );
+
+    var bad = pbkdf2.derive_sha256(pass, salt, 0, &mut dk1);
+    assert(bad.is_err());
+    assert_eq(bad.unwrap_err(), Pbkdf2Error.InvalidParams);
+}
+
+// ---- Argon2id (RFC 9106 §5.3) ----
+
+test "argon2id RFC 9106 section 5.3 test vector" {
+    mut u8[32] pass = [];
+    for (i in 0..32 as usize) { pass[i] = 0x01; }
+    mut u8[16] salt = [];
+    for (i in 0..16 as usize) { salt[i] = 0x02; }
+    mut u8[8] key = [];
+    for (i in 0..8 as usize) { key[i] = 0x03; }
+    mut u8[12] ad = [];
+    for (i in 0..12 as usize) { ad[i] = 0x04; }
+
+    argon2.Params params = argon2.Params { mem_kib: 32, iterations: 3, lanes: 4 };
+    mut u8[32] tag = [];
+    argon2.hash_id_with_extras(ctx.allocator, pass, salt, key, ad, params, &mut tag).unwrap();
+    assert_hex(tag, "0d640df58d78766c08c037a34a8b53c9d01ef0452d75b65eb52520e96b01e659");
+
+    // verify_id roundtrip and negative check
+    argon2.Params fast = argon2.Params { mem_kib: 16, iterations: 1, lanes: 1 };
+    mut u8[32] h = [];
+    argon2.hash_id(ctx.allocator, string.as_bytes("hunter2"), salt, fast, &mut h).unwrap();
+    assert(argon2.verify_id(ctx.allocator, string.as_bytes("hunter2"), salt, fast, h).unwrap());
+    assert(!argon2.verify_id(ctx.allocator, string.as_bytes("wrong"), salt, fast, h).unwrap());
+
+    // Invalid params rejected
+    argon2.Params bad_p = argon2.Params { mem_kib: 4, iterations: 1, lanes: 1 };
+    var bad = argon2.hash_id(ctx.allocator, pass, salt, bad_p, &mut h);
+    assert(bad.is_err());
+    assert_eq(bad.unwrap_err(), Argon2Error.InvalidParams);
+}
+
+// ---- ChaCha20-Poly1305 AEAD (RFC 8439 §2.8.2) ----
+
+test "aead chacha20-poly1305 RFC 8439 section 2.8.2 sunscreen vector" {
+    u8[32] key = [
+        0x80, 0x81, 0x82, 0x83, 0x84, 0x85, 0x86, 0x87,
+        0x88, 0x89, 0x8a, 0x8b, 0x8c, 0x8d, 0x8e, 0x8f,
+        0x90, 0x91, 0x92, 0x93, 0x94, 0x95, 0x96, 0x97,
+        0x98, 0x99, 0x9a, 0x9b, 0x9c, 0x9d, 0x9e, 0x9f,
+    ];
+    u8[12] nonce = [
+        0x07, 0x00, 0x00, 0x00, 0x40, 0x41, 0x42, 0x43, 0x44, 0x45, 0x46, 0x47,
+    ];
+    u8[12] aad = [
+        0x50, 0x51, 0x52, 0x53, 0xc0, 0xc1, 0xc2, 0xc3, 0xc4, 0xc5, 0xc6, 0xc7,
+    ];
+    u8[] pt = string.as_bytes(
+        "Ladies and Gentlemen of the class of '99: If I could offer you only one tip for the future, sunscreen would be it."
+    );
+    assert_eq(pt.len, 114 as usize);
+
+    mut u8[114] ct = [];
+    mut u8[16] tag = [];
+    aead.chacha20_poly1305_seal(key, nonce, aad, pt, &mut ct, &mut tag).unwrap();
+
+    assert_hex(
+        ct,
+        "d31a8d34648e60db7b86afbc53ef7ec2a4aded51296e08fea9e2b5a736ee62d63dbea45e8ca9671282fafb69da92728b1a71de0a9e060b2905d6a5b67ecd3b3692ddbd7f2d778b8c9803aee328091b58fab324e4fad675945585808b4831d7bc3ff4def08e4b7a9de576d26586cec64b6116"
+    );
+    assert_hex(tag, "1ae10b594f09e26a7e902ecbd0600691");
+
+    mut u8[114] opened = [];
+    aead.chacha20_poly1305_open(key, nonce, aad, ct, tag, &mut opened).unwrap();
+    assert(crypto.constant_time_eq(opened, pt));
+
+    // Tampered tag fails and zeroes output buffer
+    mut u8[16] bad_tag = tag;
+    bad_tag[0] ^= 0x01;
+    var fail = aead.chacha20_poly1305_open(key, nonce, aad, ct, bad_tag, &mut opened);
+    assert(fail.is_err());
+    assert_eq(fail.unwrap_err(), AeadError.AuthFailed);
+    for (b in opened) { assert_eq(b, 0 as u8); }
+
+    // XChaCha20-Poly1305 roundtrip
+    u8[24] xnonce = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24];
+    mut u8[114] xct = [];
+    mut u8[16] xtag = [];
+    aead.xchacha20_poly1305_seal(key, xnonce, aad, pt, &mut xct, &mut xtag).unwrap();
+    mut u8[114] xpt = [];
+    aead.xchacha20_poly1305_open(key, xnonce, aad, xct, xtag, &mut xpt).unwrap();
+    assert(crypto.constant_time_eq(xpt, pt));
+}
+
+// ---- Ed25519 (RFC 8032 §7.1) ----
+
+test "ed25519 RFC 8032 test vectors 1 and 2" {
+    // Test 1: empty message
+    mut u8[32] seed1 = [];
+    _ = hex.decode("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60", &mut seed1).unwrap();
+    mut var kp1 = ed25519.from_seed(seed1);
+    assert_hex(kp1.public, "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a");
+    u8[1] dummy = [];
+    u8[] empty = dummy[0..0];
+    u8[64] sig1 = ed25519.sign(kp1.secret, empty);
+    assert_hex(
+        sig1,
+        "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b"
+    );
+    assert(ed25519.verify(kp1.public, empty, sig1));
+    mut u8[64] bad_sig = sig1;
+    bad_sig[63] ^= 0x80;
+    assert(!ed25519.verify(kp1.public, empty, bad_sig));
+    kp1.wipe();
+    for (b in kp1.secret) { assert_eq(b, 0 as u8); }
+
+    // Test 2: 1-byte message 0x72
+    mut u8[32] seed2 = [];
+    _ = hex.decode("4ccd089b28ff96da9db6c346ec114e0f5b8a319f35aba624da8cf6ed4fb8a6fb", &mut seed2).unwrap();
+    var kp2 = ed25519.from_seed(seed2);
+    assert_hex(kp2.public, "3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c");
+    u8[1] msg2 = [0x72];
+    u8[64] sig2 = ed25519.sign(kp2.secret, msg2);
+    assert_hex(
+        sig2,
+        "92a009a9f0d4cab8720e820b5f642540a2b27b5416503f8fb3762223ebdb69da085ac1e43e15996e458f3613d0f11d8c387b2eaeb4302aeeb00d291612bb0c00"
+    );
+    assert(ed25519.verify(kp2.public, msg2, sig2));
+    assert(!ed25519.verify(kp2.public, string.as_bytes("x"), sig2));
+}
+
+test "ed25519 random keypair generate sign verify" {
+    mut var kp = ed25519.generate().unwrap();
+    defer kp.wipe();
+    u8[] msg = string.as_bytes("vex ed25519 test");
+    u8[64] sig = ed25519.sign(kp.secret, msg);
+    assert(ed25519.verify(kp.public, msg, sig));
+}
+
+// ---- secure_zero ----
+
+test "crypto secure_zero wipes buffer" {
+    mut u8[32] secret = [];
+    for (i in 0..32 as usize) { secret[i] = (i + 1) as u8; }
+    crypto.secure_zero(&mut secret);
+    for (b in secret) { assert_eq(b, 0 as u8); }
+}
+
+// ---- std.tls real BearSSL backend ----
+
+string TEST_CERT_PEM = "-----BEGIN CERTIFICATE-----\nMIIBdzCCAR2gAwIBAgIUcp/HI2aEIUmGUwi2jLDS9xeY6WMwCgYIKoZIzj0EAwIw\nFDESMBAGA1UEAwwJbG9jYWxob3N0MCAXDTI2MTIwNjIyNDgyMVoYDzIxMjYxMTEy\nMjI0ODIxWjAUMRIwEAYDVQQDDAlsb2NhbGhvc3QwWTATBgcqhkjOPQIBBggqhkjO\nPQMBBwNCAAQnGCbvSV3L24gSyf+89PYcZmbpv+QZDPnugXLWECDwtAw4TOz6x/Y3\n9WEGlB66iqHPc1XjKMjwF7jJech5lQKpo0swSTAdBgNVHQ4EFgQUUAv1UBYxDYix\n4Lvl/Sl3eYNHtXowGgYDVR0RBBMwEYIJbG9jYWxob3N0hwR/AAABMAwGA1UdEwQF\nMAMBAf8wCgYIKoZIzj0EAwIDSAAwRQIhALet6q4wfnP9DUboBRfEzAxZp99KEvwT\n/FmDBJ53MxCRAiBmfnWQz1eH1tiXpvqqL1+SbgSYA1WzDLMXCB95lhR0LA==\n-----END CERTIFICATE-----\n";
+
+string TEST_KEY_PEM = "-----BEGIN PRIVATE KEY-----\nMIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgQBFWd6CBBKC1nOb9\nVeRSk7HRDITpgq554bwTdJ5llg+hRANCAAQnGCbvSV3L24gSyf+89PYcZmbpv+QZ\nDPnugXLWECDwtAw4TOz6x/Y39WEGlB66iqHPc1XjKMjwF7jJech5lQKp\n-----END PRIVATE KEY-----\n";
+
+struct TlsEchoServer {
+    tls.TlsListener listener;
+    bool ok;
+}
+
+void run_tls_echo_server(mut void* raw) {
+    mut TlsEchoServer* srv = raw as mut TlsEchoServer*;
+    var accepted = srv.listener.accept();
+    if (accepted.is_err()) return;
+    mut tls.TlsStream conn = accepted.unwrap();
+    defer conn.close();
+    mut u8[64] buf = [];
+    var r = conn.read(&mut buf);
+    if (r.is_err()) return;
+    usize n = r.unwrap();
+    if (n == 0) return;
+    if (string.from_bytes(buf[0..n]) != "ping over tls") return;
+    if (io.write_str(&mut conn, "pong over tls").is_err()) return;
+    srv.ok = true;
+}
+
+test "tls config validation and backend availability" {
+    assert(tls.backend_available());
+
+    tls.ClientConfig empty_host = tls.ClientConfig {};
+    assert(empty_host.validate().is_err());
+
+    tls.ClientConfig good_client = tls.ClientConfig.for_host("example.com");
+    assert(good_client.validate().is_ok());
+
+    tls.ServerConfig empty_srv = tls.ServerConfig {};
+    assert(empty_srv.validate().is_err());
+
+    tls.ServerConfig good_srv = tls.ServerConfig {
+        cert_pem: TEST_CERT_PEM,
+        key_pem: TEST_KEY_PEM,
+    };
+    assert(good_srv.validate().is_ok());
+}
+
+test "tls loopback handshake verified cert and encrypted read write" {
+    var bind_addr = net.parse_socket_addr("127.0.0.1:0").unwrap();
+    tls.ServerConfig scfg = tls.ServerConfig {
+        cert_pem: TEST_CERT_PEM,
+        key_pem: TEST_KEY_PEM,
+        min_version: tls.TlsVersion.Tls12,
+    };
+    tls.TlsListener listener = tls.listen(bind_addr, scfg).unwrap();
+    net.SocketAddr bound = listener.local_addr().unwrap();
+
+    mut TlsEchoServer srv = TlsEchoServer { listener: listener, ok: false };
+    mut thread.Thread t = thread.spawn(ctx.allocator, run_tls_echo_server, (&mut srv) as mut void*).unwrap();
+
+    tls.ClientConfig ccfg = tls.ClientConfig {
+        server_name: "localhost",
+        ca_cert_pem: TEST_CERT_PEM,
+        min_version: tls.TlsVersion.Tls12,
+        insecure_skip_verify: false,
+    };
+    mut tls.TlsStream client = tls.connect(bound, &ccfg).unwrap();
+    assert_eq(client.negotiated_version(), tls.TlsVersion.Tls12);
+    io.write_str(&mut client, "ping over tls").unwrap();
+
+    mut u8[64] reply = [];
+    usize n = client.read(&mut reply).unwrap();
+    assert_eq(string.from_bytes(reply[0..n]), "pong over tls");
+    client.close();
+
+    t.join();
+    srv.listener.close();
+    assert(srv.ok);
+}
+
+test "tls loopback rejects untrusted cert and allows insecure_skip_verify" {
+    var bind_addr = net.parse_socket_addr("127.0.0.1:0").unwrap();
+    tls.ServerConfig scfg = tls.ServerConfig {
+        cert_pem: TEST_CERT_PEM,
+        key_pem: TEST_KEY_PEM,
+        min_version: tls.TlsVersion.Tls12,
+    };
+    tls.TlsListener listener = tls.listen(bind_addr, scfg).unwrap();
+    net.SocketAddr bound = listener.local_addr().unwrap();
+
+    // 1. Without trusting TEST_CERT_PEM (and verify enabled), handshake must fail with CertificateInvalid.
+    mut TlsEchoServer srv_reject = TlsEchoServer { listener: listener, ok: false };
+    mut thread.Thread t1 = thread.spawn(ctx.allocator, run_tls_echo_server, (&mut srv_reject) as mut void*).unwrap();
+
+    tls.ClientConfig strict_cfg = tls.ClientConfig.for_host("localhost");
+    var rejected = tls.connect(bound, &strict_cfg);
+    assert(rejected.is_err());
+    mut bool got_cert_err = false;
+    match (rejected.unwrap_err()) {
+        tls.TlsError.CertificateInvalid => { got_cert_err = true; }
+        else => {}
+    }
+    assert(got_cert_err);
+    t1.join();
+    assert(!srv_reject.ok);
+
+    // 2. With insecure_skip_verify: true, the same server succeeds.
+    mut TlsEchoServer srv = TlsEchoServer { listener: srv_reject.listener, ok: false };
+    mut thread.Thread t2 = thread.spawn(ctx.allocator, run_tls_echo_server, (&mut srv) as mut void*).unwrap();
+
+    tls.ClientConfig skip_cfg = tls.ClientConfig {
+        server_name: "localhost",
+        min_version: tls.TlsVersion.Tls12,
+        insecure_skip_verify: true,
+    };
+    mut tls.TlsStream client = tls.connect(bound, &skip_cfg).unwrap();
+    io.write_str(&mut client, "ping over tls").unwrap();
+    mut u8[64] reply = [];
+    usize n = client.read(&mut reply).unwrap();
+    assert_eq(string.from_bytes(reply[0..n]), "pong over tls");
+    client.close();
+
+    t2.join();
+    srv.listener.close();
+    assert(srv.ok);
+}
+
+// ---- RS256 / ES256 verification and mTLS ----
+
+string RSA_N_HEX = "cdd2d3948a7cff373f3e12929160f11a0ad8e594f463d2c87a5e5f81bc31178f0e186ef1d37cb50c441d97f90bc15f75aec87224a0326b181731d762f1f1cff5fca460d647302093de05c8697f0ea4d449f0d719511ee6b73cdf078c2545331a478bb00ee0dcea41e130cb7d27f7aa3dff10158e803094cb8abd09684466b265ef0f68c328cc1e7d009f2b262f732476711465e4b628c0dfc6e049fd3b7ebc0aec0a63ae7bbff133c0c6a90b2702ac24263c59224104a13454ba535ff80af772d80e38ee63d9b6a728522923edf8b674293dc2f140239e8963e6640931f2fc84808011912bda7a395da5f133d76ca4843fe8313aadb8356f1c97c6607420f40f";
+string RSA_SIG_HEX = "323b22dd9be1d185da8da3c7aae0d7e043e2f9f3c995f564624fdae81a94a25085982becc813eac5b9d02b8d7392e074b7c74a690f0e38da84062cfaa47701ced480b7c1ff5eaf02146a2716daa007d382bb03bcaa1527373f6bc31017bec06e71fcf1deadbd26a26ca3d5b8f613bde973a627a5296a25dd936e9056ade97fda672fbaf770817ecdc01fa4e7c8c86b9bda2556c3bce06687edad6d4dc4f95a02f4888cafb1707dddd60570efa7d0f2583456025e91c464ab00ed340bd720d14c9daab863da36735b67c1e38946dac09b994c9185087fa3cf471fdf44c083408b46383265e8787a279737c9ee73dbd63150f45dea8adca67f1ce32e791bc6d8be";
+string EC_X_HEX = "fb746c1910319ca74b7c841d945ca766862dbe5dde7772676b9c48d01316e57c";
+string EC_Y_HEX = "e21404addd128736d9a61df00ada36cf26e1a2b5e847f9670e5fbb2e9590d1b8";
+string EC_SIG_HEX = "d0aabfda4a6b3ea6d22b570b94428c39dc6af0bdc7fdda114a79187167007d65444e9beb0d9e6b5ab4324d751732f38fe3bfe5076b325863c754264cdbf001c8";
+string MTLS_CA_PEM = "-----BEGIN CERTIFICATE-----\nMIIBaDCCAQ2gAwIBAgIURZ7+yM1sv2XZYUBVsZy85BKY29cwCgYIKoZIzj0EAwIw\nEjEQMA4GA1UEAwwHVGVzdCBDQTAgFw0yNjEyMDYyMzExNTlaGA8yMTI2MTExMjIz\nMTE1OVowEjEQMA4GA1UEAwwHVGVzdCBDQTBZMBMGByqGSM49AgEGCCqGSM49AwEH\nA0IABFNz2UsGh5hi+UNTmPateuLAbtjs/CCQol8ebqG5TwTRPGRLTl7TsWl1bpGT\ngMOs5dE45AmKqMKqo2m6ErxO5qejPzA9MB0GA1UdDgQWBBRIq9AxjhkYGcUgCZGP\nMIqn+42lwTAPBgNVHRMBAf8EBTADAQH/MAsGA1UdDwQEAwIBBjAKBggqhkjOPQQD\nAgNJADBGAiEA9YBdHGWCbZCeHRqX947nN5HI7j0VZxS6yvAyQAfJ/c8CIQDaKsXx\nYi+OpvsguBINQ9Zqf04X0hQJzAGs2iuRsMX9Lw==\n-----END CERTIFICATE-----\n";
+string MTLS_CLIENT_CERT_PEM = "-----BEGIN CERTIFICATE-----\nMIIBNDCB26ADAgECAhRkB88U6HNyEF9XAgfFt4xetNpbDjAKBggqhkjOPQQDAjAS\nMRAwDgYDVQQDDAdUZXN0IENBMCAXDTI2MTIwNjIzMTE1OVoYDzIxMjYxMTEyMjMx\nMTU5WjAQMQ4wDAYDVQQDDAVhbGljZTBZMBMGByqGSM49AgEGCCqGSM49AwEHA0IA\nBBDnHPp0FKkcsQqHgyyjjUdBHh1rzVd5pXhZMPr2i5nVdM9iw/RFCc4rAWsoIhtv\nrTewxKejVP5D6psjXb+VMgKjDzANMAsGA1UdDwQEAwIHgDAKBggqhkjOPQQDAgNI\nADBFAiBlrE+NkuiB2CrNKZ71qfEmWYE1hGhmgdEknB1HR4KCJgIhAPWerK4xEFhE\nnLUVAhCmECyjANmfXFgq0EM++Iu7VrZi\n-----END CERTIFICATE-----\n";
+string MTLS_CLIENT_KEY_PEM = "-----BEGIN PRIVATE KEY-----\nMIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgWXCaRP/kV4B6RgVK\nCKGq6TO3oeuVWMg7jXVWLOxKPtehRANCAAQQ5xz6dBSpHLEKh4Mso41HQR4da81X\neaV4WTD69ouZ1XTPYsP0RQnOKwFrKCIbb603sMSno1T+Q+qbI12/lTIC\n-----END PRIVATE KEY-----\n";
+
+u8[] hex_bytes(string h) {
+    return hex.decode_alloc(ctx.allocator, h).unwrap();
+}
+
+test "pki RS256 and ES256 verify real OpenSSL signatures and reject tampering" {
+    u8[] n = hex_bytes(RSA_N_HEX);
+    u8[] e = hex_bytes("010001");
+    u8[] sig = hex_bytes(RSA_SIG_HEX);
+    assert(pki.rsa_sha256_verify(n, e, string.as_bytes("signed-by-rsa"), sig));
+    assert(!pki.rsa_sha256_verify(n, e, string.as_bytes("signed-by-rsa!"), sig));
+
+    u8[] x = hex_bytes(EC_X_HEX);
+    u8[] y = hex_bytes(EC_Y_HEX);
+    u8[] esig = hex_bytes(EC_SIG_HEX);
+    assert(pki.ecdsa_p256_sha256_verify(x, y, string.as_bytes("signed-by-ec"), esig));
+    assert(!pki.ecdsa_p256_sha256_verify(x, y, string.as_bytes("signed-by-ex"), esig));
+}
+
+struct MtlsServer {
+    tls.TlsListener listener;
+    bool ok;
+    bool rejected;
+}
+
+void run_mtls_server(mut void* raw) {
+    mut MtlsServer* srv = raw as mut MtlsServer*;
+    // First connection: client with a certificate signed by the CA.
+    var accepted = srv.listener.accept();
+    if (accepted.is_ok()) {
+        mut tls.TlsStream conn = accepted.unwrap();
+        mut u8[64] cn = [];
+        string who = conn.peer_common_name(&mut cn);
+        if (who == "alice" && conn.peer_certificate().len > 0) {
+            mut u8[8] b = [];
+            _ = conn.read(&mut b);
+            _ = io.write_str(&mut conn, who);
+            srv.ok = true;
+        }
+        conn.close();
+    }
+    // Second connection: no client certificate -> handshake must fail.
+    var second = srv.listener.accept();
+    if (second.is_err()) srv.rejected = true;
+}
+
+test "mTLS: server verifies the client certificate and exposes its common name" {
+    var bind_addr = net.parse_socket_addr("127.0.0.1:0").unwrap();
+    tls.ServerConfig scfg = tls.ServerConfig {
+        cert_pem: TEST_CERT_PEM,
+        key_pem: TEST_KEY_PEM,
+        client_ca_pem: MTLS_CA_PEM,
+        require_client_cert: true,
+    };
+    tls.TlsListener listener = tls.listen(bind_addr, scfg).unwrap();
+    net.SocketAddr bound = listener.local_addr().unwrap();
+    mut MtlsServer srv = MtlsServer { listener: listener, ok: false, rejected: false };
+    mut thread.Thread t = thread.spawn(ctx.allocator, run_mtls_server, (&mut srv) as mut void*).unwrap();
+
+    tls.ClientConfig good = tls.ClientConfig {
+        server_name: "localhost",
+        ca_cert_pem: TEST_CERT_PEM,
+        client_cert_pem: MTLS_CLIENT_CERT_PEM,
+        client_key_pem: MTLS_CLIENT_KEY_PEM,
+    };
+    var c1r = tls.connect(bound, &good);
+    mut tls.TlsStream c1 = c1r.unwrap();
+    io.write_str(&mut c1, "hi").unwrap();
+    mut u8[16] reply = [];
+    usize n = c1.read(&mut reply).unwrap();
+    assert_eq(string.from_bytes(reply[0..n]), "alice");
+    c1.close();
+
+    tls.ClientConfig anon = tls.ClientConfig { server_name: "localhost", ca_cert_pem: TEST_CERT_PEM };
+    var c2 = tls.connect(bound, &anon);
+    if (c2.is_ok()) {
+        mut tls.TlsStream s2 = c2.unwrap();
+        s2.close();
+    }
+    t.join();
+    srv.listener.close();
+    assert(srv.ok);
+    assert(srv.rejected);
+}

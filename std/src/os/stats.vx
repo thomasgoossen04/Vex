@@ -1,0 +1,189 @@
+/// Cross-platform host and process telemetry: CPU ticks and load averages (`cpu`), physical and swap
+/// memory (`mem`), filesystem disk usage (`disk`), current process RSS/CPU/open descriptors (`process`),
+/// and combined snapshots (`snapshot`).
+///
+/// Backed by `/proc` + `statvfs` on Linux, `sysctl`/Mach + `statvfs` on macOS, and Win32 APIs on Windows.
+///
+/// ```vex
+/// import std.os.stats;
+///
+/// var m = stats.mem().unwrap();
+/// assert(m.total_bytes > 0);
+/// var p = stats.process().unwrap();
+/// assert(p.pid > 0);
+/// ```
+module std.os.stats;
+
+import std.core.*;
+import std.io;
+import std.io.IoError;
+
+@c_import("vx_sys.h") as sys;
+@c_import("vx_stats.h") as c;
+
+/// Host CPU counters, logical processor count, and 1/5/15-minute load averages.
+pub struct CpuStats {
+    pub u64 user_ticks;
+    pub u64 system_ticks;
+    pub u64 idle_ticks;
+    pub u64 iowait_ticks;
+    pub u32 logical_cpus;
+    pub f64 load1;
+    pub f64 load5;
+    pub f64 load15;
+}
+
+/// Host physical memory and swap usage in bytes.
+pub struct MemStats {
+    pub u64 total_bytes;
+    pub u64 available_bytes;
+    pub u64 free_bytes;
+    pub u64 used_bytes;
+    pub u64 swap_total_bytes;
+    pub u64 swap_free_bytes;
+}
+
+/// Filesystem capacity and usage in bytes for a mount point or path.
+pub struct DiskStats {
+    pub u64 total_bytes;
+    pub u64 free_bytes;
+    pub u64 available_bytes;
+    pub u64 used_bytes;
+}
+
+/// Resource usage of the current process.
+pub struct ProcessStats {
+    pub u64 pid;
+    pub u64 rss_bytes;
+    pub u64 virtual_bytes;
+    pub u64 user_time_us;
+    pub u64 system_time_us;
+    pub u32 open_fds;
+}
+
+/// Combined host and process telemetry snapshot.
+pub struct SystemStats {
+    pub CpuStats cpu;
+    pub MemStats mem;
+    pub DiskStats disk;
+    pub ProcessStats process;
+}
+
+/// Total CPU ticks across user, system, idle, and iowait states.
+pub u64 total_ticks(CpuStats* self) {
+    return self.user_ticks + self.system_ticks + self.idle_ticks + self.iowait_ticks;
+}
+
+/// CPU busy fraction in `[0.0, 1.0]` between an earlier snapshot `prev` and `self`.
+/// Returns `0.0` if no ticks elapsed between snapshots.
+pub f64 usage_since(CpuStats* self, CpuStats* prev) {
+    u64 t1 = self.total_ticks();
+    u64 t0 = prev.total_ticks();
+    if (t1 <= t0) return 0.0;
+    u64 dt = t1 - t0;
+    u64 idle1 = self.idle_ticks + self.iowait_ticks;
+    u64 idle0 = prev.idle_ticks + prev.iowait_ticks;
+    mut u64 di = 0;
+    if (idle1 > idle0) di = idle1 - idle0;
+    if (di >= dt) return 0.0;
+    return ((dt - di) as f64) / (dt as f64);
+}
+
+/// Fraction of physical memory currently in use (`[0.0, 1.0]`).
+pub f64 used_ratio(MemStats* self) {
+    if (self.total_bytes == 0) return 0.0;
+    return (self.used_bytes as f64) / (self.total_bytes as f64);
+}
+
+/// Fraction of filesystem capacity currently in use (`[0.0, 1.0]`).
+pub f64 used_ratio(DiskStats* self) {
+    if (self.total_bytes == 0) return 0.0;
+    return (self.used_bytes as f64) / (self.total_bytes as f64);
+}
+
+/// Copies `s` into a NUL-terminated stack buffer, rejecting empty strings, NUL bytes, or overflow.
+bool copy_cstr(string s, mut u8[] out) {
+    if (s.len == 0 || s.len >= out.len) return false;
+    for (i, b in s) {
+        if (b == 0) return false;
+        out[i] = b;
+    }
+    out[s.len] = 0;
+    return true;
+}
+
+/// Reads host CPU tick counters, logical CPU count, and load averages.
+pub Result<CpuStats, IoError> cpu() {
+    mut c.vx_cpu_stats_t raw = c.vx_cpu_stats_t {};
+    sys.vx_sys_set_errno(0);
+    if (!c.vx_stats_cpu(&mut raw)) return err(io.last_os_error());
+    return ok(CpuStats {
+        user_ticks: raw.user_ticks,
+        system_ticks: raw.system_ticks,
+        idle_ticks: raw.idle_ticks,
+        iowait_ticks: raw.iowait_ticks,
+        logical_cpus: raw.logical_cpus,
+        load1: raw.load1,
+        load5: raw.load5,
+        load15: raw.load15,
+    });
+}
+
+/// Reads host physical memory and swap counters.
+pub Result<MemStats, IoError> mem() {
+    mut c.vx_mem_stats_t raw = c.vx_mem_stats_t {};
+    sys.vx_sys_set_errno(0);
+    if (!c.vx_stats_mem(&mut raw)) return err(io.last_os_error());
+    return ok(MemStats {
+        total_bytes: raw.total_bytes,
+        available_bytes: raw.available_bytes,
+        free_bytes: raw.free_bytes,
+        used_bytes: raw.used_bytes,
+        swap_total_bytes: raw.swap_total_bytes,
+        swap_free_bytes: raw.swap_free_bytes,
+    });
+}
+
+/// Reads filesystem capacity and free space for the volume containing `path`.
+pub Result<DiskStats, IoError> disk(string path) {
+    mut u8[4096] cpath = [];
+    if (!copy_cstr(path, &mut cpath)) return err(IoError.InvalidInput);
+    mut c.vx_disk_stats_t raw = c.vx_disk_stats_t {};
+    sys.vx_sys_set_errno(0);
+    if (!c.vx_stats_disk(&cpath[0] as char*, &mut raw)) return err(io.last_os_error());
+    return ok(DiskStats {
+        total_bytes: raw.total_bytes,
+        free_bytes: raw.free_bytes,
+        available_bytes: raw.available_bytes,
+        used_bytes: raw.used_bytes,
+    });
+}
+
+/// Reads memory, CPU time, and open file descriptor / handle counts for the current process.
+pub Result<ProcessStats, IoError> process() {
+    mut c.vx_process_stats_t raw = c.vx_process_stats_t {};
+    sys.vx_sys_set_errno(0);
+    if (!c.vx_stats_process(&mut raw)) return err(io.last_os_error());
+    return ok(ProcessStats {
+        pid: raw.pid,
+        rss_bytes: raw.rss_bytes,
+        virtual_bytes: raw.virtual_bytes,
+        user_time_us: raw.user_time_us,
+        system_time_us: raw.system_time_us,
+        open_fds: raw.open_fds,
+    });
+}
+
+/// Collects a full `SystemStats` snapshot using `disk_path` for filesystem capacity.
+pub Result<SystemStats, IoError> snapshot(string disk_path) {
+    CpuStats cp = try cpu();
+    MemStats mp = try mem();
+    DiskStats dp = try disk(disk_path);
+    ProcessStats pp = try process();
+    return ok(SystemStats {
+        cpu: cp,
+        mem: mp,
+        disk: dp,
+        process: pp,
+    });
+}

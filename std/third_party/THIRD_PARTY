@@ -1,0 +1,27 @@
+# Third-party libraries vendored in `std/third_party/`
+
+## Monocypher 4.0.2
+
+- **Location:** `std/third_party/monocypher/`
+- **Upstream:** https://monocypher.org/
+- **Archive:** https://monocypher.org/download/monocypher-4.0.2.tar.gz
+- **SHA-256:** `38d07179738c0c90677dba3ceb7a7b8496bcfea758ba1a53e803fed30ae0879c`
+- **License:** Dual-licensed under `BSD-2-Clause` OR `CC0-1.0` (see `std/third_party/monocypher/LICENCE.md`)
+- **Files vendored:**
+  - `src/monocypher.h`, `src/monocypher.c` (ChaCha20-Poly1305 AEAD RFC 8439, Argon2id RFC 9106, X25519, BLAKE2b, constant-time wipe/verify)
+  - `src/optional/monocypher-ed25519.h`, `src/optional/monocypher-ed25519.c` (SHA-512, HMAC-SHA512, HKDF-SHA512, Ed25519 RFC 8032)
+  - `LICENCE.md`
+- **Update procedure:** Download the target release tarball from `monocypher.org`, verify its SHA-256 checksum, copy the four source files and `LICENCE.md` into `std/third_party/monocypher/`, update this file, and run `cd std && ../target/debug/vmm test crypto_tls`.
+
+## BearSSL 0.6
+
+- **Location:** `std/third_party/bearssl/`
+- **Upstream:** https://bearssl.org/
+- **Archive:** https://bearssl.org/bearssl-0.6.tar.gz
+- **SHA-256:** `6705bba1714961b41a728dfc5debbe348d2966c117649392f8c8139efc83ff14`
+- **License:** MIT License (see `std/third_party/bearssl/LICENSE.txt`)
+- **Files vendored:**
+  - `inc/` and `src/` (unmodified BearSSL 0.6 TLS 1.2 client/server, X.509 certificate verification, PEM decoding, RSA/ECDSA/ECDHE/AES-GCM/ChaCha20-Poly1305)
+  - `br_u00.c`..`br_u16.c` (collision-free unity translation units compiled on-demand by `vmm` only when `std.tls` is imported)
+  - `LICENSE.txt`
+- **Update procedure:** Download the target release tarball from `bearssl.org`, verify its SHA-256 checksum, replace `inc/`, `src/`, and `LICENSE.txt`, regenerate `br_u*.c` if source files changed, update this file, and run `cd std && ../target/debug/vmm test crypto_tls`.

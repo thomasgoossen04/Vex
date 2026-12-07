@@ -1,0 +1,198 @@
+/// One cluster node's runtime in a single value: the Raft-replicated store, peer networking, and every
+/// tier a service can use (entities, WebSocket rooms, live queries, gossip counters, shards, jobs).
+///
+/// `vexd` is built on this; a service that wants replicated state embeds it the same way:
+///
+/// 1. fill `NodeOptions` (id, peer address list, data directory);
+/// 2. `mut Node node; node.start(...)` once (a `Node` holds pointers to its own fields, so keep it where
+///    it is: a local in `main` is fine, moving or copying it is not);
+/// 3. serve requests with `web.handle_with_store(&mut node.store, ...)`, where every `c.tx` commit goes
+///    through Raft, and call `node.pump()` from the event loop (a few milliseconds apart) and
+///    `node.background(now_ms)` about once a second for queue and cron jobs.
+///
+/// ```vex
+/// import std.net;
+/// import web.node;
+/// import web.peer;
+///
+/// test "a single-node cluster starts, elects itself and serves transactions" {
+///     mut node.Node n;
+///     mut peer.PeerAddr[1] nobody;     // a single-node cluster has no peers
+///     node.start(&mut n, ctx.allocator, node.NodeOptions {
+///         node_id: 1, peers: nobody[0..0], peer_listen: net.socket_addr(net.localhost_v4(), 0), data_dir: "",
+///     }).unwrap();
+///     defer n.stop();
+///     bool led = n.wait_for_leader(3000);
+///     assert(led);
+/// }
+/// ```
+module web.node;
+
+import std.collections.list as lst;
+import std.collections.list.List;
+import std.core.*;
+import std.fmt;
+import std.fs;
+import std.mem.Allocator;
+import std.net;
+import std.string as str;
+import std.mem.arena_allocator.ArenaAllocator;
+import web;
+import web.entity;
+import web.eventual;
+import web.jobs;
+import web.kv_store;
+import web.live;
+import web.livequery;
+import web.peer;
+import web.raft;
+import web.runtime;
+import web.shard;
+import web.table;
+import web.ws;
+
+/// What a node needs to start.
+pub struct NodeOptions {
+    /// This node's id (1-9, unique in the cluster).
+    pub u32 node_id;
+    /// Every *other* node and its peer address (empty for a single-node cluster).
+    pub peer.PeerAddr[] peers;
+    /// Where this node accepts peer connections (port `0` picks one).
+    pub net.SocketAddr peer_listen;
+    /// Directory for persistent storage (`""` = in memory).
+    pub string data_dir;
+}
+
+/// Errors from starting a node.
+pub enum NodeError {
+    Storage,
+    Bind,
+}
+
+/// A running node. Do not move or copy it after `start`.
+pub struct Node {
+    pub kv_store.PersistentRaftKv rkv;
+    pub peer.PeerNet pnet;
+    pub table.Store store;
+    pub eventual.Eventual ev;
+    pub entity.Host entities;
+    pub ws.Hub sockets;
+    pub livequery.Hub streams;
+    pub live.Live sessions;
+    pub shard.ShardedStore shards;
+    pub runtime.Runtime rt;
+    pub List<u32> members;
+    pub u32 node_id;
+    pub u32 cluster_size;
+    mut Allocator alloc;
+}
+
+/// Starts the node in place (see the module docs about keeping `self` where it is).
+pub Status<NodeError> start(mut Node* self, mut Allocator alloc, NodeOptions opts) {
+    self.alloc = alloc;
+    self.node_id = opts.node_id;
+    self.cluster_size = (opts.peers.len + 1) as u32;
+    u64 election = 12 + (opts.node_id as u64) * 5;
+
+    mut Result<kv_store.PersistentRaftKv, kv_store.KvStoreError> opened =
+        kv_store.PersistentRaftKv.open_memory(alloc, opts.node_id, self.cluster_size, election, 2);
+    if (opts.data_dir.len > 0) {
+        _ = fs.make_dir_all(opts.data_dir);
+        string path = fmt.format(alloc, "{}/node-{}.kv", [fmt.s(opts.data_dir), fmt.u(opts.node_id as u64)]).expect("oom");
+        opened = kv_store.PersistentRaftKv.open_path(alloc, path, opts.node_id, self.cluster_size, election, 2);
+    }
+    if (opened.is_err()) return Status.Err { error: NodeError.Storage };
+    self.rkv = opened.unwrap();
+
+    self.pnet = peer.PeerNet.open(alloc, &mut self.rkv, opts.peer_listen, 25) catch {
+        self.rkv.close();
+        return Status.Err { error: NodeError.Bind };
+    };
+    self.members = lst.create<u32>(alloc);
+    _ = self.members.push(opts.node_id);
+    for (p in opts.peers) {
+        self.pnet.add_peer(p.id, p.addr);
+        _ = self.members.push(p.id);
+    }
+    self.store = table.Store { db: self.rkv.db, version: 0, alloc: alloc, remote_commit: null, remote_ctx: null };
+    web.configure_node(opts.node_id);
+    self.ev = eventual.create(alloc, opts.node_id);
+    self.entities = entity.create(alloc, opts.node_id, &mut self.store);
+    self.entities.set_live(self.members.items());
+    self.sockets = ws.create(alloc);
+    self.streams = livequery.create(alloc);
+    self.sessions = live.create(alloc, opts.node_id, &mut self.sockets);
+    self.sessions.set_nodes(self.members.items());
+    self.sessions.collect_handlers();
+    self.shards = shard.ShardedStore.open(
+        alloc, opts.node_id, self.members.items(), &mut self.rkv, &mut self.pnet, election, 2, opts.data_dir
+    );
+    self.shards.install();
+    self.rt = runtime.Runtime {
+        node_id: opts.node_id, cluster_size: self.cluster_size, rkv: &mut self.rkv, store: &mut self.store,
+        net: &mut self.pnet, entities: &mut self.entities, sessions: &mut self.sessions,
+        sockets: &mut self.sockets, streams: &mut self.streams, eventual: &mut self.ev,
+        shards: &mut self.shards, cron_mode: jobs.CronMode.Sharded, last_jobs_ms: 0,
+    };
+    self.rt.attach();
+    return Status.Ok;
+}
+
+/// One event-loop step (peer networking, Raft, shards, sockets, streams).
+pub void pump(mut Node* self) {
+    self.rt.pump();
+}
+
+/// Runs due queue and cron jobs; call about once a second. Returns how many ran.
+pub usize background(mut Node* self, u64 now_ms) {
+    return self.rt.run_background(now_ms);
+}
+
+/// Pumps until this node is the leader or follows one (or `timeout_ms` passes).
+pub bool wait_for_leader(mut Node* self, u64 timeout_ms) {
+    return self.pnet.wait_for_leader(timeout_ms);
+}
+
+/// Whether this node currently leads the primary group.
+pub bool is_leader(Node* self) {
+    return self.rkv.node.role == raft.Role.Leader;
+}
+
+/// Releases every resource.
+pub void stop(mut Node* self) {
+    self.shards.close();
+    self.sessions.destroy();
+    self.streams.destroy();
+    self.sockets.destroy();
+    self.entities.destroy();
+    self.ev.destroy();
+    self.members.destroy();
+    self.pnet.close();
+    self.rkv.close();
+}
+
+// ----- tests -----
+
+test "a node serves c.tx writes that commit through Raft" {
+    mut Node n;
+    mut peer.PeerAddr[1] nobody;
+    start(&mut n, ctx.allocator, NodeOptions {
+        node_id: 1, peers: nobody[0..0], peer_listen: net.socket_addr(net.localhost_v4(), 0), data_dir: "",
+    }).unwrap();
+    defer n.stop();
+    bool led = n.wait_for_leader(3000);
+    assert(led);
+    assert(n.is_leader());
+
+    // A transaction on the node's store commits through the Raft log (single-node quorum).
+    mut table.Tx tx = table.begin(&mut n.store).unwrap();
+    tx.put_raw("notes", str.as_bytes("k"), str.as_bytes("v")).unwrap();
+    tx.commit().unwrap();
+    tx.destroy();
+    for (_ in 0..20 as u32) { n.pump(); }
+    mut ArenaAllocator a = ArenaAllocator { child: ctx.allocator };
+    defer a.destroy();
+    Option<mut u8[]> got = n.rkv.get_local(&mut a, "notes", str.as_bytes("k")).unwrap();
+    assert(got.is_some());
+    assert_eq(str.from_bytes(got.unwrap()), "v");
+}

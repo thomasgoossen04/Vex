@@ -1,0 +1,358 @@
+/// A small non-blocking TCP reverse proxy used by the `vexd` supervisor to spread public traffic
+/// over worker processes and to split canary traffic between two releases.
+///
+/// - `Pool` is a list of backend ports; `Proxy` owns two pools, `stable` and `canary`, and a canary
+///   percentage. Each new client connection is sent to the canary pool for `canary_pct` out of every
+///   100 connections (deterministically, by a running counter) and to the stable pool otherwise,
+///   round-robin within the pool. An empty canary pool always falls back to stable.
+/// - Relaying is byte-for-byte in both directions, so HTTP/1.1, WebSocket upgrades and SSE all pass
+///   through unchanged. Half-closes are propagated.
+/// - A backend that refuses the connection is skipped (the next one in the pool is tried), which is
+///   what makes a rolling restart invisible to clients.
+///
+/// ```vex
+/// import web.proxy;
+///
+/// test "canary selection follows the configured percentage" {
+///     mut proxy.Proxy p = proxy.create(ctx.allocator);
+///     defer p.destroy();
+///     p.add_backend(false, 9001);
+///     p.add_backend(true, 9002);
+///     p.canary_pct = 25;
+///     mut u32 canary = 0;
+///     for (_ in 0..100 as u32) {
+///         if (p.pick_pool_is_canary()) canary += 1;
+///     }
+///     assert_eq(canary, 25 as u32);
+/// }
+/// ```
+module web.proxy;
+
+import std.collections.list as lst;
+import std.collections.list.List;
+import std.core.*;
+import std.io;
+import std.mem;
+import std.mem.Allocator;
+import std.net;
+import std.time;
+
+/// Bytes buffered per direction.
+pub usize RELAY_BUF = 16384;
+
+/// One backend worker.
+pub struct Backend {
+    pub u16 port;
+    pub bool canary;
+    /// Excluded from selection while `false` (still starting, or draining).
+    pub bool ready;
+}
+
+struct Relay {
+    net.TcpStream client;
+    net.TcpStream upstream;
+    mut u8[] c2u;
+    usize c2u_len;
+    mut u8[] u2c;
+    usize u2c_len;
+    bool client_eof;
+    bool upstream_eof;
+}
+
+/// The proxy: backends, canary split and live relays.
+pub struct Proxy {
+    pub List<Backend> backends;
+    /// Percentage (0-100) of new connections sent to canary backends.
+    pub u32 canary_pct;
+    List<Relay> relays;
+    u64 counter;
+    u64 rr_stable;
+    u64 rr_canary;
+    pub u64 accepted;
+    pub u64 refused;
+    mut Allocator alloc;
+}
+
+/// Creates an empty proxy.
+pub Proxy create(mut Allocator alloc) {
+    return Proxy {
+        backends: lst.create<Backend>(alloc), canary_pct: 0, relays: lst.create<Relay>(alloc),
+        counter: 0, rr_stable: 0, rr_canary: 0, accepted: 0, refused: 0, alloc: alloc,
+    };
+}
+
+mut u8[] alloc_buf(mut Allocator alloc) {
+    return mem.alloc_slice<u8>(alloc, RELAY_BUF).expect("web.proxy: out of memory");
+}
+
+/// Closes all relays and frees the proxy.
+pub void destroy(mut Proxy* self) {
+    mut Relay[] rs = self.relays.items_mut();
+    for (mut r* in rs) { close_relay(self.alloc, r); }
+    self.relays.destroy();
+    self.backends.destroy();
+}
+
+void close_relay(mut Allocator alloc, mut Relay* r) {
+    r.client.close();
+    r.upstream.close();
+    mem.free_slice(alloc, r.c2u);
+    mem.free_slice(alloc, r.u2c);
+}
+
+/// Registers a backend on `127.0.0.1:port`, ready for traffic.
+pub void add_backend(mut Proxy* self, bool canary, u16 port) {
+    _ = self.backends.push(Backend { port: port, canary: canary, ready: true });
+}
+
+/// Marks the backend on `port` ready or not ready.
+pub void set_ready(mut Proxy* self, u16 port, bool ready) {
+    mut Backend[] bs = self.backends.items_mut();
+    for (mut b* in bs) {
+        if (b.port == port) b.ready = ready;
+    }
+}
+
+/// Removes the backend on `port` (existing relays to it finish normally).
+pub void remove_backend(mut Proxy* self, u16 port) {
+    for (i in 0..self.backends.len()) {
+        if (self.backends.items()[i].port == port) {
+            _ = self.backends.remove(i);
+            return;
+        }
+    }
+}
+
+/// Number of ready backends in the canary (`true`) or stable (`false`) pool.
+pub usize ready_count(Proxy* self, bool canary) {
+    mut usize n = 0;
+    for (b in self.backends.items()) {
+        if (b.canary == canary && b.ready) n += 1;
+    }
+    return n;
+}
+
+/// Returns `true` when the next connection should use the canary pool (advances the split counter).
+pub bool pick_pool_is_canary(mut Proxy* self) {
+    if (ready_count(self, true) == 0 || self.canary_pct == 0) return false;
+    // Bresenham-style spread: exactly `canary_pct` of every 100 connections, evenly interleaved.
+    u64 pct = self.canary_pct as u64;
+    u64 before = (self.counter * pct) / 100;
+    self.counter += 1;
+    u64 after = (self.counter * pct) / 100;
+    return after > before;
+}
+
+/// Picks the next ready backend port of the chosen pool (`0` when the pool has none).
+u16 next_port(mut Proxy* self, bool canary, usize skip) {
+    usize n = ready_count(self, canary);
+    if (n == 0) return 0;
+    mut u64 rr = self.rr_stable;
+    if (canary) rr = self.rr_canary;
+    usize want = ((rr + skip as u64) % (n as u64)) as usize;
+    mut usize seen = 0;
+    mut u16 port = 0;
+    for (b in self.backends.items()) {
+        if (b.canary != canary || !b.ready) continue;
+        if (seen == want) { port = b.port; break; }
+        seen += 1;
+    }
+    return port;
+}
+
+void bump(mut Proxy* self, bool canary) {
+    if (canary) self.rr_canary += 1; else self.rr_stable += 1;
+}
+
+/// Accepts every pending client on `listener` (non-blocking), connects it to a backend and starts a
+/// relay; then moves bytes for all relays. Call every few milliseconds.
+pub void pump(mut Proxy* self, mut net.TcpListener* listener) {
+    for (_ in 0..16 as u32) {
+        Result<net.TcpStream, io.IoError> a = net.accept(listener);
+        if (a.is_err()) break;
+        mut net.TcpStream client = a.unwrap();
+        self.accepted += 1;
+        bool want_canary = self.pick_pool_is_canary();
+        mut Option<net.TcpStream> up_opt = none<net.TcpStream>();
+        // Try the chosen pool first, then the other, skipping dead backends.
+        for (pass in 0..2 as u32) {
+            mut bool pool = want_canary;
+            if (pass == 1) pool = !want_canary;
+            usize n = ready_count(self, pool);
+            for (k in 0..n) {
+                u16 port = next_port(self, pool, k);
+                if (port == 0) break;
+                Result<net.TcpStream, io.IoError> c = net.connect_timeout(
+                    net.socket_addr(net.localhost_v4(), port), time.from_ms(100)
+                );
+                if (c.is_ok()) {
+                    up_opt = some(c.unwrap());
+                    bump(self, pool);
+                    break;
+                }
+                set_ready(self, port, false);   // refused: out of rotation until re-marked ready
+            }
+            if (up_opt.is_some()) break;
+        }
+        if (up_opt.is_some()) {
+            mut net.TcpStream up = up_opt.unwrap();
+            _ = client.set_nonblocking(true);
+            _ = up.set_nonblocking(true);
+            _ = up.set_nodelay(true);
+            _ = self.relays.push(Relay {
+                client: client, upstream: up,
+                c2u: alloc_buf(self.alloc), c2u_len: 0, u2c: alloc_buf(self.alloc), u2c_len: 0,
+                client_eof: false, upstream_eof: false,
+            });
+        } else {
+            self.refused += 1;
+            _ = io.write_str(&mut client, "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            client.close();
+        }
+    }
+    mut usize i = 0;
+    while (i < self.relays.len()) {
+        mut bool done = step_relay(&mut self.relays.items_mut()[i]);
+        if (done) {
+            close_relay(self.alloc, &mut self.relays.items_mut()[i]);
+            _ = self.relays.remove(i);
+        } else {
+            i += 1;
+        }
+    }
+}
+
+/// Number of active relays.
+pub usize active(Proxy* self) {
+    return self.relays.len();
+}
+
+/// Moves bytes in both directions; returns `true` when the relay is finished.
+bool step_relay(mut Relay* r) {
+    // client -> upstream
+    if (!r.client_eof && r.c2u_len < r.c2u.len) {
+        Result<usize, io.IoError> n = r.client.read(r.c2u[r.c2u_len..r.c2u.len]);
+        if (n.is_ok()) {
+            if (n.unwrap() == 0) r.client_eof = true; else r.c2u_len += n.unwrap();
+        } else if (n.unwrap_err() != io.IoError.WouldBlock) {
+            return true;
+        }
+    }
+    if (r.c2u_len > 0) {
+        Result<usize, io.IoError> w = r.upstream.write(r.c2u[0..r.c2u_len]);
+        if (w.is_ok()) {
+            usize sent = w.unwrap();
+            for (k in 0..(r.c2u_len - sent)) { r.c2u[k] = r.c2u[sent + k]; }
+            r.c2u_len -= sent;
+        } else if (w.unwrap_err() != io.IoError.WouldBlock) {
+            return true;
+        }
+    }
+    if (r.client_eof && r.c2u_len == 0) _ = r.upstream.shutdown(net.Shutdown.Write);
+
+    // upstream -> client
+    if (!r.upstream_eof && r.u2c_len < r.u2c.len) {
+        Result<usize, io.IoError> n = r.upstream.read(r.u2c[r.u2c_len..r.u2c.len]);
+        if (n.is_ok()) {
+            if (n.unwrap() == 0) r.upstream_eof = true; else r.u2c_len += n.unwrap();
+        } else if (n.unwrap_err() != io.IoError.WouldBlock) {
+            return true;
+        }
+    }
+    if (r.u2c_len > 0) {
+        Result<usize, io.IoError> w = r.client.write(r.u2c[0..r.u2c_len]);
+        if (w.is_ok()) {
+            usize sent = w.unwrap();
+            for (k in 0..(r.u2c_len - sent)) { r.u2c[k] = r.u2c[sent + k]; }
+            r.u2c_len -= sent;
+        } else if (w.unwrap_err() != io.IoError.WouldBlock) {
+            return true;
+        }
+    }
+    return r.upstream_eof && r.u2c_len == 0;
+}
+
+// ----- tests -----
+
+import std.string as str;
+
+struct Origin {
+    net.TcpListener l;
+    string name;
+    u32 serve_n;
+}
+
+void serve_origin(mut Origin* o) {
+    for (_ in 0..o.serve_n) {
+        Result<net.TcpStream, io.IoError> c = net.accept(&o.l);
+        if (c.is_err()) return;
+        mut net.TcpStream s = c.unwrap();
+        mut u8[256] buf = [];
+        _ = s.read(&mut buf);
+        _ = io.write_str(&mut s, o.name);
+        s.close();
+    }
+}
+
+string fetch_via(mut Proxy* p, mut net.TcpListener* front, net.SocketAddr front_addr) {
+    mut net.TcpStream c = net.connect(front_addr).unwrap();
+    defer c.close();
+    io.write_str(&mut c, "GET / HTTP/1.1\r\n\r\n").unwrap();
+    _ = c.set_nonblocking(true);
+    mut u8[64] rx = [];
+    mut usize n = 0;
+    for (_ in 0..2000 as u32) {
+        p.pump(front);
+        Result<usize, io.IoError> r = c.read(rx[n..64]);
+        if (r.is_ok()) {
+            if (r.unwrap() == 0) break;
+            n += r.unwrap();
+        }
+        time.sleep(time.from_ms(1));
+    }
+    return str.from_bytes(rx[0..n]);
+}
+
+test "proxy splits canary traffic, falls back when the canary is gone, and skips dead backends" {
+    mut Origin stable = Origin { l: net.listen(net.socket_addr(net.localhost_v4(), 0)).unwrap(), name: "stable", serve_n: 3 };
+    mut Origin canary = Origin { l: net.listen(net.socket_addr(net.localhost_v4(), 0)).unwrap(), name: "canary", serve_n: 2 };
+    mut net.TcpListener front = net.listen(net.socket_addr(net.localhost_v4(), 0)).unwrap();
+    _ = front.set_nonblocking(true);
+    net.SocketAddr front_addr = front.local_addr().unwrap();
+    mut Proxy p = create(ctx.allocator);
+    defer p.destroy();
+    p.add_backend(false, stable.l.local_addr().unwrap().port);
+    u16 canary_port = canary.l.local_addr().unwrap().port;
+    p.add_backend(true, canary_port);
+    p.canary_pct = 50;
+    mut u32 got_stable = 0;
+    mut u32 got_canary = 0;
+    scope {
+        var s1 = spawn serve_origin(&mut stable);
+        var s2 = spawn serve_origin(&mut canary);
+        for (_ in 0..4 as u32) {
+            string body = fetch_via(&mut p, &mut front, front_addr);
+            if (body == "stable") got_stable += 1;
+            if (body == "canary") got_canary += 1;
+        }
+        // Take the canary out; the last stable request still succeeds.
+        p.remove_backend(canary_port);
+        string last = fetch_via(&mut p, &mut front, front_addr);
+        assert_eq(last, "stable");
+        _ = s1.wait();
+        _ = s2.wait();
+    }
+    assert_eq(got_stable, 2 as u32);
+    assert_eq(got_canary, 2 as u32);
+    stable.l.close();
+    canary.l.close();
+
+    // With every backend dead the client gets a 503 and the backend is marked not ready.
+    mut Proxy q = create(ctx.allocator);
+    defer q.destroy();
+    q.add_backend(false, 1);
+    string dead = fetch_via(&mut q, &mut front, front_addr);
+    assert(str.starts_with(dead, "HTTP/1.1 503"));
+    assert_eq(q.ready_count(false), 0 as usize);
+    front.close();
+}

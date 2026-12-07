@@ -1,0 +1,550 @@
+/// The `vexd` process supervisor: runs the worker processes of a node, proxies public traffic to
+/// them, and rolls releases out without dropping connections.
+///
+/// **Workers.** `workers` processes listen on `127.0.0.1:<base_port + n>`; the supervisor owns the
+/// public port and forwards each connection with [web.proxy]. A worker that exits is restarted on
+/// the same port (and is out of rotation until it accepts connections again).
+///
+/// **Releases.** A release is an uploaded binary `<data_dir>/artifacts/<sha256>`. It is started as
+/// `<binary> --listen 127.0.0.1:<port> --node-id <n> --data-dir <data_dir>/releases/<version>`
+/// (the contract a service binary must honour) behind the sandbox trampoline
+/// (`vexd --sandbox-exec`) unless sandboxing is off. Releases are driven by a control file
+/// (`<data_dir>/control.json`) written by the admin API, so the supervisor needs no network
+/// protocol of its own:
+///
+/// - `deploy` with a canary percentage 1-99 starts `replicas` canary workers and sends that share of
+///   new connections to them;
+/// - `deploy` with 0 or 100 does a **rolling swap**: for each stable worker a new one is started on a
+///   fresh port, added to the proxy once it accepts connections, and only then is the old one
+///   removed and (after a drain period) stopped, so there is always capacity;
+/// - `rollback` drops the canary pool, or if there is none, rolls back to the previous release.
+///
+/// ```vex
+/// import web.supervisor;
+///
+/// test "control files round-trip" {
+///     supervisor.Control c = supervisor.Control {
+///         seq: 3, op: "deploy", service: "wishbox", version: "1.1.0",
+///         sha256: "ab", canary_pct: 25, replicas: 2,
+///     };
+///     string text = supervisor.render_control(ctx.allocator, &c);
+///     supervisor.Control back = supervisor.parse_control(ctx.allocator, text).unwrap();
+///     assert_eq(back.seq, 3 as u64);
+///     assert_eq(back.canary_pct, 25 as u32);
+///     assert_eq(back.version, "1.1.0");
+/// }
+/// ```
+module web.supervisor;
+
+import std.collections.list as lst;
+import std.collections.list.List;
+import std.core.*;
+import std.fmt;
+import std.fs;
+import std.io;
+import std.json;
+import std.mem;
+import std.mem.Allocator;
+import std.mem.arena_allocator.ArenaAllocator;
+import std.net;
+import std.process;
+import std.string as str;
+import std.time;
+import web.proxy;
+
+/// A release order written by the admin API.
+pub struct Control {
+    pub u64 seq;
+    /// `"deploy"`, `"rollback"` or `"noop"`.
+    pub string op;
+    pub string service;
+    pub string version;
+    pub string sha256;
+    pub u32 canary_pct;
+    pub u32 replicas;
+}
+
+/// Control-file errors.
+pub enum SupervisorError {
+    BadControl,
+    Io,
+    Spawn,
+}
+
+/// Serialises a control order as JSON.
+pub string render_control(mut Allocator alloc, Control* c) {
+    return fmt.format(
+        alloc,
+        "{{\"seq\":{},\"op\":\"{}\",\"service\":\"{}\",\"version\":\"{}\",\"sha256\":\"{}\",\"canary_pct\":{},\"replicas\":{}}}",
+        [fmt.u(c.seq), fmt.s(c.op), fmt.s(c.service), fmt.s(c.version), fmt.s(c.sha256),
+         fmt.u(c.canary_pct as u64), fmt.u(c.replicas as u64)]
+    ).expect("web.supervisor: out of memory");
+}
+
+/// Parses a control file.
+pub Result<Control, SupervisorError> parse_control(mut Allocator alloc, string text) {
+    json.Value doc = json.parse(alloc, text) catch return err(SupervisorError.BadControl);
+    mut Control c = Control {};
+    c.seq = (doc.get("seq").as_i64() ?? 0) as u64;
+    c.op = doc.get("op").as_str() ?? "noop";
+    c.service = doc.get("service").as_str() ?? "";
+    c.version = doc.get("version").as_str() ?? "";
+    c.sha256 = doc.get("sha256").as_str() ?? "";
+    c.canary_pct = (doc.get("canary_pct").as_i64() ?? 0) as u32;
+    c.replicas = (doc.get("replicas").as_i64() ?? 0) as u32;
+    return ok(c);
+}
+
+/// Writes `c` to `path` atomically (temp file + rename).
+pub Status<SupervisorError> write_control(mut Allocator alloc, string path, Control* c) {
+    string text = render_control(alloc, c);
+    string tmp = fmt.format(alloc, "{}.tmp", [fmt.s(path)]).expect("oom");
+    fs.write_file(tmp, str.as_bytes(text)) catch return Status.Err { error: SupervisorError.Io };
+    fs.rename(tmp, path) catch return Status.Err { error: SupervisorError.Io };
+    return Status.Ok;
+}
+
+/// A version of the service that can be started.
+pub struct Release {
+    pub string version;
+    pub string sha256;
+    /// Path of the executable (`""` = the bootstrap `vexd` worker).
+    pub string path;
+}
+
+/// Supervisor settings.
+pub struct Config {
+    /// This `vexd` executable (used for bootstrap workers and the sandbox trampoline).
+    pub string exe;
+    pub string data_dir;
+    pub u32 node_id;
+    pub u32 workers;
+    pub u16 base_port;
+    /// Arguments appended to every bootstrap worker (admin listen, token, peers, ...).
+    pub string[] bootstrap_args;
+    /// Run releases behind Landlock/seccomp.
+    pub bool sandbox;
+    /// Also run the permanent control worker (admin API, Raft, deploy bookkeeping).
+    pub bool control;
+}
+
+struct Worker {
+    process.Child child;
+    u16 port;
+    string version;
+    bool canary;
+    /// Slot index (stable workers keep theirs across restarts).
+    u32 slot;
+    /// Release this worker runs.
+    string sha256;
+    string path;
+    /// Unix ms at which a draining worker is stopped (`0` = running normally).
+    u64 stop_at_ms;
+    bool alive;
+    /// The control worker: restarted when it dies, but not proxied and not swapped.
+    bool control;
+}
+
+/// The supervisor state.
+pub struct Supervisor {
+    pub Config cfg;
+    pub proxy.Proxy proxy;
+    List<Worker> workers;
+    pub Release stable;
+    pub Release previous;
+    pub Release canary_release;
+    pub bool has_canary;
+    pub u64 applied_seq;
+    u16 next_port;
+    u64 last_poll_ms;
+    mut net.TcpListener*? front;
+    mut Allocator alloc;
+}
+
+/// Slot of the permanent control worker (admin API, Raft node, deploy bookkeeping). It is never part
+/// of the proxy pool and is never replaced by a release.
+pub u32 CONTROL_SLOT = 1000;
+
+/// Grace period during which a replaced worker keeps serving in-flight connections.
+pub u64 DRAIN_MS = 3000;
+
+/// Creates a supervisor (no processes yet; call `start`).
+pub Supervisor create(mut Allocator alloc, Config cfg) {
+    return Supervisor {
+        cfg: cfg, proxy: proxy.create(alloc), workers: lst.create<Worker>(alloc),
+        stable: Release { version: "bootstrap", sha256: "", path: "" },
+        previous: Release { version: "", sha256: "", path: "" },
+        canary_release: Release { version: "", sha256: "", path: "" },
+        has_canary: false, applied_seq: 0, next_port: cfg.base_port, last_poll_ms: 0, front: null, alloc: alloc,
+    };
+}
+
+/// Stops every worker and frees the supervisor.
+pub void destroy(mut Supervisor* self) {
+    mut Worker[] ws = self.workers.items_mut();
+    for (mut w* in ws) {
+        _ = w.child.kill();
+        w.child.destroy();
+    }
+    self.workers.destroy();
+    self.proxy.destroy();
+}
+
+u64 now_ms() {
+    return time.unix_time().as_ms() as u64;
+}
+
+/// Path of the control file.
+pub string control_path(mut Allocator alloc, string data_dir) {
+    return fmt.format(alloc, "{}/control.json", [fmt.s(data_dir)]).expect("oom");
+}
+
+/// Spawns one worker process for `rel` on `port`.
+Result<process.Child, SupervisorError> spawn_worker(mut Supervisor* self, Release* rel, u16 port, u32 slot) {
+    mut ArenaAllocator a = ArenaAllocator { child: self.alloc };
+    defer a.destroy();
+    string listen = fmt.format(&mut a, "127.0.0.1:{}", [fmt.u(port as u64)]).expect("oom");
+    string node = fmt.format(&mut a, "{}", [fmt.u(self.cfg.node_id as u64)]).expect("oom");
+    mut process.Command cmd = process.command(self.alloc, self.cfg.exe);
+    defer cmd.destroy();
+    if (rel.path.len == 0) {
+        _ = cmd.arg("--worker");
+        _ = cmd.arg("--listen");
+        _ = cmd.arg(listen);
+        _ = cmd.arg("--node-id");
+        _ = cmd.arg(node);
+        if (slot == CONTROL_SLOT) {
+            // Only the control worker owns the node's persistent store; service workers are stateless.
+            if (self.cfg.data_dir.len > 0) {
+                _ = cmd.arg("--data-dir");
+                _ = cmd.arg(self.cfg.data_dir);
+            }
+            for (x in self.cfg.bootstrap_args) { _ = cmd.arg(x); }
+        } else {
+            _ = cmd.arg("--no-admin");
+        }
+    } else {
+        string rel_dir = fmt.format(&mut a, "{}/releases/{}", [fmt.s(self.cfg.data_dir), fmt.s(rel.version)]).expect("oom");
+        _ = fs.make_dir_all(rel_dir);
+        if (self.cfg.sandbox) {
+            _ = cmd.arg("--sandbox-exec");
+            _ = cmd.arg("--sandbox-rw");
+            _ = cmd.arg(rel_dir);
+            _ = cmd.arg("--");
+        }
+        if (!self.cfg.sandbox) {
+            // The program itself is argv[0]; spawn it directly.
+            mut process.Command direct = process.command(self.alloc, rel.path);
+            defer direct.destroy();
+            _ = direct.arg("--listen");
+            _ = direct.arg(listen);
+            _ = direct.arg("--node-id");
+            _ = direct.arg(node);
+            _ = direct.arg("--data-dir");
+            _ = direct.arg(rel_dir);
+            return spawn_cmd(&direct);
+        }
+        _ = cmd.arg(rel.path);
+        _ = cmd.arg("--listen");
+        _ = cmd.arg(listen);
+        _ = cmd.arg("--node-id");
+        _ = cmd.arg(node);
+        _ = cmd.arg("--data-dir");
+        _ = cmd.arg(rel_dir);
+    }
+    return spawn_cmd(&cmd);
+}
+
+Result<process.Child, SupervisorError> spawn_cmd(process.Command* cmd) {
+    Result<process.Child, io.IoError> r = cmd.spawn();
+    if (r.is_err()) return err(SupervisorError.Spawn);
+    return ok(r.unwrap());
+}
+
+/// Returns `true` when something accepts connections on `127.0.0.1:port`.
+pub bool port_open(u16 port) {
+    Result<net.TcpStream, io.IoError> c = net.connect_timeout(net.socket_addr(net.localhost_v4(), port), time.from_ms(80));
+    if (c.is_err()) return false;
+    mut net.TcpStream s = c.unwrap();
+    s.close();
+    return true;
+}
+
+u16 take_port(mut Supervisor* self) {
+    u16 p = self.next_port;
+    self.next_port += 1;
+    return p;
+}
+
+/// Starts `workers` bootstrap workers (or restarts nothing if already started) and waits up to
+/// `wait_ms` for them to accept connections.
+pub Status<SupervisorError> start(mut Supervisor* self, u64 wait_ms) {
+    if (self.cfg.control) {
+        u16 cport = take_port(self);
+        Result<process.Child, SupervisorError> cc = spawn_worker(self, &self.stable, cport, CONTROL_SLOT);
+        if (cc.is_err()) return Status.Err { error: SupervisorError.Spawn };
+        _ = self.workers.push(Worker {
+            child: cc.unwrap(), port: cport, version: "control", canary: false, slot: CONTROL_SLOT,
+            sha256: "", path: "", stop_at_ms: 0, alive: true, control: true,
+        });
+    }
+    for (k in 0..self.cfg.workers) {
+        u16 port = take_port(self);
+        Result<process.Child, SupervisorError> ch = spawn_worker(self, &self.stable, port, k);
+        if (ch.is_err()) return Status.Err { error: SupervisorError.Spawn };
+        _ = self.workers.push(Worker {
+            child: ch.unwrap(), port: port, version: self.stable.version, canary: false, slot: k,
+            sha256: self.stable.sha256, path: self.stable.path, stop_at_ms: 0, alive: true, control: false,
+        });
+        self.proxy.add_backend(false, port);
+        self.proxy.set_ready(port, false);
+    }
+    u64 deadline = now_ms() + wait_ms;
+    while (now_ms() < deadline) {
+        mut bool all = true;
+        for (w in self.workers.items()) {
+            if (!port_open(w.port)) { all = false; } else if (!w.control) { self.proxy.set_ready(w.port, true); }
+        }
+        if (all) break;
+        time.sleep(time.from_ms(50));
+    }
+    return Status.Ok;
+}
+
+/// Starts a worker for `rel` in slot `slot`, registers it with the proxy (not ready until it accepts
+/// connections) and returns its port (`0` on failure).
+u16 launch(mut Supervisor* self, Release rel, u32 slot, bool canary) {
+    u16 port = take_port(self);
+    Result<process.Child, SupervisorError> ch = spawn_worker(self, &rel, port, slot);
+    if (ch.is_err()) return 0;
+    _ = self.workers.push(Worker {
+        child: ch.unwrap(), port: port, version: rel.version, canary: canary, slot: slot,
+        sha256: rel.sha256, path: rel.path, stop_at_ms: 0, alive: true, control: false,
+    });
+    self.proxy.add_backend(canary, port);
+    self.proxy.set_ready(port, false);
+    return port;
+}
+
+/// Waits (up to `wait_ms`) for `port` to accept connections, then puts it in rotation.
+bool await_ready(mut Supervisor* self, u16 port, u64 wait_ms) {
+    u64 deadline = now_ms() + wait_ms;
+    while (now_ms() < deadline) {
+        self.pump_front();
+        if (port_open(port)) {
+            self.proxy.set_ready(port, true);
+            return true;
+        }
+        time.sleep(time.from_ms(30));
+    }
+    return false;
+}
+
+/// The front listener the supervisor serves; set by `set_front` and pumped while rollouts wait.
+pub void set_front(mut Supervisor* self, mut net.TcpListener* front) {
+    self.front = front;
+}
+
+/// Moves proxy traffic one step (used while a rollout waits so traffic keeps flowing).
+pub void pump_front(mut Supervisor* self) {
+    if (mut net.TcpListener* f = self.front) { self.proxy.pump(f); }
+}
+
+/// Stops `port`'s worker after the drain period and takes it out of rotation now.
+void retire(mut Supervisor* self, u16 port) {
+    self.proxy.remove_backend(port);
+    mut Worker[] ws = self.workers.items_mut();
+    for (mut w* in ws) {
+        if (w.port == port && w.stop_at_ms == 0) w.stop_at_ms = now_ms() + DRAIN_MS;
+    }
+}
+
+/// Rolling swap of every stable worker to `rel` (one at a time, new before old).
+pub Status<SupervisorError> rolling_swap(mut Supervisor* self, Release rel) {
+    mut List<u16> old_ports = lst.create<u16>(self.alloc);
+    defer old_ports.destroy();
+    mut List<u32> slots = lst.create<u32>(self.alloc);
+    defer slots.destroy();
+    for (w in self.workers.items()) {
+        if (!w.canary && !w.control && w.stop_at_ms == 0) {
+            _ = old_ports.push(w.port);
+            _ = slots.push(w.slot);
+        }
+    }
+    for (i in 0..old_ports.len()) {
+        u16 np = launch(self, rel, slots.items()[i], false);
+        if (np == 0) return Status.Err { error: SupervisorError.Spawn };
+        if (!await_ready(self, np, 10000)) {
+            retire(self, np);               // the new worker never came up: keep the old ones
+            return Status.Err { error: SupervisorError.Spawn };
+        }
+        retire(self, old_ports.items()[i]);
+    }
+    self.previous = self.stable;
+    self.stable = rel;
+    return Status.Ok;
+}
+
+/// Starts `replicas` canary workers for `rel` and routes `pct` percent of connections to them.
+pub Status<SupervisorError> start_canary(mut Supervisor* self, Release rel, u32 replicas, u32 pct) {
+    drop_canary(self);
+    mut u32 n = replicas;
+    if (n == 0) n = 1;
+    for (k in 0..n) {
+        u16 np = launch(self, rel, k, true);
+        if (np == 0) return Status.Err { error: SupervisorError.Spawn };
+        if (!await_ready(self, np, 10000)) {
+            drop_canary(self);
+            return Status.Err { error: SupervisorError.Spawn };
+        }
+    }
+    self.canary_release = rel;
+    self.has_canary = true;
+    self.proxy.canary_pct = pct;
+    return Status.Ok;
+}
+
+/// Removes the canary pool (traffic returns to stable).
+pub void drop_canary(mut Supervisor* self) {
+    self.proxy.canary_pct = 0;
+    mut List<u16> ports = lst.create<u16>(self.alloc);
+    defer ports.destroy();
+    for (w in self.workers.items()) {
+        if (w.canary && w.stop_at_ms == 0) _ = ports.push(w.port);
+    }
+    for (p in ports.items()) { retire(self, p); }
+    self.has_canary = false;
+}
+
+/// Executes one control order. Returns the status of the rollout.
+pub Status<SupervisorError> apply_control(mut Supervisor* self, Control* c) {
+    if (c.seq <= self.applied_seq) return Status.Ok;
+    self.applied_seq = c.seq;
+    if (c.op == "rollback") {
+        if (self.has_canary) {
+            drop_canary(self);
+            return Status.Ok;
+        }
+        if (self.previous.version.len == 0) return Status.Ok;
+        return rolling_swap(self, self.previous);
+    }
+    if (c.op != "deploy") return Status.Ok;
+    mut ArenaAllocator a = ArenaAllocator { child: self.alloc };
+    defer a.destroy();
+    string path = fmt.format(&mut a, "{}/artifacts/{}", [fmt.s(self.cfg.data_dir), fmt.s(c.sha256)]).expect("oom");
+    if (!fs.is_file(path)) return Status.Err { error: SupervisorError.Io };
+    _ = make_executable(self.alloc, path);
+    Release rel = Release { version: own(self.alloc, c.version), sha256: own(self.alloc, c.sha256), path: own(self.alloc, path) };
+    if (c.canary_pct > 0 && c.canary_pct < 100) return start_canary(self, rel, c.replicas, c.canary_pct);
+    drop_canary(self);
+    return rolling_swap(self, rel);
+}
+
+string own(mut Allocator alloc, string s) {
+    return str.from_bytes(copy_bytes(alloc, str.as_bytes(s)));
+}
+
+u8[] copy_bytes(mut Allocator alloc, u8[] b) {
+    if (b.len == 0) return b;
+    mut u8[] c = mem.alloc_slice<u8>(alloc, b.len).expect("web.supervisor: out of memory");
+    for (i in 0..b.len) { c[i] = b[i]; }
+    return c;
+}
+
+/// `chmod +x path` (std has no permission API yet).
+pub bool make_executable(mut Allocator alloc, string path) {
+    mut process.Command cmd = process.command(alloc, "chmod");
+    defer cmd.destroy();
+    _ = cmd.arg("+x");
+    _ = cmd.arg(path);
+    Result<process.ExitStatus, io.IoError> st = cmd.status();
+    return st.is_ok() && st.unwrap().success();
+}
+
+/// One supervisor step: proxy traffic, control file, worker liveness. Call every few milliseconds.
+pub void tick(mut Supervisor* self) {
+    self.pump_front();
+    u64 now = now_ms();
+    // Stop drained workers.
+    mut usize i = 0;
+    while (i < self.workers.len()) {
+        u64 stop_at = self.workers.items()[i].stop_at_ms;
+        if (stop_at != 0 && now >= stop_at) {
+            _ = self.workers.items_mut()[i].child.kill();
+            _ = self.workers.items_mut()[i].child.wait();
+            self.workers.items_mut()[i].child.destroy();
+            _ = self.workers.remove(i);
+        } else {
+            i += 1;
+        }
+    }
+    // Restart crashed workers on the same port.
+    for (k in 0..self.workers.len()) {
+        if (self.workers.items()[k].stop_at_ms != 0) continue;
+        if (self.workers.items()[k].control) {
+            Result<Option<process.ExitStatus>, io.IoError> cp = self.workers.items_mut()[k].child.try_wait();
+            if (cp.is_ok() && cp.unwrap().is_some()) {
+                self.workers.items_mut()[k].child.destroy();
+                mut Release crel = self.stable;
+                crel.path = "";
+                Result<process.Child, SupervisorError> cc = spawn_worker(
+                    self, &crel, self.workers.items()[k].port, CONTROL_SLOT
+                );
+                if (cc.is_ok()) self.workers.items_mut()[k].child = cc.unwrap();
+            }
+            continue;
+        }
+        Result<Option<process.ExitStatus>, io.IoError> polled = self.workers.items_mut()[k].child.try_wait();
+        if (polled.is_ok() && polled.unwrap().is_some()) {
+            u16 port = self.workers.items()[k].port;
+            self.proxy.set_ready(port, false);
+            self.workers.items_mut()[k].child.destroy();
+            Release rel = Release {
+                version: self.workers.items()[k].version, sha256: self.workers.items()[k].sha256,
+                path: self.workers.items()[k].path,
+            };
+            Result<process.Child, SupervisorError> ch = spawn_worker(self, &rel, port, self.workers.items()[k].slot);
+            if (ch.is_ok()) self.workers.items_mut()[k].child = ch.unwrap();
+        } else if (!self.proxy_ready(self.workers.items()[k].port) && port_open(self.workers.items()[k].port)) {
+            self.proxy.set_ready(self.workers.items()[k].port, true);
+        }
+    }
+    // Control file, polled four times a second.
+    if (now - self.last_poll_ms >= 250) {
+        self.last_poll_ms = now;
+        mut ArenaAllocator a = ArenaAllocator { child: self.alloc };
+        defer a.destroy();
+        string path = control_path(&mut a, self.cfg.data_dir);
+        if (fs.is_file(path)) {
+            Result<string, io.IoError> text = fs.read_string(path, &mut a);
+            if (text.is_ok()) {
+                Result<Control, SupervisorError> c = parse_control(&mut a, text.unwrap());
+                if (c.is_ok() && c.unwrap().seq > self.applied_seq) {
+                    Control ctl = c.unwrap();
+                    _ = self.apply_control(&ctl);
+                }
+            }
+        }
+    }
+}
+
+bool proxy_ready(Supervisor* self, u16 port) {
+    for (b in self.proxy.backends.items()) {
+        if (b.port == port) return b.ready;
+    }
+    return false;
+}
+
+/// Version string of the stable release (`"bootstrap"` before the first deploy).
+pub string stable_version(Supervisor* self) {
+    return self.stable.version;
+}
+
+/// Number of running (non-draining) workers in the stable or canary pool.
+pub usize pool_size(Supervisor* self, bool canary) {
+    mut usize n = 0;
+    for (w in self.workers.items()) {
+        if (w.canary == canary && !w.control && w.stop_at_ms == 0) n += 1;
+    }
+    return n;
+}

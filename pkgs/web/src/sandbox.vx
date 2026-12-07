@@ -1,0 +1,91 @@
+/// Linux worker sandbox: Landlock filesystem confinement and a seccomp-bpf deny list.
+///
+/// `vexd` starts every deployed release through itself (`vexd --sandbox-exec ... -- <binary> args`):
+/// the trampoline calls [apply] and then [exec], so the sandbox is in force before the first
+/// instruction of the release binary and cannot be undone (`no_new_privs`).
+///
+/// - **Landlock** limits which paths the process may touch: `ro` paths are readable and
+///   executable, `rw` paths are fully usable (reads, writes, creates, deletes, renames), and
+///   everything else (for example `/home`, `/root`, other tenants' data directories) is denied.
+///   Needs Linux 5.13+; where Landlock is missing `apply` reports it in the returned mask.
+/// - **seccomp** blocks syscalls a web service never needs and attackers like: `ptrace`, `mount`,
+///   `bpf`, `perf_event_open`, kernel module loading, `kexec`, `setns`, `process_vm_*`, key management and
+///   a few more (they fail with `EPERM`).
+///
+/// On other operating systems `apply` is a no-op that reports an empty mask.
+///
+/// ```vex
+/// import web.sandbox;
+///
+/// test "the mask describes what is active" {
+///     assert(sandbox.landlock_active(1));
+///     assert(!sandbox.landlock_active(2));
+///     assert(sandbox.seccomp_active(3));
+/// }
+/// ```
+module web.sandbox;
+
+import std.core.*;
+import std.mem;
+import std.mem.Allocator;
+import std.string as str;
+
+@c_import("vx_sandbox.h") as sb;
+
+/// Errors from sandbox setup.
+pub enum SandboxError {
+    /// A kernel call failed (the process should exit rather than run unconfined).
+    Failed,
+    /// `exec` could not start the program.
+    ExecFailed,
+    OutOfMemory,
+}
+
+/// Paths a typical release needs read-only access to (libraries, certificates, resolver config).
+pub string[7] DEFAULT_RO = ["/usr", "/lib", "/lib64", "/bin", "/etc", "/proc/self", "/dev"];
+
+/// `true` when bit 0 of `mask` (Landlock) is set.
+pub bool landlock_active(u32 mask) {
+    return (mask & 1) != 0;
+}
+
+/// `true` when bit 1 of `mask` (seccomp) is set.
+pub bool seccomp_active(u32 mask) {
+    return (mask & 2) != 0;
+}
+
+/// Appends `s` and a NUL byte to `blob` at `at` and returns the new offset.
+usize put_c_string(mut u8[] blob, usize at, string s) {
+    for (i in 0..s.len) { blob[at + i] = str.as_bytes(s)[i]; }
+    blob[at + s.len] = 0;
+    return at + s.len + 1;
+}
+
+usize blob_size(string[] items) {
+    mut usize n = 0;
+    for (s in items) { n += s.len + 1; }
+    return n;
+}
+
+/// Applies the sandbox to this process: `ro` paths read-only, `rw` paths read-write. Returns the
+/// bit mask of active mechanisms (1 = Landlock, 2 = seccomp).
+pub Result<u32, SandboxError> apply(mut Allocator alloc, string[] ro, string[] rw) {
+    mut u8[] ro_blob = mem.alloc_slice<u8>(alloc, blob_size(ro) + 1).expect("web.sandbox: out of memory");
+    mut u8[] rw_blob = mem.alloc_slice<u8>(alloc, blob_size(rw) + 1).expect("web.sandbox: out of memory");
+    mut usize at = 0;
+    for (p in ro) { at = put_c_string(ro_blob, at, p); }
+    at = 0;
+    for (p in rw) { at = put_c_string(rw_blob, at, p); }
+    int mask = sb.vx_sandbox_apply_blob(&ro_blob[0], ro.len, &rw_blob[0], rw.len);
+    if (mask < 0) return err(SandboxError.Failed);
+    return ok(mask as u32);
+}
+
+/// Replaces this process with `path` (argv = `path` followed by `args`). Returns only on failure.
+pub SandboxError exec(mut Allocator alloc, string path, string[] args) {
+    mut u8[] blob = mem.alloc_slice<u8>(alloc, path.len + 1 + blob_size(args) + 1).expect("web.sandbox: out of memory");
+    mut usize at = put_c_string(blob, 0, path);
+    for (a in args) { at = put_c_string(blob, at, a); }
+    _ = sb.vx_sandbox_exec_blob(&blob[0], args.len + 1);
+    return SandboxError.ExecFailed;
+}

@@ -1,0 +1,1092 @@
+module web_test;
+
+import std.collections.list;
+import std.collections.list.List;
+import std.core.*;
+import std.http;
+import std.io;
+import std.kv;
+import std.mem.arena_allocator.ArenaAllocator;
+import std.net;
+import std.tls;
+import std.string as str;
+import web;
+import web.auth;
+import web.fetch;
+import web.jobs;
+import web.livequery;
+import web.mw;
+import web.obs;
+import web.oidc;
+import web.page;
+import web.raft;
+import web.rpc;
+import web.secrets;
+import web.server;
+import web.ws;
+import web.table;
+
+// ----- Routes, middleware, guards, RPC, SSR pages -----
+
+@web.Middleware("req_id", weight: 1, global: true)
+web.Flow mw_req_id(mut web.Ctx* c) {
+    return mw.request_id(c);
+}
+
+@web.Middleware("sec", weight: 5, global: true)
+web.Flow mw_sec(mut web.Ctx* c) {
+    return mw.security_headers(c);
+}
+
+@web.Middleware("etag", weight: 10, global: true, after: true)
+web.Flow mw_etag(mut web.Ctx* c) {
+    return mw.etag(c);
+}
+
+string TEST_SECRET = "super-secret-signing-key-32bytes";
+
+@web.Middleware("jwt_auth", weight: 20)
+web.Flow mw_jwt_auth(mut web.Ctx* c) {
+    auth.JwtVerifyOpts opts = auth.JwtVerifyOpts {
+        expected_iss: "vex-test",
+        expected_aud: "api",
+        now_unix: 1000,
+        clock_skew_sec: 30,
+    };
+    return auth.jwt_bearer_guard(c, str.as_bytes(TEST_SECRET), &opts);
+}
+
+@web.Middleware("csrf_check", weight: 25)
+web.Flow mw_csrf(mut web.Ctx* c) {
+    return mw.csrf(c, "csrf", "X-CSRF-Token");
+}
+
+@web.Get("/")
+web.Resp index(mut web.Ctx* c) { return web.text("home"); }
+
+@web.Get("/users/:id")
+web.Resp show_user(mut web.Ctx* c) { return web.text(c.param("id").unwrap()); }
+
+@web.Post("/users")
+web.Resp create_user(mut web.Ctx* c) { return web.json(c.body); }
+
+@web.Get("/users/:id/posts/:post")
+web.Resp show_post(mut web.Ctx* c) {
+    string post = c.param("post").unwrap();
+    return web.text(post);
+}
+
+@web.Get("/query")
+web.Resp query(mut web.Ctx* c) { return web.text(c.query); }
+
+@web.Get("/qparam")
+web.Resp qparam(mut web.Ctx* c) { return web.text(c.query_param("k") ?? "none"); }
+
+@web.Delete("/users/:id")
+web.Resp delete_user(mut web.Ctx* c) { return web.status(204); }
+
+struct EchoReq {
+    string msg;
+    i32 count;
+}
+
+struct EchoResp {
+    string msg;
+    i32 doubled;
+}
+
+@web.Post("/json-echo")
+web.Resp json_echo(mut web.Ctx* c) {
+    EchoReq req = c.json_body<EchoReq>() catch return web.status(400);
+    EchoResp res = EchoResp { msg: req.msg, doubled: req.count * 2 };
+    return c.json_resp<EchoResp>(&res);
+}
+
+@web.Post("/protected", use: ["jwt_auth"])
+@web.Require(scope: "todos:write")
+web.Resp protected_route(mut web.Ctx* c) {
+    web.Principal p = c.principal().unwrap();
+    return web.text(p.subject);
+}
+
+@web.Post("/csrf-protected", use: ["csrf_check"])
+web.Resp csrf_route(mut web.Ctx* c) {
+    return web.text("ok");
+}
+
+@web.Page("/ssr")
+web.Resp ssr_page(mut web.Ctx* c) {
+    EchoReq state = EchoReq { msg: "hydrated", count: 7 };
+    return page.render_with_state<EchoReq>(c, "SSR Demo", "", "<h1>Hello</h1>", &state, "/client.js")
+        .unwrap();
+}
+
+@web.Static("/about")
+web.Resp about_page(mut web.Ctx* c) {
+    return page.static_html(c, "About", "", "<p>Static</p>");
+}
+
+@web.Rpc("double")
+web.Resp rpc_double(mut web.Ctx* c) {
+    EchoReq req = rpc.arg<EchoReq>(c) catch return web.status(400);
+    EchoResp res = EchoResp { msg: req.msg, doubled: req.count * 2 };
+    return rpc.reply<EchoResp>(c, &res).unwrap();
+}
+
+// ----- Routing, headers, JSON tests -----
+
+test "root route and global middleware headers" {
+    web.Resp r = web.handle(http.Method.Get, "/", "");
+    assert_eq(r.status, 200);
+    assert_eq(r.body, "home");
+    assert(r.header("X-Request-Id").is_some(), "request id header set");
+    assert_eq(r.header("X-Content-Type-Options").unwrap(), "nosniff");
+    assert(r.header("ETag").is_some(), "etag set");
+}
+
+test "etag returns 304 on matching If-None-Match" {
+    web.Resp first = web.handle(http.Method.Get, "/", "");
+    string tag = first.header("ETag").unwrap();
+    web.Header[1] hdrs = [web.Header { name: "If-None-Match", value: tag }];
+    web.Resp second = web.handle_with_headers(http.Method.Get, "/", "", hdrs, ctx.allocator);
+    assert_eq(second.status, 304);
+    assert_eq(second.body, "");
+}
+
+test "path parameters and query parameters" {
+    assert_eq(web.handle(http.Method.Get, "/users/42", "").body, "42");
+    assert_eq(web.handle(http.Method.Get, "/users/42/", "").body, "42");
+    assert_eq(web.handle(http.Method.Get, "/users/7/posts/abc", "").body, "abc");
+    assert_eq(web.handle(http.Method.Get, "/query?x=1&y=2", "").body, "x=1&y=2");
+    assert_eq(web.handle(http.Method.Get, "/qparam?a=1&k=vex&b=2", "").body, "vex");
+}
+
+test "unknown paths are 404, wrong methods 405" {
+    assert_eq(web.handle(http.Method.Get, "/nope", "").status, 404);
+    assert_eq(web.handle(http.Method.Get, "/users/1/posts", "").status, 404);
+    assert_eq(web.handle(http.Method.Put, "/users", "").status, 405);
+    assert_eq(web.handle(http.Method.Delete, "/users/3", "").status, 204);
+}
+
+test "json_body and json_resp roundtrip" {
+    mut ArenaAllocator arena = ArenaAllocator { child: ctx.allocator };
+    defer arena.destroy();
+    mut web.Header[1] empty;
+    web.Resp r = web.handle_with_headers(
+        http.Method.Post,
+        "/json-echo",
+        "{\"msg\":\"hi\",\"count\":21}",
+        empty[0..0],
+        &mut arena
+    );
+    assert_eq(r.status, 200);
+    assert_eq(r.body, "{\"msg\":\"hi\",\"doubled\":42}");
+}
+
+// ----- Middleware, CSRF, RateLimiter, Auth, JWT, TOTP tests -----
+
+test "jwt bearer middleware and @web.Require scope enforcement" {
+    mut ArenaAllocator arena = ArenaAllocator { child: ctx.allocator };
+    defer arena.destroy();
+
+    // Missing token -> 401
+    mut web.Header[1] empty;
+    web.Resp unauth = web.handle_with_headers(http.Method.Post, "/protected", "", empty[0..0], &mut arena);
+    assert_eq(unauth.status, 401);
+
+    // Valid token with matching scope -> 200
+    auth.JwtClaims good = auth.JwtClaims {
+        sub: "user-42",
+        iss: "vex-test",
+        aud: "api",
+        exp: 2000,
+        nbf: 900,
+        iat: 900,
+        scope: "todos:read todos:write",
+        role: "member",
+    };
+    string tok = auth.jwt_sign_hs256(&mut arena, &good, str.as_bytes(TEST_SECRET)).unwrap();
+    string auth_hdr = string.format(ctx.temp, "Bearer %.*s", tok.len as int, tok.ptr);
+    web.Header[1] hdrs = [web.Header { name: "Authorization", value: auth_hdr }];
+    web.Resp ok_r = web.handle_with_headers(http.Method.Post, "/protected", "", hdrs, &mut arena);
+    assert_eq(ok_r.status, 200);
+    assert_eq(ok_r.body, "user-42");
+
+    // Valid token without required scope -> 403
+    auth.JwtClaims ro = auth.JwtClaims {
+        sub: "user-99",
+        iss: "vex-test",
+        aud: "api",
+        exp: 2000,
+        nbf: 900,
+        scope: "todos:read",
+    };
+    string ro_tok = auth.jwt_sign_hs256(&mut arena, &ro, str.as_bytes(TEST_SECRET)).unwrap();
+    string ro_hdr = string.format(ctx.temp, "Bearer %.*s", ro_tok.len as int, ro_tok.ptr);
+    web.Header[1] ro_hdrs = [web.Header { name: "Authorization", value: ro_hdr }];
+    web.Resp forbid = web.handle_with_headers(http.Method.Post, "/protected", "", ro_hdrs, &mut arena);
+    assert_eq(forbid.status, 403);
+}
+
+test "jwt rejects alg=none, expired, wrong issuer, bad signature" {
+    mut ArenaAllocator arena = ArenaAllocator { child: ctx.allocator };
+    defer arena.destroy();
+    auth.JwtVerifyOpts opts = auth.JwtVerifyOpts {
+        expected_iss: "vex-test",
+        expected_aud: "api",
+        now_unix: 1000,
+        clock_skew_sec: 10,
+    };
+
+    // alg: none attack
+    string none_tok = "eyJhbGciOiJub25lIn0.eyJzdWIiOiJhZG1pbiJ9.";
+    var r_none = auth.jwt_verify_hs256(&mut arena, none_tok, str.as_bytes(TEST_SECRET), &opts);
+    assert(r_none.is_err(), "reject alg=none");
+
+    // Expired token
+    auth.JwtClaims expired = auth.JwtClaims { sub: "u", iss: "vex-test", aud: "api", exp: 500 };
+    string exp_tok = auth.jwt_sign_hs256(&mut arena, &expired, str.as_bytes(TEST_SECRET)).unwrap();
+    var r_exp = auth.jwt_verify_hs256(&mut arena, exp_tok, str.as_bytes(TEST_SECRET), &opts);
+    assert(r_exp.is_err(), "reject expired");
+
+    // Wrong signing key
+    auth.JwtClaims valid = auth.JwtClaims { sub: "u", iss: "vex-test", aud: "api", exp: 2000 };
+    string wrong_sig = auth.jwt_sign_hs256(&mut arena, &valid, str.as_bytes("wrong-key")).unwrap();
+    var r_sig = auth.jwt_verify_hs256(&mut arena, wrong_sig, str.as_bytes(TEST_SECRET), &opts);
+    assert(r_sig.is_err(), "reject bad sig");
+}
+
+test "csrf double-submit and rate limiter" {
+    mut web.Header[1] empty;
+    assert_eq(web.handle_with_headers(http.Method.Post, "/csrf-protected", "", empty[0..0], ctx.allocator).status, 403);
+
+    web.Header[2] good = [
+        web.Header { name: "Cookie", value: "csrf=abc123" },
+        web.Header { name: "X-CSRF-Token", value: "abc123" },
+    ];
+    assert_eq(web.handle_with_headers(http.Method.Post, "/csrf-protected", "", good, ctx.allocator).status, 200);
+
+    mut mw.RateLimiter lim = mw.RateLimiter.create(2, 1, 1000);
+    bool a1 = lim.allow(1000);
+    bool a2 = lim.allow(1000);
+    bool a3 = lim.allow(1000);
+    bool a4 = lim.allow(2000);
+    assert(a1, "token 1");
+    assert(a2, "token 2");
+    assert(!a3, "exhausted");
+    assert(a4, "refilled after 1s");
+}
+
+test "RFC 4226 HOTP vectors, TOTP, HMAC webhooks, signed cookies, API keys" {
+    // RFC 4226 Appendix D test vectors for secret "12345678901234567890"
+    u8[] secret = str.as_bytes("12345678901234567890");
+    assert_eq(auth.hotp_sha1(secret, 0, 6), 755224 as u32);
+    assert_eq(auth.hotp_sha1(secret, 1, 6), 287082 as u32);
+    assert_eq(auth.hotp_sha1(secret, 2, 6), 359152 as u32);
+
+    u32 code = auth.totp_sha1(secret, 1700000000, 30, 6);
+    assert(auth.verify_totp_sha1(secret, 1700000000, 30, 6, code, 1), "totp exact");
+    assert(auth.verify_totp_sha1(secret, 1700000030, 30, 6, code, 1), "totp +1 window");
+
+    mut ArenaAllocator arena = ArenaAllocator { child: ctx.allocator };
+    defer arena.destroy();
+    string sig = auth.hmac_sign_hex(&mut arena, str.as_bytes("whsec"), str.as_bytes("payload"));
+    assert(auth.hmac_verify_hex(str.as_bytes("whsec"), str.as_bytes("payload"), sig), "hmac ok");
+    assert(!auth.hmac_verify_hex(str.as_bytes("whsec"), str.as_bytes("tampered"), sig), "hmac tampered");
+
+    string cookie = auth.sign_cookie_value(&mut arena, "sid=99", str.as_bytes("k")).unwrap();
+    string verified_cookie = auth.verify_cookie_value(&mut arena, cookie, str.as_bytes("k")).unwrap();
+    assert_eq(verified_cookie, "sid=99");
+    var bad_cookie = auth.verify_cookie_value(&mut arena, cookie, str.as_bytes("other"));
+    assert(bad_cookie.is_err(), "cookie bad key");
+
+    var digest = auth.hash_api_key("vx_live_secret123");
+    assert(auth.verify_api_key("vx_live_secret123", digest), "api key ok");
+    assert(!auth.verify_api_key("vx_live_wrong", digest), "api key wrong");
+}
+
+// ----- SSR Page & Typed RPC tests -----
+
+test "SSR @web.Page embeds and hydrates std.pack state" {
+    mut ArenaAllocator arena = ArenaAllocator { child: ctx.allocator };
+    defer arena.destroy();
+    mut web.Header[1] empty;
+    web.Resp r = web.handle_with_headers(http.Method.Get, "/ssr", "", empty[0..0], &mut arena);
+    assert_eq(r.status, 200);
+    assert(str.contains(r.body, "<h1>Hello</h1>"), "html body");
+    string b64 = page.extract_state_b64(r.body).unwrap();
+    EchoReq hydrated = page.decode_state<EchoReq>(&mut arena, b64).unwrap();
+    assert_eq(hydrated.msg, "hydrated");
+    assert_eq(hydrated.count, 7);
+
+    web.Resp st = web.handle_with_headers(http.Method.Get, "/about", "", empty[0..0], &mut arena);
+    assert_eq(st.status, 200);
+    assert(st.header("Cache-Control").is_some(), "static cache control");
+}
+
+test "typed @web.Rpc roundtrip over std.pack" {
+    mut ArenaAllocator arena = ArenaAllocator { child: ctx.allocator };
+    defer arena.destroy();
+    EchoReq req = EchoReq { msg: "rpc-ok", count: 15 };
+    EchoResp res = rpc.call<EchoReq, EchoResp>(&mut arena, "double", &req).unwrap();
+    assert_eq(res.msg, "rpc-ok");
+    assert_eq(res.doubled, 30);
+}
+
+// ----- Optimistic transactional Table over std.kv tests -----
+
+struct TodoRow {
+    u64 id;
+    string title;
+    bool done;
+}
+
+test "web.table CRUD, read-your-writes, list, and optimistic conflict detection" {
+    mut table.Store store = table.open_memory(ctx.allocator).unwrap();
+    defer store.close();
+    table.Table<TodoRow> todos = table.define<TodoRow>("todos");
+
+    // 1. Insert two rows and read-your-writes before commit.
+    mut table.Tx tx1 = table.begin(&mut store).unwrap();
+    TodoRow t1 = TodoRow { id: 1, title: "write web", done: false };
+    TodoRow t2 = TodoRow { id: 2, title: "add raft", done: true };
+    tx1.put_u64(todos, 1, &t1).unwrap();
+    tx1.put_u64(todos, 2, &t2).unwrap();
+    TodoRow seen1 = tx1.get_u64(todos, 1).unwrap().unwrap();
+    assert_eq(seen1.title, "write web");
+    tx1.commit().unwrap();
+    tx1.destroy();
+
+    // 2. Concurrent optimistic conflict: tx_a and tx_b both read key 1; tx_a commits; tx_b conflicts!
+    mut table.Tx tx_a = table.begin(&mut store).unwrap();
+    mut table.Tx tx_b = table.begin(&mut store).unwrap();
+    _ = tx_a.get_u64(todos, 1).unwrap();
+    _ = tx_b.get_u64(todos, 1).unwrap();
+
+    TodoRow updated_a = TodoRow { id: 1, title: "from A", done: true };
+    tx_a.put_u64(todos, 1, &updated_a).unwrap();
+    tx_a.commit().unwrap();
+    tx_a.destroy();
+
+    TodoRow updated_b = TodoRow { id: 1, title: "from B", done: true };
+    tx_b.put_u64(todos, 1, &updated_b).unwrap();
+    Status<table.TxError> conflict_res = tx_b.commit();
+    assert(conflict_res.is_err(), "stale read set must conflict");
+    tx_b.destroy();
+
+    // 3. List verifies A's commit won and both rows exist.
+    mut table.Tx tx_r = table.begin(&mut store).unwrap();
+    TodoRow[] rows = tx_r.list(todos).unwrap();
+    assert_eq(rows.len, 2 as usize);
+    TodoRow seen_a = tx_r.get_u64(todos, 1).unwrap().unwrap();
+    assert_eq(seen_a.title, "from A");
+    tx_r.destroy();
+}
+
+// ----- Socket server & separate admin listener tests -----
+
+test "public ingress does not serve /_admin; separate admin listener serves it with Bearer auth" {
+    mut net.TcpListener pub_l = net.listen(net.socket_addr(net.localhost_v4(), 0)).unwrap();
+    defer pub_l.close();
+    net.SocketAddr pub_addr = pub_l.local_addr().unwrap();
+
+    mut net.TcpListener adm_l = net.listen(net.socket_addr(net.localhost_v4(), 0)).unwrap();
+    defer adm_l.close();
+    net.SocketAddr adm_addr = adm_l.local_addr().unwrap();
+
+    mut obs.Metrics metrics = obs.Metrics {};
+    server.AdminConfig def_adm = server.default_admin_config();
+    assert_eq(def_adm.bind_addr, "127.0.0.1");
+    assert_eq(def_adm.port, 9090 as u16);
+    assert(def_adm.enabled, "admin enabled by default");
+
+    server.AdminConfig adm_cfg = server.AdminConfig {
+        bind_addr: "127.0.0.1",
+        port: 9090,
+        enabled: true,
+        token: "adm-secret",
+    };
+
+    // Request 1: normal route on public listener
+    mut u8[1024] buf;
+    mut usize n = 0;
+    scope {
+        var srv = spawn serve_obs_once(&pub_l, &mut metrics);
+        mut net.TcpStream c = net.connect(pub_addr).unwrap();
+        defer c.close();
+        io.write_str(&mut c, "GET /users/9 HTTP/1.1\r\nHost: x\r\n\r\n").unwrap();
+        while (true) {
+            usize got = c.read(@slice(&mut buf[n], 1024 - n)).unwrap();
+            if (got == 0) break;
+            n += got;
+        }
+        _ = srv.wait();
+    }
+    string resp = str.from_bytes(buf[0..n]);
+    assert(str.starts_with(resp, "HTTP/1.1 200 OK"), "status line");
+    assert(str.ends_with(resp, "\r\n\r\n9"), "body");
+    assert_eq(metrics.total_requests, 1 as u64);
+
+    // Request 2: /_admin/metrics on PUBLIC listener must return 404
+    n = 0;
+    scope {
+        var srv = spawn serve_obs_once(&pub_l, &mut metrics);
+        mut net.TcpStream c = net.connect(pub_addr).unwrap();
+        defer c.close();
+        io.write_str(&mut c, "GET /_admin/metrics HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer adm-secret\r\n\r\n").unwrap();
+        while (true) {
+            usize got = c.read(@slice(&mut buf[n], 1024 - n)).unwrap();
+            if (got == 0) break;
+            n += got;
+        }
+        _ = srv.wait();
+    }
+    string pub_adm = str.from_bytes(buf[0..n]);
+    assert(str.starts_with(pub_adm, "HTTP/1.1 404"), "public ingress must not expose /_admin");
+
+    // Request 3: /_admin/metrics on ADMIN listener without token -> 401
+    n = 0;
+    scope {
+        var srv = spawn serve_admin_once(&adm_l, &metrics, &adm_cfg);
+        mut net.TcpStream c = net.connect(adm_addr).unwrap();
+        defer c.close();
+        io.write_str(&mut c, "GET /_admin/metrics HTTP/1.1\r\nHost: x\r\n\r\n").unwrap();
+        while (true) {
+            usize got = c.read(@slice(&mut buf[n], 1024 - n)).unwrap();
+            if (got == 0) break;
+            n += got;
+        }
+        _ = srv.wait();
+    }
+    string unauth_adm = str.from_bytes(buf[0..n]);
+    assert(str.starts_with(unauth_adm, "HTTP/1.1 401"), "admin requires bearer token");
+
+    // Request 4: /_admin/metrics on ADMIN listener with valid Bearer token -> 200
+    n = 0;
+    scope {
+        var srv = spawn serve_admin_once(&adm_l, &metrics, &adm_cfg);
+        mut net.TcpStream c = net.connect(adm_addr).unwrap();
+        defer c.close();
+        io.write_str(&mut c, "GET /_admin/metrics HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer adm-secret\r\n\r\n").unwrap();
+        while (true) {
+            usize got = c.read(@slice(&mut buf[n], 1024 - n)).unwrap();
+            if (got == 0) break;
+            n += got;
+        }
+        _ = srv.wait();
+    }
+    string mresp = str.from_bytes(buf[0..n]);
+    assert(str.starts_with(mresp, "HTTP/1.1 200 OK"), "admin metrics 200");
+    assert(str.contains(mresp, "vex_http_requests_total 2"), "prometheus counter");
+}
+
+bool serve_obs_once(net.TcpListener* l, mut obs.Metrics* m) {
+    return server.serve_one_with_obs(l, m).is_ok();
+}
+
+bool serve_admin_once(net.TcpListener* l, obs.Metrics* m, server.AdminConfig* cfg) {
+    return server.serve_admin_one(l, m, cfg).is_ok();
+}
+
+// ----- Deterministic Raft 3-node cluster simulation -----
+
+void deliver_all(mut raft.Node[3]* nodes, u32 isolated_id) {
+    mut bool progress = true;
+    while (progress) {
+        progress = false;
+        for (i in 0..3) {
+            usize count = nodes[i].outbox.len();
+            if (count == 0) continue;
+            progress = true;
+            mut List<raft.Envelope> batch = list.create<raft.Envelope>(ctx.allocator);
+            defer batch.destroy();
+            for (e in nodes[i].outbox.items()) { _ = batch.push(e); }
+            nodes[i].outbox.clear();
+            for (env in batch.items()) {
+                if (isolated_id != 0 && (env.from == isolated_id || env.to == isolated_id)) {
+                    continue;
+                }
+                usize dst = (env.to - 1) as usize;
+                nodes[dst].step(&env);
+            }
+        }
+    }
+}
+
+test "raft 3-node leader election, replication, and partition failover" {
+    mut ArenaAllocator arena = ArenaAllocator { child: ctx.allocator };
+    defer arena.destroy();
+    mut raft.Node[3] nodes = [
+        raft.Node.create(&mut arena, 1, 3, 3, 1),
+        raft.Node.create(&mut arena, 2, 3, 6, 1),
+        raft.Node.create(&mut arena, 3, 3, 9, 1),
+    ];
+
+    // 1. Node 1 times out first and wins election.
+    for (_ in 0..3) {
+        for (i in 0..3) { nodes[i].tick(); }
+        deliver_all(&mut nodes, 0);
+    }
+    assert(nodes[0].role == raft.Role.Leader, "node 1 elected leader");
+
+    // 2. Propose a command and verify all 3 nodes commit it.
+    u64 idx = nodes[0].propose(str.as_bytes("set k=v")).unwrap();
+    assert_eq(idx, 1 as u64);
+    deliver_all(&mut nodes, 0);
+    // One heartbeat propagates leader_commit to followers.
+    nodes[0].tick();
+    deliver_all(&mut nodes, 0);
+
+    for (i in 0..3) {
+        assert_eq(nodes[i].commit_index, 1 as u64);
+        raft.LogEntry entry = nodes[i].poll_committed().unwrap();
+        assert_eq(str.from_bytes(entry.data), "set k=v");
+    }
+
+    // 3. Partition node 1 away; node 2 wins election in a higher term and commits a second entry.
+    for (_ in 0..8) {
+        for (i in 0..3) { nodes[i].tick(); }
+        deliver_all(&mut nodes, 1);
+    }
+    assert(nodes[1].role == raft.Role.Leader, "node 2 elected after node 1 partition");
+    _ = nodes[1].propose(str.as_bytes("set k=v2")).unwrap();
+    deliver_all(&mut nodes, 1);
+    nodes[1].tick();
+    deliver_all(&mut nodes, 1);
+    assert_eq(nodes[1].commit_index, 2 as u64);
+    assert_eq(nodes[2].commit_index, 2 as u64);
+
+    // 4. Heal partition: node 1 steps down and catches up to index 2!
+    nodes[1].tick();
+    deliver_all(&mut nodes, 0);
+    nodes[1].tick();
+    deliver_all(&mut nodes, 0);
+    assert(nodes[0].role == raft.Role.Follower, "old leader stepped down");
+    assert_eq(nodes[0].commit_index, 2 as u64);
+    raft.LogEntry caught_up = nodes[0].poll_committed().unwrap();
+    assert_eq(str.from_bytes(caught_up.data), "set k=v2");
+}
+
+// ----- c.tx auto-commit & optimistic conflict retry tests -----
+
+struct CounterRow {
+    u64 id;
+    u64 val;
+}
+
+table.Table<CounterRow> COUNTERS = table.Table<CounterRow> { name: "counters" };
+mut table.Store RETRY_STORE;
+mut int RETRY_ATTEMPTS = 0;
+
+@web.Post("/tx-inc")
+web.Resp tx_inc_handler(mut web.Ctx* c) {
+    RETRY_ATTEMPTS += 1;
+    if (mut table.Tx* tx = c.tx) {
+        Option<CounterRow> cur_opt = tx.get_u64(COUNTERS, 1) catch return web.status(500);
+        mut u64 cur_val = 0;
+        if (cur_opt.is_some()) cur_val = cur_opt.unwrap().val;
+
+        // On the first attempt, inject a competing commit to force TxError.Conflict!
+        if (RETRY_ATTEMPTS == 1) {
+            mut table.Tx rival = table.begin(&mut RETRY_STORE) catch return web.status(500);
+            CounterRow rival_row = CounterRow { id: 1, val: 100 };
+            rival.put_u64(COUNTERS, 1, &rival_row) catch return web.status(500);
+            rival.commit() catch return web.status(500);
+            rival.destroy();
+        }
+
+        CounterRow next = CounterRow { id: 1, val: cur_val + 1 };
+        tx.put_u64(COUNTERS, 1, &next) catch return web.status(500);
+        return c.json_resp<CounterRow>(&next);
+    }
+    return web.status(500);
+}
+
+test "c.tx auto-commit and optimistic conflict retry via handle_with_store" {
+    RETRY_STORE = table.open_memory(ctx.allocator).unwrap();
+    defer RETRY_STORE.close();
+    RETRY_ATTEMPTS = 0;
+
+    mut ArenaAllocator arena = ArenaAllocator { child: ctx.allocator };
+    defer arena.destroy();
+    mut web.Header[1] empty;
+
+    web.Resp r = web.handle_with_store(
+        &mut RETRY_STORE,
+        http.Method.Post,
+        "/tx-inc",
+        "",
+        empty[0..0],
+        &mut arena
+    );
+    assert_eq(r.status, 200);
+    assert_eq(RETRY_ATTEMPTS, 2);
+    // Attempt 1 saw 0, rival committed 100, attempt 2 retried and saw 100 -> wrote 101!
+    assert_eq(r.body, "{\"id\":1,\"val\":101}");
+
+    // Verify committed state in store
+    mut table.Tx verify_tx = table.begin(&mut RETRY_STORE).unwrap();
+    defer verify_tx.destroy();
+    CounterRow saved = verify_tx.get_u64(COUNTERS, 1).unwrap().unwrap();
+    assert_eq(saved.val, 101 as u64);
+}
+
+// ----- PBKDF2 password hashing, Table sessions, and magic links -----
+
+test "PBKDF2-HMAC-SHA256 password hashing, verify, and needs_rehash" {
+    mut ArenaAllocator arena = ArenaAllocator { child: ctx.allocator };
+    defer arena.destroy();
+
+    string h1 = auth.hash_password_with_iters(&mut arena, "correct-horse-battery", 1000).unwrap();
+    string h2 = auth.hash_password_with_iters(&mut arena, "correct-horse-battery", 1000).unwrap();
+    assert(str.starts_with(h1, "$pbkdf2-sha256$i=1000$"), "hash prefix");
+    assert(h1 != h2, "unique random salt per hash");
+
+    bool v1 = auth.verify_password(&mut arena, "correct-horse-battery", h1);
+    bool v2 = auth.verify_password(&mut arena, "correct-horse-battery", h2);
+    bool v3 = auth.verify_password(&mut arena, "wrong-password", h1);
+    bool v4 = auth.verify_password(&mut arena, "correct-horse-battery", "malformed");
+    assert(v1, "valid password verifies");
+    assert(v2, "second hash verifies");
+    assert(!v3, "wrong password rejected");
+    assert(!v4, "malformed rejected");
+
+    assert(!auth.needs_rehash(h1, 1000), "same iteration count does not need rehash");
+    assert(auth.needs_rehash(h1, 100000), "lower iteration count needs rehash");
+    assert(auth.needs_rehash("bad-format", 1000), "malformed hash needs rehash");
+}
+
+test "Table-backed server-side sessions: create, get, idle/abs timeout, rotate, revoke" {
+    mut table.Store store = table.open_memory(ctx.allocator).unwrap();
+    defer store.close();
+    mut ArenaAllocator arena = ArenaAllocator { child: ctx.allocator };
+    defer arena.destroy();
+    table.Table<auth.Session> sessions = table.define<auth.Session>("sessions");
+
+    mut table.Tx tx = table.begin(&mut store).unwrap();
+    defer tx.destroy();
+
+    auth.Session s = auth.create_session(
+        &mut tx, sessions, &mut arena, "user-1", "read write", "admin", 1000, 300, 3600
+    ).unwrap();
+    assert(s.id.len >= 32, "opaque session id");
+
+    // Active within idle timeout (1000 + 200 <= 1300)
+    auth.Session s2 = auth.get_session(&mut tx, sessions, s.id, 1200).unwrap().unwrap();
+    assert_eq(s2.subject, "user-1");
+    assert_eq(s2.last_seen_at, 1200 as i64);
+
+    // Rotate invalidates old ID and issues new ID
+    auth.Session rotated = auth.rotate_session(&mut tx, sessions, &mut arena, s.id, 1250).unwrap().unwrap();
+    assert(rotated.id != s.id, "rotated id differs");
+    Option<auth.Session> old_after = auth.get_session(&mut tx, sessions, s.id, 1250).unwrap();
+    Option<auth.Session> new_after = auth.get_session(&mut tx, sessions, rotated.id, 1250).unwrap();
+    assert(old_after.is_none(), "old id gone");
+    assert(new_after.is_some(), "new id active");
+
+    // Idle timeout exceeded (1250 + 301 > 300)
+    Option<auth.Session> idle_exp = auth.get_session(&mut tx, sessions, rotated.id, 1551).unwrap();
+    assert(idle_exp.is_none(), "idle timeout expired");
+
+    // Absolute timeout test
+    auth.Session s_abs = auth.create_session(
+        &mut tx, sessions, &mut arena, "user-2", "read", "user", 2000, 1000, 500
+    ).unwrap();
+    Option<auth.Session> abs_exp = auth.get_session(&mut tx, sessions, s_abs.id, 2600).unwrap();
+    assert(abs_exp.is_none(), "abs timeout expired");
+
+    // Revoke test
+    auth.Session s_rev = auth.create_session(
+        &mut tx, sessions, &mut arena, "user-3", "read", "user", 3000, 600, 3600
+    ).unwrap();
+    auth.revoke_session(&mut tx, sessions, s_rev.id).unwrap();
+    Option<auth.Session> rev_after = auth.get_session(&mut tx, sessions, s_rev.id, 3010).unwrap();
+    assert(rev_after.is_none(), "revoked session gone");
+}
+
+test "Table-backed single-use magic-link tokens" {
+    mut table.Store store = table.open_memory(ctx.allocator).unwrap();
+    defer store.close();
+    mut ArenaAllocator arena = ArenaAllocator { child: ctx.allocator };
+    defer arena.destroy();
+    table.Table<auth.MagicToken> magic = table.define<auth.MagicToken>("magic_tokens");
+
+    mut table.Tx tx = table.begin(&mut store).unwrap();
+    defer tx.destroy();
+
+    string raw = auth.create_magic_token(&mut tx, magic, &mut arena, "alice@example.com", 1000, 600).unwrap();
+    Option<string> first = auth.consume_magic_token(&mut tx, magic, &mut arena, raw, 1100).unwrap();
+    assert_eq(first.unwrap(), "alice@example.com");
+
+    // Single-use: second consume must return none
+    Option<string> replay = auth.consume_magic_token(&mut tx, magic, &mut arena, raw, 1101).unwrap();
+    assert(replay.is_none(), "magic token must be single-use");
+
+    // Expired token returns none
+    string exp_raw = auth.create_magic_token(&mut tx, magic, &mut arena, "bob@example.com", 1000, 60).unwrap();
+    Option<string> expired = auth.consume_magic_token(&mut tx, magic, &mut arena, exp_raw, 1061).unwrap();
+    assert(expired.is_none(), "expired magic token rejected");
+}
+
+// ----- OIDC, PKCE (RFC 7636), AuthCode, and WebAuthn tests -----
+
+test "RFC 7636 Appendix B PKCE S256 test vector" {
+    mut ArenaAllocator arena = ArenaAllocator { child: ctx.allocator };
+    defer arena.destroy();
+
+    // RFC 7636 Appendix B exact test vector
+    string verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
+    string expected = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM";
+    string challenge = oidc.pkce_challenge_s256(&mut arena, verifier);
+    assert_eq(challenge, expected);
+    bool pkce_ok = oidc.pkce_verify_s256(&mut arena, verifier, expected);
+    bool pkce_bad = oidc.pkce_verify_s256(&mut arena, "wrong-verifier-aaaaaaaaaaaaaaaaaaaaaaaaaaaa", expected);
+    assert(pkce_ok, "rfc 7636 verify");
+    assert(!pkce_bad, "wrong verifier");
+
+    string gen_v = oidc.pkce_verifier(&mut arena);
+    string gen_c = oidc.pkce_challenge_s256(&mut arena, gen_v);
+    bool gen_ok = oidc.pkce_verify_s256(&mut arena, gen_v, gen_c);
+    assert(gen_ok, "generated pkce pair verifies");
+}
+
+test "OIDC discovery, presets, authorize/logout URLs, and authorization server AuthCode" {
+    mut ArenaAllocator arena = ArenaAllocator { child: ctx.allocator };
+    defer arena.destroy();
+
+    // Presets
+    oidc.DiscoveryDoc g = oidc.preset_discovery(&mut arena, oidc.Preset.Google, "");
+    assert_eq(g.issuer, "https://accounts.google.com");
+    oidc.DiscoveryDoc a0 = oidc.preset_discovery(&mut arena, oidc.Preset.Auth0, "demo.us.auth0.com");
+    assert_eq(a0.authorization_endpoint, "https://demo.us.auth0.com/authorize");
+    oidc.DiscoveryDoc ent = oidc.preset_discovery(&mut arena, oidc.Preset.Entra, "common");
+    assert(str.contains(ent.token_endpoint, "login.microsoftonline.com/common"), "entra preset");
+    oidc.DiscoveryDoc okta = oidc.preset_discovery(&mut arena, oidc.Preset.Okta, "dev.okta.com");
+    assert(str.ends_with(okta.jwks_uri, "/v1/keys"), "okta preset");
+    oidc.DiscoveryDoc gh = oidc.preset_discovery(&mut arena, oidc.Preset.GitHub, "");
+    assert_eq(gh.issuer, "https://github.com");
+    oidc.DiscoveryDoc kc = oidc.preset_discovery(&mut arena, oidc.Preset.Keycloak, "https://sso.ex.com/realms/r1");
+    assert(str.ends_with(kc.token_endpoint, "/protocol/openid-connect/token"), "keycloak preset");
+
+    // Server openid-configuration -> roundtrip through parse_discovery
+    oidc.OidcServerConfig scfg = oidc.OidcServerConfig {
+        issuer: "https://id.vex.dev",
+        authorization_endpoint: "https://id.vex.dev/authorize",
+        token_endpoint: "https://id.vex.dev/token",
+        userinfo_endpoint: "https://id.vex.dev/userinfo",
+        jwks_uri: "https://id.vex.dev/.well-known/jwks.json",
+        end_session_endpoint: "https://id.vex.dev/logout",
+    };
+    string disc_json = oidc.openid_configuration_json(&mut arena, &scfg);
+    oidc.DiscoveryDoc parsed = oidc.parse_discovery(&mut arena, disc_json).unwrap();
+    assert_eq(parsed.issuer, "https://id.vex.dev");
+    assert_eq(parsed.token_endpoint, "https://id.vex.dev/token");
+
+    // Authorize URL + logout URL
+    string verifier = oidc.pkce_verifier(&mut arena);
+    string challenge = oidc.pkce_challenge_s256(&mut arena, verifier);
+    oidc.AuthorizeParams ap = oidc.AuthorizeParams {
+        authorization_endpoint: parsed.authorization_endpoint,
+        client_id: "web-app",
+        redirect_uri: "https://app.vex.dev/cb",
+        scope: "openid profile email",
+        state: "st123",
+        nonce: "n456",
+        code_challenge: challenge,
+    };
+    string aurl = oidc.authorize_url(&mut arena, &ap);
+    assert(str.contains(aurl, "response_type=code"), "response_type");
+    assert(str.contains(aurl, "code_challenge_method=S256"), "pkce method");
+    assert(str.contains(aurl, "scope=openid%20profile%20email"), "url encoded scope");
+
+    string lurl = oidc.logout_url(&mut arena, parsed.end_session_endpoint, "idtok", "https://app.vex.dev/", "s1");
+    assert(str.starts_with(lurl, "https://id.vex.dev/logout?id_token_hint=idtok"), "logout url");
+
+    // AuthCode issue + PKCE exchange + single-use replay rejection
+    mut table.Store store = table.open_memory(ctx.allocator).unwrap();
+    defer store.close();
+    table.Table<oidc.AuthCode> codes = table.define<oidc.AuthCode>("auth_codes");
+    mut table.Tx tx = table.begin(&mut store).unwrap();
+    defer tx.destroy();
+
+    string code = oidc.issue_auth_code(
+        &mut tx, codes, &mut arena, "web-app", "https://app.vex.dev/cb",
+        "user-7", "openid", "n456", challenge, 1000, 300
+    ).unwrap();
+    oidc.AuthCode exchanged = oidc.exchange_auth_code(
+        &mut tx, codes, &mut arena, code, "web-app", "https://app.vex.dev/cb", verifier, 1050
+    ).unwrap().unwrap();
+    assert_eq(exchanged.subject, "user-7");
+    assert_eq(exchanged.nonce, "n456");
+
+    // Replay rejected
+    Option<oidc.AuthCode> replayed = oidc.exchange_auth_code(
+        &mut tx, codes, &mut arena, code, "web-app", "https://app.vex.dev/cb", verifier, 1051
+    ).unwrap();
+    assert(replayed.is_none(), "auth code single-use");
+}
+
+test "WebAuthn challenge and clientDataJSON verification" {
+    mut ArenaAllocator arena = ArenaAllocator { child: ctx.allocator };
+    defer arena.destroy();
+
+    oidc.WebAuthnChallenge ch = oidc.create_webauthn_challenge(
+        &mut arena, "https://app.vex.dev", "webauthn.get", 1000, 120
+    );
+    string good_cd = string.format(
+        ctx.temp,
+        "{\"type\":\"webauthn.get\",\"challenge\":\"%.*s\",\"origin\":\"https://app.vex.dev\"}",
+        ch.challenge.len as int, ch.challenge.ptr
+    );
+    Status<oidc.OidcError> ok_res = oidc.verify_client_data_json(&mut arena, good_cd, &ch, 1050);
+    assert(ok_res.is_ok(), "valid clientDataJSON");
+
+    // Wrong origin
+    string bad_origin = string.format(
+        ctx.temp,
+        "{\"type\":\"webauthn.get\",\"challenge\":\"%.*s\",\"origin\":\"https://evil.example\"}",
+        ch.challenge.len as int, ch.challenge.ptr
+    );
+    Status<oidc.OidcError> orig_res = oidc.verify_client_data_json(&mut arena, bad_origin, &ch, 1050);
+    assert(orig_res.is_err(), "reject wrong origin");
+
+    // Wrong type
+    string bad_type = string.format(
+        ctx.temp,
+        "{\"type\":\"webauthn.create\",\"challenge\":\"%.*s\",\"origin\":\"https://app.vex.dev\"}",
+        ch.challenge.len as int, ch.challenge.ptr
+    );
+    Status<oidc.OidcError> type_res = oidc.verify_client_data_json(&mut arena, bad_type, &ch, 1050);
+    assert(type_res.is_err(), "reject wrong type");
+
+    // Expired
+    Status<oidc.OidcError> exp_res = oidc.verify_client_data_json(&mut arena, good_cd, &ch, 1200);
+    assert(exp_res.is_err(), "reject expired");
+}
+
+// ----- web.secrets encrypted-at-rest store tests -----
+
+test "web.secrets encrypt, decrypt, key rotation, audit log, and tamper rejection" {
+    mut ArenaAllocator arena = ArenaAllocator { child: ctx.allocator };
+    defer arena.destroy();
+
+    mut secrets.SecretStore ss = secrets.open_memory(ctx.allocator, str.as_bytes("master-key-v1-32bytes-secret")).unwrap();
+    defer ss.close();
+
+    ss.put("oidc_client_secret", "super-secret-value-999", "admin-1", 1000).unwrap();
+    string got = ss.get(&mut arena, "oidc_client_secret", "svc-todo", 1005).unwrap();
+    assert_eq(got, "super-secret-value-999");
+
+    // Verify stored bytes in std.kv are encrypted (do not contain plaintext)
+    {
+        mut kv.ReadTxn rtx = ss.db.begin_read().unwrap();
+        defer rtx.end();
+        var tbl = rtx.table(kv.bytes_table("__web_secrets")).unwrap();
+        u8[] raw_ct = rtx.get(tbl, str.as_bytes("oidc_client_secret")).unwrap().unwrap();
+        assert(!str.contains(str.from_bytes(raw_ct), "super-secret-value-999"), "stored ciphertext must not contain plaintext");
+    }
+
+    // Rotate master key and verify secret still decrypts
+    ss.rotate_master_key(str.as_bytes("master-key-v2-brand-new-key"), "admin-1", 1010).unwrap();
+    string after_rot = ss.get(&mut arena, "oidc_client_secret", "svc-todo", 1015).unwrap();
+    assert_eq(after_rot, "super-secret-value-999");
+
+    // Verify audit log entries recorded without ever exposing secret value
+    secrets.AuditEntry[] logs = ss.audit_log(&mut arena).unwrap();
+    assert_eq(logs.len, 4 as usize);
+    assert_eq(logs[0].action, "put");
+    assert_eq(logs[1].action, "get");
+    assert_eq(logs[2].action, "rotate_key");
+    assert_eq(logs[3].action, "get");
+
+    // Tamper with one byte of stored ciphertext -> must fail with SecretError.Tampered!
+    {
+        mut kv.WriteTxn wtx = ss.db.begin_write().unwrap();
+        var tbl = wtx.open_table(kv.bytes_table("__web_secrets")).unwrap();
+        u8[] raw_ct = wtx.get(tbl, str.as_bytes("oidc_client_secret")).unwrap().unwrap();
+        mut u8[256] tampered;
+        for (i in 0..raw_ct.len) { tampered[i] = raw_ct[i]; }
+        tampered[20] ^= 0xFF;
+        wtx.put(tbl, str.as_bytes("oidc_client_secret"), tampered[0..raw_ct.len]).unwrap();
+        wtx.commit().unwrap();
+    }
+    Result<string, secrets.SecretError> tampered_res = ss.get(&mut arena, "oidc_client_secret", "svc-todo", 1020);
+    assert(tampered_res.is_err(), "tampered ciphertext must be rejected");
+    assert(tampered_res.unwrap_err() == secrets.SecretError.Tampered, "error must be Tampered");
+}
+
+// ----- Native HTTPS (`serve_tls_one`) -----
+
+string TEST_CERT_PEM = "-----BEGIN CERTIFICATE-----\nMIIBdzCCAR2gAwIBAgIUcp/HI2aEIUmGUwi2jLDS9xeY6WMwCgYIKoZIzj0EAwIw\nFDESMBAGA1UEAwwJbG9jYWxob3N0MCAXDTI2MTIwNjIyNDgyMVoYDzIxMjYxMTEy\nMjI0ODIxWjAUMRIwEAYDVQQDDAlsb2NhbGhvc3QwWTATBgcqhkjOPQIBBggqhkjO\nPQMBBwNCAAQnGCbvSV3L24gSyf+89PYcZmbpv+QZDPnugXLWECDwtAw4TOz6x/Y3\n9WEGlB66iqHPc1XjKMjwF7jJech5lQKpo0swSTAdBgNVHQ4EFgQUUAv1UBYxDYix\n4Lvl/Sl3eYNHtXowGgYDVR0RBBMwEYIJbG9jYWxob3N0hwR/AAABMAwGA1UdEwQF\nMAMBAf8wCgYIKoZIzj0EAwIDSAAwRQIhALet6q4wfnP9DUboBRfEzAxZp99KEvwT\n/FmDBJ53MxCRAiBmfnWQz1eH1tiXpvqqL1+SbgSYA1WzDLMXCB95lhR0LA==\n-----END CERTIFICATE-----\n";
+string TEST_KEY_PEM = "-----BEGIN PRIVATE KEY-----\nMIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgQBFWd6CBBKC1nOb9\nVeRSk7HRDITpgq554bwTdJ5llg+hRANCAAQnGCbvSV3L24gSyf+89PYcZmbpv+QZ\nDPnugXLWECDwtAw4TOz6x/Y39WEGlB66iqHPc1XjKMjwF7jJech5lQKp\n-----END PRIVATE KEY-----\n";
+
+bool serve_tls_once(mut tls.TlsListener* l, mut obs.Metrics* m) {
+    return server.serve_tls_one(l, null, m).is_ok();
+}
+
+test "web.server serves routes over native HTTPS with a verified certificate" {
+    net.SocketAddr bind_addr = net.parse_socket_addr("127.0.0.1:0").unwrap();
+    mut tls.TlsListener l = tls.listen(bind_addr, tls.ServerConfig {
+        cert_pem: TEST_CERT_PEM,
+        key_pem: TEST_KEY_PEM,
+    }).unwrap();
+    net.SocketAddr bound = l.local_addr().unwrap();
+    mut obs.Metrics metrics = obs.Metrics {};
+
+    mut u8[1024] buf = [];
+    mut usize n = 0;
+    scope {
+        var srv = spawn serve_tls_once(&mut l, &mut metrics);
+        tls.ClientConfig ccfg = tls.ClientConfig {
+            server_name: "localhost",
+            ca_cert_pem: TEST_CERT_PEM,
+        };
+        mut tls.TlsStream c = tls.connect(bound, &ccfg).unwrap();
+        io.write_str(&mut c, "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n").unwrap();
+        while (true) {
+            Result<usize, io.IoError> got = c.read(@slice(&mut buf[n], 1024 - n));
+            if (got.is_err() || got.unwrap() == 0) break;
+            n += got.unwrap();
+        }
+        c.close();
+        _ = srv.wait();
+    }
+    l.close();
+    string resp = str.from_bytes(buf[0..n]);
+    assert(str.starts_with(resp, "HTTP/1.1 200 OK"), "https 200");
+    assert(str.contains(resp, "home"), "https body");
+}
+
+bool serve_https_json(mut tls.TlsListener* l) {
+    mut tls.TlsStream c = l.accept() catch return false;
+    defer c.close();
+    mut u8[512] b = [];
+    _ = c.read(&mut b);
+    io.write_str(&mut c, "HTTP/1.1 200 OK\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}").unwrap();
+    return true;
+}
+
+test "web.fetch performs a verified HTTPS GET" {
+    mut tls.TlsListener l = tls.listen(
+        net.parse_socket_addr("127.0.0.1:0").unwrap(),
+        tls.ServerConfig { cert_pem: TEST_CERT_PEM, key_pem: TEST_KEY_PEM }
+    ).unwrap();
+    net.SocketAddr bound = l.local_addr().unwrap();
+    string url = string.format(ctx.temp, "https://localhost:%d/x", bound.port as int);
+    mut string body = "";
+    mut bool untrusted_failed = false;
+    scope {
+        var srv = spawn serve_https_json(&mut l);
+        body = fetch.get(ctx.allocator, url, &fetch.FetchOpts { ca_pem: TEST_CERT_PEM }).unwrap();
+        _ = srv.wait();
+    }
+    assert_eq(body, "{\"ok\":true}");
+    scope {
+        var srv = spawn serve_https_json(&mut l);
+        // Without the CA the certificate is untrusted and the fetch must fail.
+        var r = fetch.get(ctx.allocator, url, &fetch.FetchOpts {});
+        untrusted_failed = r.is_err();
+        _ = srv.wait();
+    }
+    l.close();
+    assert(untrusted_failed);
+}
+
+// ----- c.after (transactional outbox), @web.Queue/@web.Cron collection, c.subscribe -----
+
+mut u32 RECEIPTS_SENT = 0;
+mut u32 NIGHTLY_RUNS = 0;
+
+@web.Queue("receipt")
+void send_receipt(string payload) {
+    if (payload == "order-1") RECEIPTS_SENT += 1;
+}
+
+@web.Cron("every 1h")
+void nightly() {
+    NIGHTLY_RUNS += 1;
+}
+
+@web.Post("/order")
+web.Resp place_order(mut web.Ctx* c) {
+    if (mut table.Tx* tx = c.tx) {
+        CounterRow row = CounterRow { id: 7, val: 1 };
+        tx.put_u64(COUNTERS, 7, &row) catch return web.status(500);
+        c.after("receipt", "order-1") catch return web.status(500);
+        if (c.query_param("fail").is_some()) return web.status(500);
+        return web.text("ok");
+    }
+    return web.status(500);
+}
+
+@web.Get("/feed")
+web.Resp feed(mut web.Ctx* c) {
+    return c.subscribe(COUNTERS);
+}
+
+test "c.after enqueues atomically with the request; queue and cron handlers are collected; c.subscribe tags the stream" {
+    mut table.Store store = table.open_memory(ctx.allocator).unwrap();
+    defer store.close();
+    mut ArenaAllocator arena = ArenaAllocator { child: ctx.allocator };
+    defer arena.destroy();
+    mut web.Header[1] empty;
+
+    // A request that fails (5xx) rolls back its writes *and* its outbox row.
+    web.Resp bad = web.handle_with_store(&mut store, http.Method.Post, "/order?fail=1", "", empty[0..0], &mut arena);
+    assert_eq(bad.status, 500);
+    var d0 = jobs.depth(&mut store).unwrap();
+    assert_eq(d0.pending, 0 as usize);
+
+    web.Resp good = web.handle_with_store(&mut store, http.Method.Post, "/order", "", empty[0..0], &mut arena);
+    assert_eq(good.status, 200);
+    var d1 = jobs.depth(&mut store).unwrap();
+    assert_eq(d1.pending, 1 as usize);
+
+    // The program's @web.Queue consumer runs it; the row is gone afterwards.
+    mut List<jobs.QueueHandler> hs = jobs.collect_handlers(&mut arena);
+    RECEIPTS_SENT = 0;
+    var ran = jobs.drain(&mut store, hs.items(), 1, 10).unwrap();
+    assert_eq(ran, 0 as usize);                 // not due yet at t=1ms
+    var later = jobs.drain(&mut store, hs.items(), 9999999999999, 10).unwrap();
+    assert_eq(later, 1 as usize);
+    assert_eq(RECEIPTS_SENT, 1 as u32);
+    var d2 = jobs.depth(&mut store).unwrap();
+    assert_eq(d2.pending, 0 as usize);
+
+    // @web.Cron is collected and fires once per interval.
+    mut List<jobs.CronJob> cs = jobs.collect_cron(&mut arena);
+    assert_eq(cs.len(), 1 as usize);
+    NIGHTLY_RUNS = 0;
+    var c1 = jobs.run_cron(&mut store, cs.items(), jobs.CronMode.Leader, 1, 1, true, 3600000).unwrap();
+    var c2 = jobs.run_cron(&mut store, cs.items(), jobs.CronMode.Leader, 1, 1, true, 3600001).unwrap();
+    assert_eq(c1, 1 as usize);
+    assert_eq(c2, 0 as usize);
+    assert_eq(NIGHTLY_RUNS, 1 as u32);
+
+    // c.subscribe produces the held-open SSE response.
+    web.Resp sse = web.handle_with_store(&mut store, http.Method.Get, "/feed", "", empty[0..0], &mut arena);
+    assert_eq(sse.content_type, "text/event-stream");
+    assert_eq(livequery.subscribed_table(&sse).unwrap(), "counters");
+}
+
+@web.Ws("/ws")
+web.Resp chat_ws(mut web.Ctx* c) {
+    if (!ws.is_upgrade(c)) return web.status(426);
+    return ws.upgrade_response(c, ws.room_of(c));
+}
+
+test "@web.Ws routes accept upgrade requests into a room and reject plain GETs" {
+    mut ArenaAllocator arena = ArenaAllocator { child: ctx.allocator };
+    defer arena.destroy();
+    web.Header[2] hdrs = [
+        web.Header { name: "Upgrade", value: "websocket" },
+        web.Header { name: "Sec-WebSocket-Key", value: "dGhlIHNhbXBsZSBub25jZQ==" },
+    ];
+    web.Resp up = web.handle_with_headers(http.Method.Get, "/ws?room=lobby", "", hdrs[0..2], &mut arena);
+    assert_eq(up.status, 101 as u16);
+    assert_eq(ws.upgrade_room(&up).unwrap(), "lobby");
+    assert_eq(ws.upgrade_client_key(&up), "dGhlIHNhbXBsZSBub25jZQ==");
+    mut web.Header[1] none_h;
+    web.Resp plain = web.handle_with_headers(http.Method.Get, "/ws?room=lobby", "", none_h[0..0], &mut arena);
+    assert_eq(plain.status, 426 as u16);
+}

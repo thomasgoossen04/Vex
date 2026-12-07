@@ -1,0 +1,121 @@
+/// Argon2id password hashing and key derivation (RFC 9106), backed by vendored Monocypher.
+///
+/// ```vex
+/// import std.crypto.argon2;
+/// import std.string;
+///
+/// argon2.Params p = argon2.Params { mem_kib: 64, iterations: 1, lanes: 1 };
+/// mut u8[32] out = [];
+/// argon2.hash_id(ctx.allocator, string.as_bytes("password"), string.as_bytes("somesalt12345678"), p, &mut out).unwrap();
+/// ```
+module std.crypto.argon2;
+
+import std.core.*;
+import std.crypto;
+import std.mem;
+import std.mem.Allocator;
+
+@c_import("vx_crypto.h") as c;
+
+/// Errors returned by Argon2id.
+pub enum Argon2Error {
+    /// Invalid parameters (e.g. `lanes == 0`, `iterations == 0`, `mem_kib < 8 * lanes`, `out.len < 4`, `salt.len < 8`).
+    InvalidParams,
+    /// Work-area allocation failed.
+    OutOfMemory,
+}
+
+/// Cost parameters for Argon2id (RFC 9106).
+pub struct Params {
+    /// Memory cost in KiB (1024-byte blocks); must be at least `8 * lanes`.
+    pub u32 mem_kib;
+    /// Number of passes (time cost); must be at least 1.
+    pub u32 iterations;
+    /// Parallelism (number of lanes); must be at least 1.
+    pub u32 lanes;
+}
+
+/// OWASP-recommended minimum Argon2id parameters (19 MiB, 2 iterations, 1 lane).
+pub Params Params.owasp() {
+    return Params { mem_kib: 19456, iterations: 2, lanes: 1 };
+}
+
+/// Interactive login Argon2id parameters (64 MiB, 3 iterations, 1 lane).
+pub Params Params.interactive() {
+    return Params { mem_kib: 65536, iterations: 3, lanes: 1 };
+}
+
+/// Derives `out.len` bytes with Argon2id (RFC 9106) and optional secret `key` and associated data `ad`.
+/// Allocates the temporary work area from `alloc`, wipes it with `crypto.secure_zero`, and frees it before returning.
+pub Status<Argon2Error> hash_id_with_extras(
+    mut Allocator alloc,
+    u8[] password,
+    u8[] salt,
+    u8[] key,
+    u8[] ad,
+    Params params,
+    mut u8[] out,
+) {
+    if ((params.lanes == 0) || (params.iterations == 0) || (params.mem_kib < 8 * params.lanes)) {
+        return Status.Err { error: Argon2Error.InvalidParams };
+    }
+    if ((out.len < 4) || (salt.len < 8)) {
+        return Status.Err { error: Argon2Error.InvalidParams };
+    }
+    // Monocypher requires 64-bit aligned work_area of (nb_blocks * 1024) bytes.
+    usize work_words = (params.mem_kib as usize) * 128;
+    mut u64[] work = mem.alloc_slice<u64>(alloc, work_words) catch return Status.Err { error: Argon2Error.OutOfMemory };
+    defer {
+        c.vx_crypto_wipe(work.ptr as mut void*, work.len * 8);
+        mem.free_slice(alloc, work);
+    }
+
+    c.vx_argon2id(
+        out.ptr,
+        out.len as u32,
+        work.ptr as mut void*,
+        params.mem_kib,
+        params.iterations,
+        params.lanes,
+        password.ptr,
+        password.len as u32,
+        salt.ptr,
+        salt.len as u32,
+        key.ptr,
+        key.len as u32,
+        ad.ptr,
+        ad.len as u32,
+    );
+    return Status.Ok;
+}
+
+/// Derives `out.len` bytes with Argon2id (RFC 9106) from `password` and `salt`.
+pub Status<Argon2Error> hash_id(
+    mut Allocator alloc,
+    u8[] password,
+    u8[] salt,
+    Params params,
+    mut u8[] out,
+) {
+    u8[1] dummy = [];
+    u8[] empty = dummy[0..0];
+    return hash_id_with_extras(alloc, password, salt, empty, empty, params, out);
+}
+
+/// Verifies `password` against an `expected` Argon2id digest in constant time.
+pub Result<bool, Argon2Error> verify_id(
+    mut Allocator alloc,
+    u8[] password,
+    u8[] salt,
+    Params params,
+    u8[] expected,
+) {
+    if (expected.len < 4) return err(Argon2Error.InvalidParams);
+    mut u8[] derived = mem.alloc_slice<u8>(alloc, expected.len) catch return err(Argon2Error.OutOfMemory);
+    defer {
+        crypto.secure_zero(derived);
+        mem.free_slice(alloc, derived);
+    }
+    try hash_id(alloc, password, salt, params, derived);
+    return ok(crypto.constant_time_eq(derived, expected));
+}

@@ -1,0 +1,1008 @@
+/// Cluster Admin Dashboard (`web.admin_ui`): renders the built-in `/_admin` HTML views,
+/// graphical SVG Cluster Map, JSON APIs (`/_admin/api/*`), Prometheus metrics, and control-plane
+/// action dispatcher (`POST /_admin/api/action`) from `web.cluster.ControlPlane` + `web.obs.Metrics`.
+module web.admin_ui;
+
+import std.core.*;
+import std.fmt;
+import std.http;
+import std.json as j;
+import std.math;
+import std.mem.Allocator;
+import std.mem.arena_allocator.ArenaAllocator;
+import std.string as str;
+import std.string.builder;
+import std.string.builder.StringBuilder;
+import web;
+import web.cluster;
+import web.obs;
+
+// ===== JSON API Rendering =====
+
+void write_json_str(mut StringBuilder* sb, string s) {
+    _ = sb.append_byte('"');
+    for (ch in s) {
+        if (ch == '"') { _ = sb.append("\\\""); }
+        else if (ch == '\\') { _ = sb.append("\\\\"); }
+        else if (ch == '\n') { _ = sb.append("\\n"); }
+        else if (ch == '\r') { _ = sb.append("\\r"); }
+        else if (ch == '\t') { _ = sb.append("\\t"); }
+        else { _ = sb.append_byte(ch); }
+    }
+    _ = sb.append_byte('"');
+}
+
+void write_nodes_json(mut StringBuilder* sb, cluster.ControlPlane* cp) {
+    _ = sb.append_byte('[');
+    cluster.NodeInfo[] ns = cp.nodes.items();
+    for (i, n in ns) {
+        if (i > 0) _ = sb.append_byte(',');
+        _ = sb.append("{\"id\":");
+        _ = fmt.write(sb, "{}", [fmt.u(n.id as u64)]);
+        _ = sb.append(",\"addr\":");
+        write_json_str(sb, n.addr);
+        _ = sb.append(",\"status\":");
+        write_json_str(sb, cluster.node_status_name(n.status));
+        _ = fmt.write(
+            sb,
+            ",\"cpu_pct\":{},\"mem_mb\":{},\"raft_term\":{},\"commit_index\":{}}}",
+            [
+                fmt.u(n.cpu_pct as u64),
+                fmt.u(n.mem_mb as u64),
+                fmt.u(n.raft_term),
+                fmt.u(n.commit_index)
+            ]
+        );
+    }
+    _ = sb.append_byte(']');
+}
+
+void write_services_json(mut StringBuilder* sb, cluster.ControlPlane* cp) {
+    _ = sb.append_byte('[');
+    cluster.ServiceInfo[] svcs = cp.services.items();
+    for (i, s in svcs) {
+        if (i > 0) _ = sb.append_byte(',');
+        _ = sb.append("{\"name\":");
+        write_json_str(sb, s.name);
+        _ = sb.append(",\"version\":");
+        write_json_str(sb, s.version);
+        _ = sb.append(",\"prev_version\":");
+        write_json_str(sb, s.prev_version);
+        _ = sb.append(",\"canary_version\":");
+        write_json_str(sb, s.canary_version);
+        _ = fmt.write(
+            sb,
+            ",\"canary_pct\":{},\"replicas\":{}}}",
+            [fmt.u(s.canary_pct as u64), fmt.u(s.replicas as u64)]
+        );
+    }
+    _ = sb.append_byte(']');
+}
+
+void write_shards_json(mut StringBuilder* sb, cluster.ControlPlane* cp) {
+    _ = sb.append_byte('[');
+    cluster.ShardInfo[] ss = cp.shards.items();
+    for (i, sh in ss) {
+        if (i > 0) _ = sb.append_byte(',');
+        _ = fmt.write(sb, "{{\"id\":{},\"leader_id\":{},\"replicas\":[", [
+            fmt.u(sh.id as u64),
+            fmt.u(sh.leader_id as u64)
+        ]);
+        for (r in 0..sh.replica_count) {
+            if (r > 0) _ = sb.append_byte(',');
+            _ = fmt.write(sb, "{}", [fmt.u(sh.replicas[r] as u64)]);
+        }
+        _ = sb.append("]}");
+    }
+    _ = sb.append_byte(']');
+}
+
+void write_audit_json(mut StringBuilder* sb, cluster.ControlPlane* cp) {
+    _ = sb.append_byte('[');
+    cluster.AuditEntry[] entries = cp.audit.items();
+    for (i, a in entries) {
+        if (i > 0) _ = sb.append_byte(',');
+        _ = fmt.write(sb, "{{\"timestamp_ms\":{},\"actor\":", [fmt.u(a.timestamp_ms)]);
+        write_json_str(sb, a.actor);
+        _ = sb.append(",\"action\":");
+        write_json_str(sb, a.action);
+        _ = sb.append(",\"target\":");
+        write_json_str(sb, a.target);
+        _ = sb.append(",\"detail\":");
+        write_json_str(sb, a.detail);
+        _ = sb.append_byte('}');
+    }
+    _ = sb.append_byte(']');
+}
+
+/// Renders `/_admin/api/nodes` JSON.
+pub string render_nodes_json(cluster.ControlPlane* cp, mut Allocator alloc) {
+    mut StringBuilder sb = builder.create(alloc);
+    _ = sb.append("{\"nodes\":");
+    write_nodes_json(&mut sb, cp);
+    _ = sb.append_byte('}');
+    return sb.finish();
+}
+
+/// Renders `/_admin/api/services` JSON.
+pub string render_services_json(cluster.ControlPlane* cp, mut Allocator alloc) {
+    mut StringBuilder sb = builder.create(alloc);
+    _ = sb.append("{\"services\":");
+    write_services_json(&mut sb, cp);
+    _ = sb.append_byte('}');
+    return sb.finish();
+}
+
+/// Renders `/_admin/api/audit` JSON.
+pub string render_audit_json(cluster.ControlPlane* cp, mut Allocator alloc) {
+    mut StringBuilder sb = builder.create(alloc);
+    _ = sb.append("{\"audit\":");
+    write_audit_json(&mut sb, cp);
+    _ = sb.append_byte('}');
+    return sb.finish();
+}
+
+/// Renders `/_admin/api/logs` JSON from the node-local `obs.Metrics` structured log ring buffer.
+pub string render_logs_json(obs.Metrics* metrics, mut Allocator alloc) {
+    mut StringBuilder sb = builder.create(alloc);
+    _ = sb.append("{\"logs\":[");
+    usize count = metrics.log_count;
+    usize start = (metrics.log_head + obs.LOG_RING_CAP - count) % obs.LOG_RING_CAP;
+    for (i in 0..count) {
+        if (i > 0) _ = sb.append_byte(',');
+        obs.LogEntry e = metrics.logs[(start + i) % obs.LOG_RING_CAP];
+        _ = fmt.write(&mut sb, "{{\"timestamp_ms\":{},\"level\":", [fmt.u(e.timestamp_ms)]);
+        write_json_str(&mut sb, obs.level_name(e.level));
+        _ = sb.append(",\"route\":");
+        write_json_str(&mut sb, e.route);
+        _ = sb.append(",\"request_id\":");
+        write_json_str(&mut sb, e.request_id);
+        _ = sb.append(",\"message\":");
+        write_json_str(&mut sb, e.message);
+        _ = sb.append_byte('}');
+    }
+    _ = sb.append("]}");
+    return sb.finish();
+}
+
+/// Renders `/_admin/api/logs/stream` as Server-Sent Events (`text/event-stream`) from the
+/// node-local `obs.Metrics` structured log ring buffer.
+pub string render_logs_sse(obs.Metrics* metrics, mut Allocator alloc) {
+    mut StringBuilder sb = builder.create(alloc);
+    usize count = metrics.log_count;
+    if (count == 0) {
+        _ = sb.append(": no logs\n\n");
+        return sb.finish();
+    }
+    usize start = (metrics.log_head + obs.LOG_RING_CAP - count) % obs.LOG_RING_CAP;
+    for (i in 0..count) {
+        obs.LogEntry e = metrics.logs[(start + i) % obs.LOG_RING_CAP];
+        _ = sb.append("event: log\ndata: ");
+        _ = fmt.write(&mut sb, "{{\"timestamp_ms\":{},\"level\":", [fmt.u(e.timestamp_ms)]);
+        write_json_str(&mut sb, obs.level_name(e.level));
+        _ = sb.append(",\"route\":");
+        write_json_str(&mut sb, e.route);
+        _ = sb.append(",\"request_id\":");
+        write_json_str(&mut sb, e.request_id);
+        _ = sb.append(",\"message\":");
+        write_json_str(&mut sb, e.message);
+        _ = sb.append("}\n\n");
+    }
+    return sb.finish();
+}
+
+/// Renders `/_admin/api/cluster` JSON combining cluster topology, services, shards, and metrics.
+pub string render_cluster_json(cluster.ControlPlane* cp, obs.Metrics* metrics, mut Allocator alloc) {
+    mut StringBuilder sb = builder.create(alloc);
+    _ = fmt.write(&mut sb, "{{\"node_count\":{},\"service_count\":{},\"shard_count\":{},\"nodes\":", [
+        fmt.u(cp.nodes.len() as u64),
+        fmt.u(cp.services.len() as u64),
+        fmt.u(cp.shards.len() as u64)
+    ]);
+    write_nodes_json(&mut sb, cp);
+    _ = sb.append(",\"services\":");
+    write_services_json(&mut sb, cp);
+    _ = sb.append(",\"shards\":");
+    write_shards_json(&mut sb, cp);
+    _ = sb.append(",\"stats\":");
+    _ = sb.append(metrics.render_json(alloc));
+    _ = sb.append_byte('}');
+    return sb.finish();
+}
+
+// ===== HTML Shell & Graphical Cluster Map SVG =====
+
+void write_html_escaped(mut StringBuilder* sb, string s) {
+    for (ch in s) {
+        if (ch == '&') { _ = sb.append("&amp;"); }
+        else if (ch == '<') { _ = sb.append("&lt;"); }
+        else if (ch == '>') { _ = sb.append("&gt;"); }
+        else if (ch == '"') { _ = sb.append("&quot;"); }
+        else { _ = sb.append_byte(ch); }
+    }
+}
+
+void write_page_header(mut StringBuilder* sb, string title, string active_tab) {
+    _ = sb.append("<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>");
+    write_html_escaped(sb, title);
+    _ = sb.append(" - Vex Cluster Admin</title><style>");
+    _ = sb.append("body{font-family:system-ui,-apple-system,sans-serif;max-width:1100px;margin:1.5rem auto;padding:0 1.25rem;background:#0b1220;color:#e2e8f0}");
+    _ = sb.append("nav{display:flex;gap:.75rem;flex-wrap:wrap;margin:1rem 0 1.5rem;border-bottom:1px solid #1e293b;padding-bottom:.75rem}");
+    _ = sb.append("nav a{color:#94a3b8;text-decoration:none;padding:.35rem .7rem;border-radius:6px;font-weight:500}");
+    _ = sb.append("nav a.active,nav a:hover{background:#1e293b;color:#38bdf8}");
+    _ = sb.append(".grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:1rem;margin:1rem 0}");
+    _ = sb.append(".card{background:#111c33;border:1px solid #1e293b;padding:1rem;border-radius:10px}");
+    _ = sb.append(".num{font-size:1.75rem;font-weight:700;color:#f8fafc;margin-top:.25rem}");
+    _ = sb.append("table{width:100%;border-collapse:collapse;margin:1rem 0;background:#111c33;border-radius:8px;overflow:hidden}");
+    _ = sb.append("th,td{text-align:left;padding:.6rem .75rem;border-bottom:1px solid #1e293b;font-size:.92rem}");
+    _ = sb.append("th{color:#94a3b8;font-weight:600;background:#0f172a}");
+    _ = sb.append(".badge{display:inline-block;padding:.15rem .5rem;border-radius:999px;font-size:.75rem;font-weight:600}");
+    _ = sb.append(".ok{background:#064e3b;color:#6ee7b7}.warn{background:#78350f;color:#fcd34d}.err{background:#7f1d1d;color:#fca5a5}");
+    _ = sb.append(".bar{height:8px;background:#1e293b;border-radius:4px;overflow:hidden;min-width:100px}");
+    _ = sb.append(".bar>span{display:block;height:100%;background:#38bdf8}");
+    _ = sb.append(".svg-wrap{background:#0f172a;border:1px solid #1e293b;border-radius:10px;padding:1rem;margin:1rem 0;text-align:center}");
+    _ = sb.append("</style></head><body><h1>Vex Cluster Admin</h1><nav>");
+    write_nav_link(sb, "/_admin", "Overview", active_tab == "overview");
+    write_nav_link(sb, "/_admin/map", "Cluster Map", active_tab == "map");
+    write_nav_link(sb, "/_admin/nodes", "Nodes", active_tab == "nodes");
+    write_nav_link(sb, "/_admin/services", "Services", active_tab == "services");
+    write_nav_link(sb, "/_admin/data", "Data & Raft", active_tab == "data");
+    write_nav_link(sb, "/_admin/audit", "Audit & Logs", active_tab == "audit");
+    _ = sb.append("</nav>");
+}
+
+void write_nav_link(mut StringBuilder* sb, string href, string label, bool active) {
+    if (active) {
+        _ = fmt.write(sb, "<a class=\"active\" href=\"{}\">{}</a>", [fmt.s(href), fmt.s(label)]);
+    } else {
+        _ = fmt.write(sb, "<a href=\"{}\">{}</a>", [fmt.s(href), fmt.s(label)]);
+    }
+}
+
+void write_page_footer(mut StringBuilder* sb) {
+    _ = sb.append("<p style=\"margin-top:2rem;color:#64748b;font-size:.85rem\">APIs: ");
+    _ = sb.append("<a style=\"color:#38bdf8\" href=\"/_admin/api/cluster\">/api/cluster</a> · ");
+    _ = sb.append("<a style=\"color:#38bdf8\" href=\"/_admin/api/nodes\">/api/nodes</a> · ");
+    _ = sb.append("<a style=\"color:#38bdf8\" href=\"/_admin/api/services\">/api/services</a> · ");
+    _ = sb.append("<a style=\"color:#38bdf8\" href=\"/_admin/api/audit\">/api/audit</a> · ");
+    _ = sb.append("<a style=\"color:#38bdf8\" href=\"/_admin/metrics\">/metrics</a></p></body></html>");
+}
+
+bool is_any_leader(cluster.ControlPlane* cp, u32 node_id) {
+    for (sh in cp.shards.items()) {
+        if (sh.leader_id == node_id) return true;
+    }
+    // If no shards registered yet, treat the node with highest commit_index (or node 1) as leader.
+    if (cp.shards.len() == 0 && cp.nodes.len() > 0 && cp.nodes.items()[0].id == node_id) {
+        return true;
+    }
+    return false;
+}
+
+u64 max_commit_index(cluster.ControlPlane* cp) {
+    mut u64 best = 0;
+    for (n in cp.nodes.items()) {
+        if (n.commit_index > best) best = n.commit_index;
+    }
+    return best;
+}
+
+string lag_edge_color(u64 lag) {
+    if (lag == 0) return "#22c55e";
+    if (lag <= 2) return "#f59e0b";
+    return "#ef4444";
+}
+
+/// Renders the graphical Cluster Map SVG: nodes arranged in a ring with CPU/mem rings,
+/// leader badges, and Raft replication edges colored by commit lag.
+pub string render_cluster_map_svg(cluster.ControlPlane* cp, mut Allocator alloc) {
+    mut StringBuilder sb = builder.create(alloc);
+    cluster.NodeInfo[] ns = cp.nodes.items();
+    usize count = ns.len;
+
+    _ = sb.append("<svg class=\"cluster-map\" viewBox=\"0 0 640 340\" width=\"640\" height=\"340\" xmlns=\"http://www.w3.org/2000/svg\">");
+    _ = sb.append("<rect width=\"640\" height=\"340\" rx=\"10\" fill=\"#0f172a\"/>");
+
+    if (count == 0) {
+        _ = sb.append("<text x=\"320\" y=\"170\" text-anchor=\"middle\" fill=\"#94a3b8\" font-size=\"14\">No cluster nodes registered</text></svg>");
+        return sb.finish();
+    }
+
+    // Compute node positions on a circle centered at (320, 170), radius 110.
+    mut f64[32] xs;
+    mut f64[32] ys;
+    usize capped = if_min(count, 32);
+    for (i in 0..capped) {
+        if (capped == 1) {
+            xs[i] = 320.0;
+            ys[i] = 170.0;
+        } else {
+            f64 angle = ((i as f64) * 6.283185307179586 / (capped as f64)) - 1.5707963267948966;
+            xs[i] = 320.0 + 115.0 * math.cos_f64(angle);
+            ys[i] = 170.0 + 105.0 * math.sin_f64(angle);
+        }
+    }
+
+    u64 max_ci = max_commit_index(cp);
+
+    // Draw Raft replication edges from leader(s) to followers, colored by commit lag.
+    for (i in 0..capped) {
+        if (!is_any_leader(cp, ns[i].id)) continue;
+        for (k in 0..capped) {
+            if (i == k) continue;
+            u64 lag = if_sub(max_ci, ns[k].commit_index);
+            string color = lag_edge_color(lag);
+            _ = fmt.write(
+                &mut sb,
+                "<line class=\"raft-edge\" x1=\"{:.0}\" y1=\"{:.0}\" x2=\"{:.0}\" y2=\"{:.0}\" stroke=\"{}\" stroke-width=\"2.5\" stroke-dasharray=\"6 3\" data-lag=\"{}\"/>",
+                [
+                    fmt.f(xs[i]), fmt.f(ys[i]),
+                    fmt.f(xs[k]), fmt.f(ys[k]),
+                    fmt.s(color), fmt.u(lag)
+                ]
+            );
+        }
+    }
+
+    // Draw each node circle with outer CPU ring (r=38, circ~239) and inner Mem ring (r=31, circ~195).
+    for (i in 0..capped) {
+        cluster.NodeInfo n = ns[i];
+        f64 cx = xs[i];
+        f64 cy = ys[i];
+        f64 cpu_dash = ((n.cpu_pct as f64) / 100.0) * 238.76;
+        mut f64 mem_ratio = (n.mem_mb as f64) / 2048.0;
+        if (mem_ratio > 1.0) mem_ratio = 1.0;
+        f64 mem_dash = mem_ratio * 194.78;
+
+        string fill = status_fill(n.status);
+        _ = fmt.write(&mut sb, "<g class=\"cluster-node\" data-node-id=\"{}\">", [fmt.u(n.id as u64)]);
+        // Background tracks
+        _ = fmt.write(&mut sb, "<circle cx=\"{:.0}\" cy=\"{:.0}\" r=\"38\" fill=\"none\" stroke=\"#1e293b\" stroke-width=\"5\"/>", [fmt.f(cx), fmt.f(cy)]);
+        // CPU ring
+        _ = fmt.write(&mut sb, "<circle class=\"cpu-ring\" cx=\"{:.0}\" cy=\"{:.0}\" r=\"38\" fill=\"none\" stroke=\"#38bdf8\" stroke-width=\"5\" stroke-dasharray=\"{:.1} 239\"/>", [fmt.f(cx), fmt.f(cy), fmt.f(cpu_dash)]);
+        // Mem ring
+        _ = fmt.write(&mut sb, "<circle class=\"mem-ring\" cx=\"{:.0}\" cy=\"{:.0}\" r=\"31\" fill=\"none\" stroke=\"#a855f7\" stroke-width=\"4\" stroke-dasharray=\"{:.1} 195\"/>", [fmt.f(cx), fmt.f(cy), fmt.f(mem_dash)]);
+        // Core node circle
+        _ = fmt.write(&mut sb, "<circle cx=\"{:.0}\" cy=\"{:.0}\" r=\"25\" fill=\"{}\" stroke=\"#334155\" stroke-width=\"2\"/>", [fmt.f(cx), fmt.f(cy), fmt.s(fill)]);
+        _ = fmt.write(&mut sb, "<text x=\"{:.0}\" y=\"{:.0}\" text-anchor=\"middle\" fill=\"#f8fafc\" font-size=\"12\" font-weight=\"700\">N{}</text>", [fmt.f(cx), fmt.f(cy + 4.0), fmt.u(n.id as u64)]);
+
+        // Leader badge
+        if (is_any_leader(cp, n.id)) {
+            _ = fmt.write(
+                &mut sb,
+                "<rect class=\"leader-badge\" x=\"{:.0}\" y=\"{:.0}\" width=\"46\" height=\"16\" rx=\"8\" fill=\"#f59e0b\"/>",
+                [fmt.f(cx - 23.0), fmt.f(cy - 54.0)]
+            );
+            _ = fmt.write(
+                &mut sb,
+                "<text x=\"{:.0}\" y=\"{:.0}\" text-anchor=\"middle\" fill=\"#0b1220\" font-size=\"10\" font-weight=\"700\">LEADER</text>",
+                [fmt.f(cx), fmt.f(cy - 43.0)]
+            );
+        }
+
+        // Caption below node
+        _ = fmt.write(
+            &mut sb,
+            "<text x=\"{:.0}\" y=\"{:.0}\" text-anchor=\"middle\" fill=\"#94a3b8\" font-size=\"10\">CPU {}% · {}MB</text>",
+            [fmt.f(cx), fmt.f(cy + 54.0), fmt.u(n.cpu_pct as u64), fmt.u(n.mem_mb as u64)]
+        );
+        _ = sb.append("</g>");
+    }
+
+    _ = sb.append("</svg>");
+    return sb.finish();
+}
+
+usize if_min(usize a, usize b) {
+    if (a < b) return a;
+    return b;
+}
+
+u64 if_sub(u64 a, u64 b) {
+    if (a > b) return a - b;
+    return 0;
+}
+
+string status_fill(cluster.NodeStatus s) {
+    match (s) {
+        cluster.NodeStatus.Active => return "#1e293b";
+        cluster.NodeStatus.Draining => return "#78350f";
+        cluster.NodeStatus.Cordoned => return "#7f1d1d";
+    }
+}
+
+void write_shard_matrix(mut StringBuilder* sb, cluster.ControlPlane* cp) {
+    _ = sb.append("<h2>Shard Replica Placement Matrix</h2><table class=\"shard-matrix\"><thead><tr><th>Shard</th>");
+    cluster.NodeInfo[] ns = cp.nodes.items();
+    for (n in ns) {
+        _ = fmt.write(sb, "<th>Node {}</th>", [fmt.u(n.id as u64)]);
+    }
+    _ = sb.append("</tr></thead><tbody>");
+    for (sh in cp.shards.items()) {
+        _ = fmt.write(sb, "<tr><td>Shard {}</td>", [fmt.u(sh.id as u64)]);
+        for (n in ns) {
+            if (sh.leader_id == n.id) {
+                _ = sb.append("<td><span class=\"badge warn\">Leader</span></td>");
+            } else {
+                mut bool has = false;
+                for (r in 0..sh.replica_count) {
+                    if (sh.replicas[r] == n.id) {
+                        has = true;
+                        break;
+                    }
+                }
+                if (has) {
+                    _ = sb.append("<td><span class=\"badge ok\">Replica</span></td>");
+                } else {
+                    _ = sb.append("<td>-</td>");
+                }
+            }
+        }
+        _ = sb.append("</tr>");
+    }
+    _ = sb.append("</tbody></table>");
+}
+
+// ===== Dashboard Views =====
+
+/// Renders `/_admin` Overview HTML with cluster summary cards, inline Cluster Map SVG, and shard matrix.
+pub string render_overview_html(cluster.ControlPlane* cp, obs.Metrics* metrics, mut Allocator alloc) {
+    mut StringBuilder sb = builder.create(alloc);
+    write_page_header(&mut sb, "Overview", "overview");
+    _ = sb.append("<div class=\"grid\">");
+    _ = fmt.write(&mut sb, "<div class=\"card\"><div>Nodes</div><div class=\"num\">{}</div></div>", [fmt.u(cp.nodes.len() as u64)]);
+    _ = fmt.write(&mut sb, "<div class=\"card\"><div>Services</div><div class=\"num\">{}</div></div>", [fmt.u(cp.services.len() as u64)]);
+    _ = fmt.write(&mut sb, "<div class=\"card\"><div>Shards</div><div class=\"num\">{}</div></div>", [fmt.u(cp.shards.len() as u64)]);
+    _ = fmt.write(&mut sb, "<div class=\"card\"><div>Requests</div><div class=\"num\">{}</div></div>", [fmt.u(metrics.total_requests)]);
+    _ = fmt.write(&mut sb, "<div class=\"card\"><div>5xx Errors</div><div class=\"num\">{}</div></div>", [fmt.u(metrics.status_5xx)]);
+    _ = sb.append("</div><h2>Cluster Map</h2><div class=\"svg-wrap\">");
+    _ = sb.append(render_cluster_map_svg(cp, alloc));
+    _ = sb.append("</div>");
+    write_shard_matrix(&mut sb, cp);
+    write_page_footer(&mut sb);
+    return sb.finish();
+}
+
+/// Renders `/_admin/map` dedicated Cluster Map & shard matrix view.
+pub string render_map_html(cluster.ControlPlane* cp, mut Allocator alloc) {
+    mut StringBuilder sb = builder.create(alloc);
+    write_page_header(&mut sb, "Cluster Map", "map");
+    _ = sb.append("<div class=\"svg-wrap\">");
+    _ = sb.append(render_cluster_map_svg(cp, alloc));
+    _ = sb.append("</div>");
+    write_shard_matrix(&mut sb, cp);
+    write_page_footer(&mut sb);
+    return sb.finish();
+}
+
+/// Renders `/_admin/nodes` hardware & Raft status table.
+pub string render_nodes_html(cluster.ControlPlane* cp, mut Allocator alloc) {
+    mut StringBuilder sb = builder.create(alloc);
+    write_page_header(&mut sb, "Nodes", "nodes");
+    _ = sb.append("<h2>Cluster Nodes</h2><table><thead><tr><th>ID</th><th>Address</th><th>Status</th><th>CPU</th><th>Memory</th><th>Raft Term</th><th>Commit Index</th></tr></thead><tbody>");
+    for (n in cp.nodes.items()) {
+        string cls = if_node_cls(n.status);
+        _ = fmt.write(&mut sb, "<tr><td>{}</td><td>", [fmt.u(n.id as u64)]);
+        write_html_escaped(&mut sb, n.addr);
+        _ = fmt.write(
+            &mut sb,
+            "</td><td><span class=\"badge {}\">{}</span></td><td>{}%</td><td>{} MB</td><td>{}</td><td>{}</td></tr>",
+            [
+                fmt.s(cls),
+                fmt.s(cluster.node_status_name(n.status)),
+                fmt.u(n.cpu_pct as u64),
+                fmt.u(n.mem_mb as u64),
+                fmt.u(n.raft_term),
+                fmt.u(n.commit_index)
+            ]
+        );
+    }
+    _ = sb.append("</tbody></table>");
+    write_page_footer(&mut sb);
+    return sb.finish();
+}
+
+string if_node_cls(cluster.NodeStatus s) {
+    match (s) {
+        cluster.NodeStatus.Active => return "ok";
+        cluster.NodeStatus.Draining => return "warn";
+        cluster.NodeStatus.Cordoned => return "err";
+    }
+}
+
+/// Renders `/_admin/services` with version, canary rollout progress bar, and replica counts.
+pub string render_services_html(cluster.ControlPlane* cp, mut Allocator alloc) {
+    mut StringBuilder sb = builder.create(alloc);
+    write_page_header(&mut sb, "Services", "services");
+    _ = sb.append("<h2>Deployed Services</h2><table><thead><tr><th>Service</th><th>Version</th><th>Canary Rollout</th><th>Replicas</th></tr></thead><tbody>");
+    for (s in cp.services.items()) {
+        _ = sb.append("<tr><td>");
+        write_html_escaped(&mut sb, s.name);
+        _ = sb.append("</td><td>");
+        write_html_escaped(&mut sb, s.version);
+        _ = sb.append("</td><td>");
+        if (s.canary_pct > 0) {
+            write_html_escaped(&mut sb, s.canary_version);
+            _ = fmt.write(
+                &mut sb,
+                " ({}%) <div class=\"bar\"><span style=\"width:{}%\"></span></div>",
+                [fmt.u(s.canary_pct as u64), fmt.u(s.canary_pct as u64)]
+            );
+        } else {
+            _ = sb.append("stable");
+        }
+        _ = fmt.write(&mut sb, "</td><td>{}</td></tr>", [fmt.u(s.replicas as u64)]);
+    }
+    _ = sb.append("</tbody></table>");
+    write_page_footer(&mut sb);
+    return sb.finish();
+}
+
+/// Renders `/_admin/data` Raft & shard health view.
+pub string render_data_html(cluster.ControlPlane* cp, obs.Metrics* metrics, mut Allocator alloc) {
+    mut StringBuilder sb = builder.create(alloc);
+    write_page_header(&mut sb, "Data & Raft", "data");
+    _ = sb.append("<div class=\"grid\">");
+    _ = fmt.write(&mut sb, "<div class=\"card\"><div>Shards</div><div class=\"num\">{}</div></div>", [fmt.u(cp.shards.len() as u64)]);
+    _ = fmt.write(&mut sb, "<div class=\"card\"><div>Max Commit Index</div><div class=\"num\">{}</div></div>", [fmt.u(max_commit_index(cp))]);
+    _ = fmt.write(&mut sb, "<div class=\"card\"><div>Tx Conflicts</div><div class=\"num\">{}</div></div>", [fmt.u(metrics.tx_conflicts)]);
+    _ = sb.append("</div>");
+    write_shard_matrix(&mut sb, cp);
+    write_page_footer(&mut sb);
+    return sb.finish();
+}
+
+/// Renders `/_admin/audit` showing control-plane audit entries and recent structured logs.
+pub string render_audit_html(cluster.ControlPlane* cp, obs.Metrics* metrics, mut Allocator alloc) {
+    mut StringBuilder sb = builder.create(alloc);
+    write_page_header(&mut sb, "Audit & Logs", "audit");
+    _ = sb.append("<h2>Audit Log</h2><table><thead><tr><th>Timestamp</th><th>Actor</th><th>Action</th><th>Target</th><th>Detail</th></tr></thead><tbody>");
+    for (a in cp.audit.items()) {
+        _ = fmt.write(&mut sb, "<tr><td>{}</td><td>", [fmt.u(a.timestamp_ms)]);
+        write_html_escaped(&mut sb, a.actor);
+        _ = sb.append("</td><td>");
+        write_html_escaped(&mut sb, a.action);
+        _ = sb.append("</td><td>");
+        write_html_escaped(&mut sb, a.target);
+        _ = sb.append("</td><td>");
+        write_html_escaped(&mut sb, a.detail);
+        _ = sb.append("</td></tr>");
+    }
+    _ = sb.append("</tbody></table><h2>Structured Logs</h2><table><thead><tr><th>Time</th><th>Level</th><th>Route</th><th>Message</th></tr></thead><tbody>");
+    usize count = metrics.log_count;
+    usize start = (metrics.log_head + obs.LOG_RING_CAP - count) % obs.LOG_RING_CAP;
+    for (i in 0..count) {
+        obs.LogEntry e = metrics.logs[(start + i) % obs.LOG_RING_CAP];
+        _ = fmt.write(&mut sb, "<tr><td>{}</td><td>{}</td><td>", [fmt.u(e.timestamp_ms), fmt.s(obs.level_name(e.level))]);
+        write_html_escaped(&mut sb, e.route);
+        _ = sb.append("</td><td>");
+        write_html_escaped(&mut sb, e.message);
+        _ = sb.append("</td></tr>");
+    }
+    _ = sb.append("</tbody></table>");
+    write_page_footer(&mut sb);
+    return sb.finish();
+}
+
+// ===== Action Dispatcher (`POST /_admin/api/action`) =====
+
+/// JSON request payload accepted by `POST /_admin/api/action`.
+pub struct ActionRequest {
+    pub string action;
+    pub string actor;
+    pub u32 node_id;
+    pub string service;
+    pub string version;
+    pub u8 canary_pct;
+    pub u32 replicas;
+    pub u32 shard_id;
+    pub u32 leader_id;
+}
+
+/// Executes a control-plane action from JSON `body` (`drain`, `cordon`, `activate`, `remove`,
+/// `deploy`, `canary`, `rollback`, `leader_transfer`) and returns a JSON `web.Resp`.
+pub web.Resp dispatch_action(
+    string body,
+    mut cluster.ControlPlane* cp,
+    mut Allocator alloc
+) {
+    j.Value doc = j.parse(alloc, body) catch {
+        return web.json("{\"ok\":false,\"error\":\"invalid_json\"}").with_status(400);
+    };
+    mut ActionRequest req;
+    j.decode<ActionRequest>(&doc, &mut req, alloc) catch {
+        return web.json("{\"ok\":false,\"error\":\"invalid_action_payload\"}").with_status(400);
+    };
+    string actor = if_non_empty(req.actor, "admin");
+
+    mut Status<cluster.ClusterError> st = Status.Ok;
+    if (req.action == "drain") {
+        st = cp.drain_node(req.node_id, actor);
+    } else if (req.action == "cordon") {
+        st = cp.cordon_node(req.node_id, actor);
+    } else if (req.action == "activate") {
+        st = cp.activate_node(req.node_id, actor);
+    } else if (req.action == "remove") {
+        st = cp.remove_node(req.node_id, actor);
+    } else if (req.action == "deploy") {
+        u32 reps = if_nonzero(req.replicas, 1);
+        st = cp.register_service(req.service, req.version, reps, actor);
+    } else if (req.action == "canary") {
+        st = cp.set_canary(req.service, req.version, req.canary_pct, actor);
+    } else if (req.action == "rollback") {
+        st = cp.rollback_service(req.service, actor);
+    } else if (req.action == "leader_transfer") {
+        st = cp.move_shard_leader(req.shard_id, req.leader_id, actor);
+    } else {
+        return web.json("{\"ok\":false,\"error\":\"unknown_action\"}").with_status(400);
+    }
+
+    if (st.is_err()) {
+        cluster.ClusterError e = st.unwrap_err();
+        if (e == cluster.ClusterError.NotFound) {
+            return web.json("{\"ok\":false,\"error\":\"not_found\"}").with_status(404);
+        }
+        return web.json("{\"ok\":false,\"error\":\"invalid_state\"}").with_status(400);
+    }
+    return web.json("{\"ok\":true}");
+}
+
+string if_non_empty(string s, string fallback) {
+    if (s.len > 0) return s;
+    return fallback;
+}
+
+u32 if_nonzero(u32 v, u32 fallback) {
+    if (v > 0) return v;
+    return fallback;
+}
+
+/// JSON request payload accepted by `POST /_admin/api/deploy`.
+pub struct DeployRequest {
+    pub string service;
+    pub string version;
+    pub string sha256;
+    pub u8 canary_pct;
+    pub u32 replicas;
+    pub string actor;
+}
+
+/// Registers a service release (or canary rollout) from a JSON deploy payload (`service`,
+/// `version`, `sha256`, `canary_pct`) in `cp` and logs an audit entry with the artifact digest.
+pub web.Resp dispatch_deploy(
+    string body,
+    mut cluster.ControlPlane* cp,
+    mut Allocator alloc
+) {
+    j.Value doc = j.parse(alloc, body) catch {
+        return web.json("{\"ok\":false,\"error\":\"invalid_json\"}").with_status(400);
+    };
+    mut DeployRequest req;
+    j.decode<DeployRequest>(&doc, &mut req, alloc) catch {
+        return web.json("{\"ok\":false,\"error\":\"invalid_deploy_payload\"}").with_status(400);
+    };
+    if (req.service.len == 0) {
+        return web.json("{\"ok\":false,\"error\":\"missing_service\"}").with_status(400);
+    }
+    if (req.canary_pct > 100) {
+        return web.json("{\"ok\":false,\"error\":\"invalid_canary_pct\"}").with_status(400);
+    }
+
+    mut string ver = req.version;
+    if (ver.len == 0) {
+        if (req.sha256.len >= 12) {
+            ver = str.slice(req.sha256, 0, 12);
+        } else if (req.sha256.len > 0) {
+            ver = req.sha256;
+        } else {
+            ver = "latest";
+        }
+    }
+    string actor = if_non_empty(req.actor, "vex-cli");
+    u32 reps = if_nonzero(req.replicas, 1);
+
+    if (req.canary_pct > 0) {
+        Status<cluster.ClusterError> st = cp.set_canary(req.service, ver, req.canary_pct, actor);
+        if (st.is_err()) {
+            if (st.unwrap_err() == cluster.ClusterError.NotFound) {
+                Status<cluster.ClusterError> reg = cp.register_service(req.service, ver, reps, actor);
+                if (reg.is_err()) {
+                    return web.json("{\"ok\":false,\"error\":\"register_failed\"}").with_status(500);
+                }
+                Status<cluster.ClusterError> c2 = cp.set_canary(req.service, ver, req.canary_pct, actor);
+                if (c2.is_err()) {
+                    return web.json("{\"ok\":false,\"error\":\"canary_failed\"}").with_status(400);
+                }
+            } else {
+                return web.json("{\"ok\":false,\"error\":\"canary_failed\"}").with_status(400);
+            }
+        }
+    } else {
+        Status<cluster.ClusterError> reg = cp.register_service(req.service, ver, reps, actor);
+        if (reg.is_err()) {
+            return web.json("{\"ok\":false,\"error\":\"deploy_failed\"}").with_status(500);
+        }
+    }
+
+    mut StringBuilder detail_sb = builder.create(alloc);
+    _ = fmt.write(
+        &mut detail_sb,
+        "version={} sha256={} canary_pct={}",
+        [fmt.s(ver), fmt.s(req.sha256), fmt.u(req.canary_pct as u64)]
+    );
+    cp.record_audit(actor, "deploy_artifact", req.service, detail_sb.view());
+
+    mut StringBuilder out = builder.create(alloc);
+    _ = out.append("{\"ok\":true,\"service\":");
+    write_json_str(&mut out, req.service);
+    _ = out.append(",\"version\":");
+    write_json_str(&mut out, ver);
+    _ = out.append(",\"sha256\":");
+    write_json_str(&mut out, req.sha256);
+    _ = fmt.write(
+        &mut out,
+        ",\"canary_pct\":{},\"replicas\":{}}}",
+        [fmt.u(req.canary_pct as u64), fmt.u(reps as u64)]
+    );
+    return web.json(out.finish());
+}
+
+/// Unified router for all `/_admin*` endpoints (HTML views, JSON APIs, SSE log stream,
+/// Prometheus metrics, `POST /_admin/api/deploy`, and `POST /_admin/api/action`).
+pub web.Resp handle_admin(
+    http.Method method,
+    string target,
+    string body,
+    mut cluster.ControlPlane* cp,
+    obs.Metrics* metrics,
+    mut Allocator alloc
+) {
+    string path = strip_query(target);
+    if (method == http.Method.Post && path == "/_admin/api/action") {
+        return dispatch_action(body, cp, alloc);
+    }
+    if (method == http.Method.Post && path == "/_admin/api/deploy") {
+        return dispatch_deploy(body, cp, alloc);
+    }
+    if (method != http.Method.Get) {
+        return web.status(405);
+    }
+    if (path == "/_admin" || path == "/_admin/") {
+        return web.html(render_overview_html(cp, metrics, alloc));
+    }
+    if (path == "/_admin/map") {
+        return web.html(render_map_html(cp, alloc));
+    }
+    if (path == "/_admin/nodes") {
+        return web.html(render_nodes_html(cp, alloc));
+    }
+    if (path == "/_admin/services") {
+        return web.html(render_services_html(cp, alloc));
+    }
+    if (path == "/_admin/data") {
+        return web.html(render_data_html(cp, metrics, alloc));
+    }
+    if (path == "/_admin/audit") {
+        return web.html(render_audit_html(cp, metrics, alloc));
+    }
+    if (path == "/_admin/metrics") {
+        return web.Resp {
+            status: 200,
+            content_type: "text/plain; version=0.0.4; charset=utf-8",
+            body: metrics.render_prometheus(alloc),
+        };
+    }
+    if (path == "/_admin/api/stats") {
+        return web.json(metrics.render_json(alloc));
+    }
+    if (path == "/_admin/api/cluster") {
+        return web.json(render_cluster_json(cp, metrics, alloc));
+    }
+    if (path == "/_admin/api/nodes") {
+        return web.json(render_nodes_json(cp, alloc));
+    }
+    if (path == "/_admin/api/services") {
+        return web.json(render_services_json(cp, alloc));
+    }
+    if (path == "/_admin/api/audit") {
+        return web.json(render_audit_json(cp, alloc));
+    }
+    if (path == "/_admin/api/logs") {
+        return web.json(render_logs_json(metrics, alloc));
+    }
+    if (path == "/_admin/api/logs/stream") {
+        mut web.Resp r = web.Resp {
+            status: 200,
+            content_type: "text/event-stream; charset=utf-8",
+            body: render_logs_sse(metrics, alloc),
+        };
+        r = r.with_header("Cache-Control", "no-cache");
+        return r;
+    }
+    return web.status(404);
+}
+
+string strip_query(string target) {
+    Option<usize> q = str.find_byte(target, '?');
+    if (q.is_none()) return target;
+    return str.slice(target, 0, q.unwrap());
+}
+
+// ===== Tests =====
+
+cluster.ControlPlane sample_cluster() {
+    mut cluster.ControlPlane cp = cluster.ControlPlane.create(ctx.allocator);
+    cp.upsert_node(cluster.NodeInfo {
+        id: 1, addr: "10.0.0.1:8080", status: cluster.NodeStatus.Active,
+        cpu_pct: 28, mem_mb: 512, raft_term: 5, commit_index: 100,
+    });
+    cp.upsert_node(cluster.NodeInfo {
+        id: 2, addr: "10.0.0.2:8080", status: cluster.NodeStatus.Active,
+        cpu_pct: 64, mem_mb: 1024, raft_term: 5, commit_index: 99,
+    });
+    cp.upsert_node(cluster.NodeInfo {
+        id: 3, addr: "10.0.0.3:8080", status: cluster.NodeStatus.Active,
+        cpu_pct: 15, mem_mb: 384, raft_term: 5, commit_index: 95,
+    });
+    cp.register_service("todo", "v1.0", 3, "ci").unwrap();
+    cp.register_service("todo", "v1.1", 3, "ci").unwrap();
+    cp.set_canary("todo", "v1.2-rc1", 20, "ci").unwrap();
+    mut cluster.ShardInfo sh = cluster.ShardInfo { id: 0, leader_id: 1, replica_count: 3 };
+    sh.replicas[0] = 1;
+    sh.replicas[1] = 2;
+    sh.replicas[2] = 3;
+    cp.upsert_shard(sh);
+    return cp;
+}
+
+test "admin_ui renders Cluster Map SVG with CPU/mem rings, leader badge, and lag edges" {
+    mut cluster.ControlPlane cp = sample_cluster();
+    defer cp.destroy();
+    mut ArenaAllocator a = ArenaAllocator { child: ctx.allocator };
+    defer a.destroy();
+
+    string svg = render_cluster_map_svg(&cp, &mut a);
+    assert(str.contains(svg, "<svg class=\"cluster-map\""), "svg root");
+    assert(str.contains(svg, "class=\"cpu-ring\""), "cpu ring");
+    assert(str.contains(svg, "class=\"mem-ring\""), "mem ring");
+    assert(str.contains(svg, "class=\"leader-badge\""), "leader badge");
+    assert(str.contains(svg, "LEADER"), "leader text");
+    // Node 2 has lag=1 (amber #f59e0b), Node 3 has lag=5 (red #ef4444).
+    assert(str.contains(svg, "stroke=\"#f59e0b\""), "amber edge for small lag");
+    assert(str.contains(svg, "stroke=\"#ef4444\""), "red edge for high lag");
+}
+
+test "admin_ui serves HTML views and JSON APIs" {
+    mut cluster.ControlPlane cp = sample_cluster();
+    defer cp.destroy();
+    mut obs.Metrics m = obs.Metrics {};
+    m.record_request(200, 1200, 128, 512);
+    m.log(1700000000, obs.LogLevel.Info, "/api/todos", "req-1", "listed todos");
+
+    mut ArenaAllocator a = ArenaAllocator { child: ctx.allocator };
+    defer a.destroy();
+
+    web.Resp overview = handle_admin(http.Method.Get, "/_admin", "", &mut cp, &m, &mut a);
+    assert_eq(overview.status, 200 as u16);
+    assert(str.contains(overview.body, "Shard Replica Placement Matrix"), "shard matrix");
+    assert(str.contains(overview.body, "cluster-map"), "inline svg");
+
+    web.Resp svcs = handle_admin(http.Method.Get, "/_admin/services", "", &mut cp, &m, &mut a);
+    assert_eq(svcs.status, 200 as u16);
+    assert(str.contains(svcs.body, "v1.2-rc1"), "canary version");
+    assert(str.contains(svcs.body, "20%"), "canary progress");
+
+    web.Resp audit = handle_admin(http.Method.Get, "/_admin/audit", "", &mut cp, &m, &mut a);
+    assert_eq(audit.status, 200 as u16);
+    assert(str.contains(audit.body, "listed todos"), "structured log entry");
+
+    web.Resp api_cluster = handle_admin(http.Method.Get, "/_admin/api/cluster", "", &mut cp, &m, &mut a);
+    assert_eq(api_cluster.status, 200 as u16);
+    assert(str.contains(api_cluster.body, "\"node_count\":3"), "cluster json");
+
+    web.Resp api_nodes = handle_admin(http.Method.Get, "/_admin/api/nodes", "", &mut cp, &m, &mut a);
+    assert_eq(api_nodes.status, 200 as u16);
+    assert(str.contains(api_nodes.body, "10.0.0.1:8080"), "nodes json");
+
+    web.Resp api_services = handle_admin(http.Method.Get, "/_admin/api/services", "", &mut cp, &m, &mut a);
+    assert_eq(api_services.status, 200 as u16);
+    assert(str.contains(api_services.body, "\"canary_pct\":20"), "services json");
+
+    web.Resp api_audit = handle_admin(http.Method.Get, "/_admin/api/audit", "", &mut cp, &m, &mut a);
+    assert_eq(api_audit.status, 200 as u16);
+    assert(str.contains(api_audit.body, "set_canary"), "audit json");
+}
+
+test "admin_ui action dispatcher handles drain, cordon, rollback, and leader transfer" {
+    mut cluster.ControlPlane cp = sample_cluster();
+    defer cp.destroy();
+    mut obs.Metrics m = obs.Metrics {};
+    mut ArenaAllocator a = ArenaAllocator { child: ctx.allocator };
+    defer a.destroy();
+
+    web.Resp r1 = handle_admin(
+        http.Method.Post,
+        "/_admin/api/action",
+        "{\"action\":\"drain\",\"node_id\":2,\"actor\":\"alice\"}",
+        &mut cp,
+        &m,
+        &mut a
+    );
+    assert_eq(r1.status, 200 as u16);
+    assert_eq(cp.nodes.items()[1].status, cluster.NodeStatus.Draining);
+
+    web.Resp r2 = handle_admin(
+        http.Method.Post,
+        "/_admin/api/action",
+        "{\"action\":\"rollback\",\"service\":\"todo\",\"actor\":\"alice\"}",
+        &mut cp,
+        &m,
+        &mut a
+    );
+    assert_eq(r2.status, 200 as u16);
+    assert_eq(cp.services.items()[0].canary_pct, 0 as u8);
+
+    web.Resp r3 = handle_admin(
+        http.Method.Post,
+        "/_admin/api/action",
+        "{\"action\":\"leader_transfer\",\"shard_id\":0,\"leader_id\":3,\"actor\":\"alice\"}",
+        &mut cp,
+        &m,
+        &mut a
+    );
+    assert_eq(r3.status, 200 as u16);
+    assert_eq(cp.shards.items()[0].leader_id, 3 as u32);
+
+    web.Resp bad = handle_admin(
+        http.Method.Post,
+        "/_admin/api/action",
+        "{\"action\":\"unknown_op\"}",
+        &mut cp,
+        &m,
+        &mut a
+    );
+    assert_eq(bad.status, 400 as u16);
+}
+
+test "admin_ui serves SSE log stream and POST /_admin/api/deploy" {
+    mut cluster.ControlPlane cp = sample_cluster();
+    defer cp.destroy();
+    mut obs.Metrics m = obs.Metrics {};
+    m.log(1700000001, obs.LogLevel.Info, "/healthz", "req-9", "ok");
+
+    mut ArenaAllocator a = ArenaAllocator { child: ctx.allocator };
+    defer a.destroy();
+
+    web.Resp sse = handle_admin(http.Method.Get, "/_admin/api/logs/stream", "", &mut cp, &m, &mut a);
+    assert_eq(sse.status, 200 as u16);
+    assert(str.starts_with(sse.content_type, "text/event-stream"), "sse content type");
+    assert(str.contains(sse.body, "event: log\n"), "sse event header");
+    assert(str.contains(sse.body, "\"route\":\"/healthz\""), "sse payload");
+
+    web.Resp dep = handle_admin(
+        http.Method.Post,
+        "/_admin/api/deploy",
+        "{\"service\":\"billing\",\"version\":\"v2.0\",\"sha256\":\"deadbeefcafebabe\",\"canary_pct\":0,\"replicas\":2}",
+        &mut cp,
+        &m,
+        &mut a
+    );
+    assert_eq(dep.status, 200 as u16);
+    assert(str.contains(dep.body, "\"ok\":true"), "deploy ok");
+    assert(str.contains(dep.body, "\"sha256\":\"deadbeefcafebabe\""), "deploy sha256");
+
+    web.Resp can = handle_admin(
+        http.Method.Post,
+        "/_admin/api/deploy",
+        "{\"service\":\"billing\",\"version\":\"v2.1-rc1\",\"sha256\":\"0123456789abcdef\",\"canary_pct\":25}",
+        &mut cp,
+        &m,
+        &mut a
+    );
+    assert_eq(can.status, 200 as u16);
+    assert(str.contains(can.body, "\"canary_pct\":25"), "canary deploy");
+
+    web.Resp audit = handle_admin(http.Method.Get, "/_admin/api/audit", "", &mut cp, &m, &mut a);
+    assert(str.contains(audit.body, "deploy_artifact"), "deploy audit logged");
+    assert(str.contains(audit.body, "deadbeefcafebabe"), "sha256 in audit");
+}

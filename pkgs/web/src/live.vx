@@ -1,0 +1,218 @@
+/// Live UI sessions: owner-routed rooms over WebSockets.
+///
+/// A *room* is any string key (a document id, a chat channel, a UI session). Every room has one
+/// owner node (rendezvous hashing, as for entities), and all of the room's sockets live there:
+///
+/// 1. `route_upgrade` answers a `@web.Ws` upgrade that landed on the wrong node with a `307` to the
+///    owner's public URL, so the browser reconnects to the right place.
+/// 2. Messages from clients are dispatched on the owner to the `@web.Live` handlers
+///    (`handle_message`), serialised like entity messages.
+/// 3. `publish(room, text)` may be called on any node (a queue consumer, a cron job, another room's
+///    handler): on the owner it broadcasts to the local sockets, elsewhere it is forwarded to the
+///    owner over the peer link (`CHANNEL_LIVE`).
+///
+/// ```vex
+/// import web.live;
+///
+/// test "rooms have a single owner" {
+///     u32[3] nodes = [1, 2, 3];
+///     assert_eq(live.owner_of("room-7", nodes[0..3]), live.owner_of("room-7", nodes[0..3]));
+/// }
+/// ```
+module web.live;
+
+import std.collections.list as lst;
+import std.collections.list.List;
+import std.core.*;
+import std.mem.Allocator;
+import std.mem.arena_allocator.ArenaAllocator;
+import std.pack;
+import web;
+import web.entity;
+import web.peer;
+import web.ws;
+
+/// Re-exported owner function (same placement as entities).
+pub u32 owner_of(string room, u32[] live_nodes) {
+    return entity.owner_of(room, live_nodes);
+}
+
+/// A message in flight to a room's owner.
+struct RoomMsg {
+    string room;
+    string text;
+}
+
+/// A `@web.Live` handler: `(room, message)`.
+pub struct LiveHandler {
+    pub fn(string, string) -> void func;
+}
+
+/// One node's live-session runtime.
+pub struct Live {
+    pub u32 node_id;
+    pub List<u32> nodes;
+    pub mut ws.Hub* hub;
+    pub mut peer.PeerNet*? net;
+    List<LiveHandler> handlers;
+    mut Allocator alloc;
+}
+
+/// Creates the runtime over `hub`.
+pub Live create(mut Allocator alloc, u32 node_id, mut ws.Hub* hub) {
+    return Live {
+        node_id: node_id, nodes: lst.create<u32>(alloc), hub: hub, net: null,
+        handlers: lst.create<LiveHandler>(alloc), alloc: alloc,
+    };
+}
+
+/// Frees the runtime (not the hub).
+pub void destroy(mut Live* self) {
+    self.nodes.destroy();
+    self.handlers.destroy();
+}
+
+/// Adds a message handler (all handlers run for every message).
+pub void on_message(mut Live* self, fn(string, string) -> void func) {
+    _ = self.handlers.push(LiveHandler { func: func });
+}
+
+/// Replaces the live node set used for ownership.
+pub void set_nodes(mut Live* self, u32[] ns) {
+    self.nodes.clear();
+    for (n in ns) { _ = self.nodes.push(n); }
+}
+
+/// Owner of `room` right now.
+pub u32 owner(Live* self, string room) {
+    return owner_of(room, self.nodes.items());
+}
+
+/// `307` toward the owner's public URL when `room` belongs to another node; `none` when this node owns it.
+pub Option<web.Resp> route_upgrade(Live* self, string room, string[] base_urls, string path_and_query) {
+    return ws.route(owner(self, room), self.node_id, base_urls, path_and_query);
+}
+
+/// Publishes `text` to every socket in `room`, wherever the room's owner is.
+pub Status<entity.EntityError> publish(mut Live* self, string room, string text) {
+    u32 o = owner(self, room);
+    if (o == 0) return Status.Err { error: entity.EntityError.NoOwner };
+    if (o == self.node_id) {
+        _ = self.hub.broadcast_local(room, text);
+        return Status.Ok;
+    }
+    mut ArenaAllocator a = ArenaAllocator { child: self.alloc };
+    defer a.destroy();
+    RoomMsg m = RoomMsg { room: room, text: text };
+    mut pack.Buffer buf = pack.buffer(&mut a);
+    pack.encode(&mut buf, &m) catch return Status.Err { error: entity.EntityError.Codec };
+    if (mut peer.PeerNet* pn = self.net) {
+        pn.send_app(o, ws.CHANNEL_LIVE, buf.view());
+        return Status.Ok;
+    }
+    return Status.Err { error: entity.EntityError.NoOwner };
+}
+
+/// Runs the `@web.Live` handlers for a client message (call from `ws.Hub.handler`).
+pub void handle_message(mut Live* self, string room, string text) {
+    for (h in self.handlers.items()) { h.func(room, text); }
+}
+
+/// `PeerNet` app handler for `CHANNEL_LIVE`: broadcasts a forwarded room message locally.
+pub void on_app(mut u8* raw, u8 channel, u8[] payload) {
+    if (channel != ws.CHANNEL_LIVE) return;
+    mut Live* lv = raw as mut Live*;
+    mut ArenaAllocator a = ArenaAllocator { child: lv.alloc };
+    defer a.destroy();
+    mut RoomMsg m;
+    pack.decode(payload, &mut m, &mut a) catch return;
+    _ = lv.hub.broadcast_local(m.room, m.text);
+}
+
+/// Collects the program's `@web.Live` handlers into `self`.
+pub void collect_handlers(mut Live* self) {
+    for (h in @collect(web.Live)) {
+        self.on_message(h.func);
+    }
+}
+
+// ----- tests -----
+
+import std.net;
+import std.string as str;
+import std.time;
+import web.kv_store;
+
+mut u32 test_live_msgs = 0;
+
+void test_handler(string room, string text) {
+    if (room == "r1" && text == "hi") test_live_msgs += 1;
+}
+
+test "publish from any node reaches sockets on the room's owner; non-owners redirect" {
+    mut kv_store.PersistentRaftKv[2] rkvs = [
+        kv_store.PersistentRaftKv.open_memory(ctx.allocator, 1, 1, 3, 1).unwrap(),
+        kv_store.PersistentRaftKv.open_memory(ctx.allocator, 1, 1, 3, 1).unwrap(),
+    ];
+    defer { for (i in 0..2 as usize) { rkvs[i].close(); } }
+    net.SocketAddr any = net.socket_addr(net.localhost_v4(), 0);
+    mut peer.PeerNet[2] nets = [
+        peer.PeerNet.open(ctx.allocator, &mut rkvs[0], any, 1).unwrap(),
+        peer.PeerNet.open(ctx.allocator, &mut rkvs[1], any, 1).unwrap(),
+    ];
+    defer { for (i in 0..2 as usize) { nets[i].close(); } }
+    nets[0].add_peer(2, nets[1].local_addr());
+    nets[1].add_peer(1, nets[0].local_addr());
+    mut ws.Hub[2] hubs = [ws.create(ctx.allocator), ws.create(ctx.allocator)];
+    defer { for (i in 0..2 as usize) { hubs[i].destroy(); } }
+    mut Live[2] lives = [create(ctx.allocator, 1, &mut hubs[0]), create(ctx.allocator, 2, &mut hubs[1])];
+    defer { for (i in 0..2 as usize) { lives[i].destroy(); } }
+    u32[2] both = [1, 2];
+    for (i in 0..2 as usize) {
+        lives[i].set_nodes(both[0..2]);
+        lives[i].net = &mut nets[i];
+        nets[i].app_handler = on_app;
+        nets[i].app_ctx = (&mut lives[i]) as mut u8*;
+    }
+    lives[0].on_message(test_handler);
+    lives[1].on_message(test_handler);
+
+    u32 owner_id = lives[0].owner("r1");
+    assert_eq(lives[1].owner("r1"), owner_id);
+    usize o = (owner_id - 1) as usize;
+    usize other = 1 - o;
+
+    // The non-owner points the browser at the owner's public URL.
+    string[2] urls = ["https://n1.example", "https://n2.example"];
+    Option<web.Resp> redir = lives[other].route_upgrade("r1", urls[0..2], "/ws?room=r1");
+    assert(redir.is_some());
+    assert_eq(redir.unwrap().status, 307 as u16);
+    assert(lives[o].route_upgrade("r1", urls[0..2], "/ws?room=r1").is_none());
+
+    // A socket connects to the owner and joins the room.
+    mut net.TcpListener l = net.listen(net.socket_addr(net.localhost_v4(), 0)).unwrap();
+    defer l.close();
+    mut net.TcpStream client = net.connect(l.local_addr().unwrap()).unwrap();
+    defer client.close();
+    mut net.TcpStream server_side = net.accept(&l).unwrap();
+    hubs[o].adopt(server_side, "r1", "dGhlIHNhbXBsZSBub25jZQ==").unwrap();
+    mut u8[256] head = [];
+    _ = client.read(&mut head).unwrap();
+
+    // Publishing from the *other* node travels over the peer link to the owner's socket.
+    lives[other].publish("r1", "hello from afar").unwrap();
+    for (_ in 0..100 as u32) {
+        nets[0].pump();
+        nets[1].pump();
+        time.sleep(time.from_ms(1));
+    }
+    mut u8[64] rx = [];
+    usize rn = client.read(&mut rx).unwrap();
+    ws.Frame f = ws.decode_frame(rx[0..rn]).unwrap();
+    assert_eq(str.from_bytes(f.payload), "hello from afar");
+
+    // Client messages reach the owner's @web.Live handlers.
+    test_live_msgs = 0;
+    lives[o].handle_message("r1", "hi");
+    assert_eq(test_live_msgs, 1 as u32);
+}

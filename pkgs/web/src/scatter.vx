@@ -1,0 +1,404 @@
+/// Multi-node scatter-gather (`web.scatter`): fans out `GET /_admin/api/stats` and
+/// `GET /_admin/api/logs` over `std.net.TcpStream` to peer admin endpoints with short connect/read
+/// timeouts and Bearer token forwarding, merging counters, latency sums, and timestamp-sorted logs
+/// while recording unreachable peers as gaps (`nodes_unreachable`) without failing the request.
+module web.scatter;
+
+import std.bytes;
+import std.collections.list as lst;
+import std.collections.list.List;
+import std.core.*;
+import std.fmt;
+import std.http;
+import std.io;
+import std.json as j;
+import std.mem;
+import std.mem.Allocator;
+import std.mem.arena_allocator.ArenaAllocator;
+import std.net;
+import std.sort;
+import std.string as str;
+import std.string.builder;
+import std.string.builder.StringBuilder;
+import std.time;
+
+/// Configuration for scatter-gather requests to peer admin endpoints.
+pub struct ScatterConfig {
+    /// Optional Bearer token forwarded in `Authorization: Bearer <token>`.
+    pub string bearer_token;
+    /// TCP connect timeout in milliseconds per peer (defaults to 500 ms when 0).
+    pub u64 connect_timeout_ms;
+    /// Socket read/write timeout in milliseconds per peer (defaults to 1000 ms when 0).
+    pub u64 read_timeout_ms;
+}
+
+/// Returns a `ScatterConfig` with sensible short timeouts (500 ms connect, 1000 ms read).
+pub ScatterConfig default_config(string bearer_token) {
+    return ScatterConfig {
+        bearer_token: bearer_token,
+        connect_timeout_ms: 500,
+        read_timeout_ms: 1000,
+    };
+}
+
+/// Merged metrics across all reachable cluster peers, plus reachability gap counts.
+pub struct AggregatedStats {
+    pub u64 total_requests;
+    pub u64 status_2xx;
+    pub u64 status_3xx;
+    pub u64 status_4xx;
+    pub u64 status_5xx;
+    pub u64 bytes_in;
+    pub u64 bytes_out;
+    pub u64 tx_conflicts;
+    pub u64 latency_sum_us;
+    pub u64 log_count;
+    pub usize nodes_queried;
+    pub usize nodes_reachable;
+    pub usize nodes_unreachable;
+}
+
+/// One structured log entry gathered from a cluster peer.
+pub struct PeerLogEntry {
+    pub u64 timestamp_ms;
+    pub string node;
+    pub string level;
+    pub string route;
+    pub string request_id;
+    pub string message;
+}
+
+/// Merged, timestamp-sorted logs across reachable peers, plus reachability gap counts.
+pub struct AggregatedLogs {
+    pub List<PeerLogEntry> entries;
+    pub usize nodes_queried;
+    pub usize nodes_reachable;
+    pub usize nodes_unreachable;
+}
+
+/// Releases the entry list owned by `self`.
+pub void destroy(mut AggregatedLogs* self) {
+    self.entries.destroy();
+}
+
+// ===== Helpers =====
+
+u64 effective_timeout_ms(u64 ms, u64 fallback) {
+    if (ms > 0) return ms;
+    return fallback;
+}
+
+string strip_http_scheme(string addr) {
+    if (str.starts_with(addr, "http://")) {
+        return str.slice(addr, 7, addr.len);
+    }
+    return addr;
+}
+
+string clone_str(mut Allocator alloc, string s) {
+    if (s.len == 0) return "";
+    mut u8[] buf = mem.alloc_slice<u8>(alloc, s.len).expect("web.scatter: out of memory");
+    _ = bytes.copy(buf, str.as_bytes(s));
+    return str.from_bytes(buf);
+}
+
+u64 json_u64(j.Value* obj, string key) {
+    i64 v = obj.get(key).as_i64() ?? 0;
+    if (v < 0) return 0;
+    return v as u64;
+}
+
+void write_json_str(mut StringBuilder* sb, string s) {
+    _ = sb.append_byte('"');
+    for (ch in s) {
+        if (ch == '"') { _ = sb.append("\\\""); }
+        else if (ch == '\\') { _ = sb.append("\\\\"); }
+        else if (ch == '\n') { _ = sb.append("\\n"); }
+        else if (ch == '\r') { _ = sb.append("\\r"); }
+        else if (ch == '\t') { _ = sb.append("\\t"); }
+        else { _ = sb.append_byte(ch); }
+    }
+    _ = sb.append_byte('"');
+}
+
+/// Performs a single HTTP/1.1 GET to `peer_addr` at `path` with timeouts and optional Bearer auth.
+/// Returns `some(body)` on HTTP 200, or `none()` on any network, timeout, auth, or HTTP error.
+Option<string> fetch_peer_json(
+    string peer_addr,
+    string path,
+    ScatterConfig cfg,
+    mut Allocator arena
+) {
+    string host_port = strip_http_scheme(str.trim(peer_addr));
+    net.SocketAddr sa = net.parse_socket_addr(host_port) catch return none();
+
+    u64 conn_ms = effective_timeout_ms(cfg.connect_timeout_ms, 500);
+    u64 rw_ms = effective_timeout_ms(cfg.read_timeout_ms, 1000);
+
+    mut net.TcpStream stream = net.connect_timeout(sa, time.from_ms(conn_ms as i64)) catch return none();
+    defer stream.close();
+    _ = stream.set_read_timeout(some(time.from_ms(rw_ms as i64)));
+    _ = stream.set_write_timeout(some(time.from_ms(rw_ms as i64)));
+
+    mut StringBuilder req_sb = builder.create(arena);
+    _ = fmt.write(
+        &mut req_sb,
+        "GET {} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n",
+        [fmt.s(path), fmt.s(host_port)]
+    );
+    if (cfg.bearer_token.len > 0) {
+        _ = fmt.write(&mut req_sb, "Authorization: Bearer {}\r\n", [fmt.s(cfg.bearer_token)]);
+    }
+    _ = req_sb.append("\r\n");
+
+    mut io.Writer w = &mut stream;
+    io.write_str(w, req_sb.view()) catch return none();
+
+    mut http.Response resp = http.read_response(arena, &mut stream, http.default_limits()) catch return none();
+    if (resp.status.code != 200) return none();
+    return some(str.from_bytes(resp.body));
+}
+
+// ===== Scatter-Gather API =====
+
+/// Fans out `GET /_admin/api/stats` to every address in `peer_addrs`, summing counters and
+/// latency totals across reachable peers and recording unreachable peers in `nodes_unreachable`.
+pub AggregatedStats gather_stats(string[] peer_addrs, ScatterConfig cfg) {
+    mut AggregatedStats out = AggregatedStats {
+        nodes_queried: peer_addrs.len,
+    };
+
+    for (addr in peer_addrs) {
+        mut ArenaAllocator scratch = ArenaAllocator { child: ctx.allocator };
+        defer scratch.destroy();
+
+        Option<string> body_opt = fetch_peer_json(addr, "/_admin/api/stats", cfg, &mut scratch);
+        if (body_opt.is_none()) {
+            out.nodes_unreachable += 1;
+            continue;
+        }
+        j.Value doc = j.parse(&mut scratch, body_opt.unwrap()) catch {
+            out.nodes_unreachable += 1;
+            continue;
+        };
+
+        out.total_requests += json_u64(&doc, "total_requests");
+        out.status_2xx += json_u64(&doc, "status_2xx");
+        out.status_3xx += json_u64(&doc, "status_3xx");
+        out.status_4xx += json_u64(&doc, "status_4xx");
+        out.status_5xx += json_u64(&doc, "status_5xx");
+        out.bytes_in += json_u64(&doc, "bytes_in");
+        out.bytes_out += json_u64(&doc, "bytes_out");
+        out.tx_conflicts += json_u64(&doc, "tx_conflicts");
+        out.latency_sum_us += json_u64(&doc, "latency_sum_us");
+        out.log_count += json_u64(&doc, "log_count");
+        out.nodes_reachable += 1;
+    }
+
+    return out;
+}
+
+bool log_ts_less(PeerLogEntry* a, PeerLogEntry* b) {
+    return a.timestamp_ms < b.timestamp_ms;
+}
+
+/// Fans out `GET /_admin/api/logs` to every address in `peer_addrs`, merges all entries sorted by
+/// `timestamp_ms` ascending, and records unreachable peers in `nodes_unreachable`.
+///
+/// String fields on returned `PeerLogEntry` values are allocated in `alloc` (typically a request arena).
+pub AggregatedLogs gather_logs(string[] peer_addrs, ScatterConfig cfg, mut Allocator alloc) {
+    mut AggregatedLogs out = AggregatedLogs {
+        entries: lst.create<PeerLogEntry>(alloc),
+        nodes_queried: peer_addrs.len,
+    };
+
+    for (addr in peer_addrs) {
+        mut ArenaAllocator scratch = ArenaAllocator { child: ctx.allocator };
+        defer scratch.destroy();
+
+        Option<string> body_opt = fetch_peer_json(addr, "/_admin/api/logs", cfg, &mut scratch);
+        if (body_opt.is_none()) {
+            out.nodes_unreachable += 1;
+            continue;
+        }
+        j.Value doc = j.parse(&mut scratch, body_opt.unwrap()) catch {
+            out.nodes_unreachable += 1;
+            continue;
+        };
+
+        j.Value[] items = doc.get("logs").items();
+        string node_owned = clone_str(alloc, addr);
+        for (i in 0..items.len) {
+            j.Value* item = &items[i];
+            PeerLogEntry entry = PeerLogEntry {
+                timestamp_ms: json_u64(item, "timestamp_ms"),
+                node: node_owned,
+                level: clone_str(alloc, item.get("level").as_str() ?? "INFO"),
+                route: clone_str(alloc, item.get("route").as_str() ?? ""),
+                request_id: clone_str(alloc, item.get("request_id").as_str() ?? ""),
+                message: clone_str(alloc, item.get("message").as_str() ?? ""),
+            };
+            _ = out.entries.push(entry);
+        }
+        out.nodes_reachable += 1;
+    }
+
+    if (out.entries.len() > 1) {
+        sort.sort_by<PeerLogEntry>(out.entries.items_mut(), log_ts_less);
+    }
+    return out;
+}
+
+/// Renders `AggregatedStats` as JSON.
+pub string render_stats_json(AggregatedStats* self, mut Allocator alloc) {
+    mut StringBuilder sb = builder.create(alloc);
+    _ = fmt.write(
+        &mut sb,
+        "{{\"total_requests\":{},\"status_2xx\":{},\"status_3xx\":{},\"status_4xx\":{},\"status_5xx\":{},\"bytes_in\":{},\"bytes_out\":{},\"tx_conflicts\":{},\"latency_sum_us\":{},\"log_count\":{},\"nodes_queried\":{},\"nodes_reachable\":{},\"nodes_unreachable\":{}}}",
+        [
+            fmt.u(self.total_requests),
+            fmt.u(self.status_2xx),
+            fmt.u(self.status_3xx),
+            fmt.u(self.status_4xx),
+            fmt.u(self.status_5xx),
+            fmt.u(self.bytes_in),
+            fmt.u(self.bytes_out),
+            fmt.u(self.tx_conflicts),
+            fmt.u(self.latency_sum_us),
+            fmt.u(self.log_count),
+            fmt.u(self.nodes_queried as u64),
+            fmt.u(self.nodes_reachable as u64),
+            fmt.u(self.nodes_unreachable as u64)
+        ]
+    );
+    return sb.finish();
+}
+
+/// Renders `AggregatedLogs` as JSON.
+pub string render_logs_json(AggregatedLogs* self, mut Allocator alloc) {
+    mut StringBuilder sb = builder.create(alloc);
+    _ = fmt.write(
+        &mut sb,
+        "{{\"nodes_queried\":{},\"nodes_reachable\":{},\"nodes_unreachable\":{},\"logs\":[",
+        [
+            fmt.u(self.nodes_queried as u64),
+            fmt.u(self.nodes_reachable as u64),
+            fmt.u(self.nodes_unreachable as u64)
+        ]
+    );
+    PeerLogEntry[] es = self.entries.items();
+    for (i, e in es) {
+        if (i > 0) _ = sb.append_byte(',');
+        _ = fmt.write(&mut sb, "{{\"timestamp_ms\":{},\"node\":", [fmt.u(e.timestamp_ms)]);
+        write_json_str(&mut sb, e.node);
+        _ = sb.append(",\"level\":");
+        write_json_str(&mut sb, e.level);
+        _ = sb.append(",\"route\":");
+        write_json_str(&mut sb, e.route);
+        _ = sb.append(",\"request_id\":");
+        write_json_str(&mut sb, e.request_id);
+        _ = sb.append(",\"message\":");
+        write_json_str(&mut sb, e.message);
+        _ = sb.append_byte('}');
+    }
+    _ = sb.append("]}");
+    return sb.finish();
+}
+
+// ===== Tests =====
+
+void serve_mock_peer(net.TcpListener* listener, string expected_token, usize count) {
+    for (_ in 0..count) {
+        Result<net.TcpStream, io.IoError> accepted = net.accept(listener);
+        if (accepted.is_err()) return;
+        mut net.TcpStream conn = accepted.unwrap();
+        defer conn.close();
+
+        mut ArenaAllocator a = ArenaAllocator { child: ctx.allocator };
+        defer a.destroy();
+        Result<http.Request, http.HttpError> req_res = http.read_request(&mut a, &mut conn, http.default_limits());
+        if (req_res.is_err()) continue;
+        http.Request req = req_res.unwrap();
+
+        mut bool auth_ok = true;
+        if (expected_token.len > 0) {
+            Option<string> auth_hdr = req.headers.get("Authorization");
+            string expected_hdr = fmt.format(&mut a, "Bearer {}", [fmt.s(expected_token)]).unwrap();
+            if (auth_hdr.is_none() || auth_hdr.unwrap() != expected_hdr) {
+                auth_ok = false;
+            }
+        }
+
+        mut io.Writer w = &mut conn;
+        if (!auth_ok) {
+            _ = io.write_str(w, "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        } else if (req.target == "/_admin/api/stats") {
+            string body = "{\"total_requests\":42,\"status_2xx\":40,\"status_3xx\":0,\"status_4xx\":1,\"status_5xx\":1,\"bytes_in\":1024,\"bytes_out\":8192,\"tx_conflicts\":2,\"latency_sum_us\":15000,\"log_count\":2}";
+            _ = fmt.write(
+                w,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                [fmt.u(body.len as u64), fmt.s(body)]
+            );
+        } else if (req.target == "/_admin/api/logs") {
+            string body = "{\"logs\":[{\"timestamp_ms\":2000,\"level\":\"WARN\",\"route\":\"/slow\",\"request_id\":\"r2\",\"message\":\"late\"},{\"timestamp_ms\":1000,\"level\":\"INFO\",\"route\":\"/fast\",\"request_id\":\"r1\",\"message\":\"early\"}]}";
+            _ = fmt.write(
+                w,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                [fmt.u(body.len as u64), fmt.s(body)]
+            );
+        } else {
+            _ = io.write_str(w, "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        }
+    }
+}
+
+test "scatter-gather merges live loopback peer and records unreachable peer as gap" {
+    // Live peer bound to an ephemeral loopback port.
+    mut net.TcpListener live = net.listen(net.socket_addr(net.localhost_v4(), 0)).unwrap();
+    defer live.close();
+    net.SocketAddr live_sa = live.local_addr().unwrap();
+
+    // Reserve and immediately close a second port so it is guaranteed unreachable.
+    mut net.TcpListener dead = net.listen(net.socket_addr(net.localhost_v4(), 0)).unwrap();
+    net.SocketAddr dead_sa = dead.local_addr().unwrap();
+    dead.close();
+
+    mut ArenaAllocator a = ArenaAllocator { child: ctx.allocator };
+    defer a.destroy();
+
+    string live_addr = fmt.format(&mut a, "{}", [fmt.any(&live_sa)]).unwrap();
+    string dead_addr = fmt.format(&mut a, "{}", [fmt.any(&dead_sa)]).unwrap();
+    string[2] peers = [live_addr, dead_addr];
+    ScatterConfig cfg = ScatterConfig {
+        bearer_token: "cluster-secret",
+        connect_timeout_ms: 250,
+        read_timeout_ms: 500,
+    };
+
+    mut AggregatedStats stats;
+    mut AggregatedLogs logs;
+    scope {
+        spawn serve_mock_peer(&live, "cluster-secret", 2);
+        stats = gather_stats(peers, cfg);
+        logs = gather_logs(peers, cfg, &mut a);
+    }
+
+    assert_eq(stats.nodes_queried, 2 as usize);
+    assert_eq(stats.nodes_reachable, 1 as usize);
+    assert_eq(stats.nodes_unreachable, 1 as usize);
+    assert_eq(stats.total_requests, 42 as u64);
+    assert_eq(stats.status_2xx, 40 as u64);
+    assert_eq(stats.status_5xx, 1 as u64);
+    assert_eq(stats.latency_sum_us, 15000 as u64);
+    assert_eq(stats.tx_conflicts, 2 as u64);
+
+    assert_eq(logs.nodes_queried, 2 as usize);
+    assert_eq(logs.nodes_reachable, 1 as usize);
+    assert_eq(logs.nodes_unreachable, 1 as usize);
+    assert_eq(logs.entries.len(), 2 as usize);
+    // Sorted ascending by timestamp_ms (1000 before 2000).
+    assert_eq(logs.entries.items()[0].timestamp_ms, 1000 as u64);
+    assert_eq(logs.entries.items()[0].route, "/fast");
+    assert_eq(logs.entries.items()[1].timestamp_ms, 2000 as u64);
+    assert_eq(logs.entries.items()[1].route, "/slow");
+}

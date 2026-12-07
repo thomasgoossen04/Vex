@@ -1,0 +1,68 @@
+/// Ed25519 digital signatures (RFC 8032, Curve25519 + SHA-512), backed by vendored Monocypher.
+///
+/// ```vex
+/// import std.crypto.ed25519;
+/// import std.string;
+///
+/// mut var kp = ed25519.generate().unwrap();
+/// defer kp.wipe();
+/// u8[] msg = string.as_bytes("signed payload");
+/// u8[64] sig = ed25519.sign(kp.secret, msg);
+/// assert(ed25519.verify(kp.public, msg, sig));
+/// ```
+module std.crypto.ed25519;
+
+import std.core.*;
+import std.crypto;
+import std.io.IoError;
+
+@c_import("vx_crypto.h") as c;
+
+/// Seed length in bytes (32-byte private key seed).
+pub usize SEED_LEN = 32;
+/// Expanded Ed25519 secret key length in bytes (seed || public key).
+pub usize SECRET_KEY_LEN = 64;
+/// Ed25519 public key length in bytes.
+pub usize PUBLIC_KEY_LEN = 32;
+/// Ed25519 signature length in bytes.
+pub usize SIGNATURE_LEN = 64;
+
+/// An Ed25519 key pair. Call `kp.wipe()` when done to erase the secret key from memory.
+pub struct KeyPair {
+    pub u8[64] secret;
+    pub u8[32] public;
+}
+
+/// Derives an Ed25519 `KeyPair` deterministically from a 32-byte `seed`.
+pub KeyPair from_seed(u8[32] seed) {
+    mut KeyPair kp = KeyPair {};
+    c.vx_ed25519_keypair(&mut kp.secret[0], &mut kp.public[0], &seed[0]);
+    return kp;
+}
+
+/// Generates a fresh Ed25519 `KeyPair` using OS cryptographic randomness (`crypto.fill_random`).
+pub Result<KeyPair, IoError> generate() {
+    mut u8[32] seed = [];
+    try crypto.fill_random(&mut seed);
+    KeyPair kp = from_seed(seed);
+    crypto.secure_zero(&mut seed);
+    return ok(kp);
+}
+
+/// Overwrites the secret key bytes in `self` with zeros.
+pub void wipe(mut KeyPair* self) {
+    crypto.secure_zero(&mut self.secret);
+}
+
+/// Signs `msg` with the 64-byte expanded Ed25519 `secret_key` (RFC 8032).
+pub u8[64] sign(u8[64] secret_key, u8[] msg) {
+    mut u8[64] sig = [];
+    c.vx_ed25519_sign(&mut sig[0], &secret_key[0], msg.ptr, msg.len);
+    return sig;
+}
+
+/// Verifies `signature` over `msg` against `public_key` (RFC 8032).
+/// Returns `true` if and only if the signature is valid.
+pub bool verify(u8[32] public_key, u8[] msg, u8[64] signature) {
+    return c.vx_ed25519_verify(&signature[0], &public_key[0], msg.ptr, msg.len);
+}

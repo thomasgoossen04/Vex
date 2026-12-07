@@ -1,0 +1,901 @@
+/// Cluster replication, control-plane state, and framed TCP wire transport (`web.cluster`).
+///
+/// Builds on `web.raft` and `std.kv` to provide:
+/// - `ReplicatedKv`: a Raft-replicated `std.kv` state machine with atomic `WriteTxn` batch apply
+///   and durable `applied_index` tracking in `__raft_meta`.
+/// - `ControlPlane`: cluster membership, service versions/canaries/rollbacks, shard placement,
+///   and an append-only audit log.
+/// - Length-prefixed `std.pack` wire framing for node-to-node Raft RPCs and scatter-gather
+///   telemetry over `std.net.TcpStream` (or any `std.io.Reader`/`Writer`).
+module web.cluster;
+
+import std.bytes;
+import std.collections.list as lst;
+import std.collections.list.List;
+import std.core.*;
+import std.io;
+import std.kv;
+import std.kv.Db;
+import std.mem;
+import std.mem.Allocator;
+import std.mem.arena_allocator.ArenaAllocator;
+import std.net;
+import std.pack;
+import std.string as str;
+import web.raft;
+
+/// Maximum wire frame payload size accepted by `read_frame` (16 MiB).
+pub usize MAX_FRAME_BYTES = 16 * 1024 * 1024;
+
+/// Maximum replicas tracked per shard in `ShardInfo`.
+pub usize MAX_SHARD_REPLICAS = 5;
+
+/// Errors returned by cluster, replication, control-plane, and framing operations.
+pub enum ClusterError {
+    NotLeader,
+    NotFound,
+    InvalidState,
+    Storage,
+    Codec,
+    Io,
+    FrameTooLarge,
+    OutOfMemory,
+}
+
+// ===== Replicated KV =====
+
+/// One replicated key-value mutation serialized into a Raft log entry via `std.pack`.
+pub struct KvCommand {
+    pub string table;
+    pub u8[] key;
+    pub u8[] value;
+    pub bool is_delete;
+}
+
+/// A Raft-replicated `std.kv` database.
+///
+/// Writes are proposed through `node` (`propose_put`, `propose_delete`); once committed by a
+/// quorum, `apply_committed` drains `node.poll_committed()` into a single atomic `kv.WriteTxn`
+/// and persists `applied_index` in the `__raft_meta` table.
+pub struct ReplicatedKv {
+    pub raft.Node node;
+    pub Db db;
+    pub u64 applied_index;
+    pub mut Allocator alloc;
+}
+
+u64 read_applied_index(Db* db) {
+    mut kv.ReadTxn r = db.begin_read() catch return 0;
+    defer r.end();
+    var meta = r.table(kv.define<string, u64>("__raft_meta", kv.string_codec(), kv.u64_codec())) catch return 0;
+    Option<u64> v = r.get(meta, "applied_index") catch return 0;
+    return v ?? 0;
+}
+
+/// Opens a file-backed `ReplicatedKv` node at `path`.
+pub Result<ReplicatedKv, ClusterError> ReplicatedKv.open(
+    mut Allocator alloc,
+    string path,
+    u32 id,
+    u32 cluster_size,
+    u64 election_timeout,
+    u64 heartbeat_interval
+) {
+    mut Db db = kv.open(alloc, path, kv.default_options()) catch return err(ClusterError.Storage);
+    u64 applied = read_applied_index(&db);
+    mut raft.Node node = raft.Node.create(alloc, id, cluster_size, election_timeout, heartbeat_interval);
+    node.last_applied = applied;
+    return ok(ReplicatedKv {
+        node: node,
+        db: db,
+        applied_index: applied,
+        alloc: alloc,
+    });
+}
+
+/// Opens an in-memory `ReplicatedKv` node (useful for tests and ephemeral clusters).
+pub Result<ReplicatedKv, ClusterError> ReplicatedKv.open_memory(
+    mut Allocator alloc,
+    u32 id,
+    u32 cluster_size,
+    u64 election_timeout,
+    u64 heartbeat_interval
+) {
+    mut Db db = kv.open_memory(alloc, kv.default_options()) catch return err(ClusterError.Storage);
+    mut raft.Node node = raft.Node.create(alloc, id, cluster_size, election_timeout, heartbeat_interval);
+    return ok(ReplicatedKv {
+        node: node,
+        db: db,
+        applied_index: 0,
+        alloc: alloc,
+    });
+}
+
+/// Closes the underlying `std.kv` database and releases Raft buffers.
+pub void close(mut ReplicatedKv* self) {
+    self.node.destroy();
+    self.db.close();
+}
+
+Result<u64, ClusterError> propose_cmd(mut ReplicatedKv* self, KvCommand* cmd) {
+    mut pack.Buffer buf = pack.buffer(self.alloc);
+    defer buf.destroy();
+    pack.encode(&mut buf, cmd) catch return err(ClusterError.Codec);
+    u64 idx = self.node.propose(buf.view()) catch (e) {
+        if (e == raft.RaftError.NotLeader) return err(ClusterError.NotLeader);
+        return err(ClusterError.OutOfMemory);
+    };
+    return ok(idx);
+}
+
+/// Proposes a key-value put to `table` through Raft. Returns the assigned Raft log index.
+pub Result<u64, ClusterError> propose_put(mut ReplicatedKv* self, string table, u8[] key, u8[] value) {
+    KvCommand cmd = KvCommand { table: table, key: key, value: value, is_delete: false };
+    return propose_cmd(self, &cmd);
+}
+
+/// Proposes a key deletion in `table` through Raft. Returns the assigned Raft log index.
+pub Result<u64, ClusterError> propose_delete(mut ReplicatedKv* self, string table, u8[] key) {
+    mut u8[1] empty;
+    KvCommand cmd = KvCommand { table: table, key: key, value: empty[0..0], is_delete: true };
+    return propose_cmd(self, &cmd);
+}
+
+/// Drains all newly committed entries from `self.node.poll_committed()` and applies them atomically
+/// in a single `std.kv.WriteTxn`, updating `__raft_meta["applied_index"]`.
+///
+/// Returns the number of log entries applied.
+pub Result<usize, ClusterError> apply_committed(mut ReplicatedKv* self) {
+    mut List<raft.LogEntry> batch = lst.create<raft.LogEntry>(self.alloc);
+    defer batch.destroy();
+
+    while (true) {
+        Option<raft.LogEntry> next = self.node.poll_committed();
+        if (next.is_none()) break;
+        batch.push(next.unwrap()) catch return err(ClusterError.OutOfMemory);
+    }
+
+    if (batch.len() == 0) return ok(0 as usize);
+
+    mut ArenaAllocator arena = ArenaAllocator { child: self.alloc };
+    defer arena.destroy();
+
+    mut kv.WriteTxn tx = self.db.begin_write() catch return err(ClusterError.Storage);
+    defer tx.abort();
+
+    mut u64 last_idx = self.applied_index;
+    for (entry in batch.items()) {
+        if (entry.index <= self.applied_index) continue;
+        mut KvCommand cmd;
+        pack.decode(entry.data, &mut cmd, &mut arena) catch return err(ClusterError.Codec);
+
+        var t = tx.open_table(kv.define<u8[], u8[]>(cmd.table, kv.bytes_codec(), kv.bytes_codec()))
+            catch return err(ClusterError.Storage);
+        if (cmd.is_delete) {
+            _ = tx.delete(t, cmd.key) catch return err(ClusterError.Storage);
+        } else {
+            tx.put(t, cmd.key, cmd.value) catch return err(ClusterError.Storage);
+        }
+        last_idx = entry.index;
+    }
+
+    var meta = tx.open_table(kv.define<string, u64>("__raft_meta", kv.string_codec(), kv.u64_codec()))
+        catch return err(ClusterError.Storage);
+    tx.put(meta, "applied_index", last_idx) catch return err(ClusterError.Storage);
+
+    tx.commit() catch return err(ClusterError.Storage);
+    self.applied_index = last_idx;
+    return ok(batch.len());
+}
+
+/// Reads `key` from `table` on a local `std.kv.ReadTxn` snapshot, copying the value into `alloc`.
+pub Result<Option<mut u8[]>, ClusterError> get(
+    ReplicatedKv* self,
+    mut Allocator alloc,
+    string table,
+    u8[] key
+) {
+    mut kv.ReadTxn r = self.db.begin_read() catch return err(ClusterError.Storage);
+    defer r.end();
+    var t = r.table(kv.define<u8[], u8[]>(table, kv.bytes_codec(), kv.bytes_codec())) catch (e) {
+        match (e) {
+            kv.KvError.TableNotFound => return ok(none<mut u8[]>());
+            else => return err(ClusterError.Storage);
+        }
+    };
+    Option<u8[]> found = r.get(t, key) catch return err(ClusterError.Storage);
+    if (found.is_none()) return ok(none<mut u8[]>());
+    u8[] src = found.unwrap();
+    mut u8[] copy = mem.alloc_slice<u8>(alloc, src.len) catch return err(ClusterError.OutOfMemory);
+    _ = bytes.copy(copy, src);
+    return ok(some(copy));
+}
+
+// ===== Control Plane =====
+
+/// Operational lifecycle state of a cluster node.
+pub enum NodeStatus {
+    Active,
+    Draining,
+    Cordoned,
+}
+
+/// Human-readable lowercase name for `NodeStatus`.
+pub string node_status_name(NodeStatus s) {
+    match (s) {
+        NodeStatus.Active => return "active";
+        NodeStatus.Draining => return "draining";
+        NodeStatus.Cordoned => return "cordoned";
+    }
+}
+
+/// Control-plane metadata and latest telemetry sample for one cluster node.
+pub struct NodeInfo {
+    pub u32 id;
+    pub string addr;
+    pub NodeStatus status;
+    pub u8 cpu_pct;
+    pub u32 mem_mb;
+    pub u64 raft_term;
+    pub u64 commit_index;
+}
+
+/// Control-plane state for a deployed service (including canary rollout and rollback version).
+pub struct ServiceInfo {
+    pub string name;
+    pub string version;
+    pub string prev_version;
+    pub string canary_version;
+    pub u8 canary_pct;
+    pub u32 replicas;
+}
+
+/// Placement metadata for one data shard (Raft group).
+pub struct ShardInfo {
+    pub u32 id;
+    pub u32 leader_id;
+    pub u32[5] replicas;
+    pub usize replica_count;
+}
+
+/// Append-only audit log record for every control-plane mutation.
+pub struct AuditEntry {
+    pub u64 timestamp_ms;
+    pub string actor;
+    pub string action;
+    pub string target;
+    pub string detail;
+}
+
+/// Cluster control-plane state tracking nodes, services, shard placement, and audit history.
+pub struct ControlPlane {
+    pub List<NodeInfo> nodes;
+    pub List<ServiceInfo> services;
+    pub List<ShardInfo> shards;
+    pub List<AuditEntry> audit;
+    pub u64 clock_ms;
+    pub mut Allocator alloc;
+}
+
+/// Creates an empty `ControlPlane`.
+pub ControlPlane ControlPlane.create(mut Allocator alloc) {
+    return ControlPlane {
+        nodes: lst.create<NodeInfo>(alloc),
+        services: lst.create<ServiceInfo>(alloc),
+        shards: lst.create<ShardInfo>(alloc),
+        audit: lst.create<AuditEntry>(alloc),
+        clock_ms: 1000,
+        alloc: alloc,
+    };
+}
+
+/// Frees buffers owned by `self`.
+pub void destroy(mut ControlPlane* self) {
+    self.nodes.destroy();
+    self.services.destroy();
+    self.shards.destroy();
+    self.audit.destroy();
+}
+
+string clone_str(mut Allocator alloc, string s) {
+    if (s.len == 0) return "";
+    mut u8[] copy = mem.alloc_slice<u8>(alloc, s.len).expect("web.cluster: out of memory");
+    _ = bytes.copy(copy, str.as_bytes(s));
+    return str.from_bytes(copy);
+}
+
+/// Appends one entry to the control-plane audit log.
+pub void record_audit(
+    mut ControlPlane* self,
+    string actor,
+    string action,
+    string target,
+    string detail
+) {
+    self.clock_ms += 1;
+    _ = self.audit.push(AuditEntry {
+        timestamp_ms: self.clock_ms,
+        actor: clone_str(self.alloc, actor),
+        action: clone_str(self.alloc, action),
+        target: clone_str(self.alloc, target),
+        detail: clone_str(self.alloc, detail),
+    });
+}
+
+/// Inserts or updates a node's membership and telemetry record.
+pub void upsert_node(mut ControlPlane* self, NodeInfo info) {
+    mut NodeInfo owned = info;
+    owned.addr = clone_str(self.alloc, info.addr);
+    mut NodeInfo[] ns = self.nodes.items_mut();
+    for (mut n* in ns) {
+        if (n.id == owned.id) {
+            *n = owned;
+            return;
+        }
+    }
+    _ = self.nodes.push(owned);
+}
+
+/// Marks node `node_id` as `Draining` and records an audit entry.
+pub Status<ClusterError> drain_node(mut ControlPlane* self, u32 node_id, string actor) {
+    mut bool found = false;
+    mut string addr = "";
+    mut NodeInfo[] ns = self.nodes.items_mut();
+    for (mut n* in ns) {
+        if (n.id == node_id) {
+            n.status = NodeStatus.Draining;
+            addr = n.addr;
+            found = true;
+            break;
+        }
+    }
+    if (!found) return Status.Err { error: ClusterError.NotFound };
+    self.record_audit(actor, "drain_node", addr, "status=draining");
+    return Status.Ok;
+}
+
+/// Marks node `node_id` as `Cordoned` (no new placements) and records an audit entry.
+pub Status<ClusterError> cordon_node(mut ControlPlane* self, u32 node_id, string actor) {
+    mut bool found = false;
+    mut string addr = "";
+    mut NodeInfo[] ns = self.nodes.items_mut();
+    for (mut n* in ns) {
+        if (n.id == node_id) {
+            n.status = NodeStatus.Cordoned;
+            addr = n.addr;
+            found = true;
+            break;
+        }
+    }
+    if (!found) return Status.Err { error: ClusterError.NotFound };
+    self.record_audit(actor, "cordon_node", addr, "status=cordoned");
+    return Status.Ok;
+}
+
+/// Marks node `node_id` as `Active` and records an audit entry.
+pub Status<ClusterError> activate_node(mut ControlPlane* self, u32 node_id, string actor) {
+    mut bool found = false;
+    mut string addr = "";
+    mut NodeInfo[] ns = self.nodes.items_mut();
+    for (mut n* in ns) {
+        if (n.id == node_id) {
+            n.status = NodeStatus.Active;
+            addr = n.addr;
+            found = true;
+            break;
+        }
+    }
+    if (!found) return Status.Err { error: ClusterError.NotFound };
+    self.record_audit(actor, "activate_node", addr, "status=active");
+    return Status.Ok;
+}
+
+/// Removes node `node_id` from membership and records an audit entry.
+pub Status<ClusterError> remove_node(mut ControlPlane* self, u32 node_id, string actor) {
+    mut bool found = false;
+    mut usize idx = 0;
+    mut string addr = "";
+    NodeInfo[] ns = self.nodes.items();
+    for (i, n in ns) {
+        if (n.id == node_id) {
+            idx = i;
+            addr = n.addr;
+            found = true;
+            break;
+        }
+    }
+    if (!found) return Status.Err { error: ClusterError.NotFound };
+    _ = self.nodes.remove(idx);
+    self.record_audit(actor, "remove_node", addr, "removed");
+    return Status.Ok;
+}
+
+/// Registers a new service or updates an existing service to `version` (saving the prior version
+/// for `rollback_service`).
+pub Status<ClusterError> register_service(
+    mut ControlPlane* self,
+    string name,
+    string version,
+    u32 replicas,
+    string actor
+) {
+    string ver_owned = clone_str(self.alloc, version);
+    mut bool updated = false;
+    mut ServiceInfo[] svcs = self.services.items_mut();
+    for (mut s* in svcs) {
+        if (s.name == name) {
+            s.prev_version = s.version;
+            s.version = ver_owned;
+            s.canary_version = "";
+            s.canary_pct = 0;
+            s.replicas = replicas;
+            updated = true;
+            break;
+        }
+    }
+    if (updated) {
+        self.record_audit(actor, "deploy_service", name, ver_owned);
+        return Status.Ok;
+    }
+    string name_owned = clone_str(self.alloc, name);
+    self.services.push(ServiceInfo {
+        name: name_owned,
+        version: ver_owned,
+        prev_version: "",
+        canary_version: "",
+        canary_pct: 0,
+        replicas: replicas,
+    }) catch return Status.Err { error: ClusterError.OutOfMemory };
+    self.record_audit(actor, "register_service", name_owned, ver_owned);
+    return Status.Ok;
+}
+
+/// Configures a canary rollout (`canary_version` at `canary_pct`% traffic, 0..=100) for `name`.
+pub Status<ClusterError> set_canary(
+    mut ControlPlane* self,
+    string name,
+    string canary_version,
+    u8 canary_pct,
+    string actor
+) {
+    if (canary_pct > 100) return Status.Err { error: ClusterError.InvalidState };
+    string cver_owned = clone_str(self.alloc, canary_version);
+    mut bool found = false;
+    mut ServiceInfo[] svcs = self.services.items_mut();
+    for (mut s* in svcs) {
+        if (s.name == name) {
+            s.canary_version = cver_owned;
+            s.canary_pct = canary_pct;
+            found = true;
+            break;
+        }
+    }
+    if (!found) return Status.Err { error: ClusterError.NotFound };
+    self.record_audit(actor, "set_canary", name, cver_owned);
+    return Status.Ok;
+}
+
+/// Rolls back `name`: aborts any active canary, or reverts `version` to `prev_version`.
+pub Status<ClusterError> rollback_service(mut ControlPlane* self, string name, string actor) {
+    mut bool found = false;
+    mut bool invalid = false;
+    mut string target_ver = "";
+    mut ServiceInfo[] svcs = self.services.items_mut();
+    for (mut s* in svcs) {
+        if (s.name == name) {
+            found = true;
+            if (s.canary_pct > 0 || s.canary_version.len > 0) {
+                s.canary_version = "";
+                s.canary_pct = 0;
+                target_ver = s.version;
+            } else if (s.prev_version.len == 0) {
+                invalid = true;
+            } else {
+                string rolled = s.prev_version;
+                s.prev_version = s.version;
+                s.version = rolled;
+                target_ver = rolled;
+            }
+            break;
+        }
+    }
+    if (!found) return Status.Err { error: ClusterError.NotFound };
+    if (invalid) return Status.Err { error: ClusterError.InvalidState };
+    self.record_audit(actor, "rollback_service", name, target_ver);
+    return Status.Ok;
+}
+
+/// Inserts or updates a shard placement record.
+pub void upsert_shard(mut ControlPlane* self, ShardInfo shard) {
+    mut ShardInfo[] ss = self.shards.items_mut();
+    for (mut s* in ss) {
+        if (s.id == shard.id) {
+            *s = shard;
+            return;
+        }
+    }
+    _ = self.shards.push(shard);
+}
+
+/// Transfers leadership of `shard_id` to `new_leader_id` (must be one of the shard's replicas).
+pub Status<ClusterError> move_shard_leader(
+    mut ControlPlane* self,
+    u32 shard_id,
+    u32 new_leader_id,
+    string actor
+) {
+    mut bool found = false;
+    mut bool valid = false;
+    mut ShardInfo[] ss = self.shards.items_mut();
+    for (mut s* in ss) {
+        if (s.id == shard_id) {
+            found = true;
+            for (i in 0..s.replica_count) {
+                if (s.replicas[i] == new_leader_id) {
+                    valid = true;
+                    break;
+                }
+            }
+            if (valid) {
+                s.leader_id = new_leader_id;
+            }
+            break;
+        }
+    }
+    if (!found) return Status.Err { error: ClusterError.NotFound };
+    if (!valid) return Status.Err { error: ClusterError.InvalidState };
+    self.record_audit(actor, "move_shard_leader", "shard", "leader_transferred");
+    return Status.Ok;
+}
+
+// ===== Wire Framing (Raft RPCs & Scatter-Gather Telemetry) =====
+
+/// Compact telemetry sample exchanged during scatter-gather dashboard collection.
+pub struct TelemetrySample {
+    pub u32 node_id;
+    pub string addr;
+    pub u8 cpu_pct;
+    pub u32 mem_mb;
+    pub u64 raft_term;
+    pub u64 commit_index;
+    pub u64 total_requests;
+    pub u64 status_5xx;
+}
+
+/// Encodes `payload` with a 4-byte big-endian length prefix into a newly allocated buffer.
+pub Result<mut u8[], ClusterError> wrap_frame(mut Allocator alloc, u8[] payload) {
+    if (payload.len > MAX_FRAME_BYTES) return err(ClusterError.FrameTooLarge);
+    mut u8[] out = mem.alloc_slice<u8>(alloc, 4 + payload.len) catch return err(ClusterError.OutOfMemory);
+    bytes.put_u32_be(out, payload.len as u32);
+    _ = bytes.copy(@slice(&mut out[4], payload.len), payload);
+    return ok(out);
+}
+
+/// Encodes a `raft.Envelope` into a 4-byte length-prefixed `std.pack` frame.
+pub Result<mut u8[], ClusterError> encode_envelope(mut Allocator alloc, raft.Envelope* env) {
+    mut pack.Buffer buf = pack.buffer(alloc);
+    defer buf.destroy();
+    pack.encode(&mut buf, env) catch return err(ClusterError.Codec);
+    return wrap_frame(alloc, buf.view());
+}
+
+/// Decodes a 4-byte length-prefixed `std.pack` frame back into a `raft.Envelope`.
+///
+/// Decoded slices are allocated from `alloc` (or point into `frame`); pass an arena for easy cleanup.
+pub Result<raft.Envelope, ClusterError> decode_envelope(mut Allocator alloc, u8[] frame) {
+    if (frame.len < 4) return err(ClusterError.Codec);
+    usize plen = bytes.get_u32_be(frame) as usize;
+    if (plen > MAX_FRAME_BYTES) return err(ClusterError.FrameTooLarge);
+    if (frame.len < 4 + plen) return err(ClusterError.Codec);
+    mut raft.Envelope out;
+    pack.decode(frame[4..(4 + plen)], &mut out, alloc) catch return err(ClusterError.Codec);
+    return ok(out);
+}
+
+/// Encodes a `TelemetrySample` into a 4-byte length-prefixed `std.pack` frame.
+pub Result<mut u8[], ClusterError> encode_telemetry(mut Allocator alloc, TelemetrySample* sample) {
+    mut pack.Buffer buf = pack.buffer(alloc);
+    defer buf.destroy();
+    pack.encode(&mut buf, sample) catch return err(ClusterError.Codec);
+    return wrap_frame(alloc, buf.view());
+}
+
+/// Decodes a 4-byte length-prefixed `TelemetrySample` frame.
+pub Result<TelemetrySample, ClusterError> decode_telemetry(mut Allocator alloc, u8[] frame) {
+    if (frame.len < 4) return err(ClusterError.Codec);
+    usize plen = bytes.get_u32_be(frame) as usize;
+    if (plen > MAX_FRAME_BYTES) return err(ClusterError.FrameTooLarge);
+    if (frame.len < 4 + plen) return err(ClusterError.Codec);
+    mut TelemetrySample out;
+    pack.decode(frame[4..(4 + plen)], &mut out, alloc) catch return err(ClusterError.Codec);
+    return ok(out);
+}
+
+/// Writes a 4-byte big-endian length-prefixed frame to `w`.
+pub Status<ClusterError> write_frame(mut io.Writer w, u8[] payload) {
+    if (payload.len > MAX_FRAME_BYTES) return Status.Err { error: ClusterError.FrameTooLarge };
+    mut u8[4] hdr;
+    bytes.put_u32_be(&mut hdr, payload.len as u32);
+    io.write_all(w, hdr) catch return Status.Err { error: ClusterError.Io };
+    io.write_all(w, payload) catch return Status.Err { error: ClusterError.Io };
+    return Status.Ok;
+}
+
+/// Reads one 4-byte big-endian length-prefixed frame payload from `r` into `alloc`.
+pub Result<mut u8[], ClusterError> read_frame(
+    mut io.Reader r,
+    mut Allocator alloc,
+    usize max_bytes
+) {
+    mut u8[4] hdr;
+    io.read_exact(r, &mut hdr) catch return err(ClusterError.Io);
+    usize plen = bytes.get_u32_be(hdr) as usize;
+    if (plen > max_bytes || plen > MAX_FRAME_BYTES) return err(ClusterError.FrameTooLarge);
+    mut u8[] payload = mem.alloc_slice<u8>(alloc, plen) catch return err(ClusterError.OutOfMemory);
+    if (plen > 0) {
+        io.read_exact(r, payload) catch {
+            mem.free_slice(alloc, payload);
+            return err(ClusterError.Io);
+        };
+    }
+    return ok(payload);
+}
+
+/// Sends a framed `raft.Envelope` over a `std.net.TcpStream`.
+pub Status<ClusterError> send_envelope(
+    mut net.TcpStream* stream,
+    mut Allocator alloc,
+    raft.Envelope* env
+) {
+    mut pack.Buffer buf = pack.buffer(alloc);
+    defer buf.destroy();
+    pack.encode(&mut buf, env) catch return Status.Err { error: ClusterError.Codec };
+    return write_frame(&mut *stream, buf.view());
+}
+
+/// Receives one framed `raft.Envelope` from a `std.net.TcpStream`.
+pub Result<raft.Envelope, ClusterError> recv_envelope(
+    mut net.TcpStream* stream,
+    mut Allocator alloc
+) {
+    mut u8[] payload = try read_frame(&mut *stream, alloc, MAX_FRAME_BYTES);
+    mut raft.Envelope out;
+    pack.decode(payload, &mut out, alloc) catch return err(ClusterError.Codec);
+    return ok(out);
+}
+
+// ===== Tests =====
+
+void deliver_all(mut ReplicatedKv[] nodes, bool[3] alive) {
+    mut bool progress = true;
+    while (progress) {
+        progress = false;
+        for (i in 0..nodes.len) {
+            if (!alive[i]) {
+                nodes[i].node.outbox.clear();
+                continue;
+            }
+            if (nodes[i].node.outbox.len() == 0) continue;
+            progress = true;
+            mut List<raft.Envelope> drained = lst.create<raft.Envelope>(ctx.allocator);
+            defer drained.destroy();
+            for (e in nodes[i].node.outbox.items()) {
+                drained.push(e).unwrap();
+            }
+            nodes[i].node.outbox.clear();
+            for (e in drained.items()) {
+                usize dst = (e.to - 1) as usize;
+                if (dst < nodes.len && alive[dst]) {
+                    raft.Envelope env = e;
+                    nodes[dst].node.step(&env);
+                }
+            }
+        }
+    }
+}
+
+usize find_leader(ReplicatedKv[] nodes, bool[3] alive) {
+    for (i in 0..nodes.len) {
+        if (alive[i] && nodes[i].node.role == raft.Role.Leader) return i;
+    }
+    return 99;
+}
+
+test "3-node ReplicatedKv replication and failover" {
+    mut ReplicatedKv[3] nodes = [
+        ReplicatedKv.open_memory(ctx.allocator, 1, 3, 3, 1).unwrap(),
+        ReplicatedKv.open_memory(ctx.allocator, 2, 3, 6, 1).unwrap(),
+        ReplicatedKv.open_memory(ctx.allocator, 3, 3, 9, 1).unwrap(),
+    ];
+    defer {
+        for (i in 0..3 as usize) { nodes[i].close(); }
+    }
+    mut bool[3] alive = [true, true, true];
+
+    // Elect node 1 as initial leader.
+    for (_ in 0..4) {
+        for (i in 0..3 as usize) { nodes[i].node.tick(); }
+        deliver_all(&mut nodes, alive);
+    }
+    usize leader1 = find_leader(nodes, alive);
+    assert_eq(leader1, 0 as usize);
+
+    // Propose two puts and one delete through the leader.
+    u64 idx1 = nodes[leader1].propose_put("users", str.as_bytes("u1"), str.as_bytes("ada")).unwrap();
+    u64 idx2 = nodes[leader1].propose_put("users", str.as_bytes("u2"), str.as_bytes("bob")).unwrap();
+    u64 idx3 = nodes[leader1].propose_delete("users", str.as_bytes("u2")).unwrap();
+    assert_eq(idx1, 1 as u64);
+    assert_eq(idx2, 2 as u64);
+    assert_eq(idx3, 3 as u64);
+
+    deliver_all(&mut nodes, alive);
+    // Heartbeat propagates leader_commit to followers.
+    nodes[leader1].node.tick();
+    deliver_all(&mut nodes, alive);
+
+    // Apply committed entries on all 3 replicas.
+    for (i in 0..3 as usize) {
+        usize applied = nodes[i].apply_committed().unwrap();
+        assert_eq(applied, 3 as usize);
+        assert_eq(nodes[i].applied_index, 3 as u64);
+        assert_eq(read_applied_index(&nodes[i].db), 3 as u64);
+
+        mut ArenaAllocator a = ArenaAllocator { child: ctx.allocator };
+        defer a.destroy();
+        Option<mut u8[]> v1 = nodes[i].get(&mut a, "users", str.as_bytes("u1")).unwrap();
+        assert(v1.is_some(), "u1 replicated");
+        assert_eq(str.from_bytes(v1.unwrap()), "ada");
+        Option<mut u8[]> v2 = nodes[i].get(&mut a, "users", str.as_bytes("u2")).unwrap();
+        assert(v2.is_none(), "u2 deleted on all replicas");
+    }
+
+    // Simulate leader 1 crash and failover to remaining quorum (nodes 2 and 3).
+    alive[0] = false;
+    for (_ in 0..10) {
+        for (i in 1..3 as usize) { nodes[i].node.tick(); }
+        deliver_all(&mut nodes, alive);
+    }
+    usize leader2 = find_leader(nodes, alive);
+    assert(leader2 == 1 || leader2 == 2, "new leader elected after failover");
+
+    // Propose a new write on the new leader and verify replication to the surviving peer.
+    u64 idx4 = nodes[leader2].propose_put("users", str.as_bytes("u3"), str.as_bytes("grace")).unwrap();
+    assert_eq(idx4, 4 as u64);
+    deliver_all(&mut nodes, alive);
+    nodes[leader2].node.tick();
+    deliver_all(&mut nodes, alive);
+
+    for (i in 1..3 as usize) {
+        usize applied = nodes[i].apply_committed().unwrap();
+        assert_eq(applied, 1 as usize);
+        assert_eq(nodes[i].applied_index, 4 as u64);
+
+        mut ArenaAllocator a = ArenaAllocator { child: ctx.allocator };
+        defer a.destroy();
+        Option<mut u8[]> v3 = nodes[i].get(&mut a, "users", str.as_bytes("u3")).unwrap();
+        assert(v3.is_some(), "u3 replicated after failover");
+        assert_eq(str.from_bytes(v3.unwrap()), "grace");
+    }
+}
+
+test "ControlPlane lifecycle, canary, rollback, shards, and audit log" {
+    mut ControlPlane cp = ControlPlane.create(ctx.allocator);
+    defer cp.destroy();
+
+    cp.upsert_node(NodeInfo {
+        id: 1, addr: "10.0.0.1:8080", status: NodeStatus.Active,
+        cpu_pct: 22, mem_mb: 512, raft_term: 3, commit_index: 40,
+    });
+    cp.upsert_node(NodeInfo {
+        id: 2, addr: "10.0.0.2:8080", status: NodeStatus.Active,
+        cpu_pct: 35, mem_mb: 640, raft_term: 3, commit_index: 40,
+    });
+    cp.upsert_node(NodeInfo {
+        id: 3, addr: "10.0.0.3:8080", status: NodeStatus.Active,
+        cpu_pct: 18, mem_mb: 480, raft_term: 3, commit_index: 39,
+    });
+    assert_eq(cp.nodes.len(), 3 as usize);
+
+    cp.drain_node(2, "admin").unwrap();
+    assert_eq(cp.nodes.items()[1].status, NodeStatus.Draining);
+    cp.cordon_node(3, "admin").unwrap();
+    assert_eq(cp.nodes.items()[2].status, NodeStatus.Cordoned);
+    cp.remove_node(3, "admin").unwrap();
+    assert_eq(cp.nodes.len(), 2 as usize);
+
+    // Service deploy -> v2 -> canary -> rollback canary -> rollback v1.
+    cp.register_service("api", "v1", 3, "ci").unwrap();
+    cp.register_service("api", "v2", 3, "ci").unwrap();
+    assert_eq(cp.services.items()[0].version, "v2");
+    assert_eq(cp.services.items()[0].prev_version, "v1");
+
+    cp.set_canary("api", "v3", 25, "ci").unwrap();
+    assert_eq(cp.services.items()[0].canary_version, "v3");
+    assert_eq(cp.services.items()[0].canary_pct, 25 as u8);
+
+    // First rollback aborts the canary.
+    cp.rollback_service("api", "ops").unwrap();
+    assert_eq(cp.services.items()[0].canary_pct, 0 as u8);
+    assert_eq(cp.services.items()[0].version, "v2");
+
+    // Second rollback reverts v2 -> v1.
+    cp.rollback_service("api", "ops").unwrap();
+    assert_eq(cp.services.items()[0].version, "v1");
+
+    // Shard leader transfer.
+    mut ShardInfo sh = ShardInfo { id: 0, leader_id: 1, replica_count: 2 };
+    sh.replicas[0] = 1;
+    sh.replicas[1] = 2;
+    cp.upsert_shard(sh);
+    cp.move_shard_leader(0, 2, "ops").unwrap();
+    assert_eq(cp.shards.items()[0].leader_id, 2 as u32);
+    var bad_leader = cp.move_shard_leader(0, 99, "ops");
+    assert(bad_leader.is_err(), "rejects non-replica leader");
+
+    assert(cp.audit.len() >= 9, "every control-plane mutation is audit logged");
+}
+
+test "envelope wire framing round-trip over bytes and TCP" {
+    mut ArenaAllocator arena = ArenaAllocator { child: ctx.allocator };
+    defer arena.destroy();
+
+    raft.LogEntry[1] entries = [
+        raft.LogEntry { term: 4, index: 7, data: str.as_bytes("cmd-payload") },
+    ];
+    raft.Envelope env = raft.Envelope {
+        from: 1,
+        to: 2,
+        msg: raft.Msg.AppendEntries {
+            term: 4,
+            leader_id: 1,
+            prev_log_index: 6,
+            prev_log_term: 3,
+            leader_commit: 6,
+            entries: entries,
+        },
+    };
+
+    // 1. In-memory encode_envelope / decode_envelope round-trip.
+    mut u8[] frame = encode_envelope(&mut arena, &env).unwrap();
+    raft.Envelope back = decode_envelope(&mut arena, frame).unwrap();
+    assert_eq(back.from, 1 as u32);
+    assert_eq(back.to, 2 as u32);
+    match (&back.msg) {
+        raft.Msg.AppendEntries { term, leader_id, prev_log_index, entries } => {
+            assert_eq(*term, 4 as u64);
+            assert_eq(*leader_id, 1 as u32);
+            assert_eq(*prev_log_index, 6 as u64);
+            assert_eq(entries.len, 1 as usize);
+            assert_eq(str.from_bytes((*entries)[0].data), "cmd-payload");
+        };
+        else => panic("expected AppendEntries");
+    }
+
+    // 2. Telemetry frame round-trip.
+    TelemetrySample sample = TelemetrySample {
+        node_id: 2, addr: "10.0.0.2:8080", cpu_pct: 42, mem_mb: 768,
+        raft_term: 4, commit_index: 7, total_requests: 1234, status_5xx: 2,
+    };
+    mut u8[] tframe = encode_telemetry(&mut arena, &sample).unwrap();
+    TelemetrySample tback = decode_telemetry(&mut arena, tframe).unwrap();
+    assert_eq(tback.node_id, 2 as u32);
+    assert_eq(tback.addr, "10.0.0.2:8080");
+    assert_eq(tback.cpu_pct, 42 as u8);
+    assert_eq(tback.total_requests, 1234 as u64);
+
+    // 3. Real TCP stream send_envelope / recv_envelope round-trip.
+    net.SocketAddr addr = net.socket_addr(net.localhost_v4(), 0);
+    mut net.TcpListener l = net.listen(addr).unwrap();
+    defer l.close();
+    net.SocketAddr bound = l.local_addr().unwrap();
+
+    mut net.TcpStream client = net.connect(bound).unwrap();
+    defer client.close();
+    mut net.TcpStream srv = net.accept(&l).unwrap();
+    defer srv.close();
+
+    send_envelope(&mut client, &mut arena, &env).unwrap();
+    raft.Envelope wire = recv_envelope(&mut srv, &mut arena).unwrap();
+    assert_eq(wire.from, 1 as u32);
+    assert_eq(wire.to, 2 as u32);
+}

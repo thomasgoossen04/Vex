@@ -346,5 +346,33 @@
     }
   });
 
+  let mermaidLoading = false;
+  function renderMermaid(root) {
+    if (!root) return;
+    const nodes = Array.from(root.querySelectorAll("pre.mermaid:not([data-processed])"));
+    if (!nodes.length) return;
+    if (window.mermaid) {
+      window.mermaid.run({ nodes }).catch(() => {});
+      return;
+    }
+    if (mermaidLoading) return;
+    mermaidLoading = true;
+    const s = document.createElement("script");
+    s.src = "https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.min.js";
+    s.onload = () => {
+      if (!window.mermaid) return;
+      const dark = document.documentElement.getAttribute("data-theme") === "dark";
+      window.mermaid.initialize({ startOnLoad: false, theme: dark ? "dark" : "default" });
+      const active = document.querySelector(".page.active");
+      renderMermaid(active || document);
+    };
+    document.head.appendChild(s);
+  }
+
+  window.addEventListener("hashchange", () => {
+    setTimeout(() => renderMermaid(document.querySelector(".page.active")), 0);
+  });
+
   route();
+  renderMermaid(document.querySelector(".page.active"));
 })();

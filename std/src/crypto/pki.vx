@@ -1,0 +1,52 @@
+/// Public-key signature verification for JWT and WebAuthn: RSASSA-PKCS1-v1_5 with SHA-256 (RS256)
+/// and ECDSA over P-256 with SHA-256 (ES256), backed by the vendored BearSSL.
+///
+/// ```vex
+/// import std.crypto.pki;
+///
+/// test "garbage signatures are rejected" {
+///     u8[32] n = [];
+///     u8[3] e = [1, 0, 1];
+///     u8[256] sig = [];
+///     assert(!pki.rsa_sha256_verify(n[0..32], e[0..3], string.as_bytes("msg"), sig[0..256]));
+/// }
+/// ```
+module std.crypto.pki;
+
+import std.crypto.sha256;
+
+@c_import("vx_tls.h") as br;
+
+/// Verifies an RS256 signature `sig` of `msg` against the RSA public key (`n`, `e` big-endian).
+pub bool rsa_sha256_verify(u8[] n, u8[] e, u8[] msg, u8[] sig) {
+    if (n.len == 0 || e.len == 0 || sig.len == 0) return false;
+    sha256.Digest d = sha256.hash(msg);
+    return br.vx_rsa_pkcs1_sha256_verify(&n[0], n.len, &e[0], e.len, &d.bytes[0], &sig[0], sig.len);
+}
+
+/// Verifies an ES256 signature (raw 64-byte `r || s`, as in JWS and COSE) of `msg` against the
+/// P-256 public key given by its affine coordinates `x` and `y` (32 bytes each).
+pub bool ecdsa_p256_sha256_verify(u8[] x, u8[] y, u8[] msg, u8[] sig) {
+    if (x.len != 32 || y.len != 32 || sig.len != 64) return false;
+    mut u8[65] q = [];
+    q[0] = 4;
+    for (i in 0..32 as usize) {
+        q[1 + i] = x[i];
+        q[33 + i] = y[i];
+    }
+    sha256.Digest d = sha256.hash(msg);
+    return br.vx_ecdsa_p256_verify_raw(&q[0], 65, &d.bytes[0], &sig[0], sig.len);
+}
+
+/// Extracts the P-256 public key of a DER X.509 certificate into `x` and `y` (32 bytes each).
+/// Returns `false` for other key types or malformed certificates.
+pub bool cert_p256_public_key(u8[] der, mut u8[] x, mut u8[] y) {
+    if (der.len == 0 || x.len < 32 || y.len < 32) return false;
+    mut u8[65] q = [];
+    if (!br.vx_x509_leaf_p256(&der[0], der.len, &mut q[0])) return false;
+    for (i in 0..32 as usize) {
+        x[i] = q[1 + i];
+        y[i] = q[33 + i];
+    }
+    return true;
+}
