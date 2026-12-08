@@ -354,6 +354,7 @@ void raster_icon_band(
     u32 iy0 = math.max_f(by0, 0.0) as u32;
     u32 ix1 = math.min_f(bx1, fb_w as f32) as u32;
     u32 iy1 = by1 as u32;
+    IconStroke[] strokes = ic.stroke_items();
 
     for (py in iy0..iy1) {
         f32 fy = (py as f32) + 0.5;
@@ -361,8 +362,7 @@ void raster_icon_band(
         for (px in ix0..ix1) {
             f32 fx = (px as f32) + 0.5;
             mut f32 best_d = 1000.0;
-            for (i in 0..ic.count) {
-                IconStroke st = ic.strokes[i];
+            for (st in strokes) {
                 mut f32 d = 1000.0;
                 if (st.kind == 0) {
                     f32 ax = ox + st.a * sx;
@@ -382,7 +382,9 @@ void raster_icon_band(
                     f32 dx = fx - (ox + st.a * sx);
                     f32 dy = fy - (oy + st.b * sy);
                     f32 rp = st.c * math.min_f(sx, sy);
-                    d = math.abs_f(math.sqrt(dx * dx + dy * dy) - rp) - half_sw;
+                    f32 radial = math.sqrt(dx * dx + dy * dy) - rp;
+                    if (st.kind == 2) { d = radial - half_sw; }
+                    else { d = math.abs_f(radial) - half_sw; }
                 }
                 if (d < best_d) { best_d = d; }
             }

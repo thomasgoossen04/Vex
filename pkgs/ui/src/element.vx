@@ -59,6 +59,12 @@ pub struct Element {
     pub usize icon_stroke_count;
     pub f32 icon_stroke_width;
     pub Color icon_color;
+    /// Frame-owned path strokes for the native renderer.
+    pub IconStroke[] icon_path_strokes;
+    /// Outlined SVG path data for the web renderer.
+    pub string icon_svg_path;
+    /// Filled and outlined SVG path data for the web renderer.
+    pub string icon_svg_filled_path;
 
     pub ElementId id;
     pub Option<CursorIcon> cursor;
@@ -150,6 +156,25 @@ pub Element Element.icon_node(f32 sz, Color color, f32 stroke_width, IconStroke[
         el.icon_strokes[i] = strokes[i];
     }
     el.icon_stroke_count = n;
+    return el;
+}
+
+/// Initialize an icon from 24x24 SVG path data and equivalent native strokes.
+/// Both paths and the stroke slice must live through the frame.
+pub Element Element.path_icon_node(
+    f32 sz, Color color, f32 stroke_width, IconStroke[] strokes, string path, string filled_path
+) {
+    mut Element el = Element {
+        kind: ElementKind.Icon,
+        style: Style.default(),
+        icon_stroke_width: stroke_width,
+        icon_color: color,
+        icon_path_strokes: strokes,
+        icon_svg_path: path,
+        icon_svg_filled_path: filled_path,
+    };
+    el.style.width = Length.px(sz);
+    el.style.height = Length.px(sz);
     return el;
 }
 

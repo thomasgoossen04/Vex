@@ -45,7 +45,8 @@ pub struct ShaderCmd {
     pub ShaderAA aa;
 }
 
-/// A single 24x24 viewBox stroke primitive inside a vector icon (`kind == 0`: line `(a,b)->(c,d)`, `kind == 1`: circle `(a,b,r=c)`).
+/// A 24x24 icon primitive. Kind 0 is a line from (a,b) to (c,d). Kinds 1 and 2
+/// are an outline and filled circle, respectively, centered at (a,b) with radius c.
 pub struct IconStroke {
     pub u8 kind;
     pub f32 a;
@@ -64,6 +65,11 @@ pub IconStroke IconStroke.circle(f32 cx, f32 cy, f32 r) {
     return IconStroke { kind: 1, a: cx, b: cy, c: r, d: 0.0 };
 }
 
+/// Construct a filled circle with a stroke around its outside.
+pub IconStroke IconStroke.filled_circle(f32 cx, f32 cy, f32 r) {
+    return IconStroke { kind: 2, a: cx, b: cy, c: r };
+}
+
 /// A 24x24 vector stroke icon draw command rendered natively as SDF strokes (GPU/CPU) or `<svg>` (Web).
 pub struct IconCmd {
     pub Rect bounds;
@@ -71,6 +77,14 @@ pub struct IconCmd {
     pub f32 stroke_width;
     pub IconStroke[12] strokes;
     pub usize count;
+    /// Full path geometry in the frame arena when the command uses an SVG path.
+    pub IconStroke[] path_strokes;
+}
+
+/// Borrow the strokes from either the inline icon or the frame's path geometry.
+pub IconStroke[] stroke_items(IconCmd* self) {
+    if (self.path_strokes.len > 0) { return self.path_strokes; }
+    return self.strokes[0..self.count];
 }
 
 /// A single 2D drawing primitive emitted by the UI painter.

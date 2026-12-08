@@ -89,11 +89,12 @@ pub UiVaryings vs_ui(UiVertex v, UiUniforms* u) {
 @gpu.fragment
 pub Vec4 fs_ui(UiVaryings inp, UiUniforms* u) {
     if (inp.params.w < -3.5) {
-        // Anti-aliased SDF circle ring stroke (border_color = cx, cy, r, _; params.x = half_stroke)
+        // Anti-aliased SDF circle stroke or filled disk (mode -5).
         f32 dx = inp.uv.x - inp.border_color.x;
         f32 dy = inp.uv.y - inp.border_color.y;
-        f32 dist = math.abs_f(math.sqrt(dx * dx + dy * dy) - inp.border_color.z) - inp.params.x;
-        f32 cov = math.smoothstep(-0.6, 0.6, -dist);
+        mut f32 dist = math.sqrt(dx * dx + dy * dy) - inp.border_color.z;
+        if (inp.params.w >= -4.5) { dist = math.abs_f(dist); }
+        f32 cov = math.smoothstep(-0.6, 0.6, inp.params.x - dist);
         return vec4(inp.color.x, inp.color.y, inp.color.z, inp.color.w * cov);
     }
 

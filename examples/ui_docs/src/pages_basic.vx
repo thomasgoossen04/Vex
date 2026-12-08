@@ -119,9 +119,9 @@ pub mut Element* icons(mut Demo* d, mut Cx* cx) {
         LucideIcon.Moon, LucideIcon.Settings, LucideIcon.Home, LucideIcon.Folder, LucideIcon.File, LucideIcon.Code,
         LucideIcon.Terminal, LucideIcon.Copy, LucideIcon.Trash, LucideIcon.Bell, LucideIcon.Info, LucideIcon.AlertTriangle,
         LucideIcon.AlertCircle, LucideIcon.CheckCircle, LucideIcon.Sparkles, LucideIcon.Palette, LucideIcon.Sliders, LucideIcon.Layers,
-        LucideIcon.Globe, LucideIcon.Cpu, LucideIcon.Download, LucideIcon.ExternalLink, LucideIcon.Refresh, LucideIcon.Command,
+        LucideIcon.Globe, LucideIcon.Cpu, LucideIcon.Download, LucideIcon.ExternalLink, LucideIcon.Rocket, LucideIcon.WandSparkles,
     ];
-    string[36] names = ["Search", "Check", "X", "Plus", "Minus", "ChevronRight", "ChevronDown", "ChevronUp", "ChevronLeft", "ArrowRight", "ArrowLeft", "Sun", "Moon", "Settings", "Home", "Folder", "File", "Code", "Terminal", "Copy", "Trash", "Bell", "Info", "AlertTriangle", "AlertCircle", "CheckCircle", "Sparkles", "Palette", "Sliders", "Layers", "Globe", "Cpu", "Download", "ExternalLink", "Refresh", "Command"];
+    string[36] names = ["Search", "Check", "X", "Plus", "Minus", "ChevronRight", "ChevronDown", "ChevronUp", "ChevronLeft", "ArrowRight", "ArrowLeft", "Sun", "Moon", "Settings", "Home", "Folder", "File", "Code", "Terminal", "Copy", "Trash", "Bell", "Info", "AlertTriangle", "AlertCircle", "CheckCircle", "Sparkles", "Palette", "Sliders", "Layers", "Globe", "Cpu", "Download", "ExternalLink", "Rocket", "WandSparkles"];
     Theme* t = cx.theme();
     mut Element* grid = ui.column().full_width().gap(8.0);
     for (r in 0..6) {
@@ -144,7 +144,7 @@ pub mut Element* icons(mut Demo* d, mut Cx* cx) {
         grid = grid.child(row);
     }
     return ui.column().full_width().gap(16.0).children([
-        doc.page("Foundations", "Icons", "36 Lucide vector icons. SDF strokes on GPU and software, native SVG on the web."),
+        doc.page("Foundations", "Icons", "The full Lucide catalog is available through uic.icons.LucideIcon. This preview shows a selection."),
         doc.demo("icons-grid", &mut d.tabs[1], grid),
         doc.sub("Styled icon", "Pick the color and stroke width."),
         doc.demo("icons-styled", &mut d.tabs[2], ui.row().gap(16.0).align(Align.Center).children([

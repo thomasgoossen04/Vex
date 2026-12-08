@@ -641,8 +641,8 @@ void push_icon_verts(mut List<shaders.UiVertex>* verts, IconCmd ic, f32 scale) {
     f32 pad = half_sw + 1.5;
     Vec4 col = vec4(ic.color.r, ic.color.g, ic.color.b, ic.color.a);
 
-    for (i in 0..ic.count) {
-        IconStroke st = ic.strokes[i];
+    IconStroke[] strokes = ic.stroke_items();
+    for (st in strokes) {
         mut f32 x0 = 0.0;
         mut f32 y0 = 0.0;
         mut f32 x1 = 0.0;
@@ -670,6 +670,7 @@ void push_icon_verts(mut List<shaders.UiVertex>* verts, IconCmd ic, f32 scale) {
             y1 = cy_p + rp + pad;
             geom = vec4(cx_p, cy_p, rp, 0.0);
             mode = -4.0;
+            if (st.kind == 2) { mode = -5.0; }
         }
         Vec4 prm = vec4(half_sw, 0.0, 0.0, mode);
         shaders.UiVertex v0 = shaders.UiVertex { pos: vec2(x0, y0), uv: vec2(x0, y0), color: col, border_color: geom, params: prm };

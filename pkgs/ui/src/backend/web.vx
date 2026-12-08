@@ -302,6 +302,18 @@ void emit_element_html(
             _ = html.append("\" stroke-width=\"");
             append_f32(html, el.icon_stroke_width);
             _ = html.append("\" stroke-linecap=\"round\" stroke-linejoin=\"round\" style=\"flex-shrink:0;display:block;\">");
+            if (el.icon_svg_path.len > 0) {
+                _ = html.append("<path d=\"");
+                append_html_escaped(html, el.icon_svg_path);
+                _ = html.append("\"/>");
+            }
+            if (el.icon_svg_filled_path.len > 0) {
+                _ = html.append("<path fill=\"");
+                append_css_color(html, el.icon_color);
+                _ = html.append("\" d=\"");
+                append_html_escaped(html, el.icon_svg_filled_path);
+                _ = html.append("\"/>");
+            }
             for (si in 0..el.icon_stroke_count) {
                 IconStroke st = el.icon_strokes[si];
                 if (st.kind == 0) {
@@ -321,6 +333,10 @@ void emit_element_html(
                     append_f32(html, st.b);
                     _ = html.append("\" r=\"");
                     append_f32(html, st.c);
+                    if (st.kind == 2) {
+                        _ = html.append("\" fill=\"");
+                        append_css_color(html, el.icon_color);
+                    }
                     _ = html.append("\"/>");
                 }
             }

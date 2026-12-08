@@ -7,6 +7,7 @@ import std.collections.list.List;
 import std.fmt;
 import std.string;
 import ui;
+import ui.backend.software.SoftwareSurface;
 import ui.backend.web;
 import ui.color.Color;
 import ui.controls.TextField;
@@ -323,6 +324,7 @@ test "lucide vector icons emit native SVG and typography components lay out clea
             uic.icon(LucideIcon.Search, 18.0),
             uic.icon_muted(LucideIcon.Sparkles, 16.0),
             uic.icon_styled(LucideIcon.CheckCircle, 20.0, Color.hex(0x46A758), 2.0),
+            uic.icon_styled(LucideIcon.Accessibility, 24.0, Color.hex(0xFF0000), 2.5),
         ]),
         uic.heading("Typography", 1),
         uic.lead("Lead copy"),
@@ -335,7 +337,40 @@ test "lucide vector icons emit native SVG and typography components lay out clea
     defer mem.free_slice(ctx.allocator, @slice(html.ptr as mut u8*, html.len));
     assert(string.contains(html, "<svg class=\"vx-icon\""), "Lucide icon emits native SVG on web");
     assert(string.contains(html, "viewBox=\"0 0 24 24\""), "Lucide SVG uses 24x24 viewBox");
+    assert(string.contains(html, "stroke-width=\"2.50\""), "Lucide SVG honors the requested stroke width");
+    assert(string.contains(html, "<path fill=\"rgb(255,0,0)\" d=\"M15,4"), "Lucide SVG preserves filled details");
     assert(string.contains(html, "Typography"), "heading rendered");
+}
+
+test "lucide catalog renders detailed icons in software and preserves aliases" {
+    mut Cx cx = Cx.create(ctx.allocator, uic.geist_dark());
+    defer cx.destroy();
+    cx.begin_frame(96.0, 96.0, 1.0, 1.0 / 60.0);
+    with ctx.active_cx = &mut cx;
+
+    Element* old_icon = uic.icon(LucideIcon.Refresh, 24.0);
+    Element* new_icon = uic.icon(LucideIcon.RefreshCw, 24.0);
+    assert(old_icon.icon_svg_path == new_icon.icon_svg_path, "legacy Refresh aliases RefreshCw");
+    Element* canonical = uic.icon(LucideIcon.ArrowDown0_1, 24.0);
+    Element* upstream_alias = uic.icon(LucideIcon.ArrowDown01, 24.0);
+    assert(canonical.icon_svg_path == upstream_alias.icon_svg_path, "upstream numeric alias shares its path");
+    assert((LucideIcon.Refresh as int) == 34, "legacy enum discriminant");
+
+    mut Element* icon = uic.icon_styled(LucideIcon.Accessibility, 96.0, Color.hex(0xFF0000), 2.0);
+    assert(icon.icon_path_strokes.len > 12, "detailed native icon keeps all its strokes");
+    layout.compute(icon, 96.0, 96.0, cx.theme.default_text());
+    mut DrawList draw = DrawList.create(ctx.allocator);
+    defer draw.destroy();
+    draw.clear(96.0, 96.0, 1.0, Color.hex(0x000000));
+    cx.paint_tree(icon, &mut draw);
+
+    mut SoftwareSurface surface = SoftwareSurface.create(ctx.allocator, 96, 96).unwrap();
+    defer surface.destroy();
+    surface.render(&draw);
+    u8[4] dot = surface.pixel_at(64, 16);
+    u8[4] background = surface.pixel_at(1, 1);
+    assert(dot[0] == 255 && dot[1] == 0, "software fills and tints the head of the icon");
+    assert(background[0] == 0, "software preserves the background outside the icon");
 }
 
 test "text area inserts line breaks and deletes complete UTF-8 characters on desktop" {

@@ -124,6 +124,11 @@ required = false          # optional: true fails the build when it is not found
   embedded files are unchanged. Builds maintain `target/compile_commands.json` for C tools.
 - **Libraries**: a package with `src/lib.vx` and no `src/main.vx` builds the static library
   `target/<profile>/lib<name>.a` (`vmm run` refuses it).
+- **UI icons**: opt into the bundled component library with `vex_packages = ["uic"]`.
+  Import `uic.icons.LucideIcon` for the full [Lucide](https://lucide.dev/icons/) catalog and pass
+  variants such as `LucideIcon.Rocket` to `uic.icon`, `uic.icon_muted` or `uic.icon_styled`.
+  Convert SVG names to PascalCase, keeping underscores between adjacent number groups
+  (`arrow-down-0-1` becomes `ArrowDown0_1`).
 - **Tests**: `vmm test` compiles every module under `src/` and `tests/` and runs all `test` blocks;
   `--no-run` only builds the runner (works for any target); `--doc` runs the
   [doc tests](spec:testing/doc-tests) instead.

@@ -954,12 +954,15 @@ void paint_node(
         },
         ElementKind.Icon => {
             Color ic_col = el.icon_color.with_alpha(el.icon_color.a * alpha);
+            mut usize count = el.icon_stroke_count;
+            if (el.icon_path_strokes.len > 0) { count = el.icon_path_strokes.len; }
             out.push_icon(IconCmd {
                 bounds: el.layout_rect,
                 color: ic_col,
                 stroke_width: el.icon_stroke_width,
                 strokes: el.icon_strokes,
-                count: el.icon_stroke_count,
+                count: count,
+                path_strokes: el.icon_path_strokes,
             });
         },
         ElementKind.Container => {},
