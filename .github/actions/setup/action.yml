@@ -48,7 +48,7 @@ runs:
 
     - name: Cache the zig toolchain
       if: inputs.zig == 'true'
-      uses: actions/cache@v4
+      uses: actions/cache@v6
       with:
         path: ${{ steps.zig.outputs.home }}/toolchain
         key: zig-${{ steps.zig.outputs.version }}-${{ runner.os }}-${{ runner.arch }}

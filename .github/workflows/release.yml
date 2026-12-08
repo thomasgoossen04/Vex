@@ -66,7 +66,7 @@ jobs:
     outputs:
       version: ${{ steps.version.outputs.version }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ github.sha }} # exactly the commit the run was started on
           fetch-depth: 0
@@ -140,7 +140,7 @@ jobs:
             rust_targets: aarch64-apple-darwin x86_64-apple-darwin
     runs-on: ${{ matrix.runner }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: v${{ needs.prepare.outputs.version }}
 
@@ -154,11 +154,46 @@ jobs:
           sudo apt-get install -y --no-install-recommends gcc-mingw-w64-x86-64
           echo "CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER=x86_64-w64-mingw32-gcc" >> "$GITHUB_ENV"
 
+      # Cached per runner and target set: the cross-compiled std and dependencies are most of the build time.
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.targets }}
+
+      # The zig that `vex` pins (ZIG_VERSION in src/toolchain.rs), downloaded directly: mlugg/setup-zig still
+      # runs on the deprecated Node.js 20.
+      - name: Locate zig for macOS cross-compiling
+        if: contains(matrix.targets, 'macos')
+        id: zig
+        run: |
+          ver="$(sed -n 's/^pub const ZIG_VERSION: &str = "\(.*\)";/\1/p' src/toolchain.rs)"
+          [ -n "$ver" ] || { echo "::error::no ZIG_VERSION in src/toolchain.rs"; exit 1; }
+          echo "version=$ver" >> "$GITHUB_OUTPUT"
+          echo "dir=$RUNNER_TEMP/zig-$ver" >> "$GITHUB_OUTPUT"
+
+      - name: Cache zig
+        if: contains(matrix.targets, 'macos')
+        id: zig-cache
+        uses: actions/cache@v6
+        with:
+          path: ${{ steps.zig.outputs.dir }}
+          key: zig-${{ steps.zig.outputs.version }}-${{ runner.os }}-${{ runner.arch }}
+
       - name: Zig for macOS cross-compiling
         if: contains(matrix.targets, 'macos')
-        uses: mlugg/setup-zig@v2
-        with:
-          version: 0.17.1 # keep in step with ZIG_VERSION in src/toolchain.rs
+        env:
+          VER: ${{ steps.zig.outputs.version }}
+          DIR: ${{ steps.zig.outputs.dir }}
+          HIT: ${{ steps.zig-cache.outputs.cache-hit }}
+        run: |
+          set -euo pipefail
+          if [ "$HIT" != "true" ]; then
+            mkdir -p "$DIR"
+            curl --proto '=https' --tlsv1.2 -fsSL --retry 5 \
+              "https://ziglang.org/download/$VER/zig-$(uname -m)-linux-$VER.tar.xz" \
+              | tar -xJ -C "$DIR" --strip-components=1
+          fi
+          echo "$DIR" >> "$GITHUB_PATH"
+          "$DIR/zig" version
 
       - name: cargo-zigbuild for macOS cross-compiling
         if: contains(matrix.targets, 'macos')
@@ -169,7 +204,7 @@ jobs:
       - name: Package
         run: scripts/package.sh ${{ matrix.targets }}
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: archives-${{ strategy.job-index }}
           path: |
@@ -184,7 +219,7 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           pattern: archives-*
           path: dist
@@ -216,7 +251,7 @@ jobs:
     needs: [prepare, publish]
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: v${{ needs.prepare.outputs.version }}
 
@@ -225,7 +260,7 @@ jobs:
       - name: Build the docs site
         run: scripts/build-docs.sh
 
-      - uses: actions/upload-pages-artifact@v3
+      - uses: actions/upload-pages-artifact@v5
         with:
           path: target/pages
 
@@ -243,4 +278,4 @@ jobs:
       url: ${{ steps.deploy.outputs.page_url }}
     steps:
       - id: deploy
-        uses: actions/deploy-pages@v4
+        uses: actions/deploy-pages@v5
