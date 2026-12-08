@@ -616,10 +616,13 @@ fn import_cpp_headers(ast: &AstPool, root_dir: &Path, config: &CompileConfig, to
     })
 }
 
-/// The entry directory followed by every package root: the base search path for imported headers.
+/// The entry directory followed by package roots in package-name order.
+/// Header lookup and cache keys both depend on the directory order.
 fn header_dirs(root_dir: &Path, config: &CompileConfig) -> Vec<PathBuf> {
     let mut dirs = vec![root_dir.to_path_buf()];
-    for pkg_root in config.package_roots.values() {
+    let mut packages: Vec<_> = config.package_roots.iter().collect();
+    packages.sort_unstable_by_key(|(name, _)| *name);
+    for (_, pkg_root) in packages {
         if !dirs.contains(pkg_root) {
             dirs.push(pkg_root.clone());
         }

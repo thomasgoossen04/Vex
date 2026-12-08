@@ -18,6 +18,8 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
 use std::io::{self, BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::time::{Duration, Instant};
 
 pub struct AnalysisSnapshot {
     pub analysis: LspAnalysis,
@@ -30,7 +32,8 @@ pub struct WorkspaceState {
     pub root_dir: Option<PathBuf>,
     pub overlays: HashMap<PathBuf, String>,
     pub snapshot: Option<AnalysisSnapshot>,
-    pub published_uris: Vec<String>,
+    /// Last diagnostic payloads sent to the editor, including inactive-code hints.
+    published_diagnostics: BTreeMap<String, Vec<Value>>,
     /// Public items of importable modules, for auto-import completion and quick fixes.
     pub imports: ImportIndex,
 }
@@ -2974,17 +2977,68 @@ fn paths_equivalent(a: &Path, b: &Path) -> bool {
 
 /// Runs the JSON-RPC 2.0 Language Server Protocol loop over `stdin` and `stdout`.
 pub fn run_stdio_server() -> Result<(), String> {
-    let stdin = io::stdin();
+    let (sender, messages) = mpsc::sync_channel(32);
+    // Keep reading while analysis runs, and let the server wake at the edit deadline without input.
+    std::thread::Builder::new().name("vex-lsp-stdin".into()).spawn(move || {
+        let stdin = io::stdin();
+        let mut reader = BufReader::new(stdin.lock());
+        loop {
+            let message = match read_rpc_message(&mut reader) {
+                Ok(Some(message)) => Ok(message),
+                Ok(None) => break,
+                Err(error) => {
+                    let _ = sender.send(Err(error));
+                    break;
+                }
+            };
+            if sender.send(message).is_err() {
+                break;
+            }
+        }
+    }).map_err(|error| error.to_string())?;
     let stdout = io::stdout();
-    let mut reader = BufReader::new(stdin.lock());
-    let mut writer = stdout.lock();
+    run_server(&messages, &mut stdout.lock())
+}
+
+/// Handles RPC messages in order, coalescing edits until the editor needs a fresh snapshot or typing pauses.
+fn run_server(messages: &mpsc::Receiver<Result<Value, String>>, writer: &mut impl Write) -> Result<(), String> {
+    const EDIT_DELAY: Duration = Duration::from_millis(50);
+
     let mut state = WorkspaceState::new();
     let mut shutdown_requested = false;
+    let mut pending_edit: Option<(PathBuf, Instant)> = None;
 
-    while let Some(msg) = read_rpc_message(&mut reader)? {
+    loop {
+        let msg = if let Some((path, deadline)) = &pending_edit {
+            match messages.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+                Ok(message) => message?,
+                Err(RecvTimeoutError::Timeout) => {
+                    state.analyze_workspace(Some(path));
+                    publish_all_diagnostics(writer, &mut state)?;
+                    pending_edit = None;
+                    continue;
+                }
+                Err(RecvTimeoutError::Disconnected) => return Ok(()),
+            }
+        } else {
+            match messages.recv() {
+                Ok(message) => message?,
+                Err(_) => return Ok(()),
+            }
+        };
         let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
         let id = msg.get("id").cloned();
         let params = msg.get("params").cloned().unwrap_or(Value::Null);
+
+        if matches!(method,
+            "textDocument/hover" | "textDocument/definition" | "textDocument/references"
+            | "textDocument/completion" | "textDocument/codeAction" | "textDocument/signatureHelp"
+            | "textDocument/documentSymbol" | "workspace/symbol" | "textDocument/rename"
+            | "textDocument/codeLens"
+        ) && let Some((path, _)) = pending_edit.take() {
+            state.analyze_workspace(Some(&path));
+            publish_all_diagnostics(writer, &mut state)?;
+        }
 
         match method {
             "initialize" => {
@@ -3029,14 +3083,15 @@ pub fn run_stdio_server() -> Result<(), String> {
                     }
                 });
                 if let Some(req_id) = id {
-                    write_rpc_response(&mut writer, req_id, result)?;
+                    write_rpc_response(writer, req_id, result)?;
                 }
             }
             "initialized" => {}
             "shutdown" => {
                 shutdown_requested = true;
+                pending_edit = None;
                 if let Some(req_id) = id {
-                    write_rpc_response(&mut writer, req_id, Value::Null)?;
+                    write_rpc_response(writer, req_id, Value::Null)?;
                 }
             }
             "exit" => {
@@ -3052,8 +3107,10 @@ pub fn run_stdio_server() -> Result<(), String> {
                 {
                     let path = uri_to_path(uri);
                     state.overlays.insert(path.clone(), text.to_string());
+                    state.published_diagnostics.remove(&path_to_uri(&path));
+                    pending_edit = None;
                     state.analyze_workspace(Some(&path));
-                    publish_all_diagnostics(&mut writer, &mut state)?;
+                    publish_all_diagnostics(writer, &mut state)?;
                 }
             }
             "textDocument/didChange" => {
@@ -3065,8 +3122,7 @@ pub fn run_stdio_server() -> Result<(), String> {
                 {
                     let path = uri_to_path(uri);
                     state.overlays.insert(path.clone(), text.to_string());
-                    state.analyze_workspace(Some(&path));
-                    publish_all_diagnostics(&mut writer, &mut state)?;
+                    pending_edit = Some((path, Instant::now() + EDIT_DELAY));
                 }
             }
             "textDocument/didSave" => {
@@ -3077,8 +3133,9 @@ pub fn run_stdio_server() -> Result<(), String> {
                     if let Some(text) = params.get("text").and_then(Value::as_str) {
                         state.overlays.insert(path.clone(), text.to_string());
                     }
+                    pending_edit = None;
                     state.analyze_workspace(Some(&path));
-                    publish_all_diagnostics(&mut writer, &mut state)?;
+                    publish_all_diagnostics(writer, &mut state)?;
                 }
             }
             "textDocument/didClose" => {
@@ -3094,7 +3151,7 @@ pub fn run_stdio_server() -> Result<(), String> {
                     .and_then(|(path, line, col)| state.hover(&path, line, col))
                     .unwrap_or(Value::Null);
                 if let Some(req_id) = id {
-                    write_rpc_response(&mut writer, req_id, res)?;
+                    write_rpc_response(writer, req_id, res)?;
                 }
             }
             "textDocument/definition" => {
@@ -3102,7 +3159,7 @@ pub fn run_stdio_server() -> Result<(), String> {
                     .and_then(|(path, line, col)| state.definition(&path, line, col))
                     .unwrap_or(Value::Null);
                 if let Some(req_id) = id {
-                    write_rpc_response(&mut writer, req_id, res)?;
+                    write_rpc_response(writer, req_id, res)?;
                 }
             }
             "textDocument/references" => {
@@ -3115,7 +3172,7 @@ pub fn run_stdio_server() -> Result<(), String> {
                     .map(|(path, line, col)| Value::Array(state.references(&path, line, col, include_decl)))
                     .unwrap_or_else(|| Value::Array(Vec::new()));
                 if let Some(req_id) = id {
-                    write_rpc_response(&mut writer, req_id, res)?;
+                    write_rpc_response(writer, req_id, res)?;
                 }
             }
             "textDocument/completion" => {
@@ -3123,13 +3180,13 @@ pub fn run_stdio_server() -> Result<(), String> {
                     .map(|(path, line, col)| state.completion(&path, line, col))
                     .unwrap_or_default();
                 if let Some(req_id) = id {
-                    write_rpc_response(&mut writer, req_id, json!({ "isIncomplete": false, "items": items }))?;
+                    write_rpc_response(writer, req_id, json!({ "isIncomplete": false, "items": items }))?;
                 }
             }
             "textDocument/codeAction" => {
                 let actions = extract_doc_uri(&params).map(|path| state.code_actions(&path, &params)).unwrap_or_default();
                 if let Some(req_id) = id {
-                    write_rpc_response(&mut writer, req_id, json!(actions))?;
+                    write_rpc_response(writer, req_id, json!(actions))?;
                 }
             }
             "textDocument/signatureHelp" => {
@@ -3137,7 +3194,7 @@ pub fn run_stdio_server() -> Result<(), String> {
                     .and_then(|(path, line, col)| state.signature_help(&path, line, col))
                     .unwrap_or(Value::Null);
                 if let Some(req_id) = id {
-                    write_rpc_response(&mut writer, req_id, res)?;
+                    write_rpc_response(writer, req_id, res)?;
                 }
             }
             "textDocument/documentSymbol" => {
@@ -3145,14 +3202,14 @@ pub fn run_stdio_server() -> Result<(), String> {
                     .map(|path| Value::Array(state.document_symbols(&path)))
                     .unwrap_or_else(|| Value::Array(Vec::new()));
                 if let Some(req_id) = id {
-                    write_rpc_response(&mut writer, req_id, res)?;
+                    write_rpc_response(writer, req_id, res)?;
                 }
             }
             "workspace/symbol" => {
                 let q = params.get("query").and_then(Value::as_str).unwrap_or("");
                 let res = Value::Array(state.workspace_symbols(q));
                 if let Some(req_id) = id {
-                    write_rpc_response(&mut writer, req_id, res)?;
+                    write_rpc_response(writer, req_id, res)?;
                 }
             }
             "textDocument/rename" => {
@@ -3161,7 +3218,7 @@ pub fn run_stdio_server() -> Result<(), String> {
                     .and_then(|(path, line, col)| state.rename(&path, line, col, new_name))
                     .unwrap_or(Value::Null);
                 if let Some(req_id) = id {
-                    write_rpc_response(&mut writer, req_id, res)?;
+                    write_rpc_response(writer, req_id, res)?;
                 }
             }
             "textDocument/codeLens" => {
@@ -3169,7 +3226,7 @@ pub fn run_stdio_server() -> Result<(), String> {
                     .map(|path| Value::Array(state.code_lenses(&path)))
                     .unwrap_or_else(|| Value::Array(Vec::new()));
                 if let Some(req_id) = id {
-                    write_rpc_response(&mut writer, req_id, res)?;
+                    write_rpc_response(writer, req_id, res)?;
                 }
             }
             "textDocument/formatting" => {
@@ -3178,7 +3235,7 @@ pub fn run_stdio_server() -> Result<(), String> {
                     .map(|path| Value::Array(state.format_document(&path, opts)))
                     .unwrap_or_else(|| Value::Array(Vec::new()));
                 if let Some(req_id) = id {
-                    write_rpc_response(&mut writer, req_id, res)?;
+                    write_rpc_response(writer, req_id, res)?;
                 }
             }
             "textDocument/rangeFormatting" => {
@@ -3189,7 +3246,7 @@ pub fn run_stdio_server() -> Result<(), String> {
                     .map(|path| Value::Array(state.format_range(&path, start_line, end_line, opts)))
                     .unwrap_or_else(|| Value::Array(Vec::new()));
                 if let Some(req_id) = id {
-                    write_rpc_response(&mut writer, req_id, res)?;
+                    write_rpc_response(writer, req_id, res)?;
                 }
             }
             "textDocument/onTypeFormatting" => {
@@ -3199,17 +3256,16 @@ pub fn run_stdio_server() -> Result<(), String> {
                     .map(|(path, line, _col)| Value::Array(state.format_on_type(&path, line, ch, opts)))
                     .unwrap_or_else(|| Value::Array(Vec::new()));
                 if let Some(req_id) = id {
-                    write_rpc_response(&mut writer, req_id, res)?;
+                    write_rpc_response(writer, req_id, res)?;
                 }
             }
             _ => {
                 if let Some(req_id) = id {
-                    write_rpc_error(&mut writer, req_id, -32601, &format!("method not found: {method}"))?;
+                    write_rpc_error(writer, req_id, -32601, &format!("method not found: {method}"))?;
                 }
             }
         }
     }
-    Ok(())
 }
 
 fn extract_doc_uri(params: &Value) -> Option<PathBuf> {
@@ -3258,13 +3314,16 @@ fn line_edits_to_lsp(text: &str, edits: Vec<LineEdit>) -> Vec<Value> {
         .collect()
 }
 
+/// Sends changed diagnostic lists and clears diagnostics for files that left the analysis.
 fn publish_all_diagnostics(writer: &mut impl Write, state: &mut WorkspaceState) -> Result<(), String> {
-    let mut diags_by_uri = state.collect_diagnostics();
-    for prev_uri in &state.published_uris {
-        diags_by_uri.entry(prev_uri.clone()).or_default();
-    }
-    state.published_uris = diags_by_uri.keys().cloned().collect();
-    for (uri, diagnostics) in diags_by_uri {
+    let current = state.collect_diagnostics();
+    let previous = &state.published_diagnostics;
+    let empty = Vec::new();
+    let removed = previous.keys().filter(|uri| !current.contains_key(*uri)).map(|uri| (uri, &empty));
+    for (uri, diagnostics) in current.iter().chain(removed) {
+        if previous.get(uri) == Some(diagnostics) {
+            continue;
+        }
         let notif = json!({
             "jsonrpc": "2.0",
             "method": "textDocument/publishDiagnostics",
@@ -3275,6 +3334,7 @@ fn publish_all_diagnostics(writer: &mut impl Write, state: &mut WorkspaceState) 
         });
         write_rpc_message(writer, &notif)?;
     }
+    state.published_diagnostics = current;
     Ok(())
 }
 
@@ -3336,4 +3396,45 @@ fn write_rpc_error(writer: &mut impl Write, id: Value, code: i32, message: &str)
             }
         }),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A burst skips intermediate diagnostics, and semantic requests see the latest buffer.
+    #[test]
+    fn lsp_coalesces_edits_and_publishes_only_changed_diagnostics() {
+        let uri = path_to_uri(&std::env::temp_dir().join("vex-lsp-edit-burst/src/main.vx"));
+        let initial = "module main; int main() { return missing; }";
+        let intermediate = "module main; int main() { return different_missing; }";
+        let latest = "module main; int latest() { return 1; } int main() { return latest(); }";
+        let (sender, messages) = mpsc::channel();
+        for request in [
+            json!({"method": "textDocument/didOpen", "params": {"textDocument": {"uri": uri, "text": initial}}}),
+            json!({"method": "textDocument/didChange", "params": {"textDocument": {"uri": uri}, "contentChanges": [{"text": intermediate}]}}),
+            json!({"method": "textDocument/didChange", "params": {"textDocument": {"uri": uri}, "contentChanges": [{"text": latest}]}}),
+            json!({"method": "textDocument/documentSymbol", "id": 1, "params": {"textDocument": {"uri": uri}}}),
+            json!({"method": "textDocument/didChange", "params": {"textDocument": {"uri": uri}, "contentChanges": [{"text": format!("{latest}\n// comment")}]}}),
+            json!({"method": "textDocument/documentSymbol", "id": 2, "params": {"textDocument": {"uri": uri}}}),
+            json!({"method": "shutdown", "id": 3}),
+            json!({"method": "exit"}),
+        ] {
+            sender.send(Ok(request)).unwrap();
+        }
+        let mut output = Vec::new();
+        run_server(&messages, &mut output).unwrap();
+        let mut reader = output.as_slice();
+        let mut responses = Vec::new();
+        while let Some(response) = read_rpc_message(&mut reader).unwrap() {
+            responses.push(response);
+        }
+        assert_eq!(responses.len(), 5, "{responses:?}");
+        assert_eq!(responses[0]["params"]["diagnostics"][0]["code"], "E0425");
+        assert_eq!(responses[1]["params"]["diagnostics"], json!([]));
+        for response in &responses[2..4] {
+            let symbols = response["result"].as_array().unwrap();
+            assert!(symbols.iter().any(|symbol| symbol["name"] == "latest"));
+        }
+    }
 }

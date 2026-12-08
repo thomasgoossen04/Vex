@@ -4421,6 +4421,19 @@ fn method_on_temporary_receiver() {
     assert!(!codes(mutating).is_empty(), "a `mut self` receiver still needs a mutable place");
 }
 
+/// Built-in lookup and ordinary method lookup share a single visit to each receiver in a chain.
+#[test]
+fn chained_method_receiver_is_checked_once() {
+    let src = r#"
+module m;
+struct Builder {}
+Builder make(int n) { _ = n; return Builder {}; }
+Builder step(Builder self) { return self; }
+int main() { _ = make(missing).step().step().step(); return 0; }
+"#;
+    assert_eq!(codes(src), ["E0425"]);
+}
+
 /// Empty structs may end with `;` instead of `{}` (including with interface lists and generics).
 #[test]
 fn empty_struct_semicolon() {

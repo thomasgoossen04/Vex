@@ -12,3 +12,17 @@
 6. `c_emitter::emit` → one C23 translation unit (`compile_project`; release/test/emit), or `c_emitter::emit_split` → header + one unit per module (`compile_project_split`; debug builds, compiled by `Toolchain::build_incremental`, see [`docs/internals/incremental-builds.md`](incremental-builds.md)). Both go through `run_pipeline`.
 
 `driver::compile_str` (tests only) compiles an in-memory single file.
+
+## Language server
+
+- `analyze_for_lsp` rebuilds the frontend and span index from the project sources and open buffer overlays.
+  It continues after parse errors to support editor queries while typing.
+- The stdio reader queues messages while the server is analyzing. Full-text edit notifications update
+  overlays immediately and schedule an analysis after 50 ms without an edit. Open and save analyze
+  immediately. Semantic requests flush pending edits before querying the snapshot.
+- The server compares diagnostic lists against the last publication by URI. It sends changed lists
+  and clears diagnostics for files that leave the snapshot.
+- Header search starts in the entry directory, followed by package roots sorted by package name.
+  The stable order lets repeated project resolutions reuse the same C and C++ header cache entries.
+- Built-in method lookup passes an already checked receiver type to ordinary lookup. This keeps
+  type-checking work linear in the length of a fluent method chain.

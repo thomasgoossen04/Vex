@@ -3830,7 +3830,15 @@ impl<'a> Binder<'a> {
         }
     }
 
-    fn try_builtin_call(&mut self, e: ExprId, callee: ExprId, type_args: &[TypeExprId], args: &[ExprId]) -> Option<TypeId> {
+    /// Resolves built-in calls and hands back an already checked receiver for ordinary method lookup.
+    fn try_builtin_call(
+        &mut self,
+        e: ExprId,
+        callee: ExprId,
+        type_args: &[TypeExprId],
+        args: &[ExprId],
+        receiver_ty: &mut Option<TypeId>,
+    ) -> Option<TypeId> {
         if let Some(t) = self.simd_constructor(e, callee, args) {
             return Some(t);
         }
@@ -3921,6 +3929,7 @@ impl<'a> Binder<'a> {
             return None;
         }
         let bt = self.expr(base, None);
+        *receiver_ty = Some(bt);
         if name.name.is_empty() {
             return Some(TypePool::ERROR);
         }
@@ -3993,8 +4002,10 @@ impl<'a> Binder<'a> {
         }
     }
 
+    /// Checks a call, reusing the receiver type from built-in lookup to visit chained calls only once.
     fn call(&mut self, e: ExprId, callee: ExprId, type_args: &[TypeExprId], args: &[ExprId], expected: Option<TypeId>) -> TypeId {
-        if let Some(ret) = self.try_builtin_call(e, callee, type_args, args) {
+        let mut receiver_ty = None;
+        if let Some(ret) = self.try_builtin_call(e, callee, type_args, args, &mut receiver_ty) {
             return ret;
         }
         let callee_ex = self.ast.expr(callee).clone();
@@ -4042,7 +4053,7 @@ impl<'a> Binder<'a> {
                         }
                     }
                 } else {
-                    let bt = self.expr(*base, None);
+                    let bt = receiver_ty.unwrap_or_else(|| self.expr(*base, None));
                     self.set(callee, TypePool::ERROR);
                     let target = self.sema.types.pointee(bt).map(|p| p.0).unwrap_or(bt);
                     match self.sema.types.get(target).clone() {
