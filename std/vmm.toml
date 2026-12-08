@@ -1,6 +1,6 @@
 [package]
 name = "std"
-version = "0.2.6"
+version = "0.2.7"
 entry = "src/lib.vx"
 
 [dependencies]
