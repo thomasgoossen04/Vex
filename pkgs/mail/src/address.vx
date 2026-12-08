@@ -9,15 +9,13 @@
 /// import std.mem.arena_allocator.ArenaAllocator;
 /// import std.mem.heap_allocator.HeapAllocator;
 ///
-/// test "parse a To header" {
-///     mut HeapAllocator heap = HeapAllocator {};
-///     mut ArenaAllocator arena = ArenaAllocator { child: &mut heap };
-///     defer arena.destroy();
-///     var list = address.parse_list(&mut arena, "\"Lovelace, Ada\" <ada@example.com>, bob@example.org").unwrap();
-///     assert_eq(list.len, 2 as usize);
-///     assert_eq(list[0].name, "Lovelace, Ada");
-///     assert_eq(list[1].addr, "bob@example.org");
-/// }
+/// mut HeapAllocator heap = HeapAllocator {};
+/// mut ArenaAllocator arena = ArenaAllocator { child: &mut heap };
+/// defer arena.destroy();
+/// var list = address.parse_list(&mut arena, "\"Lovelace, Ada\" <ada@example.com>, bob@example.org").unwrap();
+/// assert_eq(list.len, 2 as usize);
+/// assert_eq(list[0].name, "Lovelace, Ada");
+/// assert_eq(list[1].addr, "bob@example.org");
 /// ```
 module mail.address;
 

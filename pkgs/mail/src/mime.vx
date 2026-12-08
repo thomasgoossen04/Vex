@@ -13,21 +13,19 @@
 /// import std.string.builder;
 /// import std.string.builder.StringBuilder;
 ///
-/// test "read the text of a message" {
-///     mut HeapAllocator heap = HeapAllocator {};
-///     mut ArenaAllocator arena = ArenaAllocator { child: &mut heap };
-///     defer arena.destroy();
-///     string raw = "From: Ada <ada@example.com>\r\nSubject: =?UTF-8?Q?Gr=C3=BC=C3=9Fe?=\r\n\r\nHello!\r\n";
-///     mime.Message msg = mime.parse(&mut arena, raw).unwrap();
-///     var got1 = msg.subject(&mut arena).unwrap();
-///     assert_eq(got1, "Grüße");
-///     var got2 = msg.from(&mut arena).unwrap()[0].addr;
-///     assert_eq(got2, "ada@example.com");
-///     mut StringBuilder text = builder.create(ctx.allocator);
-///     defer text.destroy();
-///     msg.decode_text(msg.text_part().unwrap(), &mut text).unwrap();
-///     assert_eq(text.view(), "Hello!\r\n");
-/// }
+/// mut HeapAllocator heap = HeapAllocator {};
+/// mut ArenaAllocator arena = ArenaAllocator { child: &mut heap };
+/// defer arena.destroy();
+/// string raw = "From: Ada <ada@example.com>\r\nSubject: =?UTF-8?Q?Gr=C3=BC=C3=9Fe?=\r\n\r\nHello!\r\n";
+/// mime.Message msg = mime.parse(&mut arena, raw).unwrap();
+/// var got1 = msg.subject(&mut arena).unwrap();
+/// assert_eq(got1, "Grüße");
+/// var got2 = msg.from(&mut arena).unwrap()[0].addr;
+/// assert_eq(got2, "ada@example.com");
+/// mut StringBuilder text = builder.create(ctx.allocator);
+/// defer text.destroy();
+/// msg.decode_text(msg.text_part().unwrap(), &mut text).unwrap();
+/// assert_eq(text.view(), "Hello!\r\n");
 /// ```
 module mail.mime;
 

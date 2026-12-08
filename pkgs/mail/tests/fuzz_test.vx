@@ -1,0 +1,280 @@
+/// Deterministic fuzz and malformed-input tests for every parser and decoder in `mail`.
+///
+/// The parsers handle untrusted network bytes, so no input — truncated, deeply nested, containing
+/// NULs, invalid UTF-8, or mutated mid-token — may panic, hang, or run out of bounds.
+module fuzz_test;
+
+import std.bytes;
+import std.mem.arena_allocator.ArenaAllocator;
+import std.mem.heap_allocator.HeapAllocator;
+import std.rand.SplitMix64;
+import std.string;
+import std.string.builder;
+import std.string.builder.StringBuilder;
+import mail.address;
+import mail.encoding;
+import mail.imap;
+import mail.imap.wire;
+import mail.imap.wire.Response;
+import mail.imap.wire.Value;
+import mail.jmap;
+import mail.mime;
+
+u8 interesting_byte(mut SplitMix64* rng) {
+    u8[32] table = [
+        0, 1, 9, 10, 13, 32, 34, 38, 40, 41, 42, 44, 45, 46, 58, 59,
+        60, 61, 62, 63, 64, 91, 92, 93, 123, 125, 126, 127, 128, 192, 240, 255,
+    ];
+    usize idx = (rng.next_u64() % 32) as usize;
+    return table[idx];
+}
+
+/// Copies a seed (or splices two seeds) into `buf` and applies 1..6 random mutations.
+usize mutate(mut SplitMix64* rng, string[] corpus, mut u8[] buf) {
+    usize i0 = (rng.next_u64() % (corpus.len as u64)) as usize;
+    u8[] s0 = string.as_bytes(corpus[i0]);
+    mut usize n = s0.len;
+    if (n > buf.len) n = buf.len;
+    _ = bytes.copy(buf, s0[0..n]);
+
+    // 25% of the time splice a second corpus entry into the buffer.
+    if ((rng.next_u64() & 3) == 0 && n > 0) {
+        usize i1 = (rng.next_u64() % (corpus.len as u64)) as usize;
+        u8[] s1 = string.as_bytes(corpus[i1]);
+        if (s1.len > 0) {
+            usize split = (rng.next_u64() % (n as u64 + 1)) as usize;
+            usize take_from = (rng.next_u64() % (s1.len as u64)) as usize;
+            mut usize avail = buf.len - split;
+            mut usize copy_len = s1.len - take_from;
+            if (copy_len > avail) copy_len = avail;
+            if (copy_len > 0) {
+                _ = bytes.copy(@slice(&mut buf[split], copy_len), s1[take_from..take_from + copy_len]);
+                n = split + copy_len;
+            }
+        }
+    }
+
+    usize ops = 1 + ((rng.next_u64() % 6) as usize);
+    for (_ in 0..ops) {
+        u64 kind = rng.next_u64() % 7;
+        if (kind == 0 && n > 0) {
+            // Flip one bit.
+            usize pos = (rng.next_u64() % (n as u64)) as usize;
+            u8 bit = (1 as u8) << ((rng.next_u64() & 7) as u8);
+            buf[pos] = buf[pos] ^ bit;
+        } else if (kind == 1 && n > 0) {
+            // Replace with an interesting syntax byte.
+            usize pos = (rng.next_u64() % (n as u64)) as usize;
+            buf[pos] = interesting_byte(rng);
+        } else if (kind == 2 && n > 0) {
+            // Replace with an arbitrary byte.
+            usize pos = (rng.next_u64() % (n as u64)) as usize;
+            buf[pos] = (rng.next_u64() & 0xFF) as u8;
+        } else if (kind == 3 && n < buf.len) {
+            // Insert an interesting byte.
+            usize pos = (rng.next_u64() % (n as u64 + 1)) as usize;
+            if (pos < n) {
+                _ = bytes.copy(@slice(&mut buf[pos + 1], n - pos), buf[pos..n]);
+            }
+            buf[pos] = interesting_byte(rng);
+            n += 1;
+        } else if (kind == 4 && n > 0) {
+            // Delete a short span.
+            usize pos = (rng.next_u64() % (n as u64)) as usize;
+            mut usize del = 1 + ((rng.next_u64() % 16) as usize);
+            if (pos + del > n) del = n - pos;
+            if (pos + del < n) {
+                _ = bytes.copy(@slice(&mut buf[pos], n - (pos + del)), buf[pos + del..n]);
+            }
+            n -= del;
+        } else if (kind == 5 && n > 0 && n < buf.len) {
+            // Duplicate a short span.
+            usize src = (rng.next_u64() % (n as u64)) as usize;
+            mut usize span = 1 + ((rng.next_u64() % 24) as usize);
+            if (src + span > n) span = n - src;
+            if (span > buf.len - n) span = buf.len - n;
+            if (span > 0) {
+                _ = bytes.copy(@slice(&mut buf[n], span), buf[src..src + span]);
+                n += span;
+            }
+        } else if (n > 0) {
+            // Truncate.
+            n = (rng.next_u64() % (n as u64 + 1)) as usize;
+        }
+    }
+    return n;
+}
+
+test "fuzz MIME parser and body decoders" {
+    string[7] corpus = [
+        "From: Ada <ada@example.com>\r\nTo: bob@example.org\r\nSubject: =?UTF-8?Q?Hi_=F0=9F=91=8B?=\r\nDate: Mon, 07 Dec 2026 10:00:00 +0000\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\nHello=20world=\r\n!\r\n",
+        "Content-Type: multipart/mixed; boundary=\"b1\"\r\n\r\n--b1\r\nContent-Type: multipart/alternative; boundary=b2\r\n\r\n--b2\r\nContent-Type: text/plain\r\n\r\nplain\r\n--b2\r\nContent-Type: text/html; charset=iso-8859-1\r\nContent-Transfer-Encoding: base64\r\n\r\nPGI+aGk8L2I+\r\n--b2--\r\n--b1\r\nContent-Type: message/rfc822\r\n\r\nSubject: inner\r\n\r\nbody\r\n--b1--\r\n",
+        "Content-Type: text/plain; filename*0*=utf-8''%E2%9C%93; filename*1=\"a.txt\"\r\nContent-Disposition: attachment; filename=\"=?UTF-8?B?YS50eHQ=?=\"\r\n\r\ndata",
+        "Content-Type: multipart/mixed; boundary=\"\"\r\n\r\n--\r\n--\r\n",
+        "\r\n\r\n",
+        "NoColonHeader\nFolded: a\n b\n\nbody",
+        "",
+    ];
+
+    mut HeapAllocator heap = HeapAllocator {};
+    mut ArenaAllocator arena = ArenaAllocator { child: &mut heap };
+    defer arena.destroy();
+    mut StringBuilder sb = builder.create(ctx.allocator);
+    defer sb.destroy();
+    mut u8[2048] buf;
+    mut SplitMix64 rng = SplitMix64 { state: 0xA11CE_0001 };
+
+    for (_ in 0..400) {
+        arena.reset();
+        usize n = mutate(&mut rng, &corpus, &mut buf);
+        string input = string.from_bytes(buf[0..n]);
+        var res = mime.parse(&mut arena, input);
+        if (res.is_ok()) {
+            mime.Message msg = res.unwrap();
+            _ = msg.subject(&mut arena);
+            _ = msg.from(&mut arena);
+            _ = msg.to(&mut arena);
+            _ = msg.date();
+            _ = msg.text_part();
+            _ = msg.html_part();
+            for (i in 0..msg.parts.len) {
+                sb.clear();
+                _ = msg.decode_body(i, &mut sb);
+                sb.clear();
+                _ = msg.decode_text(i, &mut sb);
+                _ = msg.parts[i].is_attachment();
+            }
+        }
+    }
+}
+
+test "fuzz address parser" {
+    string[7] corpus = [
+        "\"Lovelace, Ada\" <ada@example.com>, bob@example.org",
+        "Team: <@r1,@r2:a@b.c> (Ada (nested)), \"q\\\"u\" <x@y.z>;, plain@host",
+        "=?UTF-8?B?QWRh?= <ada@example.com>",
+        "((((unterminated comment <a@b>",
+        "\"unterminated quote <a@b>, ;;; ::: <<<>>>",
+        "group: sub: a@b, c@d;;",
+        "",
+    ];
+
+    mut HeapAllocator heap = HeapAllocator {};
+    mut ArenaAllocator arena = ArenaAllocator { child: &mut heap };
+    defer arena.destroy();
+    mut u8[2048] buf;
+    mut SplitMix64 rng = SplitMix64 { state: 0xADD2_0002 };
+
+    for (_ in 0..500) {
+        arena.reset();
+        usize n = mutate(&mut rng, &corpus, &mut buf);
+        string input = string.from_bytes(buf[0..n]);
+        _ = address.parse_list(&mut arena, input);
+    }
+}
+
+test "fuzz encodings: header, QP, base64, RFC 2231 and IMAP UTF-7" {
+    string[8] corpus = [
+        "=?UTF-8?B?SGVsbG8=?= =?ISO-8859-1?Q?w=F6rld?=",
+        "=?windows-1252?Q?=80=93=94_=3D?=",
+        "=?unknown-charset?B?YWJj?==?UTF-8?Q?broken",
+        "soft=\r\nbreak=3D=ZZ=0=F",
+        "SGVsbG8gV29ybGQh===\r\n!!@@##",
+        "utf-8'en'hello%20%E2%9C%93%ZZ%",
+        "&ZeVnLIqe-&-&-plain&AAA&",
+        "",
+    ];
+
+    mut StringBuilder sb = builder.create(ctx.allocator);
+    defer sb.destroy();
+    mut u8[2048] buf;
+    mut SplitMix64 rng = SplitMix64 { state: 0xE4C0_0003 };
+
+    for (_ in 0..500) {
+        usize n = mutate(&mut rng, &corpus, &mut buf);
+        string input = string.from_bytes(buf[0..n]);
+
+        sb.clear();
+        _ = encoding.decode_header(&mut sb, input);
+        sb.clear();
+        _ = encoding.qp_decode(&mut sb, input);
+        sb.clear();
+        _ = encoding.base64_decode(&mut sb, input);
+        sb.clear();
+        _ = encoding.decode_ext_value(&mut sb, input);
+        sb.clear();
+        _ = encoding.utf7_imap_decode(&mut sb, input);
+    }
+}
+
+test "fuzz RFC 5322 and JMAP UTC date parsers" {
+    string[7] corpus = [
+        "Mon, 07 Dec 2026 10:20:30 +0200",
+        "7 Dec 99 23:59:59 EST (comment)",
+        "29 Feb 2024 00:00:00 -0530",
+        "2026-12-07T10:20:30Z",
+        "2026-12-07T10:20:30.123456+05:30",
+        "9999-99-99T99:99:99Z",
+        "",
+    ];
+
+    mut u8[2048] buf;
+    mut SplitMix64 rng = SplitMix64 { state: 0xDA7E_0004 };
+
+    for (_ in 0..600) {
+        usize n = mutate(&mut rng, &corpus, &mut buf);
+        string input = string.from_bytes(buf[0..n]);
+        _ = mime.parse_date(input);
+        _ = jmap.parse_utc_date(input);
+    }
+}
+
+test "fuzz IMAP wire parser, FETCH parser and sequence sets" {
+    string[9] resp_corpus = [
+        "* 12 FETCH (UID 7 FLAGS (\\Seen \\Flagged) RFC822.SIZE 42 INTERNALDATE \"07-Dec-2026 10:00:00 +0000\" MODSEQ (99) EMAILID (M1) THREADID (T1) ENVELOPE (\"Mon, 7 Dec 2026 10:00:00 +0000\" \"Hi\" ((\"Ada\" NIL \"ada\" \"example.com\")) NIL NIL ((\"Bob\" NIL \"bob\" \"example.org\")) NIL NIL NIL \"<m1@ex>\") BODYSTRUCTURE ((\"text\" \"plain\" (\"charset\" \"utf-8\") NIL NIL \"7bit\" 10 1)(\"text\" \"html\" NIL NIL NIL \"quoted-printable\" 20 2) \"alternative\") BODY[1] {5}\r\nhello)",
+        "* 1 FETCH (BODYSTRUCTURE (\"message\" \"rfc822\" NIL NIL NIL \"7bit\" 100 (NIL \"sub\" NIL NIL NIL NIL NIL NIL NIL NIL) (\"text\" \"plain\" NIL NIL NIL \"7bit\" 5 1) 3))",
+        "A001 OK [APPENDUID 1 42] done",
+        "+ ready for literal",
+        "* 1 FETCH (BODY[HEADER.FIELDS (FROM SUBJECT)]<0> {999999999}\r\nshort)",
+        "* 1 FETCH (((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((())))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))",
+        "* 1 FETCH (\"unterminated \\",
+        "* 1 FETCH (~{3}\r\nabc {2+}\r\nhi)",
+        "",
+    ];
+    string[6] seq_corpus = [
+        "1,3:5,10:7",
+        "1:4294967295",
+        "0,0:0,*:*",
+        "999999999999999999999:1",
+        ",,,:::",
+        "",
+    ];
+
+    mut HeapAllocator heap = HeapAllocator {};
+    mut ArenaAllocator arena = ArenaAllocator { child: &mut heap };
+    defer arena.destroy();
+    mut u8[2048] buf;
+    mut SplitMix64 rng = SplitMix64 { state: 0x13AF_0005 };
+
+    for (_ in 0..500) {
+        arena.reset();
+        usize n = mutate(&mut rng, &resp_corpus, &mut buf);
+        string input = string.from_bytes(buf[0..n]);
+        var res = wire.parse_response(&mut arena, input);
+        if (res.is_ok()) {
+            Response r = res.unwrap();
+            Value[] items = r.data_items();
+            for (i in 0..items.len) {
+                Value item = items[i];
+                _ = imap.parse_fetch(&mut arena, 1, &item);
+            }
+        }
+    }
+
+    for (_ in 0..400) {
+        arena.reset();
+        usize n = mutate(&mut rng, &seq_corpus, &mut buf);
+        string input = string.from_bytes(buf[0..n]);
+        _ = wire.expand_seq_set(&mut arena, input, 128);
+    }
+}

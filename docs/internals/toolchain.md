@@ -6,6 +6,7 @@ Decided 2026-11-20: Vex builds generated C with `zig cc` by default instead of r
 - Zig download is pinned (`ZIG_VERSION` + per-host sha256 in `ZIG_RELEASES`); bumping zig means updating both from https://ziglang.org/download/index.json.
 - Targets: presets in `PRESETS` (`linux` = host-arch glibc 2.28 dynamic, `linux-static` = musl, windows, macos, arm64 variants) or any zig triple. Cross targets require zig. `CompileConfig.toolchain` / `ResolvedProject.toolchain` carry it; header import uses the same `-target`; caches (header cache key, vmm build fingerprint, `target/<triple>/` dirs) include it.
 - `long` width: `CHeader.long_32` is set for Windows targets so C `long` maps to i32/u32.
+- System libraries (`system_libs`): Windows targets link `crypt32` in addition to the base libs so `std.tls.system_roots_pem` (`vx_tls_windows_roots`) can read the Windows `ROOT` certificate store.
 
 Gotchas:
 - `zig cc -fsyntax-only` always exits 1 with `failed to rename ... .o` (it tries to cache a nonexistent object). `dump_ast` ignores that line; tests compile with `-c -o x.o` instead of `-fsyntax-only`.

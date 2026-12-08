@@ -50,6 +50,9 @@ A word before `module` selects a [module kind](spec:module-kinds) (`clib module 
   an item that a glob import already provides is also E0428.
 - Imports are not re-exported: `import std.io;` in module `a` does not make `io` visible to modules
   that import `a`.
+- An import that the module never refers to is warning W0006. `pub import a.b;` marks an import as
+  intentional (for example a package's `lib.vx` that imports every submodule so they are all compiled)
+  and is never reported as unused. `pub` does not re-export the import.
 
 ## Visibility
 

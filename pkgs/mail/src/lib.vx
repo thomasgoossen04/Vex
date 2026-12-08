@@ -17,13 +17,9 @@
 /// Pass an arena (`std.mem.arena_allocator.ArenaAllocator`) and free a whole response or message at once.
 ///
 /// ```vex
-/// import mail.Address;
-///
-/// test "an address is a display name and an addr-spec" {
-///     Address a = Address { name: "Ada Lovelace", addr: "ada@example.com" };
-///     assert_eq(a.domain(), "example.com");
-///     assert_eq(a.local_part(), "ada");
-/// }
+/// Address a = Address { name: "Ada Lovelace", addr: "ada@example.com" };
+/// assert_eq(a.domain(), "example.com");
+/// assert_eq(a.local_part(), "ada");
 /// ```
 module mail;
 

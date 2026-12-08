@@ -9,12 +9,10 @@
 /// import std.string.builder;
 /// import std.string.builder.StringBuilder;
 ///
-/// test "decode a header with encoded words" {
-///     mut StringBuilder sb = builder.create(ctx.allocator);
-///     defer sb.destroy();
-///     encoding.decode_header(&mut sb, "=?UTF-8?B?SGVsbG8=?= =?ISO-8859-1?Q?w=F6rld?=").unwrap();
-///     assert_eq(sb.view(), "Hellowörld");
-/// }
+/// mut StringBuilder sb = builder.create(ctx.allocator);
+/// defer sb.destroy();
+/// encoding.decode_header(&mut sb, "=?UTF-8?B?SGVsbG8=?= =?ISO-8859-1?Q?w=F6rld?=").unwrap();
+/// assert_eq(sb.view(), "Hellowörld");
 /// ```
 module mail.encoding;
 

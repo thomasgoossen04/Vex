@@ -9,7 +9,6 @@ module brc_simd;
 import std.fs;
 import std.io;
 import std.mem;
-import std.core;
 import std.core.Status;
 import std.string;
 import brc;

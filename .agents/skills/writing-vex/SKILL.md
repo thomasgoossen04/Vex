@@ -46,6 +46,8 @@ int main() { return 0; }                        // entry: `int main()` in the en
 
 - Declaration order doesn't matter (no forward declarations, no headers).
 - Under vmm: `import pkg;` → `<pkg>/src/lib.vx`, `import pkg.sub;` → `<pkg>/src/sub.vx`.
+- An import never referenced warns W0006. `pub import a.b;` marks it as intentional (e.g. a package root
+  `lib.vx` pulling in every submodule) and is never reported; it does **not** re-export anything.
   Standard library (`std` is implicit): prefer `import std.core.*;` by default so `Option<T>`,
   `Result<T, E>`, `Status<E>`, `some`, `none`, `ok`, `err` need no `core.` prefix.
   Exception: `import std.core.*;` brings in `core.map` (Option/Result `map`), which clashes with
@@ -592,6 +594,16 @@ int main() {
 - **Portable custom shaders (`ui_shader module`)**: implicitly imports `ui.shader as ui_shader`. Annotate `pub Vec4 fn(UiFragment inp, UiShaderParams* u)` with `@ui_shader.fragment` (`UiFragment { Vec2 uv }`, `UiShaderParams { Vec2 viewport, Vec2 size, f32 time, f32 corner_radius, f32 opacity, Vec4 p0, Vec4 p1 }`). Compiles directly to native GPU binaries (SPIR-V 1.6, GLSL 450, HLSL, MSL) for zero-CPU hardware execution on `DesktopGpuBackend`, WebGL2 GLSL ES 3.00 (`ui.shader.find_glsl_es`, executed on `<canvas>` in `WebStatic`/WASM and `WebSsr`) and WGSL metadata (`ui.shader.find_wgsl`), AND C23 for `SoftwareBackend` (with built-in `ShaderAA.Rgss4`/`Msaa2`/`None`). Use `ui.shader("mod", "entry", mod.fn).shader_params([...]).shader_animated(true)`.
 - **Queries & `Cx`**: `.clicked() .right_clicked() .hovered() .pressed() .is_focused_now() .changed() .submitted() .selected()`, `cx.theme() / set_theme()`, `cx.fmt(pat, args)` (arena-formatted string), `cx.animate(name, target, Motion.spring()|Motion.ease(s))`, `cx.dispatch(Action)`, `cx.focus(id) / blur()`. Example: `examples/ui_demo`.
 
+### `mail` opt-in package (`vex_packages = ["mail"]` / `--pkg mail`)
+- Pure-Vex mail protocols and message formats (`pkgs/mail`, zero external system libraries; cross-compiles to Linux, macOS and Windows). Functions returning parsed data take a `mut Allocator` (pass an `ArenaAllocator` and reset/destroy it to free a whole message or response at once).
+- `mail`: shared types `MailError` (`error_name`, `from_io`), `Security` (`Tls` (zero default) | `StartTls` | `Plain`), `TlsOptions` (empty `ca_pem` = OS roots via `std.tls.system_roots_pem`), `Endpoint` (`host`, `port`, `security`, `tls`, `timeout`), `Auth` (`Password` | `OAuth2`), `Address` (`.domain()`, `.local_part()`).
+- `mail.encoding`: quoted-printable (`qp_encode`/`qp_decode`), lenient base64 (`base64_decode`/`base64_encode_76`), `decode_transfer`, legacy charsets (UTF-8 lossy, ISO-8859-1, Windows-1252, ISO-8859-15), RFC 2047 `decode_header`/`encode_words`/`encode_header_text`, RFC 2231 `decode_ext_value`/`encode_ext_value`, IMAP modified UTF-7 (`utf7_imap_encode`/`utf7_imap_decode`).
+- `mail.address`: lenient RFC 5322 `parse_list` / `parse` (groups, comments, routes, encoded names), `format` / `format_list`, `is_valid_addr`.
+- `mail.mime`: zero-copy `parse(alloc, raw) -> Result<Message, MailError>` into a flat depth-first `Part[]` tree (`parts[i].end` = subtree end, IMAP section numbers, `MAX_DEPTH`/`MAX_PARTS`), header/subject/from/to/date queries, `text_part`/`html_part`/`find_content_id`, `Part.is_attachment()`, `decode_body`/`decode_text`, `parse_date`/`format_date`, `Draft` + `render`, `guess_content_type`.
+- `mail.smtp`: `Client.connect(alloc, &ep, ehlo_domain)` (EHLO/HELO fallback, STARTTLS), `Capabilities`, `login` (PLAIN/LOGIN/XOAUTH2), `mail_from`/`rcpt_to`/`data` (dot-stuffing), `send_raw`, `send(&draft)`, `rset`/`noop`/`quit`, `reply_code`/`reply_text`.
+- `mail.imap` (+ `mail.imap.wire`): `Client.connect` (implicit TLS/STARTTLS, PREAUTH), `login` (PLAIN/XOAUTH2 with SASL-IR, LOGIN fallback), `enable`, `list`, `select`/`examine`/`select_qresync`, `status`, create/delete/rename/subscribe, `close_mailbox`/`unselect`, `search`/`uid_search` (+ESEARCH), `fetch`/`uid_fetch`/`uid_fetch_changes` (CHANGEDSINCE/VANISHED), `uid_fetch_to` (streams to `io.Writer`), `store`/`uid_store`, `uid_copy`/`uid_move`, `append`, `expunge`/`uid_expunge`, `idle_start`/`idle_wait(timeout)`/`idle_done`, `take_events`, `parse_fetch` (ENVELOPE, BODYSTRUCTURE, MODSEQ, EMAILID/THREADID).
+- `mail.jmap`: RFC 8620/8621 over keep-alive HTTP/1.1 + TLS + `std.json`: `Client.connect` (session discovery), `Batch` + `send` + `response_args`, `mailboxes`, `query_emails`, `get_emails`, `query_and_get`, `changes`, `update_emails`/`set_keyword`/`move_emails`/`destroy_emails`, `threads`, `identities`, `upload`/`download`, `import_email`, `submit(&draft)`, `parse_utc_date`, `error_text`.
+
 ### `std.gc`, `std.compute`, `std.emit`, `std.clib`
 - `std.gc`: `new<T>(T value) -> mut T*`, `new_slice<T>(usize n) -> mut T[]`, `alloc_bytes(size, align) -> mut u8?`,
   `collect()`, `set_enabled(bool)`, `stats() -> Stats { live_bytes, heap_bytes, blocks, collections, total_allocated }`.
@@ -697,9 +709,10 @@ mut wire.BitReader r = wire.bit_reader(bytes);  wire.read_delta(&mut r, &prev, &
   `parse_ip(s)`, `parse_socket_addr("1.2.3.4:80" | "[::1]:80")` (→ `AddrParseError`), `ip.eq(o)`, `sa.same(o)`,
   `is_loopback`, `is_unspecified`, `ip.to_text(&mut buf64)`. DNS: `net.resolve(host, port, &mut out[]) -> Result<usize, IoError>`.
 - TCP: `net.connect(addr)`, `connect_timeout(addr, dur)`, `connect_host(host, port)` → `TcpStream : io.Reader, io.Writer`
-  (`read write flush close shutdown(Shutdown.Read|Write|Both) set_read_timeout(some(d)|none()) set_write_timeout
+  (`read write flush close shutdown(Shutdown.Read|Write|Both) wait_readable(dur) set_read_timeout(some(d)|none()) set_write_timeout
   set_nonblocking set_nodelay local_addr peer_addr`); `net.listen(addr)` (port 0 = any; check `.local_addr()`) →
   `TcpListener` (`accept() -> Result<TcpStream, IoError>`, `set_nonblocking`, `close`).
+- TLS (`std.tls`): `tls.connect_host`, `tls.wrap_client` (STARTTLS), `tls.system_roots_pem(alloc) -> Result<string, IoError>` (`SSL_CERT_FILE`, Unix CA bundles, Windows `ROOT` cert store), `TlsStream.wait_readable(dur) -> Result<bool, IoError>` (checks buffered plaintext before polling the socket).
 - UDP: `net.bind_udp(addr)` → `UdpSocket` (`send_to(bytes, addr)`, `recv_from(&mut buf) -> Result<Datagram{len, from}, IoError>`,
   `connect_peer(addr)` + `send`/`recv`, `set_read_timeout`, `set_broadcast`, `set_nonblocking`, `local_addr`, `close`).
 - Errors are `IoError`: expired socket timeouts → `TimedOut`, non-blocking would-wait → `WouldBlock`.

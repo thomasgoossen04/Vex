@@ -5020,6 +5020,16 @@ fn ecs_package_tests_pass() {
 }
 
 #[test]
+fn mail_package_tests_pass() {
+    use crate::vmm::{build_project, resolve_project_with_cache};
+    let dir = crate::driver::bundled_package_dir("mail").expect("pkgs/mail should be discovered");
+    let proj = resolve_project_with_cache(&dir, false, &scratch("mail-pkg-cache")).unwrap();
+    let art = build_project(&proj, false, true).unwrap_or_else(|e| panic!("mail tests: {e}"));
+    let run = Command::new(&art.exe_file).output().unwrap();
+    assert!(run.status.success(), "mail tests: {}", String::from_utf8_lossy(&run.stdout));
+}
+
+#[test]
 fn ecs_conflicting_systems_in_a_phase_are_rejected() {
     let src = r#"
 module app;

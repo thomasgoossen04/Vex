@@ -35,5 +35,6 @@ in [`spec/`](../../spec/); these notes cover implementation choices that are not
 - [`std.kv`](kv.md)
 - [`ui.store`](ui-store.md): local / session key-value storage (std.kv on native, Web Storage in the browser)
 - [ECS package](ecs.md)
+- [Mail package](mail.md)
 - GPU package: [shader emitters](gpu-shader-emitters.md), [clip space](gpu-clip-space.md),
   [renderer features](gpu-renderer-features.md), [Metal backend](gpu-metal-backend.md), [window](gpu-window.md)

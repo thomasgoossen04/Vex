@@ -1,6 +1,5 @@
 module main;
 
-import std.core.*;
 import std.fmt;
 import std.math.vec.vec3;
 import std.math.vec.vec4;
