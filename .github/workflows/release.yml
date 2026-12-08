@@ -3,7 +3,8 @@
 #   1. authorize  refuses anyone but the repository owner, and any branch but main
 #   2. prepare    sets the version (scripts/bump-version.sh), commits it to main and tags v<version>
 #                 (no commit when the version already matches Cargo.toml, e.g. the first 0.2.0 release)
-#   3. build      release archives on Linux x86_64 (+ Windows x86_64), Linux arm64 and macOS (arm64 + x86_64)
+#   3. build      release archives on Linux x86_64 (+ Windows x86_64), Linux arm64 and macOS (arm64 + x86_64,
+#                 cross-compiled on Linux with cargo-zigbuild)
 #   4. publish    the GitHub Release with every archive and sha256sums.txt
 #   5. docs       builds the docs site (scripts/build-docs.sh)
 #   6. pages      deploys it to GitHub Pages
@@ -131,8 +132,10 @@ jobs:
             runner: ubuntu-24.04-arm
             targets: aarch64-linux
             rust_targets: aarch64-unknown-linux-musl
+          # Cross-compiled on Linux with cargo-zigbuild: hosted macOS arm64 runners are often out of capacity
+          # ("The job was not acquired by Runner of type hosted"), which stalled releases.
           - name: macOS arm64 + x86_64
-            runner: macos-latest
+            runner: ubuntu-24.04
             targets: aarch64-macos x86_64-macos
             rust_targets: aarch64-apple-darwin x86_64-apple-darwin
     runs-on: ${{ matrix.runner }}
@@ -151,12 +154,24 @@ jobs:
           sudo apt-get install -y --no-install-recommends gcc-mingw-w64-x86-64
           echo "CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER=x86_64-w64-mingw32-gcc" >> "$GITHUB_ENV"
 
+      - name: Zig for macOS cross-compiling
+        if: contains(matrix.targets, 'macos')
+        uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1 # keep in step with ZIG_VERSION in src/toolchain.rs
+
+      - name: cargo-zigbuild for macOS cross-compiling
+        if: contains(matrix.targets, 'macos')
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-zigbuild
+
       - name: Package
         run: scripts/package.sh ${{ matrix.targets }}
 
       - uses: actions/upload-artifact@v4
         with:
-          name: archives-${{ matrix.runner }}
+          name: archives-${{ strategy.job-index }}
           path: |
             dist/*.tar.gz
             dist/*.zip

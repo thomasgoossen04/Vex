@@ -6,7 +6,8 @@
 #   scripts/package.sh                      # the host target only
 #   scripts/package.sh x86_64-windows ...   # the listed targets (the matching Rust target must be installed,
 #                                           # with a linker for it, e.g. mingw-w64 for x86_64-windows;
-#                                           # Linux targets build static musl binaries)
+#                                           # Linux targets build static musl binaries; macOS targets
+#                                           # need cargo-zigbuild and zig when not built on a Mac)
 #
 # Targets: x86_64-linux, aarch64-linux, aarch64-macos, x86_64-macos, x86_64-windows.
 # Upload the result with e.g. `gh release create v<ver> dist/*`.
@@ -70,7 +71,13 @@ package() {
     case "$target" in *-windows) exe=".exe" ;; esac
 
     echo "==> $target ($rt)"
-    cargo build --release --locked --bins --target "$rt"
+    # macOS targets cross-compile from Linux with cargo-zigbuild (zig supplies the macOS linker and libSystem
+    # stubs), so a release needs no macOS runner; on a Mac, plain cargo builds them natively.
+    local build=(cargo build)
+    if [[ "$target" == *-macos && "$(uname -s)" != Darwin ]]; then
+        build=(cargo zigbuild)
+    fi
+    "${build[@]}" --release --locked --bins --target "$rt"
 
     stage="dist/vex-${ver}-${target}"
     rm -rf "$stage"

@@ -38,8 +38,10 @@ multicall shim in `~/.vex`) installs released toolchains side by side.
 - It runs no tests (the commit is assumed to be good; `ci.yml` is a separate manual workflow). It runs
   `scripts/bump-version.sh` (skipped when the version already matches `Cargo.toml`), commits as `github-actions[bot]`, tags `v<ver>` and pushes both atomically, so the
   release stops if `main` moved in the meantime.
-- `scripts/package.sh` builds the archives on three runners: `ubuntu-24.04` (`x86_64-linux` and, with MinGW,
-  `x86_64-windows`), `ubuntu-24.04-arm` (`aarch64-linux`) and `macos-latest` (`aarch64-macos`, `x86_64-macos`).
+- `scripts/package.sh` builds the archives on Linux runners only: `ubuntu-24.04` (`x86_64-linux` and, with MinGW,
+  `x86_64-windows`), `ubuntu-24.04-arm` (`aarch64-linux`) and a second `ubuntu-24.04` job that cross-compiles
+  `aarch64-macos` and `x86_64-macos` with `cargo zigbuild` (hosted macOS arm64 runners were often unavailable and
+  stalled releases; on a Mac, `package.sh` builds the macOS targets with plain `cargo build`).
   Linux binaries are static musl builds, so they run on any distro.
 - The `publish` job writes `sha256sums.txt` and creates the GitHub Release with generated notes; the `docs` job
   runs `scripts/build-docs.sh` and uploads `target/pages`, and the separate `pages` job deploys it to GitHub
