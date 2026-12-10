@@ -46,10 +46,10 @@ usize MAX_SHADER_VERTS = 512;
 
 /// Cached GPU raster pipeline for a `(module_name, entry_name)` `ui_shader`.
 struct ShaderPipeSlot {
-    bool valid;
     string mod_name;
     string entry_name;
-    gpu.Pipeline pipe;
+    /// `none` while the slot is free.
+    Option<gpu.Pipeline> pipe;
 }
 
 /// One queued GPU draw call for a custom `ui_shader` element.
@@ -538,14 +538,14 @@ pub void set_title(mut DesktopGpuBackend* self, string title) {
 Option<usize> get_or_create_shader_pipe(mut DesktopGpuBackend* self, string mod_name, string entry_name) {
     if (mod_name.len == 0 || entry_name.len == 0) { return none(); }
     for (i in 0..MAX_SHADER_PIPES) {
-        if (self.shader_pipes[i].valid
+        if (self.shader_pipes[i].pipe.is_some()
             && self.shader_pipes[i].mod_name == mod_name
             && self.shader_pipes[i].entry_name == entry_name) {
             return some(i);
         }
     }
     for (i in 0..MAX_SHADER_PIPES) {
-        if (!self.shader_pipes[i].valid) {
+        if (self.shader_pipes[i].pipe.is_none()) {
             Result<gpu.Pipeline, gb.GpuError> pres = self.dev.create_raster_pipeline(gb.RasterPipelineDesc {
                 vertex: gpu.shader("ui.backend.shaders", "vs_ui_shader"),
                 fragment: gpu.shader(mod_name, entry_name),
@@ -554,10 +554,9 @@ Option<usize> get_or_create_shader_pipe(mut DesktopGpuBackend* self, string mod_
             });
             if (pres.is_err()) { return none(); }
             self.shader_pipes[i] = ShaderPipeSlot {
-                valid: true,
                 mod_name: mod_name,
                 entry_name: entry_name,
-                pipe: pres.unwrap(),
+                pipe: some(pres.unwrap()),
             };
             return some(i);
         }
@@ -829,10 +828,12 @@ pub Status<BackendError> present(mut DesktopGpuBackend* self, DrawList* list) {
 
         if (b.shader_item.is_some()) {
             ShaderDrawItem item = sdraws[b.shader_item.unwrap()];
-            cmd.bind_raster_pipeline(&self.shader_pipes[item.pipe_idx].pipe);
-            cmd.push_constants(&item.uniforms);
-            cmd.bind_vertex_buffer(self.shader_vbuf.handle());
-            cmd.draw(6, 1, item.first_vertex, 0);
+            if (gpu.Pipeline* sp = self.shader_pipes[item.pipe_idx].pipe.as_ptr()) {
+                cmd.bind_raster_pipeline(sp);
+                cmd.push_constants(&item.uniforms);
+                cmd.bind_vertex_buffer(self.shader_vbuf.handle());
+                cmd.draw(6, 1, item.first_vertex, 0);
+            }
         } else {
             cmd.bind_raster_pipeline(&self.pipe);
             cmd.push_constants(&ui_uniforms);
@@ -851,10 +852,8 @@ pub void destroy(mut DesktopGpuBackend* self) {
     self.open = false;
     self.dev.wait_idle();
     for (i in 0..MAX_SHADER_PIPES) {
-        if (self.shader_pipes[i].valid) {
-            self.shader_pipes[i].pipe.destroy();
-            self.shader_pipes[i].valid = false;
-        }
+        if (mut gpu.Pipeline* sp = self.shader_pipes[i].pipe.as_mut_ptr()) sp.destroy();
+        self.shader_pipes[i].pipe = none();
     }
     self.pipe.destroy();
     self.shader_vbuf.destroy();

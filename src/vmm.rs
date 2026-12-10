@@ -2027,10 +2027,12 @@ pub fn load_package_docs(proj: &ResolvedProject, options: crate::doc::DocOptions
             (p, display)
         })
         .collect();
-    let set = crate::doc::DocSet::load(&files, &|p| std::fs::read_to_string(p).ok(), options);
+    let mut set = crate::doc::DocSet::load(&files, &|p| std::fs::read_to_string(p).ok(), options);
     if !set.diags.list.is_empty() {
         eprint!("{}", set.diags.render(&set.sources, std::io::stderr().is_terminal()));
     }
+    let modules: Vec<String> = set.modules.iter().map(|m| m.name.clone()).collect();
+    set.summaries = crate::driver::doc_summaries(&src, &modules, &|p| std::fs::read_to_string(p).ok(), &make_compile_config(proj, false));
     set
 }
 
@@ -2062,10 +2064,22 @@ pub fn doc_project(proj: &ResolvedProject, private: bool, out: Option<PathBuf>, 
                 }
             }
         }
-        let set = crate::doc::DocSet::load(&files, &|p| std::fs::read_to_string(p).ok(), options);
+        let mut set = crate::doc::DocSet::load(&files, &|p| std::fs::read_to_string(p).ok(), options);
         if !set.diags.list.is_empty() {
             eprint!("{}", set.diags.render(&set.sources, std::io::stderr().is_terminal()));
         }
+        let mut config = make_compile_config(proj, false);
+        if let Some(pkgs_root) = crate::driver::pkgs_dir()
+            && let Ok(entries) = std::fs::read_dir(&pkgs_root)
+        {
+            for e in entries.flatten() {
+                if e.path().join("src/lib.vx").is_file() {
+                    config.package_roots.insert(e.file_name().to_string_lossy().into_owned(), e.path().join("src"));
+                }
+            }
+        }
+        let modules: Vec<String> = set.modules.iter().map(|m| m.name.clone()).collect();
+        set.summaries = crate::driver::doc_summaries(&package_src_dir(proj), &modules, &|p| std::fs::read_to_string(p).ok(), &config);
         set
     } else {
         load_package_docs(proj, options)

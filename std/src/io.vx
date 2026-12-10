@@ -209,7 +209,8 @@ pub Result<mut u8[], IoError> read_all(mut Reader r, mut Allocator alloc) {
 
     if (len == 0) {
         mem.free_slice<u8>(alloc, buf);
-        return ok(@slice(buf.ptr, 0));
+        mut u8[] empty;
+        return ok(empty);
     }
     return ok(mem.realloc_slice<u8>(alloc, buf, len) ?? @slice(&mut buf[0], len));
 }

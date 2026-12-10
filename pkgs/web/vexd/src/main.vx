@@ -996,16 +996,15 @@ int run_node(DaemonConfig* cfg) {
         fmt.eprintln("vexd: error: invalid --peer-listen address `{}`", [fmt.s(cfg.peer_listen)]);
         return 1;
     }
-    mut node.Node nd;
-    node.start(&mut nd, ctx.allocator, node.NodeOptions {
+    mut node.Node* nd = node.Node.create(ctx.allocator, node.NodeOptions {
         node_id: cfg.node_id, peers: peer_list.items(), peer_listen: peer_sa.unwrap(), data_dir: cfg.data_dir,
     }) catch {
-        io.eprintln("vexd: error: failed to start the node (storage or peer port)");
+        io.eprintln("vexd: error: failed to start the node (storage, peer port or memory)");
         return 1;
     };
-    defer nd.stop();
+    defer nd.destroy();
     u32 cluster_size = nd.cluster_size;
-    sockets_handler_install(&mut nd);
+    sockets_handler_install(nd);
     net.SocketAddr bound_peer = nd.pnet.local_addr();
     fmt.println("vexd: raft peer port {} (cluster size {})", [fmt.any(&bound_peer), fmt.u(cluster_size as u64)]);
 

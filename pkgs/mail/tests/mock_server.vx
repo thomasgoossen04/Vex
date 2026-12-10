@@ -48,8 +48,7 @@ pub struct Server {
     mut u8[4096] buf;
     usize start;
     usize end;
-    Thread thread;
-    bool started;
+    Option<Thread> thread;
     /// True when every step ran as scripted.
     pub bool ok;
     /// Why the script stopped early.
@@ -75,15 +74,14 @@ pub u16 port(Server* self) {
 
 /// Starts playing the script on a background thread.
 pub void start(mut Server* self) {
-    self.thread = thread.spawn(ctx.allocator, run, self as mut void*).unwrap();
-    self.started = true;
+    self.thread = some(thread.spawn(ctx.allocator, run, self as mut void*).unwrap());
 }
 
 /// Waits for the script to end and releases the listener. The captured `data` and `failure` stay
 /// valid until `destroy`.
 pub void join(mut Server* self) {
-    if (self.started) self.thread.join();
-    self.started = false;
+    if (mut Thread* t = self.thread.as_mut_ptr()) t.join();
+    self.thread = none();
     self.listener.close();
 }
 

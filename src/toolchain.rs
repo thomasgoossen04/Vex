@@ -697,6 +697,18 @@ impl Toolchain {
 
     /// Linux targets get `-pthread`: the job runtime (`parallel for`, `spawn`) uses pthreads, which older
     /// glibc (e.g. the 2.28 of the `linux` preset) keeps in a separate `libpthread`.
+    /// Flags that remove C undefined behaviour Vex defines (see `docs/internals/toolchain.md`): signed
+    /// overflow wraps (`-fwrapv`), pointer casts may alias (`-fno-strict-aliasing`), and on Linux large stack
+    /// frames probe every page so they cannot jump over the guard page (`-fstack-clash-protection`; Windows
+    /// probes by default, other targets do not support it).
+    fn safety_flags(&self) -> &'static [&'static str] {
+        if self.needs_pthread_flag() {
+            &["-fwrapv", "-fno-strict-aliasing", "-fstack-clash-protection"]
+        } else {
+            &["-fwrapv", "-fno-strict-aliasing"]
+        }
+    }
+
     fn needs_pthread_flag(&self) -> bool {
         target_parts(self.target.as_deref()).1 == "linux"
     }
@@ -717,6 +729,7 @@ impl Toolchain {
     /// Flags shared by whole-program and per-unit compiles.
     fn base_flags(&self, cmd: &mut Command, release: bool, include_dirs: &[PathBuf], cflags: &[String]) {
         cmd.args(["-std=c23", "-Wall", "-Wno-unused-variable", "-Wno-unused-but-set-variable"]);
+        cmd.args(self.safety_flags());
         if self.needs_pthread_flag() {
             cmd.arg("-pthread");
         }

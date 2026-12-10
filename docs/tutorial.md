@@ -25,6 +25,7 @@ browse the lessons directly:
 17. [GPU compute (`compute module`)](../tutorial/17-gpu-compute.md)
 18. [Testing, docs, and tooling](../tutorial/18-testing-and-tooling.md)
 19. [Error handling (`try`, `catch`, `??`, `errdefer`)](../tutorial/19-error-handling.md)
+20. [Memory bugs the compiler catches](../tutorial/20-memory-bugs.md) (draft)
 
 ## Package guides
 

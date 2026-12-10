@@ -76,7 +76,7 @@ topic.
 | E0308 | mismatched types |
 | E0318 | function may end without returning |
 | E0368/E0369/E0600 | invalid operator operands |
-| E0381 | missing initializer |
+| E0381 | missing initializer, or a zero-initialized value (`mut` local or global, omitted literal field) that would hold a null non-null pointer |
 | E0416 | invalid or cyclic base type for `distinct` |
 | E0605 | invalid cast |
 | E0608 | not indexable |
@@ -91,11 +91,12 @@ topic.
 |------|---------|
 | E0384 | assignment to immutable variable/global |
 | E0515 | returning a pointer to stack memory |
+| E0589 | local used (or freed again) after a `@consumes` call such as `mem.destroy` freed it |
 | E0591 | use of arena-allocated value after `arena.reset()` / `destroy()` |
 | E0594 | mutation through a read-only pointer / immutable string / read-only slice |
-| E0595 | `@borrow` / `@view` result stored, returned, or used after mutating its owner |
+| E0595 | `@borrow` / `@view` result stored, returned, or used after mutating its owner; `match` payload binding used after its union was overwritten |
 | E0596 | mutable borrow / mutating call on an immutable place |
-| E0597 | stack pointer stored into a longer-lived place |
+| E0597 | stack pointer stored into a longer-lived place, also by a callee it is passed to |
 | E0598 | local `Arena` allocation returned or stored into a longer-lived place |
 | E0801 | use of a nullable pointer without unwrapping |
 | E0805 | `return`, `try`, `with`, or `errdefer` inside `defer` / `errdefer` |

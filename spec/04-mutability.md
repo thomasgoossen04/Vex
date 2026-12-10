@@ -36,7 +36,9 @@ cursor = p;
 - Assigning to an immutable binding or global is E0384; writing through a read-only pointer, slice or
   string is E0594.
 - Immutable locals must be initialized (E0381). `mut` locals without an initializer start
-  zero-initialized, except non-null pointers, which always need a value.
+  zero-initialized, except when zero is not a valid value: a non-null pointer, interface or function
+  pointer, or a struct, array or tagged union holding one (`mut List<int> xs;` would have a null
+  allocator) always needs a value (E0381). The same holds for `mut` globals.
 - `string` data is always immutable.
 
 ```vex compile_fail E0384
@@ -54,6 +56,6 @@ literals, constant arithmetic, `&other_global`, struct and array literals of con
 
 ```vex
 pub int MAX_PLAYERS = 8;
-mut int frame_count;                 // zero-initialized
+mut int frame_count;                 // zero-initialized (an `int` may be zero; a `T*` may not)
 int[3] PRIMES = [2, 3, 5];
 ```

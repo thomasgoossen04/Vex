@@ -1,11 +1,41 @@
 //! Static safety analysis on the typed AST: mutability, stack-escape (pointer provenance) and nullability checks.
 
 use crate::ast::*;
-use crate::binder::{BoundPat, BuiltinCall, Coercion, LocalId, RecvAdjust, Res, Sema, SelfKind};
+use crate::binder::{BoundPat, BuiltinCall, Coercion, FuncId, LocalId, RecvAdjust, Res, Sema, SelfKind};
 use crate::diagnostics::{Diagnostic, Diagnostics};
 use crate::span::Span;
 use crate::types::{Type, TypeId};
 use std::collections::HashMap;
+
+mod summary;
+pub use summary::{ParamSummary, Summaries, Why};
+
+/// A `HashMap` for the analyzer's small integer ids (locals, expressions, types), hashed with one
+/// multiplication instead of SipHash: the maps are consulted for nearly every expression.
+type IdMap<K, V> = HashMap<K, V, std::hash::BuildHasherDefault<IdHasher>>;
+
+#[derive(Default)]
+struct IdHasher(u64);
+
+impl std::hash::Hasher for IdHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = (self.0.rotate_left(5) ^ b as u64).wrapping_mul(0x51_7c_c1_b7_27_22_0a_95);
+        }
+    }
+    fn write_u32(&mut self, n: u32) {
+        self.0 = (self.0.rotate_left(5) ^ n as u64).wrapping_mul(0x51_7c_c1_b7_27_22_0a_95);
+    }
+    fn write_u64(&mut self, n: u64) {
+        self.0 = (self.0.rotate_left(5) ^ n).wrapping_mul(0x51_7c_c1_b7_27_22_0a_95);
+    }
+    fn write_usize(&mut self, n: usize) {
+        self.write_u64(n as u64);
+    }
+}
 
 /// Provenance of a pointer value: stack local (with scope depth), local arena, `@borrow`/`@view` result (owner local,
 /// epoch, `view` flag allowing storage in a local), mutex lock, scoped job, ctx.temp, global or external.
@@ -64,51 +94,139 @@ enum MutError {
 }
 
 /// Reports mutability violations, stack escapes (E0515/E0597) and unchecked nullable use (E0801) in every function of
-/// the loaded modules' item lists (code removed by `@if` and synthetic instances are skipped).
-pub fn analyze(ast: &AstPool, sema: &Sema, diags: &mut Diagnostics) {
+/// the loaded modules' item lists (code removed by `@if` and synthetic instances are skipped), and returns the
+/// escape summary of every function (docs/internals/escape-summaries.md). Functions are analyzed callees
+/// first; a recursive group is analyzed silently until its summaries are stable, then with diagnostics.
+pub fn analyze(ast: &AstPool, sema: &Sema, diags: &mut Diagnostics) -> Summaries {
     // Only items of loaded modules: code excluded by `@if` is not in any module's item list.
-    for decl_id in ast.modules.iter().flat_map(|m| m.decls.iter().copied()).collect::<Vec<_>>() {
-        // Generic instances are checked once on their generic definition.
-        if sema.synthetic_decls.contains(&decl_id) {
-            continue;
-        }
-        match &ast.decl(decl_id).kind {
-            DeclKind::Func { body, .. } | DeclKind::Test { body, .. } => {
-                let mut a = Analyzer {
-                    ast,
-                    sema,
-                    diags,
-                    origins: HashMap::new(),
-                    arena_epochs: HashMap::new(),
-                    borrow_epochs: HashMap::new(),
-                    depth: 1,
-                    par: Vec::new(),
-                    scope_frames: Vec::new(),
-                    loop_depth: 0,
-                    in_spawn_args: false,
-                    skip_capture: false,
-                    last_captures: Vec::new(),
-                    lock_keys: Vec::new(),
-                    lock_epochs: HashMap::new(),
-                    blocks: Vec::new(),
-                };
-                for &l in sema.param_locals.get(&decl_id).into_iter().flatten() {
-                    a.origins.insert(l, Some(Origin::External));
+    // Generic instances are checked once on their generic definition.
+    let decls: Vec<DeclId> = ast
+        .modules
+        .iter()
+        .flat_map(|m| m.decls.iter().copied())
+        .filter(|d| !sema.synthetic_decls.contains(d) && matches!(ast.decl(*d).kind, DeclKind::Func { .. } | DeclKind::Test { .. }))
+        .collect();
+    let mut sums = Summaries::new(ast, sema);
+    let points = std::cell::RefCell::new(IdMap::default());
+    for (scc, recursive) in summary::order(ast, sema, &sums, &decls) {
+        if recursive {
+            // Iterate silently until the summaries are stable; the pass that changes nothing has the
+            // final diagnostics.
+            for round in 0..16 {
+                let mut changed = false;
+                let mut scratch = Diagnostics::default();
+                for &(d, f) in &scc {
+                    let s = analyze_decl(ast, sema, &sums, &points, &mut scratch, d, f);
+                    if let Some(f) = f {
+                        changed |= sums.funcs.get(&f).is_none_or(|old| !summary::same(old, &s));
+                        sums.funcs.insert(f, s);
+                    }
                 }
-                a.stmt(*body);
+                if !changed || round == 15 {
+                    diags.list.extend(scratch.list);
+                    break;
+                }
             }
-            _ => {}
+        } else {
+            let (d, f) = scc[0];
+            let s = analyze_decl(ast, sema, &sums, &points, diags, d, f);
+            if let Some(f) = f {
+                sums.funcs.insert(f, s);
+            }
         }
     }
+    sums
+}
+
+/// What function `f` does with its pointer-like parameters, one line per parameter that does not stay local
+/// (for LSP hover and `vex docs`): "`p` escapes: stored into `G`", "`v` is stored behind `h`",
+/// "`s` may be returned".
+pub fn describe_summary(sema: &Sema, sums: &Summaries, f: FuncId) -> Vec<String> {
+    let f = summary::def_of(sema, f);
+    let (Some(ps), info) = (sums.funcs.get(&f), sema.func(f)) else { return Vec::new() };
+    let mut lines = Vec::new();
+    for (i, p) in ps.iter().enumerate() {
+        let Some(name) = info.params.get(i).map(|p| p.name.as_str()) else { continue };
+        let mut parts = Vec::new();
+        if let Some(why) = &p.escapes {
+            parts.push(format!("escapes ({})", why.last()));
+        }
+        for (j, _) in &p.flows {
+            if let Some(other) = info.params.get(*j) {
+                parts.push(format!("is stored behind `{}`", other.name));
+            }
+        }
+        if p.returned {
+            parts.push("may be returned".to_string());
+        }
+        if !parts.is_empty() {
+            lines.push(format!("`{name}` {}", parts.join(", ")));
+        }
+    }
+    lines
+}
+
+/// Analyzes one function or test body; returns the summary of its parameters.
+fn analyze_decl(
+    ast: &AstPool,
+    sema: &Sema,
+    sums: &Summaries,
+    points: &std::cell::RefCell<IdMap<TypeId, bool>>,
+    diags: &mut Diagnostics,
+    decl: DeclId,
+    func: Option<FuncId>,
+) -> Vec<ParamSummary> {
+    let (DeclKind::Func { body, .. } | DeclKind::Test { body, .. }) = &ast.decl(decl).kind else { return Vec::new() };
+    let params: Vec<LocalId> = sema.param_locals.get(&decl).cloned().unwrap_or_default();
+    let mut a = Analyzer {
+        ast,
+        sema,
+        diags,
+        origins: IdMap::default(),
+        arena_epochs: IdMap::default(),
+        borrow_epochs: IdMap::default(),
+        depth: 1,
+        par: Vec::new(),
+        scope_frames: Vec::new(),
+        loop_depth: 0,
+        in_spawn_args: false,
+        skip_capture: false,
+        last_captures: Vec::new(),
+        lock_keys: Vec::new(),
+        lock_epochs: IdMap::default(),
+        blocks: Vec::new(),
+        payloads: Vec::new(),
+        payload_kills: 0,
+        sums,
+        pmasks: IdMap::default(),
+        summary: vec![ParamSummary::default(); if func.is_some() { params.len() } else { 0 }],
+        loop_exits: Vec::new(),
+        fresh: Default::default(),
+        point_cache: points,
+        call_cache: Default::default(),
+        consumed: Vec::new(),
+        copy_of: Default::default(),
+        in_defer: false,
+        func,
+        params: params.clone(),
+    };
+    for (i, &l) in params.iter().enumerate() {
+        a.origins.insert(l, Some(Origin::External));
+        if func.is_some() && i < 64 && a.points(sema.local(l).ty) {
+            a.pmasks.insert(l, (1 << i, 1 << i));
+        }
+    }
+    a.stmt(*body);
+    a.summary
 }
 
 struct Analyzer<'a> {
     ast: &'a AstPool,
     sema: &'a Sema,
     diags: &'a mut Diagnostics,
-    origins: HashMap<LocalId, Option<Origin>>,
-    arena_epochs: HashMap<LocalId, u32>,
-    borrow_epochs: HashMap<LocalId, u32>,
+    origins: IdMap<LocalId, Option<Origin>>,
+    arena_epochs: IdMap<LocalId, u32>,
+    borrow_epochs: IdMap<LocalId, u32>,
     depth: u32,
     /// Enclosing `parallel for` bodies (innermost last).
     par: Vec<ParFrame>,
@@ -123,9 +241,94 @@ struct Analyzer<'a> {
     last_captures: Vec<usize>,
     /// Mutex places (by source text) that `lock()` pointers refer to, and their unlock counts.
     lock_keys: Vec<String>,
-    lock_epochs: HashMap<u32, u32>,
+    lock_epochs: IdMap<u32, u32>,
     /// Statements of the enclosing blocks (innermost last), for the `defer ctx.x = old;` exemption.
     blocks: Vec<Vec<StmtId>>,
+    /// Live `match` bindings that point into a tagged union's payload.
+    payloads: Vec<PayloadBorrow>,
+    /// How many payload borrows were invalidated so far (lets `loop_body` see new invalidations).
+    payload_kills: u32,
+    /// Summaries of the functions analyzed so far (all callees outside a recursive group).
+    sums: &'a Summaries,
+    /// Which parameters' pointers each local may hold `(direct, reach)` (escape-summaries.md).
+    pmasks: IdMap<LocalId, (u64, u64)>,
+    /// The summary being built for this function's parameters.
+    summary: Vec<ParamSummary>,
+    /// `may_point` results per type (shared by all functions).
+    point_cache: &'a std::cell::RefCell<IdMap<TypeId, bool>>,
+    /// Targets, operands and returned operands of the calls seen so far (summaries do not change while
+    /// one function is analyzed).
+    call_cache: std::cell::RefCell<IdMap<ExprId, std::rc::Rc<CallInfo>>>,
+    /// Locals holding memory this function allocated (`is_fresh_alloc`): stores into it stay with them.
+    fresh: std::collections::HashSet<LocalId>,
+    /// Locals freed by a `@consumes` call in an enclosing block (dropped when that block ends), and
+    /// the local each pointer local was copied from (`var q = p;`).
+    consumed: Vec<Consumed>,
+    copy_of: IdMap<LocalId, LocalId>,
+    /// Inside a `defer` body (its frees run at block exit, not here).
+    in_defer: bool,
+    /// The analyzed function (`None` for tests) and its parameter locals.
+    func: Option<FuncId>,
+    params: Vec<LocalId>,
+    /// Origins at the `break`s of each enclosing loop (innermost last), merged into the state after it.
+    loop_exits: Vec<Vec<IdMap<LocalId, Option<Origin>>>>,
+}
+
+/// Where a store puts a value (for summaries).
+#[derive(Clone, Copy)]
+enum Target {
+    /// A local's own storage, or memory a local points to on the stack.
+    Local(LocalId),
+    /// Memory reachable from these parameters.
+    Params(u64),
+    /// A global, `ctx`, the heap or memory of unknown origin.
+    LongLived,
+    /// A temporary or local arena: dies before the caller's data.
+    Temp,
+}
+
+/// A local freed by a `@consumes` call: it must not be used again while the block is live.
+struct Consumed {
+    local: LocalId,
+    depth: u32,
+    /// The freeing call and the function's name.
+    span: Span,
+    func: String,
+}
+
+/// A call's possible targets, its operands in parameter order, and which of them may be returned.
+struct CallInfo {
+    targets: summary::CallTargets,
+    ops: Vec<Operand>,
+    returned: Vec<usize>,
+    /// Some operand may be stored by a target (escapes or flows).
+    stores: bool,
+    /// A target is `@borrow` / `@view`.
+    borrow: bool,
+}
+
+/// One operand of a call, as a parameter of the callee.
+#[derive(Clone, Copy)]
+struct Operand {
+    expr: ExprId,
+    /// The receiver is passed by address (`x.m()` with a `T*` / `mut T*` receiver on a value).
+    addr: bool,
+    /// The receiver is passed by value through a pointer.
+    deref: bool,
+}
+
+/// A by-pointer `match` binding (`match (&mut u) { V { x } => .. }`): `x` points into the payload of the
+/// place `root.path`, which is only valid while that place is not overwritten (assigning another
+/// variant would reuse the memory for different fields).
+#[derive(Clone)]
+struct PayloadBorrow {
+    binding: LocalId,
+    root: LocalId,
+    path: Vec<String>,
+    /// The `match` scrutinee, for the diagnostic.
+    scrutinee: Span,
+    /// Where the place was overwritten or lent out mutably, once it was.
+    killed: Option<Span>,
 }
 
 struct ParFrame {
@@ -206,6 +409,7 @@ impl Analyzer<'_> {
         self.depth += 1;
         self.stmt(s);
         self.depth -= 1;
+        self.consumed.retain(|c| c.depth <= self.depth);
     }
 
     fn stmt(&mut self, s: StmtId) {
@@ -219,6 +423,8 @@ impl Analyzer<'_> {
                 }
                 self.blocks.pop();
                 self.depth -= 1;
+                // A free in an inner block makes the local "maybe freed" afterwards: no longer tracked.
+                self.consumed.retain(|c| c.depth <= self.depth);
             }
             StmtKind::Var { init, .. } => {
                 if let Some(init) = init {
@@ -249,45 +455,82 @@ impl Analyzer<'_> {
                                     .with_note("only results of `@view` functions (such as `List.items()`) may be kept in a local"),
                             );
                         }
-                        self.origins.insert(*l, o);
+                        self.set_origin(*l, o);
+                        let m = self.mask_of(*init);
+                        if m != (0, 0) {
+                            self.pmasks.insert(*l, (m.0, m.0 | m.1));
+                        }
+                        if self.is_fresh_alloc(*init) {
+                            self.fresh.insert(*l);
+                        }
+                        if let (ExprKind::Ident(_), &Res::Local(src)) = (&self.ast.expr(*init).kind, &self.sema.expr_res[init.idx()]) {
+                            let root = self.copy_of.get(&src).copied().unwrap_or(src);
+                            self.copy_of.insert(*l, root);
+                        }
+                        if let Res::Local(src) = self.sema.expr_res[init.idx()]
+                            && matches!(self.ast.expr(*init).kind, ExprKind::Ident(_))
+                            && let Some(pb) = self.payloads.iter().rev().find(|pb| pb.binding == src).cloned()
+                        {
+                            self.payloads.push(PayloadBorrow { binding: *l, ..pb });
+                        }
                     }
                 }
             }
             StmtKind::Expr(e) => self.expr(*e),
             StmtKind::If { cond, then, els } => {
                 match cond {
-                    IfCond::Expr(c) => {
-                        self.expr(*c);
-                        self.scoped(*then);
-                    }
+                    IfCond::Expr(c) => self.expr(*c),
                     IfCond::Unwrap { value, .. } => {
                         self.expr(*value);
                         let o = self.origin_of(*value);
-                        if let Some(l) = self.sema.stmt_local.get(&s) {
-                            self.origins.insert(*l, o);
+                        if let Some(&l) = self.sema.stmt_local.get(&s) {
+                            self.set_origin(l, o);
+                            self.record_store(Target::Local(l), self.mask_of(*value), |_| unreachable!());
                         }
-                        self.depth += 1;
-                        self.stmt(*then);
-                        self.depth -= 1;
                     }
                 }
-                if let Some(e) = els {
-                    self.scoped(*e);
+                // Each branch starts from the state before the `if`; afterwards a local may hold what
+                // any branch that falls through left in it.
+                let before = self.origins.clone();
+                self.scoped(*then);
+                let after_then = std::mem::replace(&mut self.origins, before);
+                let then_falls = !self.diverges(*then);
+                let else_falls = match els {
+                    Some(e) => {
+                        self.scoped(*e);
+                        !self.diverges(*e)
+                    }
+                    None => true,
+                };
+                // `self.origins` is now the state after `else` (or before the `if`).
+                if then_falls && else_falls {
+                    for (l, o) in after_then {
+                        let cur = self.origins.get(&l).copied().flatten();
+                        self.origins.insert(l, worst(cur, o));
+                    }
+                } else if then_falls {
+                    self.origins = after_then;
                 }
             }
             StmtKind::While { cond, body } => {
                 self.loop_depth += 1;
+                let before = self.origins.clone();
+                self.loop_exits.push(Vec::new());
                 self.loop_body(|a| {
                     a.expr(*cond);
                     a.scoped(*body);
                 });
+                self.end_loop(before);
                 self.loop_depth -= 1;
             }
             StmtKind::For { kind, body } => {
                 self.depth += 1;
                 self.for_header(s, kind);
                 self.loop_depth += 1;
+                let before = self.origins.clone();
+                self.loop_exits.push(Vec::new());
                 self.loop_body(|a| a.stmt(*body));
+                self.end_loop(before);
                 self.loop_depth -= 1;
                 self.depth -= 1;
             }
@@ -317,19 +560,37 @@ impl Analyzer<'_> {
                 self.expr(*scrutinee);
                 self.null_check(*scrutinee, self.span(*scrutinee), "matching on");
                 let scr_origin = self.origin_of(*scrutinee);
+                let scr_place = self.payload_place(*scrutinee);
                 let bound_arms = self.sema.match_arms.get(&s).cloned().unwrap_or_default();
+                let before = self.origins.clone();
+                let mut ends = Vec::new();
+                // `break` in an arm leaves the `match` (a C `switch`), not an enclosing loop.
+                self.loop_exits.push(Vec::new());
                 for (arm, bpat) in arms.iter().zip(bound_arms.iter()) {
+                    self.origins = before.clone();
                     self.depth += 1;
+                    let live = self.payloads.len();
                     if let BoundPat::Variant { bindings, .. } = bpat {
-                        for (_, l, _) in bindings {
-                            self.origins.insert(*l, scr_origin);
+                        let scr_mask = self.mask_of(*scrutinee);
+                        for (_, l, by_ptr) in bindings {
+                            self.set_origin(*l, scr_origin);
+                            self.record_store(Target::Local(*l), scr_mask, |_| unreachable!());
+                            if *by_ptr && let Some((root, path)) = &scr_place {
+                                self.payloads.push(PayloadBorrow { binding: *l, root: *root, path: path.clone(), scrutinee: self.span(*scrutinee), killed: None });
+                            }
                         }
                     } else if let BoundPat::Expr(pe) = bpat {
                         self.expr(*pe);
                     }
                     self.stmt(arm.body);
+                    self.payloads.truncate(live);
                     self.depth -= 1;
+                    if !self.diverges(arm.body) {
+                        ends.push(std::mem::take(&mut self.origins));
+                    }
                 }
+                ends.extend(self.loop_exits.pop().unwrap_or_default());
+                self.origins = merge_origins(ends).unwrap_or(before);
             }
             StmtKind::Assert { cond, msg } | StmtKind::DebugAssert { cond, msg } => {
                 self.expr(*cond);
@@ -353,6 +614,11 @@ impl Analyzer<'_> {
             }
             StmtKind::Return(Some(v)) => {
                 self.expr(*v);
+                for i in bit_indexes(self.mask_of(*v).0) {
+                    if let Some(ps) = self.summary.get_mut(i) {
+                        ps.returned = true;
+                    }
+                }
                 match self.origin_of(*v) {
                     Some(Origin::Stack { local, span, .. }) => {
                         let what = local.map(|l| format!("local variable `{}`", self.sema.local(l).name)).unwrap_or_else(|| "a temporary value".into());
@@ -382,6 +648,8 @@ impl Analyzer<'_> {
                         }
                         self.diags.push(d);
                     }
+                    // A `@borrow` / `@view` function may hand on a borrow of its own first parameter.
+                    Some(Origin::Borrowed { owner: Some(o), .. }) if self.reborrows_from(o) => {}
                     Some(Origin::Borrowed { span, .. }) => {
                         let mut d = Diagnostic::error("E0595", "cannot return a borrowed pointer", self.span(*v), "borrowed pointer")
                             .with_help("return a value, index, or handle instead");
@@ -407,13 +675,23 @@ impl Analyzer<'_> {
                     _ => {}
                 }
             }
-            StmtKind::Return(None) | StmtKind::Break | StmtKind::Continue | StmtKind::Error => {}
+            StmtKind::Break | StmtKind::Continue => {
+                // The state here reaches the code after the loop (or after the `match` for a `break` in an
+                // arm), like the end of the body does.
+                let here = self.origins.clone();
+                if let Some(exits) = self.loop_exits.last_mut() {
+                    exits.push(here);
+                }
+            }
+            StmtKind::Return(None) | StmtKind::Error => {}
             StmtKind::Defer(inner) | StmtKind::ErrDefer(inner) => {
                 // Deferred code runs when the block is left: its `reset()`/`unlock()` must not invalidate
                 // pointers used by the statements after the `defer`.
-                let saved = (self.arena_epochs.clone(), self.borrow_epochs.clone(), self.lock_epochs.clone());
+                let saved = (self.arena_epochs.clone(), self.borrow_epochs.clone(), self.lock_epochs.clone(), self.payloads.clone());
+                let was = std::mem::replace(&mut self.in_defer, true);
                 self.scoped(*inner);
-                (self.arena_epochs, self.borrow_epochs, self.lock_epochs) = saved;
+                self.in_defer = was;
+                (self.arena_epochs, self.borrow_epochs, self.lock_epochs, self.payloads) = saved;
             }
             StmtKind::With { target, value, .. } => {
                 self.expr(*target);
@@ -423,10 +701,43 @@ impl Analyzer<'_> {
                 self.capture_check(*target, true);
                 let vo = self.origin_of(*value);
                 self.store_inner(*target, vo, *value, true);
+                // `with` restores the place at block exit: only locals keep what it stores.
+                if let Target::Local(l) = self.target_class(*target) {
+                    self.record_store(Target::Local(l), self.mask_of(*value), |_| unreachable!());
+                }
                 if let Some(owner) = self.borrow_owner(*target) {
                     *self.borrow_epochs.entry(owner).or_insert(0) += 1;
                 }
+                self.kill_payloads(*target, stmt.span);
             }
+        }
+    }
+
+    /// Records the origin of local `l`; locals that never had one stay out of the map (it is cloned at
+    /// every branch).
+    fn set_origin(&mut self, l: LocalId, o: Option<Origin>) {
+        if o.is_some() {
+            self.origins.insert(l, o);
+        } else if let Some(slot) = self.origins.get_mut(&l) {
+            *slot = None;
+        }
+    }
+
+    /// After a loop: the body may have run zero or more times and left through a `break` or `continue`.
+    fn end_loop(&mut self, before: IdMap<LocalId, Option<Origin>>) {
+        let mut states = self.loop_exits.pop().unwrap_or_default();
+        states.push(std::mem::take(&mut self.origins));
+        states.push(before);
+        self.origins = merge_origins(states).unwrap_or_default();
+    }
+
+    /// Whether control never falls out of the end of `s` (it returns, panics, breaks or continues).
+    fn diverges(&self, s: StmtId) -> bool {
+        match &self.ast.stmt(s).kind {
+            StmtKind::Return(_) | StmtKind::Panic(_) | StmtKind::Break | StmtKind::Continue => true,
+            StmtKind::Block(stmts) => stmts.iter().any(|&st| self.diverges(st)),
+            StmtKind::If { then, els: Some(e), .. } => self.diverges(*then) && self.diverges(*e),
+            _ => false,
         }
     }
 
@@ -436,8 +747,9 @@ impl Analyzer<'_> {
     fn loop_body(&mut self, mut f: impl FnMut(&mut Self)) {
         let n = self.diags.list.len();
         let before = (self.arena_epochs.clone(), self.borrow_epochs.clone(), self.lock_epochs.clone());
+        let kills = self.payload_kills;
         f(self);
-        if (&self.arena_epochs, &self.borrow_epochs, &self.lock_epochs) != (&before.0, &before.1, &before.2) {
+        if (&self.arena_epochs, &self.borrow_epochs, &self.lock_epochs) != (&before.0, &before.1, &before.2) || self.payload_kills != kills {
             self.diags.list.truncate(n);
             f(self);
         }
@@ -465,7 +777,14 @@ impl Analyzer<'_> {
                         _ if !*by_ptr => None,
                         _ => self.origin_of(*iter),
                     };
-                    self.origins.insert(fl.var, iter_origin);
+                    self.set_origin(fl.var, iter_origin);
+                    let iter_mask = match self.sema.types.get(self.ty(*iter)) {
+                        Type::Array { .. } if *by_ptr => self.addr_mask(*iter),
+                        Type::Array { .. } => self.mask_of(*iter),
+                        _ if *by_ptr => self.mask_of(*iter),
+                        _ => (0, self.mask_of(*iter).1),
+                    };
+                    self.record_store(Target::Local(fl.var), iter_mask, |_| unreachable!());
                 }
             }
             ForKind::CStyle { init, cond, step } => {
@@ -501,6 +820,10 @@ impl Analyzer<'_> {
         }
         match &ex.kind {
             ExprKind::Ident(_) => {
+                if let Res::Local(l) = self.sema.expr_res[e.idx()] {
+                    self.payload_use(l, ex.span);
+                    self.consumed_use(l, ex.span);
+                }
                 if let Res::Local(l) = self.sema.expr_res[e.idx()]
                     && let Some(Origin::Locked { key, epoch, span, .. }) = self.origins.get(&l).copied().flatten()
                     && epoch < self.lock_epochs.get(&key).copied().unwrap_or(0)
@@ -703,6 +1026,7 @@ impl Analyzer<'_> {
                     if mc.adjust == RecvAdjust::AddrOfMut || (mc.adjust == RecvAdjust::None && finfo.self_kind == Some(SelfKind::MutPtr)) {
                         self.par_write(recv, name.span);
                         self.capture_check(recv, true);
+                        self.kill_payloads(recv, name.span);
                     }
                     match mc.adjust {
                         RecvAdjust::AddrOfMut => self.require_mutable(recv, name.span, Action::MutMethod(&name.name)),
@@ -741,7 +1065,12 @@ impl Analyzer<'_> {
                 }
                 for a in args {
                     self.expr(*a);
+                    if matches!(self.sema.types.get(self.ty(*a)), Type::Ptr { mutable: true, .. }) && !matches!(self.ast.expr(*a).kind, ExprKind::AddrOf { .. }) {
+                        self.kill_payloads(*a, self.span(*a));
+                    }
                 }
+                self.apply_call_summary(e);
+                self.consume_call(e);
                 // Automatic `@borrow` invalidation: any non-`@borrow` call taking a `mut` pointer
                 // receiver or `mut` pointer argument bumps the owner's epoch.
                 if let Some(mc) = self.sema.method_calls.get(&e).copied() {
@@ -787,6 +1116,7 @@ impl Analyzer<'_> {
                     self.require_mutable(*operand, ex.span, Action::BorrowMut);
                     self.par_write(*operand, ex.span);
                     self.capture_check(*operand, true);
+                    self.kill_payloads(*operand, ex.span);
                 } else if matches!(self.place_mutability(*operand), Err(MutError::NotPlace))
                     && !matches!(self.ast.expr(*operand).kind, ExprKind::StructLit { .. })
                 {
@@ -809,9 +1139,22 @@ impl Analyzer<'_> {
                 self.capture_check(*target, true);
                 let vo = self.origin_of(*value);
                 self.store(*target, vo, *value);
+                if op.is_none()
+                    && let (ExprKind::Ident(_), &Res::Local(l)) = (&self.ast.expr(*target).kind, &self.sema.expr_res[target.idx()])
+                {
+                    // A new value: no longer freed, no longer a copy.
+                    self.consumed.retain(|c| c.local != l);
+                    self.copy_of.remove(&l);
+                }
+                let class = if self.ctx_restored(*target) { Target::Temp } else { self.target_class(*target) };
+                if op.is_none() && let (Target::Local(l), true) = (class, self.is_fresh_alloc(*value)) {
+                    self.fresh.insert(l);
+                }
+                self.record_store(class, self.mask_of(*value), |a| Why::at(a.span(*target), format!("stored into `{}`", a.text(*target))));
                 if let Some(owner) = self.borrow_owner(*target) {
                     *self.borrow_epochs.entry(owner).or_insert(0) += 1;
                 }
+                self.kill_payloads(*target, ex.span);
             }
             ExprKind::Cast { expr, .. } => self.expr(*expr),
             ExprKind::StructLit { fields, .. } => {
@@ -829,7 +1172,7 @@ impl Analyzer<'_> {
                 self.expr(*operand);
                 let o = self.origin_of(*operand);
                 if let Some(&l) = self.sema.catch_locals.get(&e) {
-                    self.origins.insert(l, o);
+                    self.set_origin(l, o);
                 }
                 // Same depth as the binder: the catch scope holds the binding, the handler block nests inside.
                 self.depth += 1;
@@ -1005,6 +1348,8 @@ impl Analyzer<'_> {
         if !info.scoped {
             let recv_borrowed = self.sema.method_calls.get(&call).filter(|mc| matches!(mc.adjust, RecvAdjust::AddrOf | RecvAdjust::AddrOfMut)).is_some();
             for (i, (a, _, _)) in lent.iter().enumerate() {
+                let m = if i == 0 && recv_borrowed { self.addr_mask(*a) } else { self.mask_of(*a) };
+                self.note_escape(m.0, Why::at(self.span(*a), "passed to a detached `spawn`"));
                 let o = if i == 0 && recv_borrowed { self.addr_origin(*a, self.span(*a)) } else { self.origin_of(*a) };
                 if matches!(o, Some(Origin::Stack { .. } | Origin::Arena { .. } | Origin::Borrowed { .. } | Origin::Locked { .. } | Origin::ScopedJob { .. } | Origin::TempArena { .. })) {
                     self.diags.push(
@@ -1047,6 +1392,432 @@ impl Analyzer<'_> {
         }
     }
 
+    /// Which parameters' pointers `e` may hold: `(direct, reach)` (docs/internals/escape-summaries.md).
+    fn mask_of(&self, e: ExprId) -> (u64, u64) {
+        if self.pmasks.is_empty() {
+            return (0, 0);
+        }
+        if matches!(self.sema.coercions.get(&e), Some(Coercion::ArrayToSlice { .. })) && !matches!(self.ast.expr(e).kind, ExprKind::AddrOf { .. }) {
+            return self.addr_mask(e);
+        }
+        if !self.points(self.ty(e)) {
+            return (0, 0);
+        }
+        let deep = |m: (u64, u64)| (0, m.1);
+        let union = |a: (u64, u64), b: (u64, u64)| (a.0 | b.0, a.1 | b.1);
+        match &self.ast.expr(e).kind {
+            ExprKind::AddrOf { operand, .. } => self.addr_mask(*operand),
+            ExprKind::Slice { base, .. } => match self.sema.types.get(self.ty(*base)) {
+                Type::Array { .. } => self.addr_mask(*base),
+                _ => self.mask_of(*base),
+            },
+            ExprKind::ArrayLit(elems) => elems.iter().fold((0, 0), |acc, v| union(acc, self.mask_of(*v))),
+            ExprKind::Index { base, .. } => match self.sema.types.get(self.ty(*base)) {
+                Type::Array { .. } => self.mask_of(*base),
+                _ => deep(self.mask_of(*base)),
+            },
+            ExprKind::Ident(_) => match self.sema.expr_res[e.idx()] {
+                Res::Local(l) => self.pmasks.get(&l).copied().unwrap_or((0, 0)),
+                _ => (0, 0),
+            },
+            ExprKind::Field { base, .. } => {
+                if matches!(self.sema.expr_res[base.idx()], Res::Namespace) || !matches!(self.sema.expr_res[e.idx()], Res::None) {
+                    (0, 0)
+                } else if self.sema.types.is_ptr(self.ty(*base)) {
+                    deep(self.mask_of(*base))
+                } else {
+                    self.mask_of(*base)
+                }
+            }
+            ExprKind::Unary { op: UnOp::Deref, operand } => deep(self.mask_of(*operand)),
+            ExprKind::Cast { expr, .. } | ExprKind::PtrSlice { ptr: expr, .. } => self.mask_of(*expr),
+            ExprKind::StructLit { fields, .. } => fields.iter().fold((0, 0), |acc, (_, v)| union(acc, self.mask_of(*v))),
+            ExprKind::Coalesce { lhs, rhs } => union(self.mask_of(*lhs), self.mask_of(*rhs)),
+            ExprKind::Assign { value, .. } => self.mask_of(*value),
+            ExprKind::Try { operand } | ExprKind::Catch { operand, .. } => self.mask_of(*operand),
+            ExprKind::Call { .. } => {
+                let ci = self.call_info(e);
+                let mut m = (0, 0);
+                for &k in &ci.returned {
+                    m = union(m, self.operand_mask(ci.ops[k]));
+                }
+                // A `@borrow` / `@view` result points into its owner (the first operand).
+                if ci.borrow && let Some(&op) = ci.ops.first() {
+                    m = union(m, deep(self.operand_mask(op)));
+                }
+                m
+            }
+            _ => (0, 0),
+        }
+    }
+
+    /// Which parameters' memory the address of `place` points into.
+    fn addr_mask(&self, place: ExprId) -> (u64, u64) {
+        match &self.ast.expr(place).kind {
+            ExprKind::Field { base, .. } if matches!(self.sema.expr_res[place.idx()], Res::None) && !matches!(self.sema.expr_res[base.idx()], Res::Namespace) => {
+                if self.sema.types.is_ptr(self.ty(*base)) { self.mask_of(*base) } else { self.addr_mask(*base) }
+            }
+            ExprKind::Unary { op: UnOp::Deref, operand } => self.mask_of(*operand),
+            ExprKind::Index { base, .. } => match self.sema.types.get(self.ty(*base)) {
+                Type::Array { .. } => self.addr_mask(*base),
+                _ => self.mask_of(*base),
+            },
+            _ => (0, 0),
+        }
+    }
+
+    /// Where a store into `t` puts the value.
+    fn target_class(&self, t: ExprId) -> Target {
+        match &self.ast.expr(t).kind {
+            ExprKind::Ident(_) => match self.sema.expr_res[t.idx()] {
+                Res::Local(l) => Target::Local(l),
+                Res::Global(_) | Res::CValue(_) | Res::Ctx(_) => Target::LongLived,
+                _ => Target::Temp,
+            },
+            ExprKind::Field { base, .. } => {
+                if !matches!(self.sema.expr_res[t.idx()], Res::None) || matches!(self.sema.expr_res[base.idx()], Res::Namespace) {
+                    Target::LongLived
+                } else if self.sema.types.is_ptr(self.ty(*base)) {
+                    self.pointee_class(*base)
+                } else {
+                    self.target_class(*base)
+                }
+            }
+            ExprKind::Index { base, .. } => match self.sema.types.get(self.ty(*base)) {
+                Type::Array { .. } => self.target_class(*base),
+                _ => self.pointee_class(*base),
+            },
+            ExprKind::Unary { op: UnOp::Deref, operand } => self.pointee_class(*operand),
+            _ => Target::LongLived,
+        }
+    }
+
+    /// Whether `e` is memory just allocated from the heap (`mem.create`, `mem.alloc_slice`,
+    /// `mem.realloc_slice`, `gc.new`, `gc.new_slice`, possibly through `try`, `catch`, `unwrap` or
+    /// `expect`): until it is stored elsewhere, it belongs to the local that holds it.
+    fn is_fresh_alloc(&self, e: ExprId) -> bool {
+        match &self.ast.expr(e).kind {
+            ExprKind::Try { operand } | ExprKind::Catch { operand, .. } => self.is_fresh_alloc(*operand),
+            ExprKind::Call { callee, .. } => {
+                if let Some(mc) = self.sema.method_calls.get(&e)
+                    && matches!(self.sema.func(mc.func).name.split('<').next(), Some("unwrap" | "expect"))
+                    && let ExprKind::Field { base, .. } = &self.ast.expr(*callee).kind
+                {
+                    return self.is_fresh_alloc(*base);
+                }
+                let Res::Func(f) = self.sema.expr_res[callee.idx()] else { return false };
+                let info = self.sema.func(summary::def_of(self.sema, f));
+                let Some(m) = info.module else { return false };
+                let path: Vec<&str> = self.ast.modules[m.0 as usize].path.iter().map(|i| i.name.as_str()).collect();
+                let name = info.name.split('<').next().unwrap_or_default();
+                matches!((path.as_slice(), name), (["std", "mem"], "create" | "alloc_slice" | "realloc_slice") | (["std", "gc"], "new" | "new_slice"))
+            }
+            _ => false,
+        }
+    }
+
+    /// Where the memory that pointer (or slice) `p` points to lives.
+    fn pointee_class(&self, p: ExprId) -> Target {
+        if let ExprKind::Ident(_) = self.ast.expr(p).kind
+            && let Res::Local(l) = self.sema.expr_res[p.idx()]
+            && self.fresh.contains(&l)
+        {
+            return Target::Local(l);
+        }
+        let (d, r) = self.mask_of(p);
+        if d | r != 0 {
+            return Target::Params(d | r);
+        }
+        match self.origin_of(p) {
+            Some(Origin::Stack { local: Some(l), .. }) => Target::Local(l),
+            Some(Origin::Borrowed { owner: Some(o), .. }) => match self.pmasks.get(&o) {
+                Some(&(d, r)) => Target::Params(d | r),
+                None => Target::Local(o),
+            },
+            Some(Origin::Stack { local: None, .. } | Origin::Arena { .. } | Origin::TempArena { .. } | Origin::ScopedJob { .. }) => Target::Temp,
+            _ => Target::LongLived,
+        }
+    }
+
+    /// Whether this is a `@borrow` / `@view` function and `owner` is its first parameter.
+    fn reborrows_from(&self, owner: LocalId) -> bool {
+        self.func.is_some_and(|f| self.sema.func(f).is_borrow) && self.params.first() == Some(&owner)
+    }
+
+    /// Records in the summary what storing `value` into `t` does with parameters (`why` labels the store).
+    fn record_store(&mut self, t: Target, (d, r): (u64, u64), why: impl FnOnce(&Self) -> Why) {
+        if d | r == 0 {
+            return;
+        }
+        match t {
+            Target::Local(l) => {
+                let m = self.pmasks.entry(l).or_insert((0, 0));
+                m.0 |= d;
+                m.1 |= d | r;
+            }
+            Target::Params(bits) if d != 0 => {
+                let why = why(self);
+                for i in bit_indexes(d) {
+                    for j in bit_indexes(bits) {
+                        if let Some(ps) = self.summary.get_mut(i)
+                            && i != j
+                            && !ps.flows.iter().any(|(x, _)| *x == j)
+                        {
+                            ps.flows.push((j, why.clone()));
+                        }
+                    }
+                }
+            }
+            Target::LongLived if d != 0 => {
+                let why = why(self);
+                self.note_escape(d, why);
+            }
+            _ => {}
+        }
+    }
+
+    fn note_escape(&mut self, d: u64, why: Why) {
+        for i in bit_indexes(d) {
+            if let Some(ps) = self.summary.get_mut(i)
+                && ps.escapes.is_none()
+            {
+                ps.escapes = Some(why.clone());
+            }
+        }
+    }
+
+    /// A call of a `@consumes` function frees the local passed as that parameter (and its copies): later
+    /// uses in this block are E0589. Frees in a `defer` run at block exit and are not tracked.
+    fn consume_call(&mut self, e: ExprId) {
+        if self.in_defer {
+            return;
+        }
+        let ci = self.call_info(e);
+        let [f] = ci.targets.funcs[..] else { return };
+        let Some(k) = self.sema.func(f).consumes else { return };
+        let Some(op) = ci.ops.get(k) else { return };
+        let mut operand = op.expr;
+        if let ExprKind::AddrOf { operand: inner, .. } = &self.ast.expr(operand).kind {
+            operand = *inner;
+        }
+        let (ExprKind::Ident(_), &Res::Local(l)) = (&self.ast.expr(operand).kind, &self.sema.expr_res[operand.idx()]) else { return };
+        let root = self.copy_of.get(&l).copied().unwrap_or(l);
+        let mut freed: Vec<LocalId> = self.copy_of.iter().filter(|(_, r)| **r == root).map(|(c, _)| *c).collect();
+        freed.push(root);
+        let name = self.sema.func(f).name.split('<').next().unwrap_or_default().to_string();
+        for local in freed {
+            self.consumed.push(Consumed { local, depth: self.depth, span: self.span(e), func: name.clone() });
+        }
+    }
+
+    /// E0589 for a use of a local after a `@consumes` call freed it.
+    fn consumed_use(&mut self, l: LocalId, at: Span) {
+        let Some(c) = self.consumed.iter().find(|c| c.local == l) else { return };
+        let name = self.sema.local(l).name.clone();
+        let d = Diagnostic::error("E0589", format!("use of `{name}` after it was freed"), at, format!("`{name}` points to freed memory"))
+            .with_label(c.span, format!("freed here by `{}`", c.func))
+            .with_help("free it after its last use (e.g. with `defer`), or assign a new value first");
+        self.diags.push(d);
+    }
+
+    /// What call `e` may run and do with its operands (cached).
+    fn call_info(&self, e: ExprId) -> std::rc::Rc<CallInfo> {
+        if let Some(ci) = self.call_cache.borrow().get(&e) {
+            return ci.clone();
+        }
+        let targets = self.sums.targets(self.ast, self.sema, e);
+        let ops = self.operands(e, &targets);
+        let returned = (0..ops.len()).filter(|&k| self.sums.returns(&targets.funcs, k)).collect();
+        let stores = (0..ops.len()).any(|k| self.sums.stores(&targets.funcs, k));
+        let borrow = targets.funcs.iter().any(|&f| self.sema.func(f).is_borrow);
+        let ci = std::rc::Rc::new(CallInfo { targets, ops, returned, stores, borrow });
+        self.call_cache.borrow_mut().insert(e, ci.clone());
+        ci
+    }
+
+    /// The operands of call `e` in the callees' parameter order (receiver first).
+    fn operands(&self, e: ExprId, t: &summary::CallTargets) -> Vec<Operand> {
+        let ExprKind::Call { args, .. } = &self.ast.expr(e).kind else { return Vec::new() };
+        let mut ops = Vec::new();
+        if let Some((r, adjust)) = t.receiver {
+            ops.push(Operand { expr: r, addr: matches!(adjust, RecvAdjust::AddrOf | RecvAdjust::AddrOfMut), deref: adjust == RecvAdjust::Deref });
+        }
+        ops.extend(args.iter().map(|&a| Operand { expr: a, addr: false, deref: false }));
+        ops
+    }
+
+    fn operand_mask(&self, op: Operand) -> (u64, u64) {
+        if op.addr {
+            self.addr_mask(op.expr)
+        } else if op.deref {
+            (0, self.mask_of(op.expr).1)
+        } else {
+            self.mask_of(op.expr)
+        }
+    }
+
+    fn operand_origin(&self, op: Operand) -> Option<Origin> {
+        if op.addr {
+            self.addr_origin(op.expr, self.span(op.expr))
+        } else if op.deref {
+            None
+        } else {
+            self.origin_of(op.expr)
+        }
+    }
+
+    /// Where the memory an operand points to lives, and its depth (`None` = outlives the function).
+    fn operand_pointee(&self, op: Operand) -> (Target, Option<u32>) {
+        if op.addr {
+            (self.target_class(op.expr), self.target_depth(op.expr))
+        } else {
+            (self.pointee_class(op.expr), self.origin_of(op.expr).and_then(|o| o.stack_depth()))
+        }
+    }
+
+    /// Applies the callees' summaries at call `e`: arguments a callee stores somewhere long-lived must not
+    /// point to short-lived memory, arguments it stores into another argument's memory must outlive it, and
+    /// the current function's summary inherits both through its own parameters.
+    fn apply_call_summary(&mut self, e: ExprId) {
+        if self.sums.funcs.is_empty() {
+            return;
+        }
+        let ci = self.call_info(e);
+        if !ci.stores {
+            return;
+        }
+        let t = &ci.targets;
+        let name = self.sema.func(t.funcs[0]).name.clone();
+        let ops = &ci.ops;
+        for (k, &op) in ops.iter().enumerate() {
+            if !self.sums.stores(&t.funcs, k) {
+                continue;
+            }
+            let Some(ps) = self.sums.param(&t.funcs, k) else { continue };
+            if ps.escapes.is_none() && ps.flows.is_empty() {
+                continue;
+            }
+            let mask = self.operand_mask(op);
+            let origin = self.operand_origin(op);
+            let at = self.span(op.expr);
+            if let Some(why) = &ps.escapes {
+                let chain = Why::via(at, format!("passed to `{name}`"), why);
+                self.note_escape(mask.0, chain.clone());
+                self.call_store_check(op, origin, None, &chain);
+            }
+            for (m, why) in &ps.flows {
+                let Some(&target) = ops.get(*m) else { continue };
+                let chain = Why::via(at, format!("passed to `{name}`"), why);
+                let (class, depth) = self.operand_pointee(target);
+                let c2 = chain.clone();
+                self.record_store(class, mask, |_| c2);
+                if !matches!(class, Target::Temp) {
+                    let depth = match class {
+                        Target::Local(l) => depth.or(Some(self.sema.local(l).depth)),
+                        _ => depth,
+                    };
+                    self.call_store_check(op, origin, depth, &chain);
+                }
+            }
+        }
+    }
+
+    /// E0597 / E0598 / E0595 / E0912 / E0914 for an argument with a short-lived origin that a callee
+    /// stores where it may outlive the data (`target_depth`: `None` = long-lived).
+    fn call_store_check(&mut self, op: Operand, origin: Option<Origin>, target_depth: Option<u32>, why: &Why) {
+        let Some(o) = origin else { return };
+        let outlives = |depth: u32| target_depth.is_none_or(|td| depth > td);
+        let arg = self.text(op.expr);
+        let d = match o {
+            Origin::Stack { local, depth, span } if outlives(depth) => {
+                let msg = match local {
+                    Some(l) => format!("`{}` does not live long enough", self.sema.local(l).name),
+                    None => "temporary value does not live long enough".to_string(),
+                };
+                let mut d = Diagnostic::error("E0597", msg, span, "pointer to stack memory taken here");
+                if let Some(l) = local {
+                    let info = self.sema.local(l);
+                    d = d.with_label(info.span, format!("`{}` is declared here and dies at the end of its block", info.name));
+                }
+                d.with_help("pass data that outlives the call's effects (a global, heap or arena memory owned by the caller), or change the callee to copy the data")
+            }
+            Origin::Arena { arena_local, depth, span, .. } if outlives(depth) => {
+                let ainfo = self.sema.local(arena_local);
+                Diagnostic::error("E0598", format!("arena `{}` does not live long enough", ainfo.name), span, "allocated from local arena here")
+                    .with_label(ainfo.span, format!("arena `{}` is declared here", ainfo.name))
+                    .with_help("allocate from an arena declared in an outer scope or passed by the caller")
+            }
+            Origin::TempArena { depth, span } if outlives(depth) => Diagnostic::error("E0598", format!("memory from `ctx.temp` in `{arg}` may outlive this job"), span, "allocated from the per-worker scratch arena here"),
+            Origin::Borrowed { span, .. } => Diagnostic::error("E0595", format!("borrowed pointer `{arg}` cannot be stored"), self.span(op.expr), "borrowed pointer")
+                .with_label(span, "borrowed here")
+                .with_help("pass a copy, an index or a handle instead"),
+            Origin::Locked { depth, span, .. } if outlives(depth) => Diagnostic::error("E0912", format!("a pointer from `Mutex.lock()` in `{arg}` may outlive the lock"), self.span(op.expr), "only valid while the mutex is locked")
+                .with_label(span, "locked here"),
+            Origin::ScopedJob { depth, span } if outlives(depth) => Diagnostic::error("E0914", format!("a `Job` spawned inside a `scope` in `{arg}` may outlive the scope"), self.span(op.expr), "the job ends with its scope")
+                .with_label(span, "spawned here"),
+            _ => return,
+        };
+        // The first hop labels the argument; when the address is taken right there, it replaces the
+        // origin's own label.
+        let mut d = d;
+        if let Some((span, label)) = why.hops.first()
+            && d.primary == *span
+        {
+            d.primary_label = format!("{} and {label}", d.primary_label);
+        } else if let Some((span, label)) = why.hops.first() {
+            d = d.with_label(*span, label.clone());
+        }
+        for (span, label) in why.hops.iter().skip(1) {
+            d = d.with_label(*span, label.clone());
+        }
+        self.diags.push(d);
+    }
+
+    /// The place whose payload a by-pointer `match` binds into: `u` for `match (&mut u)`, `*p` (root `p`)
+    /// for `match (p)`.
+    fn payload_place(&self, scrutinee: ExprId) -> Option<(LocalId, Vec<String>)> {
+        match &self.ast.expr(scrutinee).kind {
+            ExprKind::AddrOf { operand, .. } => self.place_path(*operand),
+            _ if self.sema.types.is_ptr(self.ty(scrutinee)) => self.place_path(scrutinee),
+            _ => None,
+        }
+    }
+
+    /// The place `e` is overwritten, borrowed `&mut` or handed to a mutating call: every payload binding
+    /// into an overlapping place becomes invalid.
+    fn kill_payloads(&mut self, e: ExprId, at: Span) {
+        if self.payloads.is_empty() {
+            return;
+        }
+        let Some((root, path)) = self.place_path(e) else { return };
+        for pb in &mut self.payloads {
+            if pb.killed.is_none() && pb.root == root && pb.binding != root && paths_overlap(&pb.path, &path) {
+                pb.killed = Some(at);
+                self.payload_kills += 1;
+            }
+        }
+    }
+
+    /// E0595 for a use of a payload binding after its union was overwritten.
+    fn payload_use(&mut self, l: LocalId, at: Span) {
+        let Some(pb) = self.payloads.iter().rev().find(|pb| pb.binding == l) else { return };
+        let Some(killed) = pb.killed else { return };
+        let mut owner = self.sema.local(pb.root).name.clone();
+        for seg in &pb.path {
+            if !seg.starts_with('[') {
+                owner.push('.');
+            }
+            owner.push_str(seg);
+        }
+        let name = self.sema.local(l).name.clone();
+        self.diags.push(
+            Diagnostic::error("E0595", format!("use of `{name}` after `{owner}` may have changed variant"), at, format!("`{name}` points into the payload of `{owner}`"))
+                .with_label(pb.scrutinee, "bound here")
+                .with_label(killed, format!("`{owner}` is overwritten or mutably borrowed here"))
+                .with_help("finish using the binding before changing the value, or `match` again afterwards"),
+        );
+    }
+
     fn receiver_local(&self, recv: ExprId) -> Option<LocalId> {
         match &self.ast.expr(recv).kind {
             ExprKind::Ident(_) => match self.sema.expr_res[recv.idx()] {
@@ -1079,6 +1850,16 @@ impl Analyzer<'_> {
             Diagnostic::error("E0745", format!("cannot call `{method}` on a temporary value"), self.span(e), "this value only lives until the end of the statement")
                 .with_help("store it in a local variable first: the method returns a pointer, slice, string or interface that could point into the temporary"),
         );
+    }
+
+    /// `may_point`, cached per type.
+    fn points(&self, t: TypeId) -> bool {
+        if let Some(&b) = self.point_cache.borrow().get(&t) {
+            return b;
+        }
+        let b = self.may_point(t, &mut Vec::new());
+        self.point_cache.borrow_mut().insert(t, b);
+        b
     }
 
     /// Whether a value of type `t` can hold a pointer (pointers, slices, strings, interfaces, arenas, and
@@ -1237,6 +2018,10 @@ impl Analyzer<'_> {
         {
             return self.addr_origin(e, self.span(e));
         }
+        // Only values that can hold a pointer have an origin (`xs.len` of a borrowed `xs` is a number).
+        if !self.points(self.ty(e)) {
+            return None;
+        }
         match &self.ast.expr(e).kind {
             ExprKind::AddrOf { operand, .. } => self.addr_origin(*operand, self.span(e)),
             ExprKind::Slice { base, .. } => match self.sema.types.get(self.ty(*base)) {
@@ -1324,6 +2109,15 @@ impl Analyzer<'_> {
                     let owner = args.first().and_then(|a| self.borrow_owner(*a));
                     let epoch = owner.and_then(|l| self.borrow_epochs.get(&l).copied()).unwrap_or(0);
                     return Some(Origin::Borrowed { owner, epoch, span: self.span(e), view: self.sema.func(fid).is_view });
+                }
+                // A callee that returns (part of) a parameter hands back that argument's origin.
+                if !self.sums.funcs.is_empty() {
+                    let ci = self.call_info(e);
+                    let mut o = None;
+                    for &k in &ci.returned {
+                        o = worst(o, self.operand_origin(ci.ops[k]));
+                    }
+                    return o.or(Some(Origin::External));
                 }
                 Some(Origin::External)
             }
@@ -1416,7 +2210,7 @@ impl Analyzer<'_> {
             if let Some(root) = self.root_local(target) {
                 let whole = matches!(self.ast.expr(target).kind, ExprKind::Ident(_));
                 let new = if whole { value_origin } else { worst(self.origins.get(&root).copied().flatten(), value_origin) };
-                self.origins.insert(root, new);
+                self.set_origin(root, new);
             }
             return;
         }
@@ -1449,7 +2243,7 @@ impl Analyzer<'_> {
                 && let Some(o) = owner
                 && self.sema.local(o).depth <= self.sema.local(tl).depth
             {
-                self.origins.insert(tl, value_origin);
+                self.set_origin(tl, value_origin);
                 return;
             }
             self.diags.push(
@@ -1513,7 +2307,7 @@ impl Analyzer<'_> {
         if let Some(root) = self.root_local(target) {
             let whole = matches!(self.ast.expr(target).kind, ExprKind::Ident(_));
             let new = if whole { value_origin } else { worst(self.origins.get(&root).copied().flatten(), value_origin) };
-            self.origins.insert(root, new);
+            self.set_origin(root, new);
         }
     }
 
@@ -1603,4 +2397,22 @@ enum Action<'n> {
     Assign,
     BorrowMut,
     MutMethod(&'n str),
+}
+
+/// The indexes of the set bits of `m`.
+fn bit_indexes(m: u64) -> impl Iterator<Item = usize> {
+    (0..64).filter(move |i| m & (1 << i) != 0)
+}
+
+/// The per-local `worst` of several analysis states (`None` for no states).
+fn merge_origins(states: impl IntoIterator<Item = IdMap<LocalId, Option<Origin>>>) -> Option<IdMap<LocalId, Option<Origin>>> {
+    let mut it = states.into_iter();
+    let mut out = it.next()?;
+    for st in it {
+        for (l, o) in st {
+            let cur = out.get(&l).copied().flatten();
+            out.insert(l, worst(cur, o));
+        }
+    }
+    Some(out)
 }

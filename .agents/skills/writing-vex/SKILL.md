@@ -73,6 +73,9 @@ int main() { return 0; }                        // entry: `int main()` in the en
 - `var x = e;` infers (locals only). No `auto`, no `const` keyword, no `typedef`, no `unsigned`.
 - An integer literal with no expected type is `int`: `for (_ in 0..(1 << 40))` overflows silently (the loop runs 0 times); write `(1 as u64) << 40` or use a typed bound.
 - Shifts have the left operand's type: `i64 big = 1 << 40;` is a 64-bit shift (the count's type never matters).
+  The count is taken modulo the width (`u32 << 33` shifts by 1; types narrower than 32 bits shift as 32-bit, so `u8 >> 8` is 0).
+- Integer overflow wraps (two's complement, every build; use `math.checked_add` etc. to detect it). Integer
+  `/` and `%` by zero panic, as does `MIN / -1`; never C undefined behaviour.
 - Implicit conversions only: same-sign widening, unsigned→wider signed, `f32→f64`, `mut T*→T*`,
   `T*→T?`, `null→T?`, `T[N]→T[]`, `mut T[]→T[]`, `T*→void*`. Literals adapt to the expected type.
   EVERYTHING else needs `as`: `n as int` (usize→int), `x as f64`, `i as usize`.
@@ -83,7 +86,8 @@ int main() { return 0; }                        // entry: `int main()` in the en
 
 ```vex
 int x = 5;                 // immutable; must be initialized
-mut int y;                 // mutable; zero-initialized if no initializer
+mut int y;                 // mutable; zero-initialized if no initializer (not for types holding a
+                           // non-null pointer/interface/fn pointer, e.g. `mut List<int> xs;` is E0381)
 mut Player* q = &mut pl;   // reassignable AND writes through (pl must be `mut`)
 Player* p = &pl;           // fixed binding, read-only pointee
 Player* mut cur = &pl;     // reassignable cursor, read-only pointee (mut AFTER the type)
@@ -144,6 +148,8 @@ match (s) {
 ```
 - Arms end with `,` or `;`; an arm body is one statement/expression or a `{ block }`.
 - `match (&s)` / `match (&mut s)` (or a pointer value) binds fields as `T*` / `mut T*` (no copy).
+  Don't use such a binding after assigning `s` (or `*p`), taking `&mut s` or calling a mutating method on
+  it in the same arm: the variant may have changed (E0595).
 - **Important (`break` inside `match`):** `match` lowers to a C `switch`. A `break;` inside a `match` arm
   only breaks out of the `switch`, NOT an enclosing `while`/`for` loop! To exit a loop from a `match`,
   set a `mut bool done = true;` flag or check `if (opt.is_none()) break;` before the `match`.
@@ -225,6 +231,15 @@ string name = "vex";         // s[i] is u8, bounds-checked; for (ch in name) {}
   allocations from a LOCAL arena (E0598; take `mut Arena*` as a parameter instead), using arena data
   after `reset`/`destroy` (E0591), storing/returning `@borrow` pointers or using them after mutating their owner (E0595).
   Loop bodies count as running twice: a pointer used at the top is stale if the end of the body resets/mutates its owner.
+  After `if`/`match`/loops a pointer may hold what any branch assigned (branches are merged).
+- Calls are checked against inferred per-function summaries (no annotations): passing `&local` (or an
+  arena/`@view`/`@borrow` pointer) to a function that stores that parameter in a global/heap/`ctx` is
+  E0597/E0598/E0595 (the error shows the chain); one that stores it behind another argument
+  (`list.push(&x)`, `*out = p`) requires it to live as long as that argument's target; a function that
+  returns its argument passes the argument's origin through (`return ok(list.items())` is E0595 like
+  `return list.items()`; use `take_items()`). A `@view`/`@borrow` function may return a borrow of its own
+  first parameter (`@view Result<string, E> join(mut StringBuilder* out, ..) { ..; return ok(out.view()); }`).
+  Hover / `vex docs` show each function's summary ("`p` escapes (stored into `G`)").
 - Collection views (`list.items()`/`items_mut()`, `map.entries()`, `set.items()`, `sparse_set.keys()`, `sb.view()`) are
   `@view`: keep them in a LOCAL (`int[] mut v = xs.items();`), never return them or store them in a field/global, and
   re-fetch after any mutation of the owner (`v = xs.items();`; E0595). Element pointers (`get`, `first`, `pool.get_mut`)
@@ -300,6 +315,9 @@ fn(int, int) -> int op = add;                    // only named non-generic funct
 
 - Built-in `@borrow` on a function marks its return value as borrowed from its receiver (E0595 if stored, returned, or used after mutating the receiver).
   `@view` is the relaxed form for whole-buffer views: the result may also live in a local of the owner's block (owner must be a local/param/field of one).
+- Built-in `@consumes` / `@consumes("param")` on a function marks it as freeing that parameter (first by default);
+  `mem.destroy` and `mem.free_slice` have it: using (or freeing) the local again later in the same block is
+  E0589. Free with `defer` after the last use.
 - Built-in `@auto_pad` on a `struct` aligns `Vec2` to 8 bytes, `Vec3`/`Vec4`/`Mat3`/`Mat4` and the struct itself to 16 bytes (`alignas`), matching GPU `std140`/`std430` without manual `_pad` fields.
 - `attribute Cmd for fn(int) -> int { string name; }` + `@Cmd("x") int g(int a) {..}` +
   `for (e in @collect(Cmd)) { e.attr.name; e.func(1); }`; `@fields(S)` lists struct fields. See spec/14-attributes.md.
@@ -510,7 +528,7 @@ string t = fmt.bufprint(&mut storage, "{:08}", [fmt.i(n as i64)]);
 - Routes (`web.Resp (mut web.Ctx*)`): `@web.Get("/users/:id")`, `@web.Post`, `@web.Put`, `@web.Delete`, `@web.Page`, `@web.Static`, `@web.Rpc("name")` (`POST /_rpc/<name>`), with optional `use: ["mw_name"]`. `c.param("id")`, `c.query_param("k")`, `c.header("name")`, `c.cookie("name")`, `c.json_body<T>()`, `c.json_resp<T>(&v)`, `c.tx` (`mut table.Tx?`, auto-committed with conflict retries via `web.handle_with_store`).
 - Middleware, auth & secrets: `@web.Middleware("name", weight: N, global: true|false, after: true|false)` on `web.Flow (mut web.Ctx*)`; `@web.Require(scope: "...", role: "...")`; `@web.OnError`. Built-ins in `web.mw` (incl. `compress`), `web.auth` (Bearer, Basic, JWT HS256 & EdDSA/Ed25519, HMAC, HOTP/TOTP, signed cookies, API keys, PBKDF2 passwords, Table sessions, magic links), `web.jwks` (RFC 7517 JWK/JWKS cache), `web.oidc` (PKCE S256, OIDC discovery, presets, auth server, WebAuthn), and `web.secrets` (encrypted `std.kv` secrets store).
 - Data, fullstack & cluster (`vex_packages = ["web"]`, `web module name;`): `web.table` (`Store`, `Tx`, `Table<V>`) over `std.kv` + `std.pack`; `web.page` (SSR + `std.pack` hydration); `web.rpc` (typed `std.pack` RPC, wasm32 calls go through host import `env.vex_fetch`); `web.migrate` (`@web.Migrate`); `web.obs` + `web.scatter` + `web.admin_ui` (`/_admin` dashboard, `/_admin/api/runtime`, Prometheus); `web.server` (ingress, `serve_tls`/`serve_tls_one`, separate admin listener).
-  - Cluster: `web.node` (`Node` in one value; `start` in place, never move it; `pump`, `background`), `web.peer` (`PeerNet`, `set_cluster_key` seals peer frames, `submit_tx`/`submit_op`/`commit_tx`, `attach_store` routes `c.tx` commits through the Raft leader via `Store.remote_commit`), `web.raft` + `web.kv_store.PersistentRaftKv` (+ change feed, split/merge, 2PC ops), `web.cluster`, `web.shard` (multi-Raft `ShardMap`/`ShardedStore`, `split`/`merge`, `commit_cross` two-phase commit), `web.runtime`.
+  - Cluster: `web.node` (`Node` in one value: `mut node.Node* n = try node.Node.create(alloc, opts);`, `defer n.destroy();`; never move it; `pump`, `background`), `web.peer` (`PeerNet`, `set_cluster_key` seals peer frames, `submit_tx`/`submit_op`/`commit_tx`, `attach_store` routes `c.tx` commits through the Raft leader via `Store.remote_commit`), `web.raft` + `web.kv_store.PersistentRaftKv` (+ change feed, split/merge, 2PC ops), `web.cluster`, `web.shard` (multi-Raft `ShardMap`/`ShardedStore`, `split`/`merge`, `commit_cross` two-phase commit), `web.runtime`.
   - Handler APIs: `c.tx`, `c.after("topic", payload)` (transactional outbox) with `@web.Queue("topic")` consumers and `@web.Cron("every 30s" | "*/15 * * * *")` (`web.jobs`), `c.subscribe(TABLE)` live queries (SSE, `web.livequery`), `@web.Ws("/path")` + `ws.upgrade_response(c, room)` + `@web.Live`, `web.entity` (single-owner actors), `web.eventual` (gossip CRDTs, `allow` rate limit).
   - Identity: `web.auth` (HS256, EdDSA, RS256 `jwt_verify_rs256`, ES256 `jwt_verify_es256`), `web.jwks` (`RSA`/`EC`/`OKP`/`oct`, `verify_jwt`), `web.fetch` (`get`, `jwks_cached`, `discover`), `web.auth.mtls` (client-cert identity, RFC 8705 binding), `web.oidc`, `web.webauthn` (`verify_registration`, `verify_assertion`); `std.crypto.pki` (`rsa_sha256_verify`, `ecdsa_p256_sha256_verify`), `std.tls` client certs and mTLS servers (`peer_certificate`, `peer_common_name`).
   - Daemon: `pkgs/web/vexd` (`--workers` supervisor with proxy, rolling swap, canary, rollback; `--peer-listen/--peers/--cluster-key`; `--tls-cert/--tls-key/--tls-client-ca`; `--sandbox-exec` Landlock+seccomp; releases uploaded to `POST /_admin/api/artifacts/<sha256>` and started as `<bin> --listen 127.0.0.1:<port> --node-id N --data-dir D`, `--migrate` runs migrations once cluster-wide); `vex web build|deploy|status|logs|top|rollback`.
@@ -806,10 +824,10 @@ c.status().unwrap();
 | E0201 | syntax: `++`, missing parens around `if`/`while` condition, C-only construct, or `<`/`>` before `\|\|` (parenthesize `(a < b) \|\| (c > d)`); `x as u64 * 2` reads `u64*` as a type (write `(x as u64) * 2`); `if (a.b * c >= d)` parses as a declaration (write `if (d <= a.b * c)`) |
 | E0308 | add `as T`; or `string` passed where `char*` expected (use a literal or `s.ptr`) |
 | E0384 / E0594 / E0596 | add `mut` to the binding / pointer type, or pass `&mut` |
-| E0381 | immutable local without initializer: initialize or make it `mut` |
+| E0381 | immutable local without initializer: initialize or make it `mut`. Also a `mut` local/global or an omitted literal field whose zero value holds a null non-null pointer/interface/fn pointer (e.g. a struct with a `mut Allocator` field): initialize it, build it in its constructor, or wrap the field in `Option<T>` / make it `T?` |
 | E0801 | unwrap `T?` with `if (T* x = maybe)` or `??` |
 | E0810 | add missing arms or `else =>` |
-| E0515 / E0597 / E0598 | don't let stack/arena pointers escape; return by value or take `mut Arena*` |
+| E0515 / E0597 / E0598 | don't let stack/arena pointers escape; return by value or take `mut Arena*`. Through a call (label "passed to `f`"): the callee keeps the pointer; pass longer-lived data or make the callee copy it |
 | E0593 | method on a type from another module: drop `self` (plain function, call `f(&x)`) or move it into the type's module |
 | E0616 / E0603 | add `pub` to the field / item |
 | E0617 | printf a string with `"%.*s", s.len as int, s.ptr` |
@@ -818,6 +836,7 @@ c.status().unwrap();
 | E0833 | generic struct cannot declare `: Interface`; use a non-generic wrapper or concrete functions |
 | E0843 | generic function cannot be used as a function pointer value; write a concrete wrapper (`sort.less_i32`) |
 | E0844 / E0845 | `@sizeof(void)` / `@slice` of a `void*` or non-pointer: cast to a typed pointer first |
+| E0589 | local used or freed again after `mem.destroy`/`free_slice` in the same block: move the free after the last use (`defer`) |
 | E0745 | `&` of a temporary (or `&s[i]` on a `string`), or a method on a temporary whose result could point into it: store in a local first |
 | E0870 | side effect (`&mut`, mutating call) inside `assert`: compute into a local first |
 | E0880 | `try`/`catch`/`??` operand is not `Option`/`Result`/`Status` (or `catch (e)` on an `Option`, `??` on a `Status`) |

@@ -30,9 +30,18 @@ Vec2 w = v.add(Vec2 { x: 1, y: 1 });
 ## Struct literals
 
 `Name { field: value, ... }` builds a struct value; fields may appear in any order and the ones left
-out are zero-initialized. A field listed twice is E0062, an unknown one E0560. Literals of imported
+out are zero-initialized. A field whose zero value would be a null non-null pointer, interface or
+function pointer (directly or inside a nested struct, array or tagged union) must be given (E0381). A
+field listed twice is E0062, an unknown one E0560. Literals of imported
 structs use the qualified name (`math.Vec2 { ... }`), and C structs from `@c_import` work the same way
 (`c.Color { r: 255 }`).
+
+```vex compile_fail E0381
+struct Holder { int* p; int n; }
+# void demo() {
+Holder h = Holder { n: 1 };      // E0381: `p` would be null
+# }
+```
 
 A struct may have no fields — written either with empty braces (`struct HeapAllocator : Allocator {}`)
 or a semicolon (`struct HeapAllocator : Allocator;`), and constructed with `HeapAllocator {}` — for

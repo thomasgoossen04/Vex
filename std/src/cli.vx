@@ -168,12 +168,19 @@ string if_nonempty(string s, string fallback) {
 /// Result of parsing an argument slice with `Parser.parse`. Call `destroy()` when done.
 pub struct Matches {
     mut Allocator alloc;
-    OptionDef[] opt_defs;
+    /// The parser that produced these matches (its option definitions).
+    Parser* parser;
     mut usize[] counts;
     List<ParsedValue> values;
     List<string> pos_args;
     string sub_name;
     bool wants_help;
+}
+
+/// The parser's option definitions.
+@view
+OptionDef[] opt_defs(Matches* self) {
+    return self.parser.opts.items();
 }
 
 /// Releases buffers allocated by `Parser.parse`.
@@ -211,28 +218,28 @@ Option<usize> find_short_idx(OptionDef[] defs, u8 ch) {
 
 /// Returns `true` if the flag or option named `long_name` was passed at least once (or has a default).
 pub bool has(Matches* self, string long_name) {
-    usize i = find_opt_idx(self.opt_defs, long_name) catch return false;
+    usize i = find_opt_idx(self.opt_defs(), long_name) catch return false;
     if (self.counts[i] > 0) return true;
-    return self.opt_defs[i].takes_value && self.opt_defs[i].default_val.len > 0;
+    return self.opt_defs()[i].takes_value && self.opt_defs()[i].default_val.len > 0;
 }
 
 /// Returns the number of times flag or option `long_name` appeared on the command line.
 pub usize count(Matches* self, string long_name) {
-    usize i = find_opt_idx(self.opt_defs, long_name) catch return 0;
+    usize i = find_opt_idx(self.opt_defs(), long_name) catch return 0;
     return self.counts[i];
 }
 
 /// Returns the last value given for option `long_name`, or its default value, or `none`.
 pub Option<string> get(Matches* self, string long_name) {
-    usize target = try find_opt_idx(self.opt_defs, long_name);
+    usize target = try find_opt_idx(self.opt_defs(), long_name);
     ParsedValue[] vs = self.values.items();
     mut Option<string> last = none();
     for (pv in vs) {
         if (pv.opt_idx == target) last = some(pv.value);
     }
     if (last.is_some()) return last;
-    if (self.opt_defs[target].default_val.len > 0) {
-        return some(self.opt_defs[target].default_val);
+    if (self.opt_defs()[target].default_val.len > 0) {
+        return some(self.opt_defs()[target].default_val);
     }
     return none();
 }
@@ -241,7 +248,7 @@ pub Option<string> get(Matches* self, string long_name) {
 pub Result<List<string>, mem.AllocError> get_all(Matches* self, mut Allocator alloc, string long_name) {
     mut List<string> out = list.create<string>(alloc);
     errdefer out.destroy();
-    Option<usize> idx = find_opt_idx(self.opt_defs, long_name);
+    Option<usize> idx = find_opt_idx(self.opt_defs(), long_name);
     if (idx.is_none()) return ok(out);
     usize target = idx.unwrap();
     ParsedValue[] vs = self.values.items();
@@ -413,7 +420,7 @@ pub Result<Matches, CliError> parse(Parser* self, string[] args) {
 
     return ok(Matches {
         alloc: self.alloc,
-        opt_defs: defs,
+        parser: self,
         counts: counts,
         values: values,
         pos_args: pos_args,

@@ -158,7 +158,9 @@ pub Option<string> next(mut PathIter* self) {
 // ----- Joining & Normalization -----
 
 /// Joins paths `a` and `b` into `out` (clearing `out` first) and returns `out.view()`.
-/// If `b` is absolute, `out` receives `b` alone.
+/// If `b` is absolute, `out` receives `b` alone. The result is a view of `out`: keep it in a local and
+/// don't use it after changing `out`.
+@view
 pub Result<string, AllocError> join(mut StringBuilder* out, string a, string b) {
     out.clear();
     if (is_absolute(b) || a.len == 0) {
@@ -179,6 +181,7 @@ pub Result<string, AllocError> join(mut StringBuilder* out, string a, string b) 
 
 /// Lexically normalizes `p` into `out` (clearing `out` first), resolving `.`, `..`, and duplicate separators
 /// iteratively without touching the filesystem. Returns `out.view()`.
+@view
 pub Result<string, AllocError> normalize(mut StringBuilder* out, string p) {
     out.clear();
     if (p.len == 0) {

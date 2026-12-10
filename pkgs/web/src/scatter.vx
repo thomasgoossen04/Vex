@@ -376,12 +376,13 @@ test "scatter-gather merges live loopback peer and records unreachable peer as g
     };
 
     mut AggregatedStats stats;
-    mut AggregatedLogs logs;
+    mut Option<AggregatedLogs> gathered;
     scope {
         spawn serve_mock_peer(&live, "cluster-secret", 2);
         stats = gather_stats(peers, cfg);
-        logs = gather_logs(peers, cfg, &mut a);
+        gathered = some(gather_logs(peers, cfg, &mut a));
     }
+    mut AggregatedLogs logs = gathered.unwrap();
 
     assert_eq(stats.nodes_queried, 2 as usize);
     assert_eq(stats.nodes_reachable, 1 as usize);

@@ -228,8 +228,8 @@ pub Status<TxError> put_raw(mut Tx* self, string table_name, u8[] key, u8[] valu
 /// Buffers a raw delete in this transaction's write set.
 pub Status<TxError> del_raw(mut Tx* self, string table_name, u8[] key) {
     u8[] k = clone_bytes(&mut self.arena, key);
-    mut u8[1] empty;
-    self.writes.push(WriteEntry { table_name: table_name, key: k, value: empty[0..0], is_delete: true })
+    mut u8[] empty;
+    self.writes.push(WriteEntry { table_name: table_name, key: k, value: empty, is_delete: true })
         catch return Status.Err { error: TxError.OutOfMemory };
     return Status.Ok;
 }
@@ -321,7 +321,9 @@ pub Result<V[], TxError> list<V>(mut Tx* self, Table<V> t) {
         pack.decode<V>(ws[i].value, &mut row, &mut self.arena) catch return err(TxError.Codec);
         out.push(row) catch return err(TxError.OutOfMemory);
     }
-    return ok(out.items());
+    // Hand the buffer over (the list itself lives in this function).
+    V[] items = out.take_items() catch return err(TxError.OutOfMemory);
+    return ok(items);
 }
 
 /// A transaction's read set and write set as shipped to a Raft leader (`std.pack`-encodable).

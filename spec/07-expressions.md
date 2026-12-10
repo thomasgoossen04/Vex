@@ -46,11 +46,16 @@ From highest to lowest precedence:
   [Types](spec:types/implicit-conversions); mixing others is E0368 / E0369, using an operator on a type
   that does not support it E0600.
 - A shift (`<<`, `>>`) has the type of its left operand; the count may be any integer type. An integer
-  literal on the left takes the expected type, so `i64 big = 1 << 40;` shifts a 64-bit one.
+  literal on the left takes the expected type, so `i64 big = 1 << 40;` shifts a 64-bit one. The count is
+  taken modulo the width the shift is done in: the left operand's bit width, or 32 for types narrower
+  than 32 bits, which shift as `int` (`x << n` shifts a `u32` by `n & 31`; `b >> 8` of a `u8` is `0`).
+  `>>` of a signed value is arithmetic (copies the sign bit).
 - `&&`, `||` and `!` take `bool`. Comparisons yield `bool`. `==` and `!=` compare strings by bytes and
   plain structs (whose fields are all `eq`) field by field.
-- Integer division by zero and overflow behave like C (overflow of signed integers is undefined);
-  checked helpers live in `std.math`.
+- Integer arithmetic wraps around on overflow (two's complement), for signed and unsigned types, in
+  every build: `I32_MAX + 1 == I32_MIN`. Checked helpers live in `std.math` (`checked_add`, ...).
+- Integer division and remainder by zero panic, and so does the one overflowing division, `MIN / -1` of
+  a signed type (`MIN % -1` is `0`). The sign of `%` follows the dividend (`-7 % 2 == -1`).
 - Assignments chain from the right: `a = b = 0;` sets both.
 
 ```vex

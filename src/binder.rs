@@ -64,6 +64,9 @@ pub struct FuncInfo {
     pub is_borrow: bool,
     /// Annotated with `@view`: a relaxed `@borrow` whose result may also be kept in a local.
     pub is_view: bool,
+    /// Annotated with `@consumes` / `@consumes("param")`: the index of the parameter the call frees, so the
+    /// caller's local must not be used afterwards (E0589).
+    pub consumes: Option<usize>,
     /// Declares type parameters; checked once, never emitted (only its instances are).
     pub generic: bool,
     /// For a monomorphized instance: the generic function and its concrete type arguments.
@@ -669,6 +672,33 @@ impl Sema {
         t
     }
 
+    /// Where the zero value of `t` would hold a null non-null pointer, interface or function pointer:
+    /// `Some("")` for `t` itself, `Some(".h.p")` or `Some("[..].p")` for a part of it, `None` when zeroed
+    /// memory is a valid `t`. A zeroed tagged union is its variant with discriminant 0, so only that
+    /// variant's payload counts. Type parameters count as valid (generic bodies are checked once).
+    pub fn zero_null_path(&self, t: TypeId) -> Option<String> {
+        self.zero_null_path_in(t, 0)
+    }
+
+    fn zero_null_path_in(&self, t: TypeId, depth: u32) -> Option<String> {
+        if depth > 32 {
+            return None;
+        }
+        let fields_path = |fields: &[FieldInfo]| fields.iter().find_map(|f| self.zero_null_path_in(f.ty, depth + 1).map(|p| format!(".{}{p}", f.name)));
+        match self.types.get(t) {
+            Type::Ptr { nullable: false, .. } | Type::Iface { nullable: false, .. } | Type::Fn { nullable: false, .. } => Some(String::new()),
+            Type::Array { elem, len } if *len > 0 => self.zero_null_path_in(*elem, depth + 1).map(|p| format!("[..]{p}")),
+            Type::Struct(d) => self.structs.get(d).filter(|s| !s.generic).and_then(|s| fields_path(&s.fields)),
+            Type::Enum(d) => {
+                let info = self.enums.get(d).filter(|e| e.is_tagged && !e.generic)?;
+                let v = info.variants.iter().find(|v| v.discr == 0)?;
+                fields_path(&v.fields)
+            }
+            Type::Mutex(inner) | Type::Atomic(inner) => self.zero_null_path_in(*inner, depth + 1),
+            _ => None,
+        }
+    }
+
     /// True if `t` mentions an unresolved generic type parameter (such types are never emitted).
     pub fn has_param(&self, t: TypeId) -> bool {
         self.types.has_param(t, &|d| self.inst_of.get(&d).map(|i| i.args.clone()))
@@ -1238,8 +1268,16 @@ impl<'a> Binder<'a> {
     /// `mod_Type_method` once the receiver is known).
     fn register_func(&mut self, d: DeclId, m: ModuleId) -> FuncId {
         let decl = self.ast.decl(d);
-        let DeclKind::Func { owner, name, generics, .. } = &decl.kind else { unreachable!() };
+        let DeclKind::Func { owner, name, generics, params, .. } = &decl.kind else { unreachable!() };
         let is_main = owner.is_none() && m == self.entry && name.name == "main";
+        // `@consumes` frees the first parameter, `@consumes("p")` the one named `p` (checked in `check_decl_attrs`).
+        let consumes = decl.attrs.iter().find(|u| u.path.len() == 1 && u.path[0].name == "consumes").and_then(|u| match u.args.first() {
+            None => (!params.is_empty()).then_some(0),
+            Some((_, e)) => match &self.ast.expr(*e).kind {
+                ExprKind::Str(s) => params.iter().position(|p| p.binding.name.name.as_bytes() == s.as_slice()),
+                _ => None,
+            },
+        });
         let mut c_name = if is_main {
             "main".to_string()
         } else if let Some(o) = owner {
@@ -1267,6 +1305,7 @@ impl<'a> Binder<'a> {
             is_main,
             is_borrow: decl.attrs.iter().any(|u| u.path.len() == 1 && matches!(u.path[0].name.as_str(), "borrow" | "view")),
             is_view: decl.attrs.iter().any(|u| u.path.len() == 1 && u.path[0].name == "view"),
+            consumes,
             generic: !generics.is_empty(),
             inst: None,
         });
@@ -1756,6 +1795,21 @@ impl<'a> Binder<'a> {
         self.defer_bounds = false;
         for (t, p, span) in std::mem::take(&mut self.pending_bounds) {
             self.check_bound(t, p, span);
+        }
+        // 6. Zero-initialized `mut` globals must not hold null non-null pointers (all field types are known now).
+        for mi in 0..self.ast.modules.len() {
+            self.module = ModuleId(mi as u32);
+            for &d in &self.ast.module(self.module).decls.clone() {
+                if let DeclKind::Global { binding, init: None } = &self.ast.decl(d).kind
+                    && binding.mutable
+                    && let Some(&g) = self.sema.decl_global.get(&d)
+                {
+                    let ty = self.sema.global(g).ty;
+                    if let Some(path) = self.sema.zero_null_path(ty) {
+                        self.err(self.zero_null_error(&binding.name.name, ty, &path, binding.name.span));
+                    }
+                }
+            }
         }
     }
 
@@ -2409,9 +2463,11 @@ impl<'a> Binder<'a> {
             };
             let ok = simd_ok
                 || if op.is_bitwise() { self.sema.types.is_integer(ut) } else { self.sema.types.is_numeric(ut) || self.param_ops(tt) == OpBound::Num };
+            // As for `<<` / `>>`, a shift count may be any integer type.
+            let shift_count_ok = matches!(op, BinOp::Shl | BinOp::Shr) && self.sema.types.is_integer(ut) && self.sema.types.is_integer(self.sema.underlying(vt));
             if !ok && !self.sema.types.is_lenient(tt) {
                 self.err(Diagnostic::error("E0368", format!("cannot use `{}=` on type `{}`", op.symbol(), self.tn(tt)), self.ast.expr(target).span, "unsupported operand"));
-            } else if self.compat(vt, tt).is_err() && !is_literal(self.ast, value) {
+            } else if !shift_count_ok && self.compat(vt, tt).is_err() && !is_literal(self.ast, value) {
                 self.err(Diagnostic::error("E0308", "mismatched types", self.ast.expr(value).span, format!("expected `{}`, found `{}`", self.tn(tt), self.tn(vt))));
             }
         } else {
@@ -2923,15 +2979,29 @@ impl<'a> Binder<'a> {
                 );
             }
             None => {
-                if let Some((_, _, false)) = self.sema.types.pointee(ty) {
-                    self.err(
-                        Diagnostic::error("E0381", format!("non-null pointer `{}` must be initialized", binding.name.name), span, "would start out as null")
-                            .with_help("initialize it, or make it nullable with `?`"),
-                    );
+                if let Some(path) = self.sema.zero_null_path(ty) {
+                    self.err(self.zero_null_error(&binding.name.name, ty, &path, span));
                 }
             }
         }
         ty
+    }
+
+    /// E0381 for a variable or global `name` of type `ty` declared without an initializer whose zero value
+    /// holds a null non-null pointer at `path` (from [`Sema::zero_null_path`]).
+    fn zero_null_error(&self, name: &str, ty: TypeId, path: &str, span: Span) -> Diagnostic {
+        if path.is_empty() {
+            let what = match self.sema.types.get(ty) {
+                Type::Iface { .. } => "interface",
+                Type::Fn { .. } => "function pointer",
+                _ => "pointer",
+            };
+            Diagnostic::error("E0381", format!("non-null {what} `{name}` must be initialized"), span, "would start out as null")
+                .with_help("initialize it, or make it nullable with `?`")
+        } else {
+            Diagnostic::error("E0381", format!("`{name}` must be initialized: `{name}{path}` is non-null"), span, "zero-initializing it would make it null")
+                .with_help(format!("initialize it with a value of type `{}`, or make that field nullable with `?`", self.tn(ty)))
+        }
     }
 
     fn compat(&self, from: TypeId, to: TypeId) -> Result<(), Option<String>> {
@@ -3148,6 +3218,7 @@ impl<'a> Binder<'a> {
             is_main: false,
             is_borrow: false,
             is_view: false,
+            consumes: None,
             generic: false,
             inst: None,
         });
@@ -4381,6 +4452,22 @@ impl<'a> Binder<'a> {
         }
     }
 
+    /// E0381 for each field a struct or variant literal leaves out whose zero value would be a null non-null
+    /// pointer, interface or function pointer.
+    fn check_omitted_fields(&mut self, what: &str, decl_fields: &[FieldInfo], given: &[(Ident, ExprId)], span: Span) {
+        for f in decl_fields {
+            if given.iter().any(|(n, _)| n.name == f.name) {
+                continue;
+            }
+            if let Some(path) = self.sema.zero_null_path(f.ty) {
+                self.err(
+                    Diagnostic::error("E0381", format!("missing field `{}` in `{what}`: `{}{path}` is non-null", f.name, f.name), span, "an omitted field is zero-initialized, which would make it null")
+                        .with_help(format!("give `{}` a value, or make it nullable with `?`", f.name)),
+                );
+            }
+        }
+    }
+
     fn struct_lit(&mut self, e: ExprId, ty: TypeExprId, fields: &[(Ident, ExprId)], span: Span, expected: Option<TypeId>) -> TypeId {
         if let TypeExprKind::Named(path) = &self.ast.ty(ty).kind.clone()
             && let Some((ed, vidx)) = self.resolve_enum_variant_path(path)
@@ -4414,6 +4501,7 @@ impl<'a> Binder<'a> {
                     }
                 }
             }
+            self.check_omitted_fields(&format!("{}.{}", einfo.name, vinfo.name), &vinfo.fields, fields, span);
             self.sema.expr_res[e.idx()] = Res::EnumVariant(ed, vidx);
             return self.sema.types.intern(Type::Enum(ed));
         }
@@ -4447,6 +4535,7 @@ impl<'a> Binder<'a> {
                         }
                     }
                 }
+                self.check_omitted_fields(&info.name, &info.fields, fields, span);
                 t
             }
             Type::CNamed(c) => {

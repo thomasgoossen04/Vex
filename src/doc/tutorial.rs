@@ -46,6 +46,7 @@ pub const LESSONS: &[Lesson] = lessons![
     ("gpu-compute", "17-gpu-compute.md"),
     ("testing-and-tooling", "18-testing-and-tooling.md"),
     ("error-handling", "19-error-handling.md"),
+    ("memory-bugs", "20-memory-bugs.md"),
 ];
 
 /// Anchor of a tutorial lesson page.

@@ -39,13 +39,16 @@ int code = c as int;                          // 10
 
 - A variant may carry fields: `Name { Type field; ... }` (fields separated by `;` or `,`). An enum with
   at least one such variant is a tagged union: a value holds exactly one variant.
-- Construct a variant with a literal, `Shape.Circle { r: 1 }`; omitted fields are zero. A variant with
+- Construct a variant with a literal, `Shape.Circle { r: 1 }`; omitted fields are zero (fields that
+  cannot be zero must be given, E0381, as in [struct literals](spec:structs/struct-literals)). A variant with
   fields used without `{ ... }` is E0063.
 - Enums may be generic: `enum Maybe<T> { Just { T v }, Nothing }` ([Generics](spec:generics)).
   `std.core` defines `Option<T>`, `Result<T, E>` and `Status<E>` this way.
 - Zeroed memory (an omitted struct field, a `mut` local without an initializer, a fresh array element) holds
   the variant with tag zero: the first one declared, with zero fields. `Option<T>` declares `None` first, so a
   zeroed `Option` is `None`. A zeroed `Result<T, E>` is `Ok` and a zeroed `Status<E>` is `Status.Ok`.
+  So a value of a tagged union whose first variant holds a non-null pointer cannot be zero-initialized
+  (E0381).
 
 ## `match`
 

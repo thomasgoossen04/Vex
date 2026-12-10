@@ -611,6 +611,7 @@ impl Binder<'_> {
             is_main: false,
             is_borrow: o.is_borrow,
             is_view: o.is_view,
+            consumes: o.consumes,
             generic: false,
             inst: Some((f, args.clone())),
         });

@@ -12,6 +12,7 @@ import std.collections.list.List;
 import std.core.*;
 import std.mem;
 import std.mem.Allocator;
+import std.mem.arena_allocator.ArenaAllocator;
 
 /// Maximum number of nodes supported in a single Raft group.
 pub usize MAX_NODES = 9;
@@ -122,6 +123,10 @@ pub struct Node {
     u64 next_read_id;
     pub List<PendingRead> pending_reads;
     pub List<Envelope> outbox;
+    /// Copies of the log entries that messages in `outbox` carry (the log may grow and move before the
+    /// outbox is drained). Reset when entries are copied while the outbox is empty: drained messages are
+    /// encoded before the node runs again.
+    ArenaAllocator msg_mem;
     pub mut Allocator alloc;
 }
 
@@ -144,6 +149,7 @@ pub Node Node.create(
         election_timeout: election_timeout,
         heartbeat_interval: heartbeat_interval,
         outbox: list.create<Envelope>(alloc),
+        msg_mem: ArenaAllocator { child: alloc },
         alloc: alloc,
     };
     return n;
@@ -157,6 +163,7 @@ pub void destroy(mut Node* self) {
     self.log.destroy();
     self.pending_reads.destroy();
     self.outbox.destroy();
+    self.msg_mem.destroy();
 }
 
 /// Returns the 1-based index of the last log entry (0 when empty and no snapshot).
@@ -254,9 +261,17 @@ void send_append_to(mut Node* self, u32 peer) {
     }
     u64 prev_idx = if_gt_zero(ni);
     u64 prev_term = self.term_at(prev_idx);
-    LogEntry[] all = self.log.items();
     usize start = (prev_idx - self.snapshot_index) as usize;
-    LogEntry[] slice = all[start..all.len];
+    // The message outlives this call: copy the entries out of the log, which may grow (and move) before
+    // the outbox is drained. No queued message uses `msg_mem` once the outbox is empty.
+    if (self.outbox.len() == 0) self.msg_mem.reset();
+    mut LogEntry[] slice;
+    usize count = self.log.len() - start;
+    if (count > 0) {
+        slice = mem.alloc_slice<LogEntry>(&mut self.msg_mem, count) catch return;
+        LogEntry[] all = self.log.items();
+        for (i in 0..count) { slice[i] = all[start + i]; }
+    }
     send(self, peer, Msg.AppendEntries {
         term: self.current_term,
         leader_id: self.id,

@@ -30,7 +30,7 @@ struct HttpMock {
     StringBuilder log;
     StringBuilder auth;
     usize served;
-    Thread thread;
+    Option<Thread> thread;
 }
 
 void serve(mut void* arg) {
@@ -102,7 +102,7 @@ test "session discovery, mailboxes, query+get, keywords, changes, threads, blobs
         response(401, "{\"type\":\"about:blank\",\"status\":401}"),
     ];
     m.responses = &responses;
-    m.thread = thread.spawn(ctx.allocator, serve, (&mut m) as mut void*).unwrap();
+    m.thread = some(thread.spawn(ctx.allocator, serve, (&mut m) as mut void*).unwrap());
 
     mut HeapAllocator heap = HeapAllocator {};
     mut ArenaAllocator arena = ArenaAllocator { child: &mut heap };
@@ -158,7 +158,7 @@ test "session discovery, mailboxes, query+get, keywords, changes, threads, blobs
     var denied = c.mailboxes(&mut arena);
     assert(is_error(denied.unwrap_err(), "AuthFailed"));
     c.close();
-    m.thread.join();
+    if (mut Thread* t = m.thread.as_mut_ptr()) t.join();
     m.listener.close();
     assert_eq(m.served, 11 as usize);
     assert_eq(m.auth.view(), "Bearer tok123");
@@ -191,7 +191,7 @@ test "submit uploads, imports and submits a draft in one flow" {
         response(200, "{\"methodResponses\":[[\"EmailSubmission/set\",{\"created\":{\"s0\":{\"id\":\"S5\"}}},\"c0\"]]}"),
     ];
     m.responses = &responses;
-    m.thread = thread.spawn(ctx.allocator, serve, (&mut m) as mut void*).unwrap();
+    m.thread = some(thread.spawn(ctx.allocator, serve, (&mut m) as mut void*).unwrap());
 
     mut HeapAllocator heap = HeapAllocator {};
     mut ArenaAllocator arena = ArenaAllocator { child: &mut heap };
@@ -211,7 +211,7 @@ test "submit uploads, imports and submits a draft in one flow" {
     string sub = c.submit(&mut arena, &d, ids[0].id, "mb-sent").unwrap();
     assert_eq(sub, "S5");
     c.close();
-    m.thread.join();
+    if (mut Thread* t = m.thread.as_mut_ptr()) t.join();
     m.listener.close();
     assert_eq(m.auth.view(), "Basic YWRhOnB3");
     string log = m.log.view();

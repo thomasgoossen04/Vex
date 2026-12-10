@@ -6,8 +6,10 @@ module memsafety_view_untracked_owner;
 
 import std.string.builder;
 import std.string.builder.StringBuilder;
+import std.mem.heap_allocator.HeapAllocator;
 
-mut StringBuilder LOG = StringBuilder {};
+mut HeapAllocator HEAP = HeapAllocator {};
+mut StringBuilder LOG = StringBuilder { alloc: &mut HEAP };
 
 int main() {
     LOG = builder.create(ctx.allocator);

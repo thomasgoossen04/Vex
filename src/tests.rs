@@ -415,6 +415,234 @@ fn wide_literal_arithmetic_and_shifts_use_the_wide_type() {
 }
 
 #[test]
+fn integer_division_overflow_and_shifts_are_defined() {
+    let src = r#"module m;
+
+struct S { int v; }
+
+int div(int a, int b) { return a / b; }
+int rem(int a, int b) { return a % b; }
+u32 shl(u32 x, int n) { return x << n; }
+u8 shr8(u8 x, int n) { return x >> n; }
+i64 sar(i64 x, u8 n) { return x >> n; }
+
+test "wrapping, masked shifts and checked division" {
+    int max = 2147483647;
+    mut int w = max;
+    w += 1;
+    assert_eq(w, -2147483647 - 1);
+    assert_eq(rem(w, -1), 0);
+    assert_eq(div(-7, 2), -3);
+    assert_eq(rem(-7, 2), -1);
+    assert_eq(shl(1, 33), 2);
+    assert_eq(shl(1, -1), 2147483648);
+    assert_eq(sar(-8, 65), -4);
+    assert_eq(shr8(200, 8), 0);
+    assert_eq(shr8(200, 33), 100);
+    mut int[2] arr = [9, 10];
+    mut S s = S { v: 9 };
+    int three = 3;
+    arr[1] /= three;
+    s.v %= three;
+    mut u64 y = 1;
+    y <<= three + 61;
+    assert_eq(arr[1], 3);
+    assert_eq(s.v, 0);
+    assert_eq(y, 1);
+}
+
+test "division by zero" should_panic("integer division by zero") {
+    _ = div(1, 0);
+}
+
+test "remainder by zero" should_panic("integer division by zero") {
+    mut int x = 5;
+    int zero = 0;
+    x %= zero;
+}
+
+test "division overflow" should_panic("integer division overflow") {
+    _ = div(-2147483647 - 1, -1);
+}
+"#;
+    let out = compile_test_str("m.vx", src);
+    let c = out.c_code.as_ref().unwrap_or_else(|| panic!("{}", out.render_diagnostics(false)));
+    assert!(c.contains("vx_div_i32(a, b)") && c.contains("x << (n & 31)") && c.contains("arr.data[vx_bounds_check(1, 2, \"array index out of bounds\")], three)"), "{c}");
+    let (ok, err) = clang_strict(c, "int-defined");
+    assert!(ok, "clang rejected the generated C:\n{err}");
+    let stdout = build_and_run(&out, "int-defined-run");
+    assert!(stdout.contains("4 passed; 0 failed"), "{stdout}");
+    // Literal divisors that can neither be zero nor -1 need no check.
+    let c = c_of("module m; int f(int a) { return a / 4 + a % 3; } int main() { return f(5); }");
+    assert!(c.contains("a / 4 + a % 3"), "{c}");
+}
+
+#[test]
+fn zero_values_must_not_hold_null_non_null_pointers() {
+    let decls = "module m;
+        interface Shape { f32 area(self); }
+        struct Holder { int* p; int n; }
+        struct Outer { Holder h; }
+        struct WithIface { Shape s; }
+        struct WithFn { fn(int) -> int f; }
+        struct Plain { int a; Holder? h; int*? q; }
+        enum U { A { int* p }, B }
+        enum V { B, A { int* p } }
+        ";
+    let cases = [
+        ("mut Holder hd;", vec!["E0381"]),
+        ("mut Outer o;", vec!["E0381"]),
+        ("mut WithIface w;", vec!["E0381"]),
+        ("mut WithFn w;", vec!["E0381"]),
+        ("mut Holder[2] a;", vec!["E0381"]),
+        ("mut int*[2] a;", vec!["E0381"]),
+        ("mut U u;", vec!["E0381"]),
+        ("Holder h = Holder { n: 1 };", vec!["E0381"]),
+        ("Outer o = Outer { h: Holder { n: 1 } };", vec!["E0381"]),
+        ("U u = U.A {};", vec!["E0381"]),
+        // Zero is valid: nullable pointers, a tagged union whose zero variant has no pointer.
+        ("mut Plain p; mut V v; mut int x;", vec![]),
+        ("int y = 1; Holder h = Holder { p: &y };", vec![]),
+    ];
+    for (body, want) in cases {
+        let src = format!("{decls} void f() {{ {body} }}");
+        assert_eq!(codes(&src), want, "{body}");
+    }
+    assert_eq!(codes(&format!("{decls} mut Holder G;")), vec!["E0381"]);
+    assert_eq!(codes(&format!("{decls} mut Plain G;")), Vec::<&str>::new());
+}
+
+#[test]
+fn match_payload_bindings_are_invalidated_by_writes_to_the_union() {
+    let decls = "module m;
+        enum Shape { Circle { f32 r }, Rect { f32 w, f32 h } }
+        struct Holder { Shape s; int n; }
+        void reset(mut Shape* s) { *s = Shape.Rect { w: 1, h: 1 }; }
+        void grow(mut Holder* self) { self.n += 1; }
+        ";
+    let cases = [
+        ("void f() { mut Shape sh = Shape.Circle { r: 1 }; match (&mut sh) { Shape.Circle { r } => { sh = Shape.Rect { w: 1, h: 2 }; *r = 2.0; }, else => {}, } }", vec!["E0595"]),
+        ("void f(mut Shape* p) { match (p) { Shape.Circle { r } => { reset(p); *r = 3.0; }, else => {}, } }", vec!["E0595"]),
+        ("void f(mut Shape* p) { match (p) { Shape.Circle { r } => { *p = Shape.Rect {}; f32 x = *r; _ = x; }, else => {}, } }", vec!["E0595"]),
+        ("void f(mut Holder* h) { match (&mut h.s) { Shape.Circle { r } => { var q = r; h.grow(); *q = 1.0; }, else => {}, } }", vec!["E0595"]),
+        ("void f(mut Shape* p) { match (p) { Shape.Circle { r } => { for (i in 0..2) { *r = 1.0; reset(p); } }, else => {}, } }", vec!["E0595"]),
+        // Writes through the binding, to sibling fields, and after the last use are fine.
+        ("void f(mut Holder* h) { match (&mut h.s) { Shape.Circle { r } => { h.n += 1; *r = 1.0; h.s = Shape.Rect {}; }, else => {}, } }", vec![]),
+        ("void f(mut Shape* p) { match (p) { Shape.Circle { r } => { *r = 1.0; defer reset(p); *r = 2.0; }, else => {}, } }", vec![]),
+        // By-value bindings are copies.
+        ("void f() { mut Shape sh = Shape.Circle { r: 1 }; match (sh) { Shape.Circle { r } => { sh = Shape.Rect {}; f32 x = r; _ = x; }, else => {}, } }", vec![]),
+    ];
+    for (body, want) in cases {
+        assert_eq!(codes(&format!("{decls} {body}")), want, "{body}");
+    }
+}
+
+#[test]
+fn escape_summaries_check_call_sites() {
+    let decls = "module m;
+        int? mut G = null;
+        int G2 = 5;
+        struct Box { int* p; }
+        interface Sink { void take(mut self, int* p); }
+        struct Keeper : Sink { int n; }
+        void take(mut Keeper* self, int* p) { G = p; }
+        struct Dropper : Sink { int n; }
+        void take(mut Dropper* self, int* p) { self.n += *p; }
+        void keep(int* p) { G = p; }
+        void keep2(int* q) { keep(q); }
+        void put(mut Box* b, int* v) { b.p = v; }
+        int* id(int* p) { return p; }
+        void rec(int* p, int n) { if (n > 0) { rec(p, n - 1); } else { keep(p); } }
+        void call_fp(fn(int*) -> void f, int* p) { f(p); }
+        void sink(mut Sink s, int* p) { s.take(p); }
+        ";
+    let cases = [
+        // Escapes through a callee, directly, transitively, recursively, via an interface or a function pointer.
+        ("void f() { int x = 1; keep(&x); }", vec!["E0597"]),
+        ("void f() { int x = 1; keep2(&x); }", vec!["E0597"]),
+        ("void f() { int x = 1; rec(&x, 3); }", vec!["E0597"]),
+        ("void f() { mut Keeper k = Keeper {}; int x = 1; sink(&mut k, &x); }", vec!["E0597"]),
+        ("void f() { fn(int*) -> void g = keep; int x = 1; call_fp(g, &x); }", vec!["E0597"]),
+        // Flows into another argument: fine when that argument does not outlive the data.
+        ("void f(mut Box* out) { int x = 1; put(out, &x); }", vec!["E0597"]),
+        ("void f() { mut Box b = Box { p: &G2 }; { int inner = 3; put(&mut b, &inner); } }", vec!["E0597"]),
+        ("void f() { int x = 1; mut Box b = Box { p: &x }; int y = 2; put(&mut b, &y); }", vec![]),
+        // Returned parameters keep the argument's origin.
+        ("int* f() { int x = 1; return id(&x); }", vec!["E0515"]),
+        ("int* f() { return id(&G2); }", vec![]),
+        ("void f() { keep(&G2); int x = 1; _ = id(&x); }", vec![]),
+        // Branch merging: either branch's pointer may be in `p` afterwards.
+        ("int* f(bool c) { int x = 1; int* mut p = &G2; if (c) { p = &x; } else { p = &G2; } return p; }", vec!["E0515"]),
+        ("int* f(bool c) { int x = 1; int* mut p = &G2; if (c) { p = &x; return &G2; } return p; }", vec![]),
+        ("int* f(int n) { int x = 1; int* mut p = &G2; while (n > 0) { p = &x; break; } return p; }", vec!["E0515"]),
+    ];
+    for (body, want) in cases {
+        let src = format!("{decls} {body}");
+        assert_eq!(codes(&src), want, "{body}");
+    }
+    // The error names the chain from the call to the store.
+    let out = compile_str("m.vx", &format!("{decls} void f() {{ int x = 1; keep2(&x); }}"));
+    let d = out.diags.list.iter().find(|d| d.code == "E0597").expect("E0597");
+    assert!(d.primary_label.contains("passed to `keep2`"), "{}", d.primary_label);
+    let labels: Vec<&str> = d.secondary.iter().map(|(_, l)| l.as_str()).collect();
+    assert!(labels.contains(&"passed to `keep`") && labels.contains(&"stored into `G`"), "{labels:?}");
+
+    // Heap objects built and returned keep their parameters (`returned`, not escapes); `with` restores.
+    let ok_src = "module m;
+        import std.mem;
+        import std.mem.Allocator;
+        struct St { mut Allocator alloc; }
+        mut St* mk(mut Allocator alloc) { mut St* s = mem.create<St>(alloc).expect(\"oom\"); *s = St { alloc: alloc }; return s; }
+        context { int*? last = null; }
+        void scoped(int* p) { with ctx.last = p; }
+        void f() { int x = 1; scoped(&x); }
+        ";
+    let out = compile_with_std("m.vx", ok_src);
+    assert!(out.diags.list.iter().all(|d| !d.code.starts_with('E')), "{}", out.render_diagnostics(false));
+
+    // The summary text shown by hover and `vex docs`.
+    let text = decls.to_string();
+    let read = move |p: &Path| (p == Path::new("m.vx")).then(|| text.clone());
+    let sums = crate::driver::doc_summaries(Path::new(""), &["m".to_string()], &read, &crate::driver::CompileConfig { no_std: true, ..Default::default() });
+    assert_eq!(sums.get("m:keep"), Some(&vec!["`p` escapes (stored into `G`)".to_string()]), "{sums:?}");
+    assert_eq!(sums.get("m:put"), Some(&vec!["`v` is stored behind `b`".to_string()]), "{sums:?}");
+    assert_eq!(sums.get("m:id"), Some(&vec!["`p` may be returned".to_string()]), "{sums:?}");
+    assert_eq!(sums.get("m:Keeper.take"), Some(&vec!["`p` escapes (stored into `G`)".to_string()]), "{sums:?}");
+    assert!(!sums.contains_key("m:Dropper.take"), "{sums:?}");
+}
+
+#[test]
+fn consumes_rejects_straight_line_use_after_free() {
+    let decls = "module m;
+        import std.mem;
+        struct P { int v; }
+        @consumes(\"p\") void drop_it(mut P* p, int tag) { mem.destroy(ctx.allocator, p); }
+        ";
+    let errors = |body: &str| -> Vec<&'static str> {
+        let out = compile_with_std("m.vx", &format!("{decls} {body}"));
+        out.diags.list.iter().filter(|d| d.code.starts_with('E')).map(|d| d.code).collect()
+    };
+    let new = "mut P* h = mem.create<P>(ctx.allocator).unwrap();";
+    let cases = [
+        (format!("void f() {{ {new} mem.destroy(ctx.allocator, h); h.v = 3; }}"), vec!["E0589"]),
+        (format!("void f() {{ {new} mut P* a = h; mem.destroy(ctx.allocator, h); mem.destroy(ctx.allocator, a); }}"), vec!["E0589"]),
+        (format!("void f() {{ {new} drop_it(h, 1); if (true) {{ h.v = 1; }} }}"), vec!["E0589"]),
+        ("void f() { mut u8[] b = mem.alloc_slice<u8>(ctx.allocator, 4).unwrap(); mem.free_slice(ctx.allocator, b); b[0] = 1; }".to_string(), vec!["E0589"]),
+        // A free in a branch, a deferred free, and a new value are fine.
+        (format!("void f(bool c) {{ {new} if (c) {{ mem.destroy(ctx.allocator, h); }} h.v = 1; }}"), vec![]),
+        (format!("void f() {{ {new} defer mem.destroy(ctx.allocator, h); h.v = 2; }}"), vec![]),
+        (format!("void f() {{ {new} mem.destroy(ctx.allocator, h); h = mem.create<P>(ctx.allocator).unwrap(); h.v = 4; mem.destroy(ctx.allocator, h); }}"), vec![]),
+        // Invalid uses of the attribute.
+        ("@consumes(\"nope\") void g(int* p) {}".to_string(), vec!["E0840"]),
+        ("@consumes void g(int n) {}".to_string(), vec!["E0840"]),
+        ("@consumes(1) void g(int* p) {}".to_string(), vec!["E0061"]),
+    ];
+    for (body, want) in cases {
+        assert_eq!(errors(&body), want, "{body}");
+    }
+}
+
+#[test]
 fn helpers_used_only_by_uninstantiated_generics_compile_without_warnings() {
     // `helper` is only called from the generic template `wrap<T>`, which nothing instantiates: tree shaking
     // drops it from unity builds; where it is kept (split builds) it is `[[maybe_unused]]`.
@@ -3890,7 +4118,7 @@ int main() {
     mut u8[] bytes = @slice(raw, 4);
     mut Arena a = Arena.create(64);
     ctx.allocator = ctx.allocator;
-    mut arena_allocator.ArenaAllocator aa = arena_allocator.ArenaAllocator {};
+    mut arena_allocator.ArenaAllocator aa = arena_allocator.ArenaAllocator { child: ctx.allocator };
     return 0;
 }
 "#;

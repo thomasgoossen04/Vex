@@ -71,7 +71,13 @@ other items (`@lib.Route(...)`, `lib.Route.Entry`).
 - `@view`: a relaxed `@borrow` for views of a whole buffer (`List.items()`, `StringBuilder.view()`):
   the result may also be kept in a local declared in the owner's block or a nested one, as long as
   the owner is a local, a parameter or a field of one. It still may not be returned or stored
-  anywhere else, and every use is checked against mutations of the owner (E0595).
+  anywhere else, and every use is checked against mutations of the owner (E0595). A `@borrow` /
+  `@view` function may return a borrow of its own first parameter.
+- `@consumes` / `@consumes("param")`: marks a function as freeing its first parameter, or the one
+  named, which must be a pointer, slice or interface (E0840, E0061 for other arguments). After a call,
+  the caller's local passed there (and locals copied from it) must not be used again in the same
+  block (E0589); a call inside a nested block or a `defer` is not tracked. `mem.destroy` and
+  `mem.free_slice` carry it.
 - `@auto_pad`: attached to a `struct` (else E0840); emits C23 `alignas(8)` on `Vec2` fields,
   `alignas(16)` on `Vec3`/`Vec4`/`Mat3`/`Mat4` fields, and aligns the struct itself to 16 bytes so
   its layout and size match GPU `std140`/`std430` rules without manual `_pad` fields.

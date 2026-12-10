@@ -575,8 +575,16 @@ struct CounterRow {
 }
 
 table.Table<CounterRow> COUNTERS = table.Table<CounterRow> { name: "counters" };
-mut table.Store RETRY_STORE;
+mut Option<table.Store> RETRY_STORE;
 mut int RETRY_ATTEMPTS = 0;
+
+/// The store of the retry test (open while it runs).
+mut table.Store* retry_store() {
+    match (&mut RETRY_STORE) {
+        Option.Some { value } => return value,
+        Option.None => panic("retry store is not open");
+    }
+}
 
 @web.Post("/tx-inc")
 web.Resp tx_inc_handler(mut web.Ctx* c) {
@@ -588,7 +596,7 @@ web.Resp tx_inc_handler(mut web.Ctx* c) {
 
         // On the first attempt, inject a competing commit to force TxError.Conflict!
         if (RETRY_ATTEMPTS == 1) {
-            mut table.Tx rival = table.begin(&mut RETRY_STORE) catch return web.status(500);
+            mut table.Tx rival = table.begin(retry_store()) catch return web.status(500);
             CounterRow rival_row = CounterRow { id: 1, val: 100 };
             rival.put_u64(COUNTERS, 1, &rival_row) catch return web.status(500);
             rival.commit() catch return web.status(500);
@@ -603,8 +611,8 @@ web.Resp tx_inc_handler(mut web.Ctx* c) {
 }
 
 test "c.tx auto-commit and optimistic conflict retry via handle_with_store" {
-    RETRY_STORE = table.open_memory(ctx.allocator).unwrap();
-    defer RETRY_STORE.close();
+    RETRY_STORE = some(table.open_memory(ctx.allocator).unwrap());
+    defer retry_store().close();
     RETRY_ATTEMPTS = 0;
 
     mut ArenaAllocator arena = ArenaAllocator { child: ctx.allocator };
@@ -612,7 +620,7 @@ test "c.tx auto-commit and optimistic conflict retry via handle_with_store" {
     mut web.Header[1] empty;
 
     web.Resp r = web.handle_with_store(
-        &mut RETRY_STORE,
+        retry_store(),
         http.Method.Post,
         "/tx-inc",
         "",
@@ -625,7 +633,7 @@ test "c.tx auto-commit and optimistic conflict retry via handle_with_store" {
     assert_eq(r.body, "{\"id\":1,\"val\":101}");
 
     // Verify committed state in store
-    mut table.Tx verify_tx = table.begin(&mut RETRY_STORE).unwrap();
+    mut table.Tx verify_tx = table.begin(retry_store()).unwrap();
     defer verify_tx.destroy();
     CounterRow saved = verify_tx.get_u64(COUNTERS, 1).unwrap().unwrap();
     assert_eq(saved.val, 101 as u64);

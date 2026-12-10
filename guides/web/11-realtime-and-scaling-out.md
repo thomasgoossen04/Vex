@@ -21,15 +21,14 @@ import web.peer;
 import web.table;
 
 int main() {
-    mut node.Node n;
     mut peer.PeerAddr[1] nobody;     // a one-node cluster has no peers
-    node.start(&mut n, ctx.allocator, node.NodeOptions {
+    mut node.Node* n = node.Node.create(ctx.allocator, node.NodeOptions {
         node_id: 1,
         peers: nobody[0..0],
         peer_listen: net.socket_addr(net.localhost_v4(), 0),
         data_dir: "",
     }).unwrap();
-    defer n.stop();
+    defer n.destroy();
     bool led = n.wait_for_leader(3000);
     assert(led);
 
@@ -163,7 +162,7 @@ int main() {
 
 Rate limits, analytics and caches rarely need a quorum. `web.eventual` provides gossip-replicated
 CRDTs: grow/shrink counters, last-writer-wins registers, and a global fixed-window rate limiter.
-Replicas converge no matter the delivery order, with duplicates and delays; `node.start` wires the
+Replicas converge no matter the delivery order, with duplicates and delays; `node.Node.create` wires the
 gossip for you.
 
 ```vex

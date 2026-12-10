@@ -217,7 +217,7 @@ impl WorkspaceState {
             fid,
             offset,
         ) {
-            let md = format_symbol_hover(ast, sema, &target);
+            let md = format_symbol_hover(ast, sema, &snap.analysis.summaries, &target);
             return Some(json!({
                 "contents": { "kind": "markdown", "value": md },
                 "range": span_to_lsp_range(&snap.analysis.sources, span),
@@ -1036,6 +1036,7 @@ fn complete_at(sema: &Sema, module_id: Option<ModuleId>, sf: &SourceFile, offset
     let builtin_attrs: &[(&str, &str, &str, &str)] = &[
         ("borrow", "borrow", "@borrow", "Marks a method as returning a pointer or slice borrowed from its receiver (cannot be stored, returned, or used after mutating the receiver; E0595)."),
         ("view", "view", "@view", "Marks a method as returning a buffer view borrowed from its receiver (may be kept in a local in the owner's block, invalidated by mutations; E0595)."),
+        ("consumes", "consumes", "@consumes(\"param\")", "Marks a function as freeing a parameter (the first one, or the one named): the caller's local passed there must not be used afterwards in the same block (E0589)."),
         ("auto_pad", "auto_pad", "@auto_pad", "Aligns a struct and its `Vec2`/`Vec3`/`Vec4`/`Mat3`/`Mat4` fields to GPU `std140`/`std430` layout rules."),
     ];
     let builtins: &[(&str, &str, &str, &str)] = &[
@@ -2814,7 +2815,7 @@ fn format_func_sig(sema: &Sema, f: FuncId) -> String {
     format!("{pub_kw}{} {qualified}({})", sema.type_name(info.ret), params.join(", "))
 }
 
-fn format_symbol_hover(ast: &AstPool, sema: &Sema, target: &SymbolTarget) -> String {
+fn format_symbol_hover(ast: &AstPool, sema: &Sema, sums: &crate::analyzer::Summaries, target: &SymbolTarget) -> String {
     match target {
         SymbolTarget::Local(l) => {
             let info = sema.local(*l);
@@ -2832,10 +2833,14 @@ fn format_symbol_hover(ast: &AstPool, sema: &Sema, target: &SymbolTarget) -> Str
             )
         }
         SymbolTarget::Func(f) => {
-            append_doc(
-                format!("```vex\n{}\n```", format_func_sig(sema, *f)),
-                func_doc(ast, sema, *f),
-            )
+            let mut sig = format!("```vex\n{}\n```", format_func_sig(sema, *f));
+            // What the function does with its pointer parameters (escape summary, spec: safety-checks).
+            let lines = crate::analyzer::describe_summary(sema, sums, *f);
+            if !lines.is_empty() {
+                sig.push_str("\n\n");
+                sig.push_str(&lines.iter().map(|l| format!("- {l}")).collect::<Vec<_>>().join("\n"));
+            }
+            append_doc(sig, func_doc(ast, sema, *f))
         }
         SymbolTarget::Struct(d) => {
             if let Some(s) = sema.structs.get(d) {

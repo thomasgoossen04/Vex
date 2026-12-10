@@ -47,6 +47,8 @@ impl Output {
 pub struct LspAnalysis {
     pub ast: AstPool,
     pub sema: Sema,
+    /// Escape summaries of the analyzed functions (shown in hover).
+    pub summaries: analyzer::Summaries,
     pub diags: Diagnostics,
     pub sources: SourceMap,
     pub module_by_path: HashMap<String, ModuleId>,
@@ -812,6 +814,7 @@ pub fn analyze_for_lsp(entry: &Path, read: &dyn Fn(&Path) -> Option<String>, con
         return LspAnalysis {
             ast,
             sema: Sema::default(),
+            summaries: Default::default(),
             diags,
             sources,
             module_by_path: HashMap::new(),
@@ -833,12 +836,13 @@ pub fn analyze_for_lsp(entry: &Path, read: &dyn Fn(&Path) -> Option<String>, con
         &mut diags,
     );
     embed::check_utf8(&sema.embeds, &mut diags);
-    analyzer::analyze(&ast, &sema, &mut diags);
+    let summaries = analyzer::analyze(&ast, &sema, &mut diags);
     let apply_opts = module_kinds::ApplyOpts { kinds: &loaded.kinds, inactive: &loaded.cfg.inactive, defines: &config.defines, run: false, progress: &config.progress };
     module_kinds::apply(&ast, &mut sema, &sources, &apply_opts, &mut diags);
     LspAnalysis {
         ast,
         sema,
+        summaries,
         diags,
         sources,
         module_by_path: loaded.module_by_path,
@@ -849,6 +853,44 @@ pub fn analyze_for_lsp(entry: &Path, read: &dyn Fn(&Path) -> Option<String>, con
         package_name: config.package_name.clone(),
         package_roots: config.package_roots.clone(),
     }
+}
+
+/// Escape-summary lines ([`analyzer::describe_summary`]) of the functions of `modules`, keyed
+/// `module:Item` or `module:Type.method` (the doc page's item paths), for `vex doc`. Runs the frontend on
+/// a virtual entry in `dir` that imports every module; modules that do not build here are skipped.
+pub fn doc_summaries(dir: &Path, modules: &[String], read: &dyn Fn(&Path) -> Option<String>, config: &CompileConfig) -> HashMap<String, Vec<String>> {
+    let entry = dir.join("__doc_summaries__.vx");
+    let mut text = String::from("module __doc_summaries__;\n");
+    for m in modules {
+        text.push_str(&format!("pub import {m};\n"));
+    }
+    let entry_path = entry.clone();
+    let overlay = move |p: &Path| if p == entry_path.as_path() { Some(text.clone()) } else { read(p) };
+    let a = analyze_for_lsp(&entry, &overlay, config);
+    let mut out = HashMap::new();
+    for (i, f) in a.sema.funcs.iter().enumerate() {
+        let (Some(m), Some(_), None) = (f.module, f.decl, &f.inst) else { continue };
+        let lines = analyzer::describe_summary(&a.sema, &a.summaries, binder::FuncId(i as u32));
+        if lines.is_empty() {
+            continue;
+        }
+        let owner = if f.self_kind.is_some() {
+            f.params.first().map(|p| a.sema.types.pointee(p.ty).map(|(t, _, _)| t).unwrap_or(p.ty)).and_then(|t| match a.sema.types.get(t) {
+                crate::types::Type::Struct(d) => a.sema.structs.get(d).map(|s| s.name.clone()),
+                crate::types::Type::Enum(d) => a.sema.enums.get(d).map(|e| e.name.clone()),
+                _ => None,
+            })
+        } else {
+            f.owner.and_then(|d| a.sema.structs.get(&d).map(|s| s.name.clone()).or_else(|| a.sema.enums.get(&d).map(|e| e.name.clone())))
+        };
+        let name = f.name.split('<').next().unwrap_or_default();
+        let path = match owner {
+            Some(o) => format!("{}.{name}", o.split('<').next().unwrap_or_default()),
+            None => name.to_string(),
+        };
+        out.insert(format!("{}:{path}", a.ast.module(m).dotted()), lines);
+    }
+    out
 }
 
 /// Test helper compiling a single in-memory file.

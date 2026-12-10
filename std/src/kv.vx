@@ -463,16 +463,29 @@ Status<KvError> validate(Options opts) {
 
 /// Builds the shared state around an opened store and loads (or creates) the newest valid commit.
 Result<Db, KvError> open_store(mut Allocator alloc, Store s, Options opts, bool rollback) {
+    mut Store store = s;
+    mut Lock lock = sync.create_lock(alloc) catch {
+        store.close();
+        return err(KvError.OutOfMemory);
+    }
+    mut Lock writer = sync.create_lock(alloc) catch {
+        lock.destroy();
+        store.close();
+        return err(KvError.OutOfMemory);
+    }
     mut DbState* st = mem.create<DbState>(alloc) catch {
-        mut Store tmp = s;
-        tmp.close();
+        lock.destroy();
+        writer.destroy();
+        store.close();
         return err(KvError.OutOfMemory);
     }
     *st = DbState {
         alloc: alloc,
         opts: opts,
         page_size: opts.page_size,
-        store: s,
+        store: store,
+        lock: lock,
+        writer: writer,
         free: list.create<FreeEntry>(alloc),
         chain_pages: list.create<u64>(alloc),
         slots: list.create<CacheSlot>(alloc),
@@ -484,10 +497,8 @@ Result<Db, KvError> open_store(mut Allocator alloc, Store s, Options opts, bool 
     return ok(Db { st: st });
 }
 
-/// Creates the locks and reader table, then loads or creates the file contents.
+/// Creates the reader table, then loads or creates the file contents.
 Status<KvError> init_state(mut DbState* st, bool rollback) {
-    st.lock = sync.create_lock(st.alloc) catch return Status.Err { error: KvError.OutOfMemory };
-    st.writer = sync.create_lock(st.alloc) catch return Status.Err { error: KvError.OutOfMemory };
     st.readers = mem.alloc_slice<ReaderSlot>(st.alloc, st.opts.max_readers as usize) catch return Status.Err { error: KvError.OutOfMemory };
     for (mut r* in st.readers) { *r = ReaderSlot {}; }
     u64 size = st.store.size() catch (e) return Status.Err { error: io_err(e) };
@@ -1078,7 +1089,11 @@ Ref table_root<K, V>(mut Core* c, Table<K, V>* t) {
 
 /// Copies `b` into transaction memory.
 Result<u8[], KvError> copy_bytes(mut Core* c, u8[] b) {
-    if (b.len == 0) return ok(b);
+    if (b.len == 0) {
+        mut u8[] empty;
+        u8[] ro = empty;
+        return ok(ro);
+    }
     mut u8[] out = mem.alloc_slice<u8>(&mut c.arena, b.len) catch return err(KvError.OutOfMemory);
     _ = bytes.copy(out, b);
     u8[] ro = out;

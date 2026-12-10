@@ -1369,9 +1369,12 @@ u32 match_field(Dec* self, u32 wfi, u32 rt) {
 
 // ----- Embedded schemas -----
 
+/// Placeholder writer/reader schema of the decoder that reads an embedded schema (it only reads counts and names).
+Schema NO_SCHEMA = Schema {};
+
 /// Reads and validates an embedded schema; names are views of `data`.
 Result<OwnedSchema, Error> read_schema(u8[] data, mut Allocator alloc) {
-    mut Dec d = Dec { data: data, pos: 0, alloc: alloc };
+    mut Dec d = Dec { data: data, pos: 0, alloc: alloc, w: &NO_SCHEMA, r: &NO_SCHEMA };
     usize nt = try d.count(8);
     usize nf = try d.count(3);
     usize nv = try d.count(4);

@@ -140,6 +140,9 @@ pub struct DocSet {
     pub diags: Diagnostics,
     /// Every anchor the page defines, so links are only made to documented things.
     anchors: HashSet<String>,
+    /// What functions do with their pointer parameters (escape summaries), keyed `module:Item` /
+    /// `module:Type.method`; filled by the caller with [`crate::driver::doc_summaries`].
+    pub summaries: HashMap<String, Vec<String>>,
 }
 
 /// Anchor of a module section.
@@ -208,7 +211,7 @@ impl DocSet {
                 parsed.push((m, file));
             }
         }
-        let mut set = DocSet { options, ast, sources, file_paths, modules: Vec::new(), diags, anchors: HashSet::new() };
+        let mut set = DocSet { options, ast, sources, file_paths, modules: Vec::new(), diags, anchors: HashSet::new(), summaries: HashMap::new() };
         for (m, file) in parsed {
             let items = set.collect_items(m);
             set.modules.push(DocModule { id: m, name: set.ast.module(m).dotted(), file, items, scope: HashMap::new(), globs: Vec::new() });

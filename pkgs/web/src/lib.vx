@@ -526,8 +526,10 @@ bool list_contains(string[] xs, string target) {
     return false;
 }
 
+/// A middleware to run: its index in `@collect(Middleware)` (a plain index keeps the fixed-size
+/// arrays in `run_route` valid when zero-initialized).
 struct MwEntry {
-    fn(mut Ctx*) -> Flow func;
+    usize index;
     i32 weight;
 }
 
@@ -574,17 +576,18 @@ Resp run_route(mut Ctx* c, string handler_name, fn(mut Ctx*) -> Resp handler, st
     mut MwEntry[64] post;
     mut usize post_count = 0;
 
-    for (mw in @collect(Middleware)) {
+    var mws = @collect(Middleware);
+    for (k, mw in mws) {
         bool active = mw.attr.global || list_contains(use_list, mw.attr.name);
         if (!active) continue;
         if (mw.attr.after) {
             if (post_count < MAX_MIDDLEWARE) {
-                post[post_count] = MwEntry { func: mw.func, weight: mw.attr.weight };
+                post[post_count] = MwEntry { index: k, weight: mw.attr.weight };
                 post_count += 1;
             }
         } else {
             if (pre_count < MAX_MIDDLEWARE) {
-                pre[pre_count] = MwEntry { func: mw.func, weight: mw.attr.weight };
+                pre[pre_count] = MwEntry { index: k, weight: mw.attr.weight };
                 pre_count += 1;
             }
         }
@@ -596,7 +599,7 @@ Resp run_route(mut Ctx* c, string handler_name, fn(mut Ctx*) -> Resp handler, st
     // 2. Run pre-handler middlewares.
     mut bool stopped = false;
     for (i in 0..pre_count) {
-        Flow f = pre[i].func(c);
+        Flow f = mws[pre[i].index].func(c);
         if (f == Flow.Stop) {
             stopped = true;
             break;
@@ -642,7 +645,7 @@ Resp run_route(mut Ctx* c, string handler_name, fn(mut Ctx*) -> Resp handler, st
 
     // 6. Run post-handler middlewares in reverse weight order.
     for (i in 0..post_count) {
-        _ = post[i].func(c);
+        _ = mws[post[i].index].func(c);
     }
 
     return merge_ctx_headers(c, c.response);

@@ -66,6 +66,7 @@ import std.core.*;
 import std.mem.AllocError;
 import std.string.builder.StringBuilder;
 
+@view                                     // the result is a view of `out`
 Result<string, AllocError> join(mut StringBuilder* out, string a, string b) {
     out.clear();
     try out.append(a);                    // a `Status<AllocError>`: nothing to keep

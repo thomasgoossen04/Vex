@@ -208,8 +208,8 @@ pub struct Client {
     string session_url;
     TlsOptions tls;
     Duration timeout;
-    Conn conn;
-    bool connected;
+    /// The open connection, if any.
+    Option<Conn> conn;
     string conn_host;
     u16 conn_port;
     bool conn_tls;
@@ -271,24 +271,29 @@ struct HttpResponse {
 
 /// Makes sure the connection goes to `t`'s host, reconnecting when needed.
 Status<MailError> ensure_conn(mut Client* self, Target* t) {
-    if (self.connected && self.conn.is_open() && self.conn_tls == t.tls && self.conn_port == t.port && self.conn_host == t.host) {
+    if (self.conn_open() && self.conn_tls == t.tls && self.conn_port == t.port && self.conn_host == t.host) {
         return Status.Ok;
     }
     self.drop_conn();
     mut Security sec = Security.Plain;
     if (t.tls) sec = Security.Tls;
     Endpoint ep = Endpoint { host: t.host, port: t.port, security: sec, tls: self.tls, timeout: self.timeout };
-    self.conn = try Conn.open(self.alloc, &ep, t.port, t.port);
-    self.connected = true;
+    self.conn = some(try Conn.open(self.alloc, &ep, t.port, t.port));
     self.conn_host = try mail.dup(&mut self.owned, t.host);
     self.conn_port = t.port;
     self.conn_tls = t.tls;
     return Status.Ok;
 }
 
+/// Whether there is a connection that is still open.
+bool conn_open(Client* self) {
+    if (Conn* c = self.conn.as_ptr()) return c.is_open();
+    return false;
+}
+
 void drop_conn(mut Client* self) {
-    if (self.connected) self.conn.close();
-    self.connected = false;
+    if (mut Conn* c = self.conn.as_mut_ptr()) c.close();
+    self.conn = none();
 }
 
 /// Sends one request and reads the response, following up to 5 redirects. A request on a reused
@@ -297,7 +302,7 @@ Result<HttpResponse, MailError> http(mut Client* self, mut Allocator alloc, stri
     mut string current = target_url;
     for (_ in 0..6) {
         Target t = try target_of(current);
-        bool reused = self.connected && self.conn.is_open();
+        bool reused = self.conn_open();
         try self.ensure_conn(&t);
         mut Result<HttpResponse, MailError> r = self.round_trip(alloc, method, &t, content_type, body);
         if (r.is_err() && reused && is_stale(r.unwrap_err())) {
@@ -344,30 +349,37 @@ Result<string, MailError> resolve_location(mut Allocator alloc, Target* base, st
 
 /// Writes the request and reads the response on the current connection.
 Result<HttpResponse, MailError> round_trip(mut Client* self, mut Allocator alloc, string method, Target* t, string content_type, u8[] body) {
+    string auth = self.auth_header;
+    if (mut Conn* cn = self.conn.as_mut_ptr()) return send_request(cn, alloc, method, t, auth, content_type, body);
+    return err(MailError.Closed);
+}
+
+/// Writes one request on `cn` and reads the response.
+Result<HttpResponse, MailError> send_request(mut Conn* cn, mut Allocator alloc, string method, Target* t, string auth, string content_type, u8[] body) {
     mut u8[32] num = [];
-    try self.conn.send(method);
-    try self.conn.send(" ");
-    try self.conn.send(t.path);
-    try self.conn.send(" HTTP/1.1\r\nHost: ");
-    try self.conn.send(t.host);
+    try cn.send(method);
+    try cn.send(" ");
+    try cn.send(t.path);
+    try cn.send(" HTTP/1.1\r\nHost: ");
+    try cn.send(t.host);
     if ((t.tls && t.port != 443) || (!t.tls && t.port != 80)) {
-        try self.conn.send(":");
-        try self.conn.send(num_text(t.port as u64, &mut num));
+        try cn.send(":");
+        try cn.send(num_text(t.port as u64, &mut num));
     }
-    try self.conn.send("\r\nAuthorization: ");
-    try self.conn.send(self.auth_header);
-    try self.conn.send("\r\nAccept: application/json\r\nUser-Agent: vex-mail/0.1\r\n");
+    try cn.send("\r\nAuthorization: ");
+    try cn.send(auth);
+    try cn.send("\r\nAccept: application/json\r\nUser-Agent: vex-mail/0.1\r\n");
     if (body.len > 0 || method == "POST") {
-        try self.conn.send("Content-Type: ");
-        try self.conn.send(content_type);
-        try self.conn.send("\r\nContent-Length: ");
-        try self.conn.send(num_text(body.len as u64, &mut num));
-        try self.conn.send("\r\n");
+        try cn.send("Content-Type: ");
+        try cn.send(content_type);
+        try cn.send("\r\nContent-Length: ");
+        try cn.send(num_text(body.len as u64, &mut num));
+        try cn.send("\r\n");
     }
-    try self.conn.send("\r\n");
-    try self.conn.send_bytes(body);
-    try self.conn.flush();
-    return read_http_response(&mut self.conn, alloc, method == "HEAD");
+    try cn.send("\r\n");
+    try cn.send_bytes(body);
+    try cn.flush();
+    return read_http_response(cn, alloc, method == "HEAD");
 }
 
 /// Reads a status line, headers and body (by `Content-Length`, chunked, or to the end).

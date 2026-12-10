@@ -462,6 +462,13 @@ impl Renderer<'_> {
         for doc in docs {
             let _ = writeln!(out, "<div class=\"doc\">{}</div>", self.markdown(mi, doc));
         }
+        if let Some(lines) = set.summaries.get(&format!("{mname}:{path}")) {
+            let mut md = String::from("**Pointer parameters** (inferred, see [pointer lifetimes](spec:safety-checks/pointer-lifetimes)):\n\n");
+            for l in lines {
+                md.push_str(&format!("- {l}\n"));
+            }
+            let _ = writeln!(out, "<div class=\"doc escapes\">{}</div>", self.markdown(mi, &md));
+        }
         out.push_str(&self.members(mi, it, &path));
         if !it.methods.is_empty() {
             out.push_str("<div class=\"methods\"><h3 class=\"sub-title\">Methods</h3>\n");

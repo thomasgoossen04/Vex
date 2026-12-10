@@ -519,7 +519,10 @@ fn doc_cmd(args: &DocArgs, open: bool) -> ExitCode {
                 let stem = file.file_stem().unwrap_or_default().to_string_lossy().into_owned();
                 let display = file.file_name().unwrap_or_default().to_string_lossy().into_owned();
                 let options = vex::doc::DocOptions { title: stem.clone(), version: None, private: args.private, links };
-                let set = vex::doc::DocSet::load(&[(file.clone(), display)], &|p| std::fs::read_to_string(p).ok(), options);
+                let mut set = vex::doc::DocSet::load(&[(file.clone(), display)], &|p| std::fs::read_to_string(p).ok(), options);
+                let modules: Vec<String> = set.modules.iter().map(|m| m.name.clone()).collect();
+                let dir = file.parent().map(Path::to_path_buf).unwrap_or_default();
+                set.summaries = vex::driver::doc_summaries(&dir, &modules, &|p| std::fs::read_to_string(p).ok(), &vex::driver::CompileConfig::default());
                 if !set.diags.list.is_empty() {
                     eprint!("{}", set.diags.render(&set.sources, std::io::stderr().is_terminal()));
                 }

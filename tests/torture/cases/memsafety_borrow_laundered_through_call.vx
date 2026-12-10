@@ -1,6 +1,7 @@
-// torture: known_unsound
-// A @view passed through a function that returns its argument loses its origin: the call result is
-// unrestricted, so the slice escapes past the list's destroy().
+// torture: expect_fail
+// torture: expect_error: E0595
+// A @view passed through a function that returns its argument keeps its origin (escape summaries: `id`
+// returns its parameter), so returning it is rejected like returning the view itself.
 
 module memsafety_borrow_laundered_through_call;
 

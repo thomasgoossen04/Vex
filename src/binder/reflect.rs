@@ -142,6 +142,10 @@ impl Binder<'_> {
                 }
                 continue;
             }
+            if u.path.len() == 1 && u.path[0].name == "consumes" {
+                self.check_consumes(d, &decl, u);
+                continue;
+            }
             if u.path.len() == 1 && matches!(u.path[0].name.as_str(), "borrow" | "view") {
                 let attr = u.path[0].name.as_str();
                 if !u.args.is_empty() {
@@ -228,7 +232,7 @@ impl Binder<'_> {
                 }
                 continue;
             }
-            if u.path.len() == 1 && matches!(u.path[0].name.as_str(), "borrow" | "view") {
+            if u.path.len() == 1 && matches!(u.path[0].name.as_str(), "borrow" | "view" | "consumes") {
                 self.err(Diagnostic::error("E0840", format!("`@{}` can only be attached to functions", u.path[0].name), u.span, "applies to functions only"));
                 continue;
             }
@@ -244,6 +248,32 @@ impl Binder<'_> {
             if let Some(b) = self.bind_attr_args(a, &u) {
                 self.sema.field_attrs.entry((d, i)).or_default().push(b);
             }
+        }
+    }
+
+    /// `@consumes` / `@consumes("param")` on a function: at most one string argument naming a parameter that
+    /// holds a pointer, slice or interface.
+    fn check_consumes(&mut self, d: DeclId, decl: &Decl, u: &AttrUse) {
+        let DeclKind::Func { params, .. } = &decl.kind else {
+            self.err(Diagnostic::error("E0840", "`@consumes` can only be attached to functions", u.span, "applies to functions only"));
+            return;
+        };
+        if u.args.len() > 1 || u.args.first().is_some_and(|(n, e)| n.is_some() || !matches!(self.ast.expr(*e).kind, ExprKind::Str(_))) {
+            self.err(Diagnostic::error("E0061", "`@consumes` takes at most one argument, the parameter name as a string", u.span, "expected `@consumes` or `@consumes(\"name\")`"));
+            return;
+        }
+        let idx = match u.args.first().map(|(_, e)| &self.ast.expr(*e).kind) {
+            Some(ExprKind::Str(name)) => params.iter().position(|p| p.binding.name.name.as_bytes() == name.as_slice()),
+            _ => (!params.is_empty()).then_some(0),
+        };
+        let Some(idx) = idx else {
+            self.err(Diagnostic::error("E0840", "`@consumes` names no parameter of this function", u.span, "no such parameter"));
+            return;
+        };
+        let p = &params[idx];
+        let Some(ty) = self.sema.decl_func.get(&d).and_then(|&f| self.sema.func(f).params.get(idx)).map(|p| p.ty) else { return };
+        if !matches!(self.sema.types.get(ty), Type::Ptr { .. } | Type::Slice { .. } | Type::Iface { .. } | Type::Param(_) | Type::Error) {
+            self.err(Diagnostic::error("E0840", format!("`@consumes` parameter `{}` must be a pointer, slice or interface", p.binding.name.name), u.span, "nothing to free"));
         }
     }
 

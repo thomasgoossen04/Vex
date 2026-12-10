@@ -47,6 +47,44 @@ const PRELUDE: &str = r#"typedef struct vx_string {
     if (lo > hi || hi > len) vx_panic("slice range out of bounds");
 }
 
+#define VX_DIV_SET(T, N) \
+    [[maybe_unused]] static inline T vx_div_set_##N(T* p, T b) { return *p = vx_div_##N(*p, b); } \
+    [[maybe_unused]] static inline T vx_rem_set_##N(T* p, T b) { return *p = vx_rem_##N(*p, b); }
+#define VX_SDIV(T, N, MIN) \
+    [[maybe_unused]] static inline T vx_div_##N(T a, T b) { \
+        if (b == 0) vx_panic("integer division by zero"); \
+        if (b == -1 && a == MIN) vx_panic("integer division overflow"); \
+        return a / b; \
+    } \
+    [[maybe_unused]] static inline T vx_rem_##N(T a, T b) { \
+        if (b == 0) vx_panic("integer division by zero"); \
+        return b == -1 ? 0 : a % b; \
+    } \
+    VX_DIV_SET(T, N)
+#define VX_UDIV(T, N) \
+    [[maybe_unused]] static inline T vx_div_##N(T a, T b) { \
+        if (b == 0) vx_panic("integer division by zero"); \
+        return a / b; \
+    } \
+    [[maybe_unused]] static inline T vx_rem_##N(T a, T b) { \
+        if (b == 0) vx_panic("integer division by zero"); \
+        return a % b; \
+    } \
+    VX_DIV_SET(T, N)
+VX_SDIV(int8_t, i8, INT8_MIN)
+VX_SDIV(int16_t, i16, INT16_MIN)
+VX_SDIV(int32_t, i32, INT32_MIN)
+VX_SDIV(int64_t, i64, INT64_MIN)
+VX_SDIV(ptrdiff_t, isize, PTRDIFF_MIN)
+VX_UDIV(uint8_t, u8)
+VX_UDIV(uint16_t, u16)
+VX_UDIV(uint32_t, u32)
+VX_UDIV(uint64_t, u64)
+VX_UDIV(size_t, usize)
+#undef VX_DIV_SET
+#undef VX_SDIV
+#undef VX_UDIV
+
 typedef struct vx_arena {
     uint8_t* buf;
     size_t cap;
@@ -2271,6 +2309,52 @@ impl<'a> Emitter<'a> {
         if needs { format!("({s})") } else { s }
     }
 
+    /// The integer kind when `lhs op rhs` is a division or remainder that needs the checked `vx_div_*` /
+    /// `vx_rem_*` helpers: not in a constant initializer, and not by a literal that can neither be zero nor
+    /// overflow (`-1` for signed types).
+    fn checked_int_op(&self, op: BinOp, lhs: ExprId, rhs: ExprId) -> Option<IntKind> {
+        if !matches!(op, BinOp::Div | BinOp::Rem) || self.const_ctx {
+            return None;
+        }
+        let Type::Int(k) = self.sema.types.get(self.sema.underlying(self.sema.ty(lhs))) else { return None };
+        match self.lit_int(rhs) {
+            Some(c) if c != 0 && !(k.signed() && c == -1) => None,
+            _ => Some(*k),
+        }
+    }
+
+    /// The mask for the count of a shift of an integer: the count is taken modulo the width the shift is
+    /// done in (C promotes types narrower than `int` to 32 bits, so `u8 >> 8` stays 0 as in C). `None`
+    /// when the count is a literal below that width.
+    fn shift_mask(&self, op: BinOp, lhs: ExprId, rhs: ExprId) -> Option<String> {
+        if !matches!(op, BinOp::Shl | BinOp::Shr) {
+            return None;
+        }
+        let Type::Int(k) = self.sema.types.get(self.sema.underlying(self.sema.ty(lhs))) else { return None };
+        // isize/usize are 32 bits wide on 32-bit targets.
+        let bits = if matches!(k, IntKind::Isize | IntKind::Usize) { 32 } else { k.bits().max(32) };
+        if matches!(self.lit_int(rhs), Some(c) if (0..bits as i128).contains(&c)) {
+            return None;
+        }
+        Some(if matches!(k, IntKind::Isize | IntKind::Usize) { "(sizeof(size_t) * 8 - 1)".into() } else { (bits - 1).to_string() })
+    }
+
+    /// The value of an integer literal, possibly negated or cast.
+    fn lit_int(&self, e: ExprId) -> Option<i128> {
+        match &self.ast.expr(e).kind {
+            ExprKind::Int(v) => Some(*v as i128),
+            ExprKind::Char(c) => Some(*c as i128),
+            ExprKind::Unary { op: UnOp::Neg, operand } => self.lit_int(*operand).map(|v| -v),
+            ExprKind::Cast { expr: inner, .. } => self.lit_int(*inner),
+            _ => None,
+        }
+    }
+
+    /// A lane of a SIMD vector (`v[i]`), which C cannot take the address of.
+    fn is_simd_lane(&self, e: ExprId) -> bool {
+        matches!(&self.ast.expr(e).kind, ExprKind::Index { base, .. } if matches!(self.sema.types.get(self.sema.ty(*base)), Type::Simd { .. }))
+    }
+
     fn is_simple(&self, e: ExprId) -> bool {
         match &self.ast.expr(e).kind {
             ExprKind::Ident(_) => true,
@@ -2628,14 +2712,46 @@ impl<'a> Emitter<'a> {
                         return format!("(!vx_eq_{c}({l}, {r}))");
                     }
                 }
+                if let Some(k) = self.checked_int_op(*op, *lhs, *rhs) {
+                    let fname = if *op == BinOp::Div { "div" } else { "rem" };
+                    let l = self.expr(*lhs);
+                    let r = self.expr(*rhs);
+                    return format!("vx_{fname}_{}({l}, {r})", int_suffix(k));
+                }
                 let l = self.operand(*op, *lhs, false);
                 let r = self.operand(*op, *rhs, true);
+                if let Some(mask) = self.shift_mask(*op, *lhs, *rhs) {
+                    return format!("{l} {} ({} & {mask})", op.symbol(), self.wrap(*rhs, 14));
+                }
                 format!("{l} {} {r}", op.symbol())
+            }
+            ExprKind::Assign { op: Some(op), target, value } if let Some(k) = self.checked_int_op(*op, *target, *value) => {
+                // `t /= v` → `t = vx_div_T(t, v)` for a plain place; other places are evaluated once, through
+                // `vx_div_set_T(&t, v)`.
+                let fname = if *op == BinOp::Div { "div" } else { "rem" };
+                let v = self.expr(*value);
+                if self.is_simple(*target) {
+                    let t = self.expr(*target);
+                    format!("{t} = vx_{fname}_{}({t}, {v})", int_suffix(k))
+                } else if self.is_simd_lane(*target) {
+                    // SIMD lanes have no address; the place is evaluated twice.
+                    let t = self.expr(*target);
+                    format!("{t} = vx_{fname}_{}({t}, {v})", int_suffix(k))
+                } else {
+                    let t = self.wrap(*target, 15);
+                    format!("vx_{fname}_set_{}(&{t}, {v})", int_suffix(k))
+                }
             }
             ExprKind::Assign { op, target, value } => {
                 let t = self.expr(*target);
                 let v = self.wrap(*value, 2);
                 let sym = op.map(|o| o.symbol()).unwrap_or("");
+                if let Some(op) = op
+                    && let Some(mask) = self.shift_mask(*op, *target, *value)
+                {
+                    let v = self.wrap(*value, 14);
+                    return format!("{t} {sym}= {v} & {mask}");
+                }
                 format!("{t} {sym}= {v}")
             }
             ExprKind::Cast { expr, .. } => {
@@ -2761,6 +2877,14 @@ impl<'a> Emitter<'a> {
             }
             _ => unreachable!("handled by concurrency_builtin"),
         }
+    }
+}
+
+/// Suffix of the `vx_div_*` / `vx_rem_*` prelude helpers for an integer kind.
+fn int_suffix(k: IntKind) -> &'static str {
+    match k {
+        IntKind::I32 => "i32",
+        _ => k.vex_name(),
     }
 }
 

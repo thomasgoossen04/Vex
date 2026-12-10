@@ -112,7 +112,9 @@ pub Result<mut T*, AllocError> create<T>(mut Allocator a) {
     }
 }
 
-/// Releases a `T` obtained from `create` with the same allocator.
+/// Releases a `T` obtained from `create` with the same allocator. `ptr` (and copies of it) must not be
+/// used afterwards; in the same block the compiler checks it (E0589).
+@consumes("ptr")
 pub void destroy<T>(mut Allocator a, mut T* ptr) {
     a.free(@slice(ptr as mut u8*, @sizeof(T)), @alignof(T));
 }
@@ -164,7 +166,9 @@ pub Result<mut T[], AllocError> realloc_slice<T>(
 }
 
 /// Releases a slice obtained from `alloc_slice` / `realloc_slice` with the same allocator.
-/// An empty slice is ignored.
+/// An empty slice is ignored. `buf` (and copies of it) must not be used afterwards; in the same block
+/// the compiler checks it (E0589).
+@consumes("buf")
 pub void free_slice<T>(mut Allocator a, mut T[] buf) {
     if (buf.len == 0) return;
     a.free(@slice(buf.ptr as mut u8*, buf.len * @sizeof(T)), @alignof(T));

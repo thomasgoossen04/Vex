@@ -1,6 +1,7 @@
-// torture: known_unsound
-// Known limitation (spec: pointer lifetimes): a function that stores one pointer parameter
-// into memory behind another is not tracked, so a local's address escapes through it.
+// torture: expect_fail
+// torture: expect_error: E0597
+// A function that stores one pointer parameter into memory behind another (escape summary: `v`
+// flows into `h`): the caller may not pass a local that dies before `*h`.
 
 module memsafety_param_store_escape;
 struct Holder { mut int? p; }

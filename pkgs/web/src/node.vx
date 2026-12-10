@@ -4,8 +4,8 @@
 /// `vexd` is built on this; a service that wants replicated state embeds it the same way:
 ///
 /// 1. fill `NodeOptions` (id, peer address list, data directory);
-/// 2. `mut Node node; node.start(...)` once (a `Node` holds pointers to its own fields, so keep it where
-///    it is: a local in `main` is fine, moving or copying it is not);
+/// 2. `mut Node* node = Node.create(alloc, opts)` once and `node.destroy()` at the end (a `Node` holds
+///    pointers to its own fields, so it lives on the heap and is only used through that pointer);
 /// 3. serve requests with `web.handle_with_store(&mut node.store, ...)`, where every `c.tx` commit goes
 ///    through Raft, and call `node.pump()` from the event loop (a few milliseconds apart) and
 ///    `node.background(now_ms)` about once a second for queue and cron jobs.
@@ -16,12 +16,11 @@
 /// import web.peer;
 ///
 /// test "a single-node cluster starts, elects itself and serves transactions" {
-///     mut node.Node n;
 ///     mut peer.PeerAddr[1] nobody;     // a single-node cluster has no peers
-///     node.start(&mut n, ctx.allocator, node.NodeOptions {
+///     mut node.Node* n = node.Node.create(ctx.allocator, node.NodeOptions {
 ///         node_id: 1, peers: nobody[0..0], peer_listen: net.socket_addr(net.localhost_v4(), 0), data_dir: "",
 ///     }).unwrap();
-///     defer n.stop();
+///     defer n.destroy();
 ///     bool led = n.wait_for_leader(3000);
 ///     assert(led);
 /// }
@@ -33,6 +32,7 @@ import std.collections.list.List;
 import std.core.*;
 import std.fmt;
 import std.fs;
+import std.mem;
 import std.mem.Allocator;
 import std.net;
 import std.string as str;
@@ -67,9 +67,10 @@ pub struct NodeOptions {
 pub enum NodeError {
     Storage,
     Bind,
+    OutOfMemory,
 }
 
-/// A running node. Do not move or copy it after `start`.
+/// A running node, created by `Node.create`. It is never moved or copied.
 pub struct Node {
     pub kv_store.PersistentRaftKv rkv;
     pub peer.PeerNet pnet;
@@ -87,8 +88,18 @@ pub struct Node {
     mut Allocator alloc;
 }
 
-/// Starts the node in place (see the module docs about keeping `self` where it is).
-pub Status<NodeError> start(mut Node* self, mut Allocator alloc, NodeOptions opts) {
+/// Allocates a node with `alloc` and starts it. Release it with `destroy`.
+pub Result<mut Node*, NodeError> Node.create(mut Allocator alloc, NodeOptions opts) {
+    mut Node* n = mem.create<Node>(alloc) catch return err(NodeError.OutOfMemory);
+    start(n, alloc, opts) catch (e) {
+        mem.destroy<Node>(alloc, n);
+        return err(e);
+    };
+    return ok(n);
+}
+
+/// Starts the zeroed node `self` in place.
+Status<NodeError> start(mut Node* self, mut Allocator alloc, NodeOptions opts) {
     self.alloc = alloc;
     self.node_id = opts.node_id;
     self.cluster_size = (opts.peers.len + 1) as u32;
@@ -159,7 +170,13 @@ pub bool is_leader(Node* self) {
 }
 
 /// Releases every resource.
-pub void stop(mut Node* self) {
+/// Stops the node and frees it; `self` is invalid afterwards.
+pub void destroy(mut Node* self) {
+    self.stop();
+    mem.destroy<Node>(self.alloc, self);
+}
+
+void stop(mut Node* self) {
     self.shards.close();
     self.sessions.destroy();
     self.streams.destroy();
@@ -174,12 +191,11 @@ pub void stop(mut Node* self) {
 // ----- tests -----
 
 test "a node serves c.tx writes that commit through Raft" {
-    mut Node n;
     mut peer.PeerAddr[1] nobody;
-    start(&mut n, ctx.allocator, NodeOptions {
+    mut Node* n = Node.create(ctx.allocator, NodeOptions {
         node_id: 1, peers: nobody[0..0], peer_listen: net.socket_addr(net.localhost_v4(), 0), data_dir: "",
     }).unwrap();
-    defer n.stop();
+    defer n.destroy();
     bool led = n.wait_for_leader(3000);
     assert(led);
     assert(n.is_leader());
