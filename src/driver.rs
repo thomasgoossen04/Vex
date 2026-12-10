@@ -444,6 +444,9 @@ fn load_program(
     diags: &mut Diagnostics,
 ) -> Option<Loaded> {
     let mut kinded: Vec<(ModuleId, Kind)> = Vec::new();
+    // Modules with a kind keyword, attached in one batch whenever the import queue drains (so their emitters
+    // build in parallel), with whether their imports are scanned (the inserted prelude import then is too).
+    let mut pending_kinds: Vec<(ModuleId, bool)> = Vec::new();
     let root_dir = entry.parent().map(Path::to_path_buf).unwrap_or_default();
     let mut cfg = Cfg::new(cfg_env(config, toolchain));
     let Some(text) = read(entry) else {
@@ -452,9 +455,6 @@ fn load_program(
         return None;
     };
     let (entry_file, entry_id) = parse_file_with_id(entry, text, sources, ast, diags)?;
-    if let Some(k) = module_kinds::attach_kind(ast, entry_id, kinds, diags) {
-        kinded.push((entry_id, k));
-    }
     let mut module_by_path: HashMap<String, ModuleId> = HashMap::new();
     let mut module_files: HashMap<ModuleId, (FileId, PathBuf)> = HashMap::new();
     // Modules whose module guard failed, by dotted name, with the guard's span.
@@ -465,7 +465,10 @@ fn load_program(
         let g = ast.module(entry_id).guard.map(|g| ast.expr(g).span).unwrap_or_default();
         diags.push(module_unavailable(&ast.module(entry_id).dotted(), g, None));
     }
-    let mut queue = vec![entry_id];
+    let mut queue: Vec<(ModuleId, Option<DeclId>)> = vec![(entry_id, None)];
+    if ast.module(entry_id).kind.is_some() {
+        pending_kinds.push((entry_id, true));
+    }
 
     for extra_path in &config.extra_roots {
         if lsp && extra_path == entry {
@@ -479,27 +482,48 @@ fn load_program(
             continue;
         };
         let Some((efid, eid)) = parse_file_with_id(extra_path, etext, sources, ast, diags) else { continue };
-        if let Some(k) = module_kinds::attach_kind(ast, eid, kinds, diags) {
-            kinded.push((eid, k));
-        }
         let edotted = ast.module(eid).dotted();
         module_files.insert(eid, (efid, extra_path.clone()));
+        let mut scanned = false;
         if let std::collections::hash_map::Entry::Vacant(v) = module_by_path.entry(edotted.clone()) {
             v.insert(eid);
             if cfg.filter_module(ast, eid, diags) {
-                queue.push(eid);
+                queue.push((eid, None));
+                scanned = true;
             } else {
                 // Root files excluded by their module guard are skipped silently.
                 guarded_out.insert(edotted, ast.module(eid).guard.map(|g| ast.expr(g).span).unwrap_or_default());
             }
         }
+        if ast.module(eid).kind.is_some() {
+            pending_kinds.push((eid, scanned));
+        }
     }
 
-    while let Some(m) = queue.pop() {
+    loop {
+        // `only`: scan just this decl (a prelude import added after the module's imports were scanned).
+        let Some((m, only)) = queue.pop() else {
+            if pending_kinds.is_empty() {
+                break;
+            }
+            let batch = std::mem::take(&mut pending_kinds);
+            let names: Vec<String> = batch.iter().filter_map(|(m, _)| ast.module(*m).kind.as_ref().map(|k| k.name.clone())).collect();
+            kinds.prefetch(&names);
+            for (m, scanned) in batch {
+                if let Some((k, prelude)) = module_kinds::attach_kind(ast, m, kinds, diags) {
+                    kinded.push((m, k));
+                    if scanned && let Some(d) = prelude {
+                        queue.push((m, Some(d)));
+                    }
+                }
+            }
+            continue;
+        };
         let imports: Vec<(Vec<String>, bool, Span)> = ast
             .module(m)
             .decls
             .iter()
+            .filter(|d| only.is_none_or(|o| o == **d))
             .filter_map(|d| match &ast.decl(*d).kind {
                 DeclKind::Import { path, glob, .. } => {
                     let end_span = glob.unwrap_or_else(|| path.last().unwrap().span);
@@ -542,9 +566,6 @@ fn load_program(
                 continue;
             };
             let Some((fid, id)) = parse_file_with_id(&file, text, sources, ast, diags) else { continue };
-            if let Some(k) = module_kinds::attach_kind(ast, id, kinds, diags) {
-                kinded.push((id, k));
-            }
             let declared = ast.module(id).dotted();
             if declared != dotted {
                 let mspan = ast.module(id).path[0].span.to(ast.module(id).path.last().unwrap().span);
@@ -555,12 +576,16 @@ fn load_program(
             }
             module_by_path.insert(dotted.clone(), id);
             module_files.insert(id, (fid, file));
-            if cfg.filter_module(ast, id, diags) {
-                queue.push(id);
+            let scanned = cfg.filter_module(ast, id, diags);
+            if scanned {
+                queue.push((id, None));
             } else {
                 let g = ast.module(id).guard.map(|g| ast.expr(g).span).unwrap_or_default();
                 diags.push(module_unavailable(&dotted, g, Some(span)));
                 guarded_out.insert(dotted, g);
+            }
+            if ast.module(id).kind.is_some() {
+                pending_kinds.push((id, scanned));
             }
         }
     }

@@ -4,7 +4,7 @@
 //! diagnostics, extra files and C symbol renames. The std kinds live in `std/emitters/<kind>/main.vx`;
 //! projects add their own through `CompileConfig::module_kinds` (`vmm.toml [module_kinds]`).
 
-use crate::ast::{AstPool, DeclKind, Ident, ModuleId};
+use crate::ast::{AstPool, DeclId, DeclKind, Ident, ModuleId};
 use crate::binder::{Res, Sema};
 use crate::diagnostics::{Diagnostic, Diagnostics};
 use crate::driver::{self, CompileConfig};
@@ -194,6 +194,32 @@ impl KindRegistry {
         self.resolved.insert(name.to_string(), r.clone());
         r
     }
+
+    /// Builds the emitters of the known kinds among `names` that are neither resolved nor memoized yet, in
+    /// parallel, so the following `resolve` calls are memo hits. A cold build is mostly the C compile of the
+    /// emitter, so projects using several kinds (e.g. `gpu` and `ui_shader`) pay for one build, not each.
+    pub fn prefetch(&mut self, names: &[String]) {
+        let tag = self.toolchain.as_ref().map(|t| t.cache_tag()).unwrap_or_default();
+        let mut todo: Vec<(String, PathBuf)> = Vec::new();
+        {
+            let memo = memo().lock().unwrap();
+            for name in names {
+                let Some(main) = self.sources.get(name) else { continue };
+                if self.resolved.contains_key(name) || memo.contains_key(&(main.clone(), tag.clone())) || todo.iter().any(|(_, m)| m == main) {
+                    continue;
+                }
+                todo.push((name.clone(), main.clone()));
+            }
+        }
+        if todo.len() < 2 {
+            return;
+        }
+        let built = driver::parallel_map(&todo, |(name, main)| build_kind(name, main, self.toolchain.as_ref(), &self.progress));
+        let mut memo = memo().lock().unwrap();
+        for ((_, main), k) in todo.into_iter().zip(built) {
+            memo.entry((main, tag.clone())).or_insert(k);
+        }
+    }
 }
 
 /// The entry file of a project emitter: a `.vx` file, or a package directory (`src/main.vx` or `main.vx`).
@@ -238,7 +264,10 @@ fn build_kind(name: &str, main: &Path, tc: Option<&Toolchain>, progress: &Progre
         let mut include_dirs = vec![main.parent().unwrap_or(Path::new(".")).to_path_buf()];
         include_dirs.extend(out.package_roots.iter().cloned());
         let tmp = tc.exe_name(&dir.join(format!("emitter-{unique}")));
-        let job = CcJob { c_file: &c_file, exe: &tmp, release: true, include_dirs, lib_dirs: Vec::new(), libs: Vec::new(), cflags: Vec::new(), cpp_shim: None, progress: Progress::silent() };
+        // `-O0` (after the release flags, so it wins): emitters run on small IR in milliseconds, while `-O2`
+        // made the cold compile of a large emitter (the ~1 MB of C of `gpu`) ~5x slower (~2.9 s vs ~0.6 s).
+        let cflags = vec!["-O0".to_string()];
+        let job = CcJob { c_file: &c_file, exe: &tmp, release: true, include_dirs, lib_dirs: Vec::new(), libs: Vec::new(), cflags, cpp_shim: None, progress: Progress::silent() };
         tc.compile(&job).map_err(|e| format!("cannot build the emitter of module kind `{name}`: {e}"))?;
         let _ = std::fs::remove_file(&c_file);
         let _ = std::fs::remove_file(tmp.with_extension("pdb"));
@@ -292,8 +321,9 @@ pub fn run_emitter(kind: &Kind, ir: &str) -> Result<EmitterOutput, String> {
 }
 
 /// After parsing module `m`: resolves its kind keyword (E0950 unknown, E0951 emitter build failure) and adds
-/// the kind's prelude import unless the module already has it. Returns the resolved kind.
-pub fn attach_kind(ast: &mut AstPool, m: ModuleId, kinds: &mut KindRegistry, diags: &mut Diagnostics) -> Option<Kind> {
+/// the kind's prelude import unless the module already has it. Returns the resolved kind and the inserted
+/// prelude import, if any.
+pub fn attach_kind(ast: &mut AstPool, m: ModuleId, kinds: &mut KindRegistry, diags: &mut Diagnostics) -> Option<(Kind, Option<DeclId>)> {
     let kw = ast.module(m).kind.clone()?;
     if !kinds.is_known(&kw.name) {
         let names = kinds.names().iter().map(|n| format!("`{n}`")).collect::<Vec<_>>().join(", ");
@@ -310,6 +340,7 @@ pub fn attach_kind(ast: &mut AstPool, m: ModuleId, kinds: &mut KindRegistry, dia
             return None;
         }
     };
+    let mut inserted = None;
     if let Some(prelude) = &kind.info.prelude {
         let (base, alias_name) = match prelude.split_once(" as ") {
             Some((b, a)) => (b.trim(), Some(a.trim())),
@@ -334,9 +365,10 @@ pub fn attach_kind(ast: &mut AstPool, m: ModuleId, kinds: &mut KindRegistry, dia
             let decl = crate::ast::Decl { kind: DeclKind::Import { path, glob: glob.then_some(kw.span), alias }, is_pub: false, attrs: Vec::new(), doc: None };
             let id = ast.add_decl(decl);
             ast.modules[m.idx()].decls.insert(0, id);
+            inserted = Some(id);
         }
     }
-    Some(kind)
+    Some((kind, inserted))
 }
 
 /// Options for `module_kinds::apply`.

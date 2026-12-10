@@ -7,9 +7,12 @@ Files: `src/module_kinds.rs` (registry, emitter build cache, protocol, `attach_k
 
 ## Flow
 1. Parser: `Ident` before `module` -> `Module::kind`.
-2. `driver::load_program` calls `module_kinds::attach_kind` right after parsing each module (before its imports are
-   scanned): resolves the keyword via `KindRegistry` (E0950 unknown, E0951 build failure) and inserts the kind's
-   prelude `Import` decl at the front of the module (skipped if already imported).
+2. `driver::load_program` queues each parsed module with a kind keyword in `pending_kinds`; whenever the import
+   queue drains it calls `KindRegistry::prefetch` on the batch (builds all missing emitters in parallel via
+   `parallel_map`), then `module_kinds::attach_kind` per module: resolves the keyword (E0950 unknown, E0951 build
+   failure) and inserts the kind's prelude `Import` decl at the front of the module (skipped if already imported).
+   The inserted import is queued on its own (`(module, Some(decl))`), as the module's other imports were already
+   scanned.
 3. `driver::load_with_kinds`: if a used kind declares `defines` the config lacks (gc -> `VEX_GC`), the whole program
    is reloaded with them (fresh SourceMap/AstPool/Diagnostics) so `@if(define(..))` sees them in every module.
 4. After `analyzer::analyze`, `module_kinds::apply`: `subset::check` per module, `ReplaceC` -> `Sema::replaced_modules`
@@ -21,6 +24,9 @@ Files: `src/module_kinds.rs` (registry, emitter build cache, protocol, `attach_k
 ## Emitter builds
 - An emitter is compiled with `CompileConfig { no_kinds: true, release: true }` using the config's toolchain when
   native, else `Toolchain::detect_default()` (always a host binary, also when cross-compiling the program).
+  Its C is compiled at `-O0` (a `cflags` override): the `gpu` emitter is ~1 MB of C, ~2.9 s at `-O2` vs ~0.6 s at
+  `-O0`, while running an emitter takes milliseconds either way. Cold `ui_docs` builds (`gpu` + `ui_shader`)
+  went from ~5.8 s of emitter builds to ~0.65 s (parallel + `-O0`).
 - Cache: `$VEX_HOME/cache/emitters/<kind>-<fnv(C code + toolchain tag + vex version)>/emitter` + `describe.txt`.
   Temp files use pid + atomic counter and are renamed into place (parallel tests share one pid!).
 - Per-process memo keyed by (entry file, toolchain tag): an edited project emitter is only picked up by a new
