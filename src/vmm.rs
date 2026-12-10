@@ -4,7 +4,7 @@
 use crate::driver::{self, CompileConfig, Output};
 use crate::embed::EmbedPaths;
 use crate::progress::Progress;
-use crate::toolchain::{CcJob, CppShimJob, IncrementalJob, Toolchain, update_compile_commands};
+use crate::toolchain::{CcJob, CppShimJob, IncrementalJob, Optimize, Toolchain, update_compile_commands};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::io::IsTerminal;
@@ -35,6 +35,23 @@ pub struct Manifest {
     /// `[[runtime_libs]]`: shared libraries the program loads at runtime, copied next to built executables.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub runtime_libs: Vec<RuntimeLib>,
+    /// `[release]`: release build settings (only the root package's apply).
+    #[serde(default, skip_serializing_if = "ReleaseConfig::is_empty")]
+    pub release: ReleaseConfig,
+}
+
+/// `[release]` table in `vmm.toml`.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ReleaseConfig {
+    /// What release builds optimize for: `balanced` (default), `speed`, `size` or `build_time`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub optimize: Option<Optimize>,
+}
+
+impl ReleaseConfig {
+    pub fn is_empty(&self) -> bool {
+        self.optimize.is_none()
+    }
 }
 
 /// `[compute]` table in `vmm.toml`.
@@ -243,6 +260,8 @@ pub struct ResolvedProject {
     pub module_kinds: Vec<(String, PathBuf)>,
     /// `[[runtime_libs]]` of the package, its dependencies and bundled packages: `(lib, manifest dir, package)`.
     pub runtime_libs: Vec<(RuntimeLib, PathBuf, String)>,
+    /// What release builds optimize for: the root manifest's `[release] optimize`, overridden by `--optimize`.
+    pub optimize: Optimize,
     /// CLI progress/timing reporter (default: silent no-op).
     pub progress: Progress,
 }
@@ -251,7 +270,7 @@ pub struct ResolvedProject {
 /// was rebuilt, and recompiled/total units for incremental builds.
 #[derive(Clone, Debug)]
 pub struct BuildArtifact {
-    /// The generated C: one `.c` file, or (incremental debug builds) the directory holding the header and units.
+    /// The generated C: one `.c` file, or (split debug and release builds) the directory holding the header and units.
     pub c_file: PathBuf,
     pub exe_file: PathBuf,
     /// Nothing was compiled or linked.
@@ -591,6 +610,7 @@ fn write_scaffold(dir: &Path, pkg_name: &str, is_lib: bool) -> Result<(), String
         module_kinds: BTreeMap::new(),
         features: BTreeMap::new(),
         runtime_libs: Vec::new(),
+        release: ReleaseConfig::default(),
         compute: ComputeConfig::default(),
     };
     std::fs::write(dir.join("vmm.toml"), manifest.to_toml_string()).map_err(|e| e.to_string())?;
@@ -799,6 +819,7 @@ impl DepResolver<'_> {
                     features: BTreeMap::new(),
                     compute: ComputeConfig::default(),
                     runtime_libs: Vec::new(),
+                    release: ReleaseConfig::default(),
                 }
             };
 
@@ -984,8 +1005,10 @@ fn resolve_project_inner(project_root: &Path, force_update: bool, cache_base: &P
         defines.push(("COMPUTE_BACKEND".to_string(), backend.clone()));
     }
 
+    let optimize = manifest.release.optimize.unwrap_or_default();
     let mut proj = ResolvedProject {
         root: project_root.to_path_buf(),
+        optimize,
         manifest,
         entry_file,
         is_lib,
@@ -1623,8 +1646,8 @@ fn compile_c_sources(
 /// Builds the executable (or test runner) of `proj`; `build_project` adds runtime-library bundling.
 fn build_executable(proj: &ResolvedProject, tc: &Toolchain, release: bool, test_mode: bool) -> Result<BuildArtifact, String> {
     let tc = tc.clone();
-    if !release && !test_mode {
-        return build_incremental(proj, &tc);
+    if !test_mode && (!release || !proj.optimize.unity()) {
+        return build_incremental(proj, &tc, release);
     }
     let out = check_project_with(proj, test_mode, release, EmbedPaths::Absolute)?;
     let c_code = out.c_code.clone().unwrap();
@@ -1641,12 +1664,7 @@ fn build_executable(proj: &ResolvedProject, tc: &Toolchain, release: bool, test_
     };
     let exe_file = tc.exe_name(&profile_dir.join(&bin_name));
     let c_file = profile_dir.join(format!("{bin_name}.c"));
-    let hash_file = cache_dir.join(format!(
-        "{}-{}-{}.hash",
-        tc.target_name(),
-        if release { "release" } else { "debug" },
-        bin_name
-    ));
+    let hash_file = unity_hash_file(proj, &tc, release, &bin_name);
 
     let mut include_dirs = vec![proj.entry_file.parent().unwrap_or(Path::new(".")).to_path_buf()];
     include_dirs.extend(out.package_roots.iter().cloned());
@@ -1675,6 +1693,10 @@ fn build_executable(proj: &ResolvedProject, tc: &Toolchain, release: bool, test_
 
     std::fs::write(&c_file, &c_code).map_err(|e| format!("cannot write `{}`: {e}", c_file.display()))?;
     write_compile_commands(proj, &tc, std::slice::from_ref(&c_file), release, &include_dirs)?;
+    // A split build of this profile links the same executable: its link stamp no longer describes it.
+    if !test_mode {
+        let _ = std::fs::remove_file(profile_dir.join("build/link.stamp"));
+    }
 
     let mut lib_dirs = proj.c_config.lib_dirs.clone();
     if let Some(dir) = c_sources.lib_dir
@@ -1704,6 +1726,8 @@ fn build_executable(proj: &ResolvedProject, tc: &Toolchain, release: bool, test_
         include_dirs: &proj.cpp_config.include_dirs,
         cxxflags: &proj.cpp_config.cxxflags,
     });
+    let mut cflags = if release && !test_mode { tc.release_flags(proj.optimize).0 } else { Vec::new() };
+    cflags.extend(proj.c_config.cflags.iter().cloned());
     tc.compile(&CcJob {
         c_file: &c_file,
         exe: &exe_file,
@@ -1711,7 +1735,7 @@ fn build_executable(proj: &ResolvedProject, tc: &Toolchain, release: bool, test_
         include_dirs,
         lib_dirs,
         libs,
-        cflags: proj.c_config.cflags.clone(),
+        cflags,
         cpp_shim,
         progress: proj.progress.clone(),
     })?;
@@ -1722,6 +1746,11 @@ fn build_executable(proj: &ResolvedProject, tc: &Toolchain, release: bool, test_
         cached: false,
         units: None,
     })
+}
+
+/// The fingerprint file of a single-unit build of `bin_name` (`compute_build_fingerprint`).
+fn unity_hash_file(proj: &ResolvedProject, tc: &Toolchain, release: bool, bin_name: &str) -> PathBuf {
+    proj.root.join("target/cache").join(format!("{}-{}-{bin_name}.hash", tc.target_name(), if release { "release" } else { "debug" }))
 }
 
 /// A library package: `src/lib.vx` and no `src/main.vx` binary target.
@@ -1805,13 +1834,15 @@ fn embed_fingerprint(out: &Output) -> String {
     s
 }
 
-/// Debug build of the binary: one C file per module in `target/<profile>/build/`, objects cached in
-/// `build/obj/` and only stale units recompiled (`Toolchain::build_incremental`).
-fn build_incremental(proj: &ResolvedProject, tc: &Toolchain) -> Result<BuildArtifact, String> {
-    let profile_dir = profile_dir(proj, Some(tc), false);
+/// Debug build, or release build not optimized for `speed`, of the binary: one C file per module in
+/// `target/<profile>/build/`, objects cached in `build/obj/` and only stale units recompiled
+/// (`Toolchain::build_incremental`).
+fn build_incremental(proj: &ResolvedProject, tc: &Toolchain, release: bool) -> Result<BuildArtifact, String> {
+    let profile_dir = profile_dir(proj, Some(tc), release);
     let build_dir = profile_dir.join("build");
     let header = format!("{}.h", proj.manifest.package.name);
-    let cfg = make_compile_config(proj, false);
+    let mut cfg = make_compile_config(proj, false);
+    cfg.release = release;
     let (out, split) = driver::compile_project_split(&proj.entry_file, &|p| std::fs::read_to_string(p).ok(), &cfg, &header);
     if !out.diags.list.is_empty() {
         proj.progress.clear();
@@ -1827,7 +1858,7 @@ fn build_incremental(proj: &ResolvedProject, tc: &Toolchain) -> Result<BuildArti
     include_dirs.extend(proj.c_config.include_dirs.iter().cloned());
     let uses_std_tls = split.header.contains("vx_tls.h")
         || split.units.iter().any(|(_, code)| code.contains("vx_tls.h"));
-    let c_sources = compile_c_sources(proj, tc, false, &include_dirs, uses_std_tls)?;
+    let c_sources = compile_c_sources(proj, tc, release, &include_dirs, uses_std_tls)?;
     if c_sources.rebuilt {
         let _ = std::fs::remove_file(build_dir.join("link.stamp"));
     }
@@ -1859,6 +1890,9 @@ fn build_incremental(proj: &ResolvedProject, tc: &Toolchain) -> Result<BuildArti
         include_dirs: &proj.cpp_config.include_dirs,
         cxxflags: &proj.cpp_config.cxxflags,
     });
+    let (opt_cflags, link_flags) = if release { tc.release_flags(proj.optimize) } else { Default::default() };
+    // A single-unit build of this profile wrote the same executable: its fingerprint no longer describes it.
+    let _ = std::fs::remove_file(unity_hash_file(proj, tc, release, &proj.manifest.package.name));
     let stats = tc.build_incremental(&IncrementalJob {
         dir: &build_dir,
         header_name: &header,
@@ -1866,11 +1900,12 @@ fn build_incremental(proj: &ResolvedProject, tc: &Toolchain) -> Result<BuildArti
         units: &split.units,
         unit_keys: &[("vx_data".to_string(), embed_fingerprint(&out))],
         exe: &exe_file,
-        release: false,
+        release,
         include_dirs: include_dirs.clone(),
         lib_dirs,
         libs,
-        cflags: proj.c_config.cflags.clone(),
+        cflags: [opt_cflags, proj.c_config.cflags.clone()].concat(),
+        link_flags,
         cpp_shim,
         progress: proj.progress.clone(),
     })?;
@@ -1878,7 +1913,7 @@ fn build_incremental(proj: &ResolvedProject, tc: &Toolchain) -> Result<BuildArti
     let mut cc_includes = vec![build_dir.clone()];
     cc_includes.extend(include_dirs);
     let unit_files: Vec<PathBuf> = split.units.iter().map(|(name, _)| build_dir.join(format!("{name}.c"))).collect();
-    write_compile_commands(proj, tc, &unit_files, false, &cc_includes)?;
+    write_compile_commands(proj, tc, &unit_files, release, &cc_includes)?;
     Ok(BuildArtifact {
         c_file: build_dir,
         exe_file,
@@ -2269,7 +2304,7 @@ c_sources = ["c_src/a.c", "c_src/b.c"]
         let dbg2 = build_project(&proj, false, false).unwrap();
         assert!(dbg2.cached, "second debug build should be cached");
 
-        // Release (single-TU) build
+        // Release build (split units, `balanced`)
         let rel1 = build_project(&proj, true, false).unwrap();
         let out = Command::new(&rel1.exe_file).output().unwrap();
         assert!(out.status.success(), "release exe failed: {}", String::from_utf8_lossy(&out.stderr));
@@ -2278,5 +2313,40 @@ c_sources = ["c_src/a.c", "c_src/b.c"]
         assert!(rel2.cached, "second release build should be cached");
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Every `[release] optimize` mode builds a working program; `speed` is one unit, the others split; switching
+    /// modes rebuilds the executable (both builds write the same file) and an unchanged mode stays cached.
+    #[test]
+    fn release_optimize_modes_build_split_or_unity() {
+        let root = unique_temp_dir("release-optimize");
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("vmm.toml"), "[package]\nname = \"opt_demo\"\nversion = \"0.1.0\"\n\n[release]\noptimize = \"size\"\n").unwrap();
+        std::fs::write(root.join("src/util.vx"), "module util;\npub int twice(int x) { return x * 2; }\nint unused() { return 7; }\n").unwrap();
+        std::fs::write(root.join("src/main.vx"), "module main;\nimport std.fmt;\nimport util;\nint main() {\n    fmt.println(\"{}\", [fmt.i(util.twice(21) as i64)]);\n    return 0;\n}\n").unwrap();
+        let mut proj = resolve_project(&root, false).unwrap();
+        assert_eq!(proj.optimize, Optimize::Size, "`[release] optimize` is read from vmm.toml");
+        let run = |art: &BuildArtifact| String::from_utf8_lossy(&Command::new(&art.exe_file).output().unwrap().stdout).trim().to_string();
+        for (opt, _) in Optimize::ALL {
+            proj.optimize = opt;
+            let art = build_project(&proj, true, false).unwrap_or_else(|e| panic!("{opt:?}: {e}"));
+            assert!(!art.cached, "{opt:?}: switching modes rebuilds");
+            assert_eq!(art.units.is_none(), opt.unity(), "{opt:?}: only `speed` is one unit");
+            assert_eq!(run(&art), "42", "{opt:?}");
+            assert!(build_project(&proj, true, false).unwrap().cached, "{opt:?}: an unchanged build is cached");
+        }
+        // Release units are tree shaken like unity builds.
+        let util_c = std::fs::read_to_string(root.join("target/release/build/util.c")).unwrap();
+        assert!(util_c.contains("twice") && !util_c.contains("unused"), "{util_c}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn optimize_modes_parse() {
+        for (opt, name) in Optimize::ALL {
+            assert_eq!(Optimize::parse(name), Ok(opt));
+            assert_eq!(opt.as_str(), name);
+        }
+        assert!(Optimize::parse("fast").unwrap_err().contains("`build_time`"));
     }
 }

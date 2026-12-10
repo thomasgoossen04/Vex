@@ -2352,24 +2352,13 @@ impl<'a> Binder<'a> {
         self.stmt(body);
         self.no_try = saved_no_try;
         self.scopes.clear();
-        if info.ret != TypePool::VOID && info.ret != TypePool::ERROR && !info.is_main && !self.always_returns(body) {
+        if info.ret != TypePool::VOID && info.ret != TypePool::ERROR && !info.is_main && !self.ast.always_returns(body) {
             let close = self.ast.stmt(body).span;
             let close = Span { start: close.end.saturating_sub(1), ..close };
             self.err(
                 Diagnostic::error("E0318", format!("function `{}` may reach its end without returning a value", name.name), close, "control can reach the end here")
                     .with_label(name.span, format!("declared to return `{}`", self.tn(info.ret))),
             );
-        }
-    }
-
-    fn always_returns(&self, s: StmtId) -> bool {
-        match &self.ast.stmt(s).kind {
-            StmtKind::Return(_) | StmtKind::Panic(_) => true,
-            StmtKind::Block(stmts) => stmts.iter().any(|s| self.always_returns(*s)),
-            StmtKind::If { then, els: Some(els), .. } => self.always_returns(*then) && self.always_returns(*els),
-            StmtKind::While { cond, body } => matches!(self.ast.expr(*cond).kind, ExprKind::Bool(true)) && !self.contains_break(*body),
-            StmtKind::Match { arms, .. } => !arms.is_empty() && arms.iter().all(|a| self.always_returns(a.body)),
-            _ => false,
         }
     }
 
@@ -2427,17 +2416,6 @@ impl<'a> Binder<'a> {
             }
         } else {
             self.coerce(value, tt);
-        }
-    }
-
-    fn contains_break(&self, s: StmtId) -> bool {
-        match &self.ast.stmt(s).kind {
-            StmtKind::Break => true,
-            StmtKind::Block(stmts) => stmts.iter().any(|s| self.contains_break(*s)),
-            StmtKind::If { then, els, .. } => self.contains_break(*then) || els.is_some_and(|e| self.contains_break(e)),
-            StmtKind::Match { arms, .. } => arms.iter().any(|a| self.contains_break(a.body)),
-            StmtKind::Defer(inner) | StmtKind::ErrDefer(inner) => self.contains_break(*inner),
-            _ => false,
         }
     }
 

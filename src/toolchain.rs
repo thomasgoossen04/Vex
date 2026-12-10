@@ -3,13 +3,13 @@
 //!
 //! `zig cc` is preferred: it is clang + lld with bundled libc for every target, so it needs nothing
 //! from the system and cross-compiles out of the box. System `clang` / `gcc` are fallbacks for
-//! native builds (gcc cannot import C headers).
+//! native builds (with gcc, C headers are parsed by clang or zig: gcc has no AST dump).
 
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 
 /// Zig release that `vex toolchain install` downloads.
 pub const ZIG_VERSION: &str = "0.17.1";
@@ -40,6 +40,43 @@ const PRESETS: &[(&str, Option<&str>, &str, &str)] = &[
     ("macos-x64", Some("x86_64"), "macos", "Intel macOS (system libraries need an SDK)"),
     ("wasm", Some("wasm32"), "wasi-musl", "WebAssembly (WASI reactor, .wasm)"),
 ];
+
+/// What a release build optimizes for (`[release] optimize` in `vmm.toml`, `--optimize`). Every mode but
+/// `Speed` compiles one C file per module in parallel (cached per unit like debug builds).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Optimize {
+    /// `-O2` units plus ThinLTO when the toolchain supports it: close to `Speed` at a fraction of the build time.
+    #[default]
+    Balanced,
+    /// One translation unit at `-O3`: the most cross-module optimization, the slowest build.
+    Speed,
+    /// `-Os` units plus ThinLTO, unused functions and data dropped by the linker.
+    Size,
+    /// `-O1` units, no LTO: the fastest optimized build (a relink after an edit only recompiles changed units).
+    BuildTime,
+}
+
+impl Optimize {
+    /// Every mode with its `vmm.toml` / CLI spelling.
+    pub const ALL: [(Optimize, &'static str); 4] = [(Optimize::Balanced, "balanced"), (Optimize::Speed, "speed"), (Optimize::Size, "size"), (Optimize::BuildTime, "build_time")];
+
+    pub fn as_str(self) -> &'static str {
+        Self::ALL.iter().find(|(o, _)| *o == self).map(|(_, n)| *n).unwrap()
+    }
+
+    pub fn parse(s: &str) -> Result<Optimize, String> {
+        Self::ALL.iter().find(|(_, n)| *n == s).map(|(o, _)| *o).ok_or_else(|| {
+            let names = Self::ALL.iter().map(|(_, n)| format!("`{n}`")).collect::<Vec<_>>().join(", ");
+            format!("unknown optimize mode `{s}` (expected one of {names})")
+        })
+    }
+
+    /// Whether release builds compile the whole program as one translation unit.
+    pub fn unity(self) -> bool {
+        self == Optimize::Speed
+    }
+}
 
 /// Kind of C compiler driving builds and header import.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -100,6 +137,8 @@ pub struct IncrementalJob<'a> {
     pub lib_dirs: Vec<PathBuf>,
     pub libs: Vec<String>,
     pub cflags: Vec<String>,
+    /// Extra flags of the link step (e.g. LTO and the optimization level it codegens at, `--gc-sections`).
+    pub link_flags: Vec<String>,
     pub cpp_shim: Option<CppShimJob<'a>>,
     pub progress: Progress,
 }
@@ -322,6 +361,92 @@ impl Toolchain {
             CcKind::Gcc => "gcc",
         };
         format!("{name} ({}) -> {}", self.program.display(), self.target_name())
+    }
+
+    /// `(compile flags, link flags)` a release build adds for `opt`, after the `-O2 -DNDEBUG` of every release
+    /// build (so a later `-O` wins) and before the user's `cflags`.
+    pub fn release_flags(&self, opt: Optimize) -> (Vec<String>, Vec<String>) {
+        let level = match opt {
+            Optimize::Balanced => "-O2",
+            Optimize::Speed => "-O3",
+            Optimize::Size => "-Os",
+            Optimize::BuildTime => "-O1",
+        };
+        let mut cflags = vec![level.to_string()];
+        let mut link = Vec::new();
+        if opt == Optimize::Size {
+            cflags.extend(["-ffunction-sections".to_string(), "-fdata-sections".to_string()]);
+            link.push(if self.target_arch_os().1 == "macos" { "-Wl,-dead_strip" } else { "-Wl,--gc-sections" }.to_string());
+        }
+        if matches!(opt, Optimize::Balanced | Optimize::Size)
+            && let Some(lto) = self.lto_flag()
+        {
+            cflags.push(lto.to_string());
+            // LTO generates code at link time, at the link command's optimization level.
+            link.extend([level.to_string(), lto.to_string()]);
+        }
+        (cflags, link)
+    }
+
+    /// The link-time optimization flag (`-flto=thin`, gcc `-flto=auto`) when this toolchain can link LTO
+    /// objects for its target, found by building a two-file probe once per toolchain (cached in
+    /// `$VEX_HOME/cache/probes/`). zig cannot for Windows and macOS targets; system clang may lack an LTO linker.
+    fn lto_flag(&self) -> Option<&'static str> {
+        let flag = if self.kind == CcKind::Gcc { "-flto=auto" } else { "-flto=thin" };
+        static MEMO: OnceLock<Mutex<HashMap<String, bool>>> = OnceLock::new();
+        let memo = MEMO.get_or_init(|| Mutex::new(HashMap::new()));
+        let stamp = std::fs::metadata(&self.program).and_then(|m| m.modified()).ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs()).unwrap_or(0);
+        let key = format!("{}|{stamp}", self.cache_tag());
+        if let Some(ok) = memo.lock().unwrap().get(&key) {
+            return ok.then_some(flag);
+        }
+        let dir = vex_home().join("cache/probes");
+        let file = dir.join(format!("lto-{:016x}", crate::vmm::fnv1a_64(key.as_bytes())));
+        let ok = match std::fs::read_to_string(&file).as_deref() {
+            Ok("1") => true,
+            Ok("0") => false,
+            _ => {
+                let ok = self.probe_lto(&dir, flag);
+                let _ = std::fs::create_dir_all(&dir);
+                let tmp = file.with_extension(format!("tmp{}", std::process::id()));
+                if std::fs::write(&tmp, if ok { "1" } else { "0" }).is_ok() {
+                    let _ = std::fs::rename(&tmp, &file);
+                }
+                ok
+            }
+        };
+        memo.lock().unwrap().insert(key, ok);
+        ok.then_some(flag)
+    }
+
+    /// Compiles two C files with `flag` and links them (a cross-unit call, `-lm` via `system_libs`).
+    fn probe_lto(&self, dir: &Path, flag: &str) -> bool {
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let work = dir.join(format!("lto-{}-{}", std::process::id(), SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
+        if std::fs::create_dir_all(&work).is_err() {
+            return false;
+        }
+        let files = [("a", "int vx_probe_f(int x);\nint main(void) { return vx_probe_f(0); }\n"), ("b", "int vx_probe_f(int x) { return x; }\n")];
+        let ok = files.iter().all(|(name, code)| {
+            let c = work.join(format!("{name}.c"));
+            std::fs::write(&c, code).is_ok() && {
+                let mut cmd = self.command();
+                cmd.args(["-std=c23", "-O2", flag, "-c"]).arg(&c).arg("-o").arg(work.join(format!("{name}.o")));
+                cmd.stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|s| s.success())
+            }
+        }) && {
+            let mut cmd = self.command();
+            cmd.args(["-O2", flag]).arg(work.join("a.o")).arg(work.join("b.o")).arg("-o").arg(self.exe_name(&work.join("probe")));
+            if self.is_wasm() {
+                cmd.arg("-mexec-model=reactor");
+            }
+            for l in self.system_libs() {
+                cmd.arg(format!("-l{l}"));
+            }
+            cmd.stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|s| s.success())
+        };
+        let _ = std::fs::remove_dir_all(&work);
+        ok
     }
 
     /// Stable string identifying compiler + target, for build and header caches.
@@ -781,7 +906,7 @@ impl Toolchain {
         }
 
         let mut link_key = Vec::new();
-        for part in objects.iter().map(|o| o.to_string_lossy().into_owned()).chain(job.lib_dirs.iter().map(|d| d.to_string_lossy().into_owned())).chain(job.libs.iter().cloned()).chain([self.cache_tag()]) {
+        for part in objects.iter().map(|o| o.to_string_lossy().into_owned()).chain(job.lib_dirs.iter().map(|d| d.to_string_lossy().into_owned())).chain(job.libs.iter().cloned()).chain(job.link_flags.iter().cloned()).chain([self.cache_tag()]) {
             link_key.extend_from_slice(part.as_bytes());
             link_key.push(0);
         }
@@ -801,6 +926,7 @@ impl Toolchain {
             if self.is_wasm() {
                 cmd.arg("-mexec-model=reactor");
             }
+            cmd.args(&job.link_flags);
             cmd.args(&objects).arg("-o").arg(job.exe);
             for d in &job.lib_dirs {
                 cmd.arg("-L").arg(crate::driver::clean_path(d.clone()));
@@ -824,11 +950,31 @@ impl Toolchain {
         Ok(IncrementalStats { compiled: stale.len() + cpp_compiled, units: job.units.len() + usize::from(job.cpp_shim.is_some()), linked: !linked })
     }
 
+    /// The toolchain that parses `@c_import` / `@cpp_import` headers for this one: itself, except for gcc,
+    /// which cannot dump a clang AST. gcc builds parse with `clang` on PATH (it reads the same system headers,
+    /// as gcc only builds natively), else zig; the generated C is still compiled and linked by gcc.
+    pub fn header_parser(&self) -> Result<Toolchain, String> {
+        if self.kind != CcKind::Gcc {
+            return Ok(self.clone());
+        }
+        static PARSER: OnceLock<Option<Toolchain>> = OnceLock::new();
+        PARSER
+            .get_or_init(|| {
+                let (kind, program) = match which("clang") {
+                    Some(c) => (CcKind::Clang, c),
+                    None => (CcKind::Zig, find_zig()?),
+                };
+                Some(Toolchain { kind, program, target: self.target.clone() })
+            })
+            .clone()
+            .ok_or_else(|| "gcc cannot parse C headers for `@c_import` (it has no clang AST dump), and neither `clang` nor zig was found to do it; install clang or run `vex toolchain install`".to_string())
+    }
+
     /// Runs clang's JSON AST dump (`-Xclang -ast-dump=json -fsyntax-only`) on `source` and returns
-    /// the JSON bytes. Requires zig or clang.
+    /// the JSON bytes, through [`Toolchain::header_parser`] for gcc.
     pub fn dump_ast(&self, source: &str, include_dirs: &[PathBuf], cflags: &[String]) -> Result<Vec<u8>, String> {
         if self.kind == CcKind::Gcc {
-            return Err("importing C headers needs clang or zig (gcc cannot dump a C AST); use `--cc zig` or `--cc clang`".into());
+            return self.header_parser()?.dump_ast(source, include_dirs, cflags);
         }
         let mut cmd = self.command();
         cmd.args(["-Xclang", "-ast-dump=json", "-fsyntax-only", "-std=c23", "-x", "c", "-"]);
@@ -839,11 +985,11 @@ impl Toolchain {
         self.run_ast_dump(cmd, source)
     }
 
-    /// Runs clang's C++ JSON AST dump (`-Xclang -ast-dump=json -fsyntax-only -x c++`) on `source`.
-    /// Requires zig or clang.
+    /// Runs clang's C++ JSON AST dump (`-Xclang -ast-dump=json -fsyntax-only -x c++`) on `source`, through
+    /// [`Toolchain::header_parser`] for gcc.
     pub fn dump_cpp_ast(&self, source: &str, include_dirs: &[PathBuf], cxxflags: &[String], cpp_std: &str) -> Result<Vec<u8>, String> {
         if self.kind == CcKind::Gcc {
-            return Err("importing C++ headers needs clang or zig (gcc cannot dump a C++ AST); use `--cc zig` or `--cc clang`".into());
+            return self.header_parser()?.dump_cpp_ast(source, include_dirs, cxxflags, cpp_std);
         }
         let mut cmd = self.cxx_command()?;
         let std_flag = if cpp_std.is_empty() { "c++20" } else { cpp_std };

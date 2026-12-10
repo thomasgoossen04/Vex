@@ -181,9 +181,12 @@ struct CArgs {
     /// Link a library, e.g. `-l raylib`
     #[arg(short = 'l', value_name = "LIB")]
     libs: Vec<String>,
-    /// Optimized build without debug checks (-O2 -DNDEBUG)
+    /// Optimized build without debug checks (see `--optimize`)
     #[arg(long)]
     release: bool,
+    /// What `--release` builds optimize for: `balanced` (default), `speed`, `size` or `build_time`
+    #[arg(long, value_name = "MODE")]
+    optimize: Option<String>,
     /// Extra flag passed through to the C compiler (repeatable)
     #[arg(long = "cflag", value_name = "FLAG", allow_hyphen_values = true)]
     cflags: Vec<String>,
@@ -308,10 +311,18 @@ fn build_mode(file: &Path, output: Option<PathBuf>, c: &CArgs, test_mode: bool, 
         return None;
     }
     let exe = tc.exe_name(&output.unwrap_or_else(|| PathBuf::from(file.file_stem().unwrap_or_default())));
-    // Debug builds are incremental (one C file per module, cached objects); release and test builds
-    // compile one translation unit for the best optimization.
-    if !c.release && !test_mode {
-        return build_incremental(file, &exe, c, &tc, progress);
+    let optimize = match c.optimize.as_deref().map(vex::toolchain::Optimize::parse).transpose() {
+        Ok(o) => o.unwrap_or_default(),
+        Err(e) => {
+            progress.clear();
+            eprintln!("error: {e}");
+            return None;
+        }
+    };
+    // Debug builds and release builds (except `--optimize speed`) are incremental: one C file per module,
+    // cached objects. Test builds and `speed` release builds compile one translation unit.
+    if !test_mode && (!c.release || !optimize.unity()) {
+        return build_incremental(file, &exe, c, &tc, optimize, progress);
     }
     let out = front_end_mode(file, c, &tc, test_mode, EmbedPaths::Absolute, progress)?;
     let code = out.c_code.clone().unwrap();
@@ -330,6 +341,8 @@ fn build_mode(file: &Path, output: Option<PathBuf>, c: &CArgs, test_mode: bool, 
         include_dirs: &[],
         cxxflags: &[],
     });
+    let mut cflags = if c.release && !test_mode { tc.release_flags(optimize).0 } else { Vec::new() };
+    cflags.extend(c.cflags.iter().cloned());
     let job = CcJob {
         c_file: &c_file,
         exe: &exe,
@@ -337,7 +350,7 @@ fn build_mode(file: &Path, output: Option<PathBuf>, c: &CArgs, test_mode: bool, 
         include_dirs,
         lib_dirs: c.lib_dirs.clone(),
         libs: c.libs.clone(),
-        cflags: c.cflags.clone(),
+        cflags,
         cpp_shim,
         progress: progress.clone(),
     };
@@ -363,17 +376,19 @@ fn write_kind_files(out: &driver::Output, exe: &Path) -> bool {
     }
 }
 
-/// Incremental debug build: per-module C files and objects cached under `$VEX_HOME/cache/build/<key>/`, where
-/// the key identifies the source file and target, so `vex run` (which builds into a temporary directory) reuses
-/// them too.
-fn build_incremental(file: &Path, exe: &Path, c: &CArgs, tc: &Toolchain, progress: &Progress) -> Option<BuildSummary> {
+/// Incremental build (debug, or release with `optimize`): per-module C files and objects cached under
+/// `$VEX_HOME/cache/build/<key>/`, where the key identifies the source file, target and profile, so `vex run`
+/// (which builds into a temporary directory) reuses them too.
+fn build_incremental(file: &Path, exe: &Path, c: &CArgs, tc: &Toolchain, optimize: vex::toolchain::Optimize, progress: &Progress) -> Option<BuildSummary> {
     let cfg = compile_config(c, tc, false, EmbedPaths::Absolute, progress);
     let header = "vx_program.h";
     let (out, split) = driver::compile_project_split(file, &|p| std::fs::read_to_string(p).ok(), &cfg, header);
     report(&out, file, split.is_none(), progress);
     let split = split?;
     let abs = std::fs::canonicalize(file).unwrap_or_else(|_| file.to_path_buf());
-    let key = vex::vmm::fnv1a_64(format!("{}|{}", abs.display(), tc.cache_tag()).as_bytes());
+    // Release builds get their own directory, so switching profiles does not drop the other one's objects.
+    let profile = if c.release { "|release" } else { "" };
+    let key = vex::vmm::fnv1a_64(format!("{}|{}{profile}", abs.display(), tc.cache_tag()).as_bytes());
     let stem = file.file_stem().unwrap_or_default().to_string_lossy();
     let dir = toolchain::vex_home().join("cache/build").join(format!("{stem}-{key:016x}"));
     let mut include_dirs = vec![abs.parent().unwrap_or(Path::new(".")).to_path_buf()];
@@ -385,6 +400,7 @@ fn build_incremental(file: &Path, exe: &Path, c: &CArgs, tc: &Toolchain, progres
         include_dirs: &[],
         cxxflags: &[],
     });
+    let (opt_cflags, link_flags) = if c.release { tc.release_flags(optimize) } else { Default::default() };
     let job = IncrementalJob {
         dir: &dir,
         header_name: header,
@@ -392,11 +408,12 @@ fn build_incremental(file: &Path, exe: &Path, c: &CArgs, tc: &Toolchain, progres
         units: &split.units,
         unit_keys: &[("vx_data".to_string(), embed_key(&out))],
         exe,
-        release: false,
+        release: c.release,
         include_dirs,
         lib_dirs: c.lib_dirs.clone(),
         libs: c.libs.clone(),
-        cflags: c.cflags.clone(),
+        cflags: [opt_cflags, c.cflags.clone()].concat(),
+        link_flags,
         cpp_shim,
         progress: progress.clone(),
     };

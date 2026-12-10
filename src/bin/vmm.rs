@@ -56,6 +56,10 @@ struct TcArgs {
     /// Features to enable for `@if(feature("..."))` (comma-separated or repeated)
     #[arg(long, value_name = "FEATURES", value_delimiter = ',')]
     features: Vec<String>,
+    /// What `--release` builds optimize for: `balanced`, `speed`, `size` or `build_time` (overrides
+    /// `[release] optimize` in vmm.toml)
+    #[arg(long, value_name = "MODE")]
+    optimize: Option<String>,
     /// Do not enable the `default` features from `vmm.toml`
     #[arg(long)]
     no_default_features: bool,
@@ -93,7 +97,7 @@ enum Cmd {
     },
     /// Resolve dependencies, emit C23, and compile the package
     Build {
-        /// Build optimized release binary (-O2 -DNDEBUG)
+        /// Build optimized release binary (see `--optimize`)
         #[arg(long)]
         release: bool,
         #[command(flatten)]
@@ -101,7 +105,7 @@ enum Cmd {
     },
     /// Build and execute the package binary
     Run {
-        /// Build optimized release binary (-O2 -DNDEBUG)
+        /// Build optimized release binary (see `--optimize`)
         #[arg(long)]
         release: bool,
         #[command(flatten)]
@@ -209,6 +213,9 @@ fn load_project(tc: &TcArgs, must_run: bool, progress: &Progress) -> Result<Reso
         return Err(format!("cannot run a `{}` binary on this host; use `vmm build --target` instead", toolchain.target_name()));
     }
     proj.toolchain = Some(toolchain);
+    if let Some(o) = &tc.optimize {
+        proj.optimize = vex::toolchain::Optimize::parse(o)?;
+    }
     for d in &tc.defines {
         let (k, v) = parse_define(d);
         proj.defines.retain(|(existing, _)| existing != &k);

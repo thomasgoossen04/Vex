@@ -12,7 +12,7 @@ Gotchas:
 - `zig cc -fsyntax-only` always exits 1 with `failed to rename ... .o` (it tries to cache a nonexistent object). `dump_ast` ignores that line; tests compile with `-c -o x.o` instead of `-fsyntax-only`.
 - zig cc enables trapping UBSan in debug builds; `compile` passes `-fno-sanitize=undefined` so debug behaviour matches clang/gcc. (Possible future: opt-in `--sanitize`.)
 - zig 0.17.1 bundles clang 22 (system clang may be newer); emitted C must stay clean under both.
-- gcc cannot import headers (no JSON AST dump).
+- gcc has no JSON AST dump: `dump_ast` / `dump_cpp_ast` of a gcc toolchain go through `Toolchain::header_parser` (`clang` on PATH, which reads the same system headers as native gcc, else zig; memoized per process), while gcc still compiles and links. Header caches stay keyed by the gcc toolchain's `cache_tag`.
 - Native libs (`-l`, `[c] libs`, pkg-config) are host libraries; for cross targets the user must supply target libs via `-L`. Future work: vmm building C deps from source per target with zig cc, and a `[build] target` key in vmm.toml.
 - `Toolchain::build_incremental` compiles split C per unit (`-c -MMD`, parallel, content-hashed objects) and links; `base_flags` holds the flags shared with `compile`. `target_parts` / `pointer_width` give `@if(target.*)` its values. zig cc supports `-MMD -MF`.
 

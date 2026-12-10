@@ -26,7 +26,8 @@ Build options (`check`, `build`, `run`, `test`, `emit`, `artifacts`):
 
 | Option | Meaning |
 |--------|---------|
-| `--release` | optimized build (`-O2`); `debug_assert` is removed, bounds checks and `assert` stay |
+| `--release` | optimized build; `debug_assert` is removed, bounds checks and `assert` stay |
+| `--optimize <MODE>` | what a release build optimizes for: `balanced` (default), `speed`, `size` or `build_time` ([below](spec:tooling/release-builds)) |
 | `--target <T>` | cross-compile ([below](spec:tooling/c-toolchain-and-targets)); env `VEX_TARGET` |
 | `--cc <CC>` | C compiler: `zig`, `clang`, `gcc` or a path; env `VEX_CC` |
 | `-I <dir>`, `-L <dir>`, `-l <lib>` | C include directory, library directory, library to link |
@@ -71,7 +72,7 @@ vmm clean                  remove target/
 vmm lsp                    start the language server
 ```
 
-The build commands take `--target`, `--cc`, `--features a,b`, `--no-default-features`, `-D`, and the global feedback flags `-q`/`--quiet`, `-v`/`--verbose`, and `--timings`.
+The build commands take `--target`, `--cc`, `--optimize`, `--features a,b`, `--no-default-features`, `-D`, and the global feedback flags `-q`/`--quiet`, `-v`/`--verbose`, and `--timings`.
 
 ```toml
 [package]
@@ -109,6 +110,9 @@ profiler = ["audio"]
 [module_kinds]
 shader = { path = "../shader-kind" }
 
+[release]
+optimize = "balanced"     # optional: "balanced" (default), "speed", "size" or "build_time"
+
 [[runtime_libs]]
 name = "libMoltenVK.dylib"
 os = "macos"              # optional: only for this target OS (macos, linux, windows)
@@ -137,6 +141,8 @@ required = false          # optional: true fails the build when it is not found
 - **`[c]`** and **`[cpp]`** settings of all packages are merged; `pkg_config` entries run
   `pkg-config --cflags --libs`. When `@cpp_import` is used, the C++ shim is compiled with `zig c++` /
   `clang++` (default `-std=c++20`) and the final binary is linked with the C++ standard library.
+- **`[release]`** `optimize` picks what release builds optimize for ([Release builds](spec:tooling/release-builds));
+  `--optimize` overrides it. Only the built package's setting applies, not its dependencies'.
 - **`[[runtime_libs]]`** lists shared libraries the program loads at runtime (with `dlopen`). For each
   entry that applies to the build target, `vmm build`, `run` and `test` copy the first file found in
   `search` next to the executable, so the program runs on machines without that library installed.
@@ -148,17 +154,35 @@ required = false          # optional: true fails the build when it is not found
 
 ## Incremental builds
 
-Debug builds (`vex build` / `vex run` without `--release`, `vmm build` / `vmm run`) compile one C file per
-module and recompile only what changed: editing a function body recompiles one unit, changing a public
-signature or a type recompiles them all. Units compile in parallel and linking is skipped when nothing
-changed. Release and test builds compile one translation unit for the best optimization. Build
-directories are `$VEX_HOME/cache/build/<name>-<hash>/` for `vex` and `target/<profile>/build/` for `vmm`.
-Single-unit builds of a program (release, test, `vex emit`) leave out functions, globals and interface
+Debug builds (`vex build` / `vex run` without `--release`, `vmm build` / `vmm run`) and release builds
+(except `--optimize speed`) compile one C file per module and recompile only what changed: editing a
+function body recompiles one unit, changing a public signature or a type recompiles them all. Units compile
+in parallel and linking is skipped when nothing changed. Test builds and `speed` release builds compile one
+translation unit. Build directories are `$VEX_HOME/cache/build/<name>-<hash>/` for `vex` (one per profile)
+and `target/<profile>/build/` for `vmm`.
+Release and single-unit builds of a program (test, `vex emit`) leave out functions, globals and interface
 glue that cannot be reached from `main` (or the tests), so the C only contains the parts of `std` and other
 modules the program uses. Libraries (no `main`) and modules of a custom kind keep everything; to call a Vex
 function from C code by name, put it in a `clib module`.
 Imported C and C++ headers are parsed in parallel and cached until the header file changes, under
 `$VEX_HOME/cache/c_headers/` for `vex` (and module kind emitters) and `target/cache/c_headers/` for `vmm`.
+
+## Release builds
+
+`--release` builds optimize for one of four priorities, set with `[release] optimize` in `vmm.toml` or
+`--optimize <MODE>`:
+
+| Mode | Build | Trade-off |
+|------|-------|-----------|
+| `balanced` (default) | one unit per module at `-O2`, in parallel, with ThinLTO | close to `speed` at run time, a much faster build |
+| `speed` | the whole program as one translation unit at `-O3` | the most cross-module optimization, the slowest build |
+| `size` | units at `-Os` with LTO; the linker drops unused functions and data | the smallest executable, a little slower |
+| `build_time` | units at `-O1` without LTO | the fastest optimized build; calls between modules are not inlined |
+
+Link-time optimization (LTO) is used when the toolchain can link LTO objects for the target (checked once
+per toolchain and cached in `$VEX_HOME/cache/probes/`): zig for Linux and WebAssembly targets, and clang
+or gcc with an LTO-capable linker. Elsewhere, such as zig builds for Windows and macOS, `balanced` and
+`size` build without it. `--cflag` and `[c] cflags` come after these flags, so they can override them.
 
 ## C toolchain and targets
 
@@ -168,8 +192,11 @@ Generated C is compiled, and `@c_import` headers are parsed, by one selected C t
   `~/.vex/toolchain/`, one bundled next to `vex`, or `zig` on `PATH`), else `clang`, else `gcc`. If none
   is found, `vex` and `vmm` download the pinned zig release (checksum-verified). `VEX_HOME` overrides
   `~/.vex`. The language server never downloads.
-- gcc can build but cannot import C headers.
-- Debug builds use `-std=c23 -Wall -g -O0`, release builds `-O2 -DNDEBUG`. Linux builds link `-pthread`
+- gcc has no way to dump a header's declarations, so with gcc, `@c_import` and `@cpp_import` headers are
+  parsed by `clang` (when on `PATH`) or zig, and gcc compiles and links. Without either, gcc builds
+  cannot import headers, which includes the standard library.
+- Debug builds use `-std=c23 -Wall -g -O0`, release builds `-DNDEBUG` plus the flags of their
+  [optimize mode](spec:tooling/release-builds). Linux builds link `-pthread`
   (and `-lm` with clang or gcc).
 - **Targets**: `--target <preset|triple>` (env `VEX_TARGET`), native by default. Cross-compiling needs
   zig; any zig triple works (`riscv64-linux-musl`, `x86_64-linux-gnu.2.17`). `vex run`, `vex test`,

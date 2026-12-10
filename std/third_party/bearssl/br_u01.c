@@ -19,6 +19,7 @@
 #include "src/symcipher/aes_ct.c"
 #include "src/symcipher/aes_ct64_enc.c"
 #include "src/x509/skey_decoder.c"
+#undef U
 #include "src/rsa/rsa_i62_priv.c"
 #include "src/int/i15_montmul.c"
 #include "src/int/i31_encode.c"

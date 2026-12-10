@@ -3,6 +3,7 @@
 #include "src/int/i31_ninv31.c"
 #include "src/int/i32_decred.c"
 #include "src/rsa/rsa_i15_priv.c"
+#undef U
 #include "src/rsa/rsa_i31_priv.c"
 #include "src/ssl/ssl_server_minr2g.c"
 #include "src/int/i32_muladd.c"

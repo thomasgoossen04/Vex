@@ -179,7 +179,7 @@ impl Binder<'_> {
             StmtKind::Break | StmtKind::Continue => !in_match,
             StmtKind::Block(stmts) => stmts.iter().any(|s| self.always_exits(*s, in_match)),
             StmtKind::If { then, els: Some(els), .. } => self.always_exits(*then, in_match) && self.always_exits(*els, in_match),
-            StmtKind::While { .. } => self.always_returns(s),
+            StmtKind::While { .. } => self.ast.always_returns(s),
             StmtKind::Match { arms, .. } => !arms.is_empty() && arms.iter().all(|a| self.always_exits(a.body, true)),
             _ => false,
         }

@@ -73,6 +73,7 @@
 #include "src/rsa/rsa_i31_oaep_encrypt.c"
 #include "src/rsa/rsa_i31_pkcs1_sign.c"
 #include "src/rsa/rsa_i31_pkcs1_vrfy.c"
+#undef TLEN
 #include "src/rsa/rsa_i31_pub.c"
 #include "src/rsa/rsa_i32_oaep_decrypt.c"
 #include "src/rsa/rsa_i32_oaep_encrypt.c"
@@ -84,6 +85,7 @@
 #include "src/rsa/rsa_i62_oaep_encrypt.c"
 #include "src/rsa/rsa_i62_pkcs1_sign.c"
 #include "src/rsa/rsa_i62_pkcs1_vrfy.c"
+#undef TLEN
 #include "src/rsa/rsa_i62_pub.c"
 #include "src/rsa/rsa_pkcs1_sig_pad.c"
 #include "src/rsa/rsa_pkcs1_sig_unpad.c"

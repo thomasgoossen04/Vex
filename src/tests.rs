@@ -1950,6 +1950,7 @@ fn incremental_build_recompiles_only_changed_units() {
             lib_dirs: Vec::new(),
             libs: Vec::new(),
             cflags: Vec::new(),
+            link_flags: Vec::new(),
             cpp_shim: None,
             progress: crate::progress::Progress::silent(),
         };
@@ -3730,7 +3731,9 @@ fn vmm_writes_compile_commands_json() {
     let emitted = emit_project(&proj, false, false, false).unwrap().unwrap();
     let entries: Vec<CompileCommand> = serde_json::from_str(&std::fs::read_to_string(&db).unwrap()).unwrap();
     assert!(entries.iter().any(|e| e.file.ends_with("/target/debug/build/main.c")));
-    assert!(entries.iter().any(|e| Path::new(&e.file) == std::path::absolute(&rel.c_file).unwrap()));
+    // Release builds are split too: `rel.c_file` is the build directory of the units.
+    assert!(entries.iter().any(|e| Path::new(&e.file) == std::path::absolute(rel.c_file.join("main.c")).unwrap()));
+    assert!(entries.iter().any(|e| e.file.ends_with("/target/release/build/app_helper.c")));
     assert!(entries.iter().any(|e| Path::new(&e.file) == std::path::absolute(&tst.c_file).unwrap()));
     assert!(entries.iter().any(|e| Path::new(&e.file) == std::path::absolute(&emitted).unwrap()));
 
@@ -6039,4 +6042,39 @@ int main() {
     let (ok, err) = clang_strict(&c, "collect_slice_attr");
     assert!(ok, "C failed:\n{err}");
     assert_eq!(build_and_run(&out, "collect_slice_attr"), "");
+}
+
+/// gcc builds: `@c_import` headers (std's included) are parsed by clang or zig (`Toolchain::header_parser`),
+/// and the generated C is clean under `gcc -Wall -Werror` (an exhaustive `match` that returns from every arm
+/// ends in `unreachable()`, else gcc reports -Wreturn-type).
+#[test]
+fn gcc_builds_std_programs_with_clean_c() {
+    let Ok(tc) = crate::toolchain::Toolchain::select(Some("gcc"), None, false) else { return };
+    if tc.header_parser().is_err() {
+        return;
+    }
+    let dir = scratch("gcc-build");
+    let src = dir.join("main.vx");
+    std::fs::write(
+        &src,
+        "module main;\nimport std.fmt;\nenum Shape { Circle { f64 r }, Square { f64 side } }\nf64 area(Shape s) {\n    match (s) {\n        Shape.Circle { r } => return 3.0 * r * r,\n        Shape.Square { side } => return side * side,\n    }\n}\nint main() {\n    fmt.println(\"{}\", [fmt.f(area(Shape.Square { side: 4.0 }))]);\n    return 0;\n}\n",
+    )
+    .unwrap();
+    let cfg = crate::driver::CompileConfig { toolchain: Some(tc.clone()), ..Default::default() };
+    let out = crate::driver::compile_project(&src, &|p| std::fs::read_to_string(p).ok(), &cfg);
+    let c = out.c_code.clone().unwrap_or_else(|| panic!("{}", out.render_diagnostics(false)));
+    assert!(c.contains("unreachable();"), "{c}");
+    let c_file = dir.join("prog.c");
+    let exe = dir.join("prog");
+    std::fs::write(&c_file, &c).unwrap();
+    let mut cmd = Command::new(&tc.program);
+    cmd.args(["-std=c23", "-Wall", "-Werror", "-Wno-unused-variable", "-Wno-unused-but-set-variable", "-o"]).arg(&exe);
+    for inc in &out.package_roots {
+        cmd.arg("-I").arg(inc);
+    }
+    let res = cmd.arg(&c_file).arg("-lm").output().unwrap();
+    assert!(res.status.success(), "gcc:\n{}", String::from_utf8_lossy(&res.stderr));
+    let run = Command::new(&exe).output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&run.stdout).trim(), "16");
+    let _ = std::fs::remove_dir_all(&dir);
 }

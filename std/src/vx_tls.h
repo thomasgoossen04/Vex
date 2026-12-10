@@ -783,7 +783,7 @@ typedef void (*vx_tls_root_fn)(void* ctx, const uint8_t* der, size_t len);
 #include <winsock2.h>
 #include <windows.h>
 #include <wincrypt.h>
-static int64_t vx_tls_windows_roots(void* ctx, vx_tls_root_fn fn) {
+static inline int64_t vx_tls_windows_roots(void* ctx, vx_tls_root_fn fn) {
     HCERTSTORE store = CertOpenSystemStoreA(0, "ROOT");
     if (store == NULL) return -1;
     int64_t n = 0;
@@ -798,7 +798,7 @@ static int64_t vx_tls_windows_roots(void* ctx, vx_tls_root_fn fn) {
     return n;
 }
 #else
-static int64_t vx_tls_windows_roots(void* ctx, vx_tls_root_fn fn) {
+static inline int64_t vx_tls_windows_roots(void* ctx, vx_tls_root_fn fn) {
     (void)ctx;
     (void)fn;
     return -1;

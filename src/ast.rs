@@ -508,6 +508,31 @@ impl AstPool {
     pub fn module(&self, id: ModuleId) -> &Module {
         &self.modules[id.idx()]
     }
+
+    /// Whether control can never reach the end of statement `s`: every path returns or panics (E0318's check;
+    /// the C emitter marks the end of an exhaustive `match` that always returns as `unreachable()`).
+    pub fn always_returns(&self, s: StmtId) -> bool {
+        match &self.stmt(s).kind {
+            StmtKind::Return(_) | StmtKind::Panic(_) => true,
+            StmtKind::Block(stmts) => stmts.iter().any(|s| self.always_returns(*s)),
+            StmtKind::If { then, els: Some(els), .. } => self.always_returns(*then) && self.always_returns(*els),
+            StmtKind::While { cond, body } => matches!(self.expr(*cond).kind, ExprKind::Bool(true)) && !self.contains_break(*body),
+            StmtKind::Match { arms, .. } => !arms.is_empty() && arms.iter().all(|a| self.always_returns(a.body)),
+            _ => false,
+        }
+    }
+
+    /// Whether `s` contains a `break` (also one that belongs to a nested loop).
+    pub fn contains_break(&self, s: StmtId) -> bool {
+        match &self.stmt(s).kind {
+            StmtKind::Break => true,
+            StmtKind::Block(stmts) => stmts.iter().any(|s| self.contains_break(*s)),
+            StmtKind::If { then, els, .. } => self.contains_break(*then) || els.is_some_and(|e| self.contains_break(e)),
+            StmtKind::Match { arms, .. } => arms.iter().any(|a| self.contains_break(a.body)),
+            StmtKind::Defer(inner) | StmtKind::ErrDefer(inner) => self.contains_break(*inner),
+            _ => false,
+        }
+    }
 }
 
 // Deep copies used to monomorphize generic functions: every expression, statement and type expression

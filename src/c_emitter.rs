@@ -121,10 +121,15 @@ pub struct SplitC {
 }
 
 /// Emits the program split per module (see `SplitC`); `header_name` is how the units `#include` the header.
-/// Private functions and globals stay `static` unless another unit refers to them.
+/// Private functions and globals stay `static` unless another unit refers to them. Release builds are tree
+/// shaken like unity builds; debug builds are not (reachability changes would rewrite the shared header and
+/// recompile every unit).
 pub fn emit_split(ast: &AstPool, sema: &Sema, sources: &SourceMap, source_name: &str, release: bool, embed_paths: &EmbedPaths, header_name: &str) -> SplitC {
     let mut e = Emitter::new(ast, sema, sources, false, release, embed_paths);
     e.split = true;
+    if release {
+        e.reach = crate::reach::compute(ast, sema, false);
+    }
     e.compute_external();
     e.split_program(source_name, header_name)
 }
@@ -2088,6 +2093,12 @@ impl<'a> Emitter<'a> {
             }
             self.indent -= 1;
             self.line("}");
+            // An exhaustive switch whose arms all return: gcc does not assume a switch covers every enum
+            // value and would warn that a non-void function can reach its end (-Wreturn-type).
+            let has_default = bound_arms.iter().any(|b| matches!(b, BoundPat::Wildcard));
+            if !has_default && self.ast.always_returns(s) {
+                self.line("unreachable();");
+            }
         }
         self.indent -= 1;
         self.line("}");

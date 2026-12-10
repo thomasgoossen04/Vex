@@ -17,6 +17,10 @@ something here is not enough.
 - Package (`vmm.toml` + `src/main.vx` or `src/lib.vx`): `vmm check | run | test [filter] | build`.
   `vmm build` of a library package (no `src/main.vx`) produces the static library `target/<profile>/lib<name>.a`.
   `vmm test --no-run [--target t]` builds the test runner without running it (cross targets).
+  Release builds (`--release`) optimize per `[release] optimize = "balanced" | "speed" | "size" | "build_time"`
+  in `vmm.toml` or `--optimize MODE` (`vex` and `vmm`): `balanced` (default) = parallel per-module units at `-O2`
+  + ThinLTO, `speed` = one translation unit at `-O3`, `size` = `-Os` + LTO + linker dead-code removal,
+  `build_time` = `-O1` units without LTO.
   `[[runtime_libs]]` entries (`name`, optional `os`, `search` dirs relative to the manifest or `$VAR/...`, `required`) make `vmm build|run|test` copy a dlopen'ed shared library next to the executable; the `gpu` package uses it to ship MoltenVK on macOS when installed.
 - Docs: `vex docs` opens the HTML docs (std + tutorial + language reference, or the current package);
   `vex doc [dir|file.vx|--std] [--private] [--link TITLE=HREF[=TEXT]] [-o f.html]` / `vmm doc [--open]` write them.
