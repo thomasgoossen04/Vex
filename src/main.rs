@@ -140,7 +140,11 @@ enum Cmd {
 
 /// Arguments of `vex doc` / `vex docs`.
 #[derive(Args, Clone)]
+#[command(args_conflicts_with_subcommands = true)]
 struct DocArgs {
+    /// Query documentation from the terminal (`search`, `show`, `list`)
+    #[command(subcommand)]
+    action: Option<DocCmd>,
     /// Package directory or single `.vx` file (default: the vmm project here, else the standard library)
     path: Option<PathBuf>,
     /// Document the standard library
@@ -158,6 +162,45 @@ struct DocArgs {
     /// Link to a related page in the sidebar and on the home page: `TITLE=HREF[=SUMMARY]` (repeatable)
     #[arg(long = "link", value_name = "TITLE=HREF[=SUMMARY]")]
     links: Vec<String>,
+}
+
+/// Terminal documentation query subcommands (`vex doc[s] search|show|list`).
+#[derive(Subcommand, Clone)]
+enum DocCmd {
+    /// Search modules, items, methods, spec chapters, guides, and tutorial lessons
+    Search {
+        /// Search terms (e.g. `Map.put`, `read_to_string`, `"hash map"`)
+        #[arg(required = true)]
+        query: Vec<String>,
+        /// Filter to a package or section (e.g. `std`, `gpu`, `web`, `spec`, `guides`, `tutorial`)
+        #[arg(long, value_name = "PKG")]
+        pkg: Option<String>,
+        /// Filter by item kind (`module`, `struct`, `enum`, `variant`, `interface`, `fn`, `method`, `global`, `attribute`, `spec`, `guide`, `tutorial`)
+        #[arg(long, value_name = "KIND")]
+        kind: Option<String>,
+        /// Maximum number of results to show (0 for unlimited)
+        #[arg(long, default_value_t = 30)]
+        limit: usize,
+        /// Include non-`pub` items
+        #[arg(long)]
+        private: bool,
+    },
+    /// Show full documentation for a module, item, member, spec chapter, guide, or tutorial
+    Show {
+        /// Target path (e.g. `std.collections.map`, `std.collections.map.Map.put`, `spec:generics`, `guide:web/routing-and-json`)
+        target: String,
+        /// Include non-`pub` items and fields
+        #[arg(long)]
+        private: bool,
+    },
+    /// List available packages and doc sections, or the modules/chapters within one
+    List {
+        /// Optional package name or section (`std`, `gpu`, `spec`, `guides`, `tutorial`, ...)
+        scope: Option<String>,
+        /// Include non-`pub` items
+        #[arg(long)]
+        private: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -503,8 +546,43 @@ fn std_out_dir(sub: &str) -> PathBuf {
     toolchain::vex_home().join(sub)
 }
 
-/// `vex doc` / `vex docs`: writes the documentation page and optionally opens it.
+/// `vex doc` / `vex docs`: runs a terminal query subcommand or writes/opens the HTML documentation page.
 fn doc_cmd(args: &DocArgs, open: bool) -> ExitCode {
+    if let Some(action) = &args.action {
+        let result = (|| -> Result<String, String> {
+            let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+            match action {
+                DocCmd::Search { query, pkg, kind, limit, private } => {
+                    let corpus = vex::doc::query::QueryCorpus::load(&cwd, *private)?;
+                    let opts = vex::doc::query::SearchOptions {
+                        query: query.join(" "),
+                        pkg: pkg.clone(),
+                        kind: kind.clone(),
+                        limit: *limit,
+                    };
+                    corpus.search(&opts)
+                }
+                DocCmd::Show { target, private } => {
+                    let corpus = vex::doc::query::QueryCorpus::load(&cwd, *private)?;
+                    corpus.show(target)
+                }
+                DocCmd::List { scope, private } => {
+                    let corpus = vex::doc::query::QueryCorpus::load(&cwd, *private)?;
+                    corpus.list(scope.as_deref())
+                }
+            }
+        })();
+        return match result {
+            Ok(text) => {
+                print!("{text}");
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("error: {e}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     let result = (|| -> Result<PathBuf, String> {
         let (target, is_std) = doc_target(args.path.as_deref(), args.std, true)?;
         let links = args.links.iter().map(|l| vex::doc::DocLink::parse(l)).collect::<Result<Vec<_>, _>>()?;

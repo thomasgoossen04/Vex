@@ -200,6 +200,21 @@ enum Cmd {
         #[arg(long)]
         all: bool,
     },
+    /// Install the `writing-vex` AI agent skill and project instruction pointers
+    AiSetup {
+        /// Which agent layout to set up: `all` (default), `agents` (`.agents/skills/`), or `claude` (`.claude/skills/`)
+        #[arg(long, default_value = "all", value_name = "AGENT")]
+        agent: String,
+        /// Install globally into `$HOME` (`~/.agents/skills/`, `~/.claude/skills/`) instead of this project
+        #[arg(long)]
+        global: bool,
+        /// Do not create or update `AGENTS.md` / `CLAUDE.md`
+        #[arg(long)]
+        no_instructions: bool,
+        /// Target directory (defaults to `$HOME` with `--global`, else the project root or current directory)
+        #[arg(long, value_name = "DIR")]
+        dir: Option<PathBuf>,
+    },
     /// Start the Vex Language Server Protocol (LSP) server over stdio
     Lsp,
 }
@@ -458,6 +473,20 @@ fn run_cmd(command: Cmd, progress: &Progress) -> Result<ExitCode, String> {
                 for p in &removed {
                     progress.verbose(&format!("removed {p}"));
                 }
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Cmd::AiSetup { agent, global, no_instructions, dir } => {
+            let target = vex::ai_setup::AiTarget::parse(&agent)?;
+            let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+            let report = vex::ai_setup::run_ai_setup(
+                &cwd,
+                &vex::ai_setup::AiSetupOptions { target, global, no_instructions, dir },
+            )?;
+            progress.status("AI setup", &format!("configured {}", report.base_dir.display()));
+            for action in &report.actions {
+                let shown = action.path.strip_prefix(&report.base_dir).unwrap_or(&action.path);
+                println!("  {:>9}  {}", action.status.label(), shown.display());
             }
             Ok(ExitCode::SUCCESS)
         }

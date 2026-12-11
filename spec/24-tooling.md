@@ -15,6 +15,9 @@ vex emit  <file.vx> [-o out.c] [--standalone]   print or write the generated C23
 vex artifacts <file.vx> [-o dir]     write the files custom module kinds generate (e.g. `gpu` shader bundles), no build
 vex doc   [path] [--std] [--private] [--open] [--link T=HREF[=TEXT]] [-o page.html]   write the documentation page
 vex docs  [path] [--std] [--private]  write it and open it in the browser
+vex docs  list [pkg|spec|guides|tutorial] [--private]          list packages, modules, spec, guides, or tutorial
+vex docs  search <query> [--pkg P] [--kind K] [--limit N]      search std, packages, project deps, spec, and guides
+vex docs  show <path> [--private]                              print full docs for a module, item, member, spec, or guide
 vex fmt   <files...> [--check]       format source files
 vex lsp                              start the language server on stdio
 vex toolchain [--cc CC] [--target T] show the selected C toolchain
@@ -52,6 +55,11 @@ Build options (`check`, `build`, `run`, `test`, `emit`, `artifacts`):
   related page (another package's page, an interactive demo) in the sidebar and on the home page.
 - The page has a module tree, a search box (`/` or `Ctrl+K`), source views, and documents every
   `@if` branch with its condition.
+- For terminal and AI-agent workflows, `vex docs` (and `vex doc`) also supports plain-text queries across `std`,
+  bundled packages, the current `vmm` project and its dependencies, plus the embedded specification, guides, and tutorial:
+  - `vex docs list [scope]` lists packages and documentation sections, or the modules/chapters inside one (`std`, `gpu`, `spec`, `guides`, `tutorial`).
+  - `vex docs search <query> [--pkg PKG] [--kind KIND] [--limit N] [--private]` searches modules, items, methods, enum variants, spec chapters, guides, and tutorial lessons.
+  - `vex docs show <path> [--private]` prints signatures, members, and doc comments for a module, item, member, or embedded page (`spec:<slug>[/<section>]`, `guide:<pkg>[/<lesson>[/<section>]]`, `tutorial:<slug>[/<section>]`).
 
 ## `vmm`
 
@@ -69,6 +77,7 @@ vmm doc [--private] [--open] [-o page.html]
 vmm add <name> (--path P | --git URL [--tag T | --branch B | --rev R])
 vmm update                 fetch git dependencies again and update vmm.lock
 vmm clean                  remove target/
+vmm ai-setup [--agent all|agents|claude] [--global] [--no-instructions]   install the writing-vex AI skill and agent pointers
 vmm lsp                    start the language server
 ```
 

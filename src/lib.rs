@@ -1,5 +1,6 @@
 //! `vex` compiler and `vmm` package manager shared library.
 
+pub mod ai_setup;
 pub mod analyzer;
 pub mod ast;
 pub mod binder;

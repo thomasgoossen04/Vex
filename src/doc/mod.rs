@@ -8,6 +8,7 @@ pub mod guides;
 pub mod highlight;
 pub mod html;
 pub mod markdown;
+pub mod query;
 pub mod spec;
 pub mod tutorial;
 

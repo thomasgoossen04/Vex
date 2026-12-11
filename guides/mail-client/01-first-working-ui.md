@@ -1,57 +1,65 @@
-# Designing the Mail Interface: Three-Pane Layout, State & Actions (`ui` + `uic`)
+# Part 1: Your First Working Mail UI
 
-Now we move from protocols to pixels. Before writing UI code, it helps to understand **how Vex's
-`ui` framework works** — because it is deliberately simpler and faster than traditional OOP widget
-toolkits.
+The best way to build a large Vex application is the same way Git was built: **get a real, working
+version running first**, then split and expand it one capability at a time. Don't create twelve
+empty directories on day one — earn each module when the code actually asks for it.
+
+Over this 10-part series, you will grow **Postbox** from a single-file desktop prototype into a
+complete, production-ready desktop and web mail client with real IMAP/JMAP/SMTP, offline caching,
+crash-safe draft recovery, `mailto:`/`.eml` OS integration, licensing, and signed self-updates.
+
+In **Part 1**, we get a clickable three-pane mail UI on screen right away using mock messages.
 
 ---
 
-## 1. The `ui.View` mental model: declarative tree, per-frame arena, unidirectional actions
+## 1. Create the project
 
-In classic GUI toolkits (Qt, Win32, GTK), you manually create, mutate, reparent, and destroy widget
-objects when state changes — leading to stale UI bugs when two parts of the screen disagree.
+Start with the smallest possible `vmm` layout — just a manifest and one source file:
 
-In Vex (`pkgs/ui`), your entire UI is a **pure function of your application state**:
-
-```mermaid
-flowchart LR
-    STATE["PostboxView State<br/>(selected folder, messages, composer text)"]
-    RENDER["render(&mut self, &mut cx)<br/>builds Element tree in frame Arena"]
-    LAYOUT["Layout + Paint<br/>(GPU / Software / HTML DOM)"]
-    INPUT["User Click / Key / Shortcut<br/>dispatches Action { kind, data }"]
-    ONACT["on_action(&mut self, act, &mut cx)<br/>mutates PostboxView State"]
-
-    STATE --> RENDER --> LAYOUT --> INPUT --> ONACT --> STATE
+```text
+postbox/
+├── vmm.toml
+└── src/
+    └── main.vx
 ```
 
-Three rules make this fast and memory-safe:
-1. **Per-frame Arena**: every `ui.row()`, `uic.btn()`, or `cx.fmt(...)` allocates out of `cx`'s
-   per-frame `Arena`. At the end of the frame, the entire tree is freed in one pointer reset — zero
-   GC pauses, zero `free` calls per widget.
-2. **State lives in your `View` struct**: only persistent interactive buffers (such as `TextField`
-   for search/recipient inputs and `uic.text_area.TextArea` for the email body) live on your view
-   struct and are destroyed on shutdown.
-3. **Actions are plain integers**: `Action { kind: u32, data: u64 }`. A button calls
-   `.on_click_action(Action { kind: ACT_SELECT_MSG, data: i as u64 })` and `on_action` updates your
-   state in one place.
+Create `vmm.toml`:
+
+```toml
+[package]
+name = "postbox"
+version = "0.1.0"
+vex_packages = ["app", "mail"]
+```
+
+`app` transitively includes `ui`, `uic`, `gpu`, `signed`, `license`, and `update`, so those two
+entries are the only dependencies Postbox will ever need.
 
 ---
 
-## 2. Building Postbox's three-pane mail layout
+## 2. How `ui.View` works in 30 seconds
 
-Every power-user mail client shares the same ergonomic **three-pane layout**:
-- **Pane 1 (Folders sidebar)**: Inbox, Sent, Drafts, Trash with unread counts (`uic.badge`) and
-  vector icons (`uic.icon(LucideIcon.Inbox, 15.0)`).
-- **Pane 2 (Message list)**: sender, subject, unread indicator, and a search box (`ui.text_input`).
-- **Pane 3 (Reading / Compose pane)**: full message headers + body, or a live reply composer
-  (`uic.text_area`).
+Instead of manually mutating widgets when state changes, a Vex UI has two functions on a state
+struct:
 
-Let's build a complete, runnable three-pane `PostboxView` and verify it headlessly using
-`ui.render_static_html`!
+1. **`render(&mut self, &mut cx)`** — returns the element tree for the current frame. Every layout
+   node is allocated from `cx`'s per-frame arena and freed automatically at frame end.
+2. **`on_action(&mut self, act, &mut cx)`** — receives integer `Action { kind, data }` events from
+   clicks or keyboard shortcuts and updates your struct fields.
+
+Only long-lived text buffers (`TextField`, `TextArea`) live on the struct and need `defer .destroy()`.
+
+---
+
+## 3. Build the three-pane UI in `src/main.vx`
+
+Drop this into `src/main.vx`. It builds a sidebar with folders, a message list with unread badges
+and a search box, a reading pane, and a working **Compose** view (`Ctrl+N`):
 
 ```vex
-module postbox_ui;
+module postbox;
 
+import std.core.*;
 import std.fmt;
 import std.mem.heap_allocator.HeapAllocator;
 import std.string as str;
@@ -93,7 +101,7 @@ struct PostboxView : ui.View {
 pub mut Element* render(mut PostboxView* self, mut Cx* cx) {
     string[4] folders = ["Inbox", "Sent", "Drafts", "Trash"];
 
-    // --- Pane 1: Folder sidebar ---
+    // Pane 1: Folder sidebar
     mut Element* sidebar = ui.column().width(200.0).padding(12.0).gap(6.0);
     _ = sidebar.child(
         ui.row().gap(8.0).children([
@@ -104,6 +112,7 @@ pub mut Element* render(mut PostboxView* self, mut Cx* cx) {
     _ = sidebar.child(
         uic.btn("Compose", Variant.Primary, Size.Sm)
             .full_width()
+            .shortcut("Ctrl+N", Action { kind: ACT_TOGGLE_COMPOSE })
             .on_click_action(Action { kind: ACT_TOGGLE_COMPOSE })
     );
     for (i, name in folders) {
@@ -116,7 +125,7 @@ pub mut Element* render(mut PostboxView* self, mut Cx* cx) {
         );
     }
 
-    // --- Pane 2: Message list ---
+    // Pane 2: Message list
     mut Element* list_pane = ui.column().width(320.0).padding(12.0).gap(8.0);
     _ = list_pane.child(ui.text_input(&mut self.search_input).full_width());
     for (i in 0..self.messages.len) {
@@ -139,7 +148,7 @@ pub mut Element* render(mut PostboxView* self, mut Cx* cx) {
         );
     }
 
-    // --- Pane 3: Reader or Composer ---
+    // Pane 3: Reader or Composer
     mut Element* detail = ui.column().grow(1.0).padding(16.0).gap(12.0);
     if (self.composing) {
         _ = detail.child(uic.heading("New Message", 3));
@@ -184,7 +193,7 @@ int main() {
         active_folder: 0,
         active_msg: 0,
         composing: false,
-        status: "Connected",
+        status: "Ready",
         messages: [
             MailItem { from: "claire@studio.example", subject: "Café launch notes", body: "Meet at 3pm!", unread: true },
             MailItem { from: "ops@studio.example", subject: "Deploy complete", body: "v1.4 is live.", unread: false },
@@ -196,7 +205,7 @@ int main() {
     defer view.search_input.destroy();
     defer view.composer.destroy();
 
-    // Render one frame headlessly to verify layout, themes, and content.
+    // Verify the UI renders cleanly headlessly (useful in automated tests).
     string html = ui.render_static_html(&mut view, uic.geist_dark(), "Postbox", 1280.0, 800.0, false);
     assert(str.contains(html, "Postbox"));
     assert(str.contains(html, "Café launch notes"));
@@ -204,11 +213,25 @@ int main() {
 }
 ```
 
-### Keyboard shortcuts & theming
+To open the interactive native desktop window with `vmm run`, replace the `render_static_html`
+check at the bottom of `main()` with:
 
-`uic` ships 10 built-in theme presets (`uic.geist_dark()`, `uic.geist_light()`, `uic.nord()`,
-`uic.catppuccin_mocha()`, `uic.tokyo_night()`, etc.), and you can attach keyboard shortcuts to any
-element with `.shortcut("Ctrl+N", Action { kind: ACT_TOGGLE_COMPOSE })`.
+```vex ignore
+mut ui.AppConfig cfg = ui.AppConfig.default("Postbox");
+cfg.theme = some(uic.geist_dark());
+_ = ui.run(&mut view, cfg);
+```
 
-Next, let's see how this exact same `PostboxView` runs as **both** a native desktop window and a
-browser-based webmail app ([One Codebase: Desktop & Web](guide:mail-client/running-as-desktop-and-web-app)).
+Run `vmm run` and you have a real GPU-accelerated (or software-fallback) window where you can click
+between messages, mark them read, and toggle the composer with **Compose** or `Ctrl+N`.
+
+---
+
+## Architecture note: start with one file
+
+Right now `src/main.vx` is ~140 lines and does everything. That is **good** for v0.1: you can see
+the entire app at a glance and iterate in seconds.
+
+In [Part 2: Splitting Data, State & UI Modules](guide:mail-client/splitting-data-from-ui), we'll
+feel the first real pinch — adding search, folder filtering, theme persistence, and web support —
+and do our first clean module split.
