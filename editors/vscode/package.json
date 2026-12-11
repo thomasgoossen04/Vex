@@ -2,7 +2,7 @@
   "name": "vex-lang",
   "displayName": "Vex Language",
   "description": "Syntax highlighting, live diagnostics, completions, hover docs, formatting, go-to-definition, and test runner CodeLenses for the Vex programming language (.vx)",
-  "version": "0.2.8",
+  "version": "0.2.9",
   "publisher": "vex",
   "license": "(MIT OR Apache-2.0)",
   "repository": {
