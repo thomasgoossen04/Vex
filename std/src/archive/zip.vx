@@ -1,0 +1,528 @@
+/// Zip archives held in memory: `open` reads the central directory of a zip file's bytes (zip64
+/// included) and `read` decompresses an entry (stored or deflate, CRC-32 checked); `Writer` writes a
+/// zip (deflate, or stored when that is smaller) to any `io.Writer`; `extract` unpacks safely into a
+/// directory and `add_tree` packs one. Encrypted entries and methods other than store and deflate are
+/// `ArchiveError.Unsupported`. Writing is limited to 65 535 entries and 4 GiB (no zip64 output).
+///
+/// ```vex
+/// import std.archive.zip;
+/// import std.mem;
+/// import std.string;
+/// import std.string.builder;
+///
+/// mut builder.StringBuilder out = builder.create(ctx.allocator);
+/// defer out.destroy();
+/// mut zip.Writer w = zip.writer(ctx.allocator, &mut out);
+/// defer w.destroy();
+/// w.add_file("mimetype", string.as_bytes("text/plain"), zip.FileOptions { method: zip.Method.Store }).unwrap();
+/// w.add_file("notes/today.txt", string.as_bytes("buy milk, buy milk, buy milk"), zip.FileOptions {}).unwrap();
+/// w.finish().unwrap();
+///
+/// mut zip.Archive a = zip.open(ctx.allocator, string.as_bytes(out.view())).unwrap();
+/// defer a.destroy();
+/// assert_eq(a.len(), 2 as usize);
+/// zip.Entry e = a.find("notes/today.txt").unwrap();
+/// mut u8[] text = a.read(ctx.allocator, &e, 1024).unwrap();
+/// defer mem.free_slice(ctx.allocator, text);
+/// assert_eq(string.from_bytes(text), "buy milk, buy milk, buy milk");
+/// ```
+module std.archive.zip;
+
+import std.archive;
+import std.archive.ArchiveError;
+import std.archive.EntryKind;
+import std.archive.Limits;
+import std.bytes;
+import std.collections.list;
+import std.collections.list.List;
+import std.compress;
+import std.core.*;
+import std.fmt;
+import std.fs;
+import std.hash;
+import std.io;
+import std.io.IoError;
+import std.mem;
+import std.mem.Allocator;
+import std.path;
+import std.sort;
+import std.string;
+import std.string.builder;
+import std.string.builder.StringBuilder;
+
+u32 SIG_LOCAL = 0x04034b50;
+u32 SIG_CENTRAL = 0x02014b50;
+u32 SIG_EOCD = 0x06054b50;
+u32 SIG_EOCD64 = 0x06064b50;
+u32 SIG_EOCD64_LOC = 0x07064b50;
+u32 MAX32 = 0xFFFFFFFF;
+
+/// Compression of an entry.
+pub enum Method {
+    /// DEFLATE (method 8); the writer falls back to `Store` when deflate would not shrink the data.
+    Deflate,
+    /// No compression (method 0).
+    Store,
+}
+
+/// One member of an `Archive`. `name` is a view of the archive bytes.
+pub struct Entry {
+    pub string name;
+    pub EntryKind kind;
+    /// Stored compression method code (0 = store, 8 = deflate).
+    pub u16 method;
+    pub u64 compressed_size;
+    pub u64 size;
+    pub u32 crc32;
+    /// Unix permission bits when the archive was made on Unix, else `0`.
+    pub u32 mode;
+    /// Modification time, Unix seconds (from the MS-DOS timestamp, 2-second resolution).
+    pub i64 mtime;
+    bool encrypted;
+    u64 header_offset;
+}
+
+/// A zip file's central directory over its bytes (`open`). Keep the bytes alive while it is used.
+pub struct Archive {
+    u8[] data;
+    List<Entry> list;
+}
+
+ArchiveError io_err(IoError e) {
+    return ArchiveError.Io { error: e };
+}
+
+/// Finds the end-of-central-directory record (scanning back over a trailing comment).
+Result<usize, ArchiveError> find_eocd(u8[] d) {
+    if (d.len < 22) return err(ArchiveError.Corrupt);
+    mut usize i = d.len - 22;
+    usize stop = if_sub(d.len, 22 + 65535);
+    while (true) {
+        if (bytes.get_u32_le(d[i..i + 4]) == SIG_EOCD) {
+            usize comment = bytes.get_u16_le(d[i + 20..i + 22]) as usize;
+            if (i + 22 + comment == d.len) return ok(i);
+        }
+        if (i == stop) break;
+        i -= 1;
+    }
+    return err(ArchiveError.Corrupt);
+}
+
+usize if_sub(usize a, usize b) {
+    if (a > b) return a - b;
+    return 0;
+}
+
+/// Parses the central directory of the zip file `data`. Entry names are views of `data`.
+pub Result<Archive, ArchiveError> open(mut Allocator alloc, u8[] data) {
+    usize eocd = try find_eocd(data);
+    mut u64 count = bytes.get_u16_le(data[eocd + 10..eocd + 12]) as u64;
+    mut u64 cd_size = bytes.get_u32_le(data[eocd + 12..eocd + 16]) as u64;
+    mut u64 cd_off = bytes.get_u32_le(data[eocd + 16..eocd + 20]) as u64;
+    if (bytes.get_u16_le(data[eocd + 4..eocd + 6]) != 0 || bytes.get_u16_le(data[eocd + 6..eocd + 8]) != 0) {
+        return err(ArchiveError.Unsupported);   // multi-disk
+    }
+    // zip64: a locator sits right before the classic record.
+    if (eocd >= 20 && bytes.get_u32_le(data[eocd - 20..eocd - 16]) == SIG_EOCD64_LOC) {
+        u64 e64 = bytes.get_u64_le(data[eocd - 12..eocd - 4]);
+        if (e64 + 56 > (data.len as u64)) return err(ArchiveError.Corrupt);
+        usize p = e64 as usize;
+        if (bytes.get_u32_le(data[p..p + 4]) != SIG_EOCD64) return err(ArchiveError.Corrupt);
+        count = bytes.get_u64_le(data[p + 32..p + 40]);
+        cd_size = bytes.get_u64_le(data[p + 40..p + 48]);
+        cd_off = bytes.get_u64_le(data[p + 48..p + 56]);
+    }
+    if (cd_off + cd_size > (data.len as u64)) return err(ArchiveError.Corrupt);
+    if (count > cd_size / 46 + 1) return err(ArchiveError.Corrupt);
+
+    mut List<Entry> entries = list.with_capacity<Entry>(alloc, count as usize) catch return err(ArchiveError.OutOfMemory);
+    errdefer entries.destroy();
+    mut usize p = cd_off as usize;
+    usize end = (cd_off + cd_size) as usize;
+    for (_ in 0..count) {
+        if (p + 46 > end) return err(ArchiveError.Corrupt);
+        u8[] h = data[p..p + 46];
+        if (bytes.get_u32_le(h[0..4]) != SIG_CENTRAL) return err(ArchiveError.Corrupt);
+        u16 made_by = bytes.get_u16_le(h[4..6]);
+        u16 flags = bytes.get_u16_le(h[8..10]);
+        u16 method = bytes.get_u16_le(h[10..12]);
+        archive.DosTime dt = archive.DosTime { time: bytes.get_u16_le(h[12..14]), date: bytes.get_u16_le(h[14..16]) };
+        u32 crc = bytes.get_u32_le(h[16..20]);
+        mut u64 csize = bytes.get_u32_le(h[20..24]) as u64;
+        mut u64 usize_ = bytes.get_u32_le(h[24..28]) as u64;
+        usize name_len = bytes.get_u16_le(h[28..30]) as usize;
+        usize extra_len = bytes.get_u16_le(h[30..32]) as usize;
+        usize comment_len = bytes.get_u16_le(h[32..34]) as usize;
+        u32 ext_attr = bytes.get_u32_le(h[38..42]);
+        mut u64 offset = bytes.get_u32_le(h[42..46]) as u64;
+        usize var_end = p + 46 + name_len + extra_len + comment_len;
+        if (var_end > end) return err(ArchiveError.Corrupt);
+        string name = string.from_bytes(data[p + 46..p + 46 + name_len]);
+        // zip64 extended information (header id 1): only the fields saturated above, in order.
+        mut usize x = p + 46 + name_len;
+        usize x_end = x + extra_len;
+        while (x + 4 <= x_end) {
+            u16 id = bytes.get_u16_le(data[x..x + 2]);
+            usize sz = bytes.get_u16_le(data[x + 2..x + 4]) as usize;
+            if (x + 4 + sz > x_end) return err(ArchiveError.Corrupt);
+            if (id == 1) {
+                mut usize q = x + 4;
+                usize q_end = q + sz;
+                if (usize_ == (MAX32 as u64) && q + 8 <= q_end) {
+                    usize_ = bytes.get_u64_le(data[q..q + 8]);
+                    q += 8;
+                }
+                if (csize == (MAX32 as u64) && q + 8 <= q_end) {
+                    csize = bytes.get_u64_le(data[q..q + 8]);
+                    q += 8;
+                }
+                if (offset == (MAX32 as u64) && q + 8 <= q_end) {
+                    offset = bytes.get_u64_le(data[q..q + 8]);
+                }
+            }
+            x += 4 + sz;
+        }
+        mut u32 mode = 0;
+        if ((made_by >> 8) == 3) mode = (ext_attr >> 16) & 0xFFF;
+        mut EntryKind kind = EntryKind.File;
+        if (string.ends_with(name, "/") || (ext_attr & 0x10) != 0) kind = EntryKind.Dir;
+        if ((made_by >> 8) == 3 && ((ext_attr >> 16) & 0xF000) == 0xA000) kind = EntryKind.Symlink;
+        entries.push(Entry {
+            name: name,
+            kind: kind,
+            method: method,
+            compressed_size: csize,
+            size: usize_,
+            crc32: crc,
+            mode: mode,
+            mtime: archive.unix_from_dos(dt),
+            encrypted: (flags & 1) != 0,
+            header_offset: offset,
+        }) catch return err(ArchiveError.OutOfMemory);
+        p = var_end;
+    }
+    return ok(Archive { data: data, list: entries });
+}
+
+/// Frees the entry list.
+pub void destroy(mut Archive* self) {
+    self.list.destroy();
+}
+
+/// Number of entries.
+pub usize len(Archive* self) {
+    return self.list.len();
+}
+
+/// All entries, in central-directory order.
+@view
+pub Entry[] entries(Archive* self) {
+    return self.list.items();
+}
+
+/// The entry named exactly `name`, if any.
+pub Option<Entry> find(Archive* self, string name) {
+    for (e in self.list.items()) {
+        if (e.name == name) return some(e);
+    }
+    return none();
+}
+
+/// The compressed bytes of `e` (a view of the archive data).
+Result<u8[], ArchiveError> raw_data(Archive* self, Entry* e) {
+    u8[] d = self.data;
+    if (e.header_offset + 30 > (d.len as u64)) return err(ArchiveError.Corrupt);
+    usize p = e.header_offset as usize;
+    if (bytes.get_u32_le(d[p..p + 4]) != SIG_LOCAL) return err(ArchiveError.Corrupt);
+    usize name_len = bytes.get_u16_le(d[p + 26..p + 28]) as usize;
+    usize extra_len = bytes.get_u16_le(d[p + 28..p + 30]) as usize;
+    u64 start = (p + 30 + name_len + extra_len) as u64;
+    if (start + e.compressed_size > (d.len as u64)) return err(ArchiveError.Corrupt);
+    return ok(d[start as usize..(start + e.compressed_size) as usize]);
+}
+
+/// Decompresses entry `e` into a new buffer from `alloc`, refusing entries larger than `max_bytes`
+/// (`ArchiveError.TooLarge`), and checks its CRC-32.
+pub Result<mut u8[], ArchiveError> read(Archive* self, mut Allocator alloc, Entry* e, u64 max_bytes) {
+    if (e.encrypted) return err(ArchiveError.Unsupported);
+    if (e.size > max_bytes) return err(ArchiveError.TooLarge);
+    u8[] raw = try raw_data(self, e);
+    mut u8[] out;
+    if (e.method == 0) {
+        if (e.compressed_size != e.size) return err(ArchiveError.Corrupt);
+        out = mem.alloc_slice<u8>(alloc, raw.len) catch return err(ArchiveError.OutOfMemory);
+        _ = bytes.copy(out, raw);
+    } else if (e.method == 8) {
+        // Allow one byte past the declared size so a lying header is detected, not truncated.
+        out = compress.deflate_decompress_limited(alloc, raw, (e.size + 1) as usize) catch (ce) {
+            if (ce == compress.CompressError.OutputTooLarge) return err(ArchiveError.TooLarge);
+            if (ce == compress.CompressError.OutOfMemory) return err(ArchiveError.OutOfMemory);
+            return err(ArchiveError.Corrupt);
+        }
+    } else {
+        return err(ArchiveError.Unsupported);
+    }
+    if ((out.len as u64) != e.size) {
+        mem.free_slice(alloc, out);
+        return err(ArchiveError.Corrupt);
+    }
+    if (hash.crc32(out) != e.crc32) {
+        mem.free_slice(alloc, out);
+        return err(ArchiveError.ChecksumMismatch);
+    }
+    return ok(out);
+}
+
+// ----- writer -----
+
+/// Per-file settings for `Writer.add_file`; `FileOptions {}` is deflate, mode `rw-r--r--`, time 1980-01-01.
+pub struct FileOptions {
+    pub Method method;
+    /// Unix permission bits (zero: `0x1A4` = `rw-r--r--`).
+    pub u32 mode;
+    /// Modification time, Unix seconds (stored with 2-second resolution, from 1980).
+    pub i64 mtime;
+}
+
+struct CentralRecord {
+    mut u8[] name;
+    u16 method;
+    archive.DosTime time;
+    u32 crc;
+    u32 csize;
+    u32 size;
+    u32 ext_attr;
+    u32 offset;
+}
+
+/// Writes a zip file to an `io.Writer`. Add entries, then `finish` (writes the central directory),
+/// then `destroy`.
+pub struct Writer {
+    mut io.Writer out;
+    mut Allocator alloc;
+    List<CentralRecord> central;
+    u64 offset;
+    bool finished;
+}
+
+/// Creates a writer emitting to `out`; bookkeeping is allocated from `alloc`.
+pub Writer writer(mut Allocator alloc, mut io.Writer out) {
+    return Writer { out: out, alloc: alloc, central: list.create<CentralRecord>(alloc), offset: 0, finished: false };
+}
+
+/// Frees the writer's bookkeeping (call after `finish`, or to abandon the archive).
+pub void destroy(mut Writer* self) {
+    for (r in self.central.items()) { mem.free_slice(self.alloc, r.name); }
+    self.central.destroy();
+}
+
+Status<ArchiveError> emit(mut Writer* self, u8[] data) {
+    io.write_all(self.out, data) catch (e) return Status.Err { error: io_err(e) };
+    self.offset += data.len as u64;
+    return Status.Ok;
+}
+
+Status<ArchiveError> add_entry(mut Writer* self, string name, u8[] data, Method method, u32 ext_attr, i64 mtime) {
+    if (self.finished) return Status.Err { error: ArchiveError.Corrupt };
+    if (!archive.is_safe_path(name)) return Status.Err { error: ArchiveError.UnsafePath };
+    if (name.len > 65535) return Status.Err { error: ArchiveError.TooLarge };
+    if (self.central.len() >= 65535) return Status.Err { error: ArchiveError.TooManyEntries };
+    if ((data.len as u64) >= (MAX32 as u64) || self.offset >= (MAX32 as u64)) return Status.Err { error: ArchiveError.TooLarge };
+
+    u32 crc = hash.crc32(data);
+    mut u16 code = 0;
+    u8[] mut packed = data;
+    mut u8[] owned;
+    defer {
+        if (owned.len > 0) mem.free_slice(self.alloc, owned);
+    }
+    if (method == Method.Deflate && data.len > 0) {
+        owned = compress.deflate_compress(self.alloc, data) catch return Status.Err { error: ArchiveError.OutOfMemory };
+        if (owned.len < data.len) {
+            packed = owned;
+            code = 8;
+        }
+    }
+    archive.DosTime t = archive.dos_from_unix(mtime);
+    u8[] nb = string.as_bytes(name);
+
+    mut u8[30] h = [];
+    bytes.put_u32_le(@slice(&mut h[0], 4), SIG_LOCAL);
+    bytes.put_u16_le(@slice(&mut h[4], 2), 20);
+    bytes.put_u16_le(@slice(&mut h[6], 2), 0x0800);   // names are UTF-8
+    bytes.put_u16_le(@slice(&mut h[8], 2), code);
+    bytes.put_u16_le(@slice(&mut h[10], 2), t.time);
+    bytes.put_u16_le(@slice(&mut h[12], 2), t.date);
+    bytes.put_u32_le(@slice(&mut h[14], 4), crc);
+    bytes.put_u32_le(@slice(&mut h[18], 4), packed.len as u32);
+    bytes.put_u32_le(@slice(&mut h[22], 4), data.len as u32);
+    bytes.put_u16_le(@slice(&mut h[26], 2), nb.len as u16);
+    bytes.put_u16_le(@slice(&mut h[28], 2), 0);
+    u32 local_offset = self.offset as u32;
+    try emit(self, &h);
+    try emit(self, nb);
+    try emit(self, packed);
+    if (self.offset >= (MAX32 as u64)) return Status.Err { error: ArchiveError.TooLarge };
+
+    mut u8[] name_copy = mem.alloc_slice<u8>(self.alloc, nb.len) catch return Status.Err { error: ArchiveError.OutOfMemory };
+    _ = bytes.copy(name_copy, nb);
+    self.central.push(CentralRecord {
+        name: name_copy,
+        method: code,
+        time: t,
+        crc: crc,
+        csize: packed.len as u32,
+        size: data.len as u32,
+        ext_attr: ext_attr,
+        offset: local_offset,
+    }) catch {
+        mem.free_slice(self.alloc, name_copy);
+        return Status.Err { error: ArchiveError.OutOfMemory };
+    }
+    return Status.Ok;
+}
+
+/// Adds a file `name` with contents `data`.
+pub Status<ArchiveError> add_file(mut Writer* self, string name, u8[] data, FileOptions opts) {
+    if (string.ends_with(name, "/")) return Status.Err { error: ArchiveError.UnsafePath };
+    mut u32 mode = opts.mode & 0xFFF;
+    if (mode == 0) mode = 0x1A4;
+    u32 ext = ((0x8000 | mode) << 16);
+    return add_entry(self, name, data, opts.method, ext, opts.mtime);
+}
+
+/// Adds a directory entry (a trailing `/` is added when missing).
+pub Status<ArchiveError> add_dir(mut Writer* self, string name, u32 mode, i64 mtime) {
+    mut u32 m = mode & 0xFFF;
+    if (m == 0) m = 0x1ED;
+    u32 ext = ((0x4000 | m) << 16) | 0x10;
+    u8[] none_data = string.as_bytes("");
+    if (string.ends_with(name, "/")) return add_entry(self, name, none_data, Method.Store, ext, mtime);
+    mut StringBuilder sb = builder.create(self.alloc);
+    defer sb.destroy();
+    fmt.write(&mut sb, "{}/", [fmt.s(name)]) catch return Status.Err { error: ArchiveError.OutOfMemory };
+    return add_entry(self, sb.view(), none_data, Method.Store, ext, mtime);
+}
+
+/// Writes the central directory and end record, then flushes.
+pub Status<ArchiveError> finish(mut Writer* self) {
+    if (self.finished) return Status.Ok;
+    u64 cd_start = self.offset;
+    for (i in 0..self.central.len()) {
+        CentralRecord r = self.central.items()[i];
+        mut u8[46] h = [];
+        bytes.put_u32_le(@slice(&mut h[0], 4), SIG_CENTRAL);
+        bytes.put_u16_le(@slice(&mut h[4], 2), (3 << 8) | 20);   // made on Unix, spec 2.0
+        bytes.put_u16_le(@slice(&mut h[6], 2), 20);
+        bytes.put_u16_le(@slice(&mut h[8], 2), 0x0800);
+        bytes.put_u16_le(@slice(&mut h[10], 2), r.method);
+        bytes.put_u16_le(@slice(&mut h[12], 2), r.time.time);
+        bytes.put_u16_le(@slice(&mut h[14], 2), r.time.date);
+        bytes.put_u32_le(@slice(&mut h[16], 4), r.crc);
+        bytes.put_u32_le(@slice(&mut h[20], 4), r.csize);
+        bytes.put_u32_le(@slice(&mut h[24], 4), r.size);
+        bytes.put_u16_le(@slice(&mut h[28], 2), r.name.len as u16);
+        bytes.put_u32_le(@slice(&mut h[38], 4), r.ext_attr);
+        bytes.put_u32_le(@slice(&mut h[42], 4), r.offset);
+        try emit(self, &h);
+        try emit(self, r.name);
+    }
+    u64 cd_size = self.offset - cd_start;
+    if (self.offset >= (MAX32 as u64)) return Status.Err { error: ArchiveError.TooLarge };
+    mut u8[22] e = [];
+    bytes.put_u32_le(@slice(&mut e[0], 4), SIG_EOCD);
+    bytes.put_u16_le(@slice(&mut e[8], 2), self.central.len() as u16);
+    bytes.put_u16_le(@slice(&mut e[10], 2), self.central.len() as u16);
+    bytes.put_u32_le(@slice(&mut e[12], 4), cd_size as u32);
+    bytes.put_u32_le(@slice(&mut e[16], 4), cd_start as u32);
+    try emit(self, &e);
+    self.finished = true;
+    self.out.flush() catch (err_) return Status.Err { error: io_err(err_) };
+    return Status.Ok;
+}
+
+/// Adds the directory tree at `src_dir` under the archive path `prefix` (empty: at the root), in
+/// sorted order, keeping permission bits and modification times. Each file is read whole into memory.
+pub Status<ArchiveError> add_tree(mut Writer* self, string src_dir, string prefix) {
+    mut List<fs.DirEntry> entries = fs.list_dir(src_dir, self.alloc) catch (e) return Status.Err { error: io_err(e) };
+    defer {
+        for (e in entries.items()) { mem.free_slice(self.alloc, @slice(e.name.ptr as mut u8*, e.name.len)); }
+        entries.destroy();
+    }
+    sort.sort_by(entries.items_mut(), less_entry);
+    mut StringBuilder src = builder.create(self.alloc);
+    defer src.destroy();
+    mut StringBuilder dst = builder.create(self.alloc);
+    defer dst.destroy();
+    for (e in entries.items()) {
+        string sp = path.join(&mut src, src_dir, e.name) catch return Status.Err { error: ArchiveError.OutOfMemory };
+        dst.clear();
+        if (prefix.len > 0) {
+            fmt.write(&mut dst, "{}/{}", [fmt.s(string.strip_suffix(prefix, "/") ?? prefix), fmt.s(e.name)])
+                catch return Status.Err { error: ArchiveError.OutOfMemory };
+        } else {
+            dst.append(e.name) catch return Status.Err { error: ArchiveError.OutOfMemory };
+        }
+        fs.Metadata m = fs.metadata(sp) catch (err_) return Status.Err { error: io_err(err_) };
+        u32 mode = fs.permissions(sp).unwrap_or(0);
+        i64 mtime = m.modified.as_secs();
+        if (m.kind == fs.FileKind.Directory) {
+            try self.add_dir(dst.view(), mode, mtime);
+            mut StringBuilder sub = builder.create(self.alloc);
+            defer sub.destroy();
+            sub.append(sp) catch return Status.Err { error: ArchiveError.OutOfMemory };
+            mut StringBuilder subp = builder.create(self.alloc);
+            defer subp.destroy();
+            subp.append(dst.view()) catch return Status.Err { error: ArchiveError.OutOfMemory };
+            try self.add_tree(sub.view(), subp.view());
+        } else if (m.kind == fs.FileKind.File) {
+            mut u8[] data = fs.read_all(sp, self.alloc) catch (err_) return Status.Err { error: io_err(err_) };
+            defer mem.free_slice(self.alloc, data);
+            try self.add_file(dst.view(), data, FileOptions { mode: mode, mtime: mtime });
+        }
+    }
+    return Status.Ok;
+}
+
+bool less_entry(fs.DirEntry* a, fs.DirEntry* b) {
+    return string.compare(a.name, b.name) == Ordering.Less;
+}
+
+// ----- extraction -----
+
+/// Unpacks the zip file `data` into `dest_dir` (created if missing) and returns the number of entries
+/// written. Names are checked with `archive.is_safe_path`, sizes against `limits` before anything is
+/// decompressed, CRC-32s are verified, and Unix permission bits are restored. Symbolic links are
+/// refused (`ArchiveError.Unsupported`).
+pub Result<u32, ArchiveError> extract(mut Allocator alloc, u8[] data, string dest_dir, Limits limits) {
+    Limits lim = archive.effective_limits(limits);
+    mut Archive a = try open(alloc, data);
+    defer a.destroy();
+    if ((a.len() as u64) > (lim.max_entries as u64)) return err(ArchiveError.TooManyEntries);
+    mut u64 total = 0;
+    for (e in a.entries()) {
+        if (!archive.is_safe_path(e.name)) return err(ArchiveError.UnsafePath);
+        if (e.kind == EntryKind.Symlink) return err(ArchiveError.Unsupported);
+        if (e.size > lim.max_entry_bytes) return err(ArchiveError.TooLarge);
+        total += e.size;
+        if (total > lim.max_total_bytes) return err(ArchiveError.TooLarge);
+    }
+    fs.make_dir_all(dest_dir) catch (e) return err(io_err(e));
+    mut StringBuilder sb = builder.create(alloc);
+    defer sb.destroy();
+    mut u32 count = 0;
+    for (e in a.entries()) {
+        string out_path = archive.entry_path(&mut sb, dest_dir, e.name) catch return err(ArchiveError.OutOfMemory);
+        count += 1;
+        if (e.kind == EntryKind.Dir) {
+            fs.make_dir_all(out_path) catch (err_) return err(io_err(err_));
+            continue;
+        }
+        try archive.make_parent_dirs(out_path);
+        mut u8[] content = try a.read(alloc, &e, lim.max_entry_bytes);
+        defer mem.free_slice(alloc, content);
+        fs.write_file(out_path, content) catch (err_) return err(io_err(err_));
+        if (e.mode != 0) fs.set_permissions(out_path, e.mode & 0x1FF) catch (err_) return err(io_err(err_));
+    }
+    return ok(count);
+}

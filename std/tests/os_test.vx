@@ -1,6 +1,9 @@
 module os_test;
 
+import std.fs;
+import std.mem;
 import std.os;
+import std.path;
 
 test "args, env, set_env, unset_env, OS, ARCH, cpu_count" {
     string[] argv = os.args();
@@ -16,4 +19,18 @@ test "args, env, set_env, unset_env, OS, ARCH, cpu_count" {
     os.unset_env("VEX_STD_OS_TEST_VAR").unwrap();
     var after = os.env("VEX_STD_OS_TEST_VAR");
     assert(after.is_none() || after.unwrap() == "");
+}
+
+test "current_exe names an existing absolute file" {
+    string exe = os.current_exe(ctx.allocator).unwrap();
+    defer mem.free_slice(ctx.allocator, @slice(exe.ptr as mut u8*, exe.len));
+    assert(path.is_absolute(exe));
+    assert(fs.is_file(exe));
+}
+
+test "is_terminal answers for every stream" {
+    // Under the test runner the streams may or may not be terminals; just make sure it runs.
+    _ = os.is_terminal(os.StdStream.Stdin);
+    _ = os.is_terminal(os.StdStream.Stdout);
+    _ = os.is_terminal(os.StdStream.Stderr);
 }

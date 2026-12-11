@@ -1,5 +1,6 @@
 /// Operating system environment: command-line arguments (`args`), environment variables (`env`, `set_env`, `unset_env`),
-/// process termination (`exit`), target `OS` / `ARCH` constants, `cpu_count`, and `home_dir`.
+/// process termination (`exit`), target `OS` / `ARCH` constants, `cpu_count`, `home_dir`, the running program's
+/// path (`current_exe`), and terminal detection (`is_terminal`).
 ///
 /// ```vex
 /// import std.os;
@@ -12,6 +13,8 @@ module std.os;
 import std.core.*;
 import std.io;
 import std.io.IoError;
+import std.mem;
+import std.mem.Allocator;
 import std.string;
 
 @c_import("stdlib.h") as stdlib;
@@ -138,4 +141,49 @@ pub usize cpu_count() {
 /// Returns the current user's home directory from `HOME` (or `USERPROFILE` on Windows), or `Option.None`.
 pub Option<string> home_dir() {
     return env("HOME") ?? env("USERPROFILE");
+}
+
+/// Returns the absolute path of the running executable, allocated from `alloc` (free it with
+/// `mem.free_slice(alloc, @slice(p.ptr as mut u8*, p.len))`). On Linux and macOS symbolic links are
+/// resolved. Fails with `IoError.Unsupported` on platforms with no way to ask (`args()[0]` is then the
+/// best guess).
+///
+/// ```vex
+/// import std.mem;
+/// import std.path;
+///
+/// string exe = os.current_exe(ctx.allocator).unwrap();
+/// defer mem.free_slice(ctx.allocator, @slice(exe.ptr as mut u8*, exe.len));
+/// assert(path.is_absolute(exe));
+/// ```
+pub Result<string, IoError> current_exe(mut Allocator alloc) {
+    mut u8[4096] buf = [];
+    sys.vx_sys_set_errno(0);
+    i64 n = sys.vx_current_exe(&mut buf[0] as mut char*, buf.len);
+    if (n < 0) return err(io.last_os_error());
+    mut u8[] out = mem.alloc_slice<u8>(alloc, n as usize) catch return err(IoError.Other);
+    for (i in 0..(n as usize)) { out[i] = buf[i]; }
+    return ok(string.from_bytes(out));
+}
+
+/// A standard stream of the process.
+pub enum StdStream {
+    Stdin,
+    Stdout,
+    Stderr,
+}
+
+/// Returns `true` when `stream` is connected to an interactive terminal (not a pipe, file or `/dev/null`).
+///
+/// ```vex
+/// if (os.is_terminal(os.StdStream.Stderr)) {
+///     // safe to draw progress bars or prompt the user
+/// }
+/// ```
+pub bool is_terminal(StdStream stream) {
+    match (stream) {
+        StdStream.Stdin => return sys.vx_isatty(0);
+        StdStream.Stdout => return sys.vx_isatty(1);
+        StdStream.Stderr => return sys.vx_isatty(2);
+    }
 }

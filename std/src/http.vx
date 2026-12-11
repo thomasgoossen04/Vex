@@ -1,5 +1,6 @@
 /// Low-level HTTP/1.1 protocol types and wire codec (`Method`, `StatusCode`, `Headers`, `Request`,
-/// `Response`, chunked transfer encoding) over `std.io.Reader` and `std.io.Writer`.
+/// `Response`, chunked transfer encoding, streaming bodies via `BodyDecoder`) over `std.io.Reader` and
+/// `std.io.Writer`. An HTTP(S) client lives in `std.http.client`.
 ///
 /// Framework concerns (routing, middleware, TLS) belong in separate `vmm` packages; `std.http`
 /// provides the shared wire types and parser/serializer.
@@ -572,6 +573,19 @@ pub Result<Request, HttpError> read_request(mut Allocator alloc, mut io.Reader r
 
 /// Reads and parses an HTTP/1.1 response from `r`.
 pub Result<Response, HttpError> read_response(mut Allocator alloc, mut io.Reader r, Limits lim) {
+    mut Response resp = try read_response_head(alloc, r, lim);
+    errdefer resp.destroy(alloc);
+    bool no_body = resp.status.code == 204 || resp.status.code == 304 || resp.status.is_informational();
+    if (!no_body) {
+        resp.body = try read_body(alloc, r, &resp.headers, lim.max_body_bytes, true);
+    }
+    return ok(resp);
+}
+
+/// Reads only the status line and headers of an HTTP/1.1 response from `r`, leaving the body unread
+/// (`body` is empty). Stream the body with [BodyDecoder] (`body_decoder`), so responses larger than
+/// memory or `Limits.max_body_bytes` can be written straight to a file.
+pub Result<Response, HttpError> read_response_head(mut Allocator alloc, mut io.Reader r, Limits lim) {
     mut u8[] head = try read_head_block(alloc, r, lim.max_header_bytes);
     errdefer mem.free_slice(alloc, head);
     string block = string.from_bytes(head);
@@ -603,12 +617,7 @@ pub Result<Response, HttpError> read_response(mut Allocator alloc, mut io.Reader
     errdefer headers.destroy();
     try parse_headers_from_lines(block, &mut headers, lim.max_headers);
 
-    bool no_body = status.code == 204 || status.code == 304 || status.is_informational();
     mut u8[] body;
-    if (!no_body) {
-        body = try read_body(alloc, r, &headers, lim.max_body_bytes, true);
-    }
-
     return ok(Response {
         version: ver,
         status: status,
@@ -617,6 +626,110 @@ pub Result<Response, HttpError> read_response(mut Allocator alloc, mut io.Reader
         body: body,
         head_buf: head,
     });
+}
+
+// ----- Streaming bodies -----
+
+/// How a message body is framed on the wire.
+pub enum BodyFraming {
+    /// No body (`HEAD` responses, `204`, `304`, `1xx`, or a request without length headers).
+    Empty,
+    /// Exactly `Content-Length` bytes.
+    Length,
+    /// `Transfer-Encoding: chunked`.
+    Chunked,
+    /// Everything until the peer closes the connection (responses without length headers).
+    UntilClose,
+}
+
+/// Streams a message body off a connection, one `read` at a time. It keeps no pointer to the
+/// connection (pass it to every `read`), so it can live in the same struct as the stream it reads.
+pub struct BodyDecoder {
+    pub BodyFraming framing;
+    u64 remaining;
+    u64 declared;
+    usize chunk_remaining;
+    bool done;
+    bool errored;
+}
+
+/// Picks the body framing of a response from its status and headers (RFC 9112 section 6.3).
+/// `request_method` is the method that was sent: responses to `HEAD` never have a body.
+pub Result<BodyDecoder, HttpError> body_decoder(Response* resp, Method request_method) {
+    bool no_body = request_method == Method.Head || resp.status.code == 204 || resp.status.code == 304
+        || resp.status.is_informational();
+    if (no_body) return ok(BodyDecoder { framing: BodyFraming.Empty, done: true });
+    Option<string> te = resp.headers.get("Transfer-Encoding");
+    if (te.is_some() && string.contains(te.unwrap(), "chunked")) {
+        return ok(BodyDecoder { framing: BodyFraming.Chunked });
+    }
+    Option<string> cl = resp.headers.get("Content-Length");
+    if (cl.is_some()) {
+        u64 n = string.parse_u64(string.trim(cl.unwrap()), 10) catch return err(HttpError.InvalidHeader);
+        return ok(BodyDecoder { framing: BodyFraming.Length, remaining: n, declared: n, done: n == 0 });
+    }
+    return ok(BodyDecoder { framing: BodyFraming.UntilClose });
+}
+
+/// The body length announced by `Content-Length`, or `none` for chunked / until-close bodies.
+pub Option<u64> content_length(BodyDecoder* self) {
+    if (self.framing == BodyFraming.Length) return some(self.declared);
+    if (self.framing == BodyFraming.Empty) return some(0 as u64);
+    return none();
+}
+
+/// Returns `true` once the whole body has been read.
+pub bool is_done(BodyDecoder* self) {
+    return self.done;
+}
+
+/// Reads up to `buf.len` decoded body bytes from the connection `conn` into `buf`. Returns `0` at the
+/// end of the body; a connection that closes before a `Content-Length` or chunked body is complete is
+/// `IoError.UnexpectedEof`.
+pub Result<usize, IoError> read(mut BodyDecoder* self, mut io.Reader conn, mut u8[] buf) {
+    if (self.done || buf.len == 0) return ok(0 as usize);
+    if (self.errored) return err(IoError.InvalidInput);
+    match (self.framing) {
+        BodyFraming.Empty => {
+            self.done = true;
+            return ok(0 as usize);
+        };
+        BodyFraming.Length => {
+            u64 want = min(buf.len as u64, self.remaining);
+            usize got = conn.read(@slice(&mut buf[0], want as usize)) catch (e) {
+                self.errored = true;
+                return err(e);
+            }
+            if (got == 0) {
+                self.errored = true;
+                return err(IoError.UnexpectedEof);
+            }
+            self.remaining -= got as u64;
+            if (self.remaining == 0) self.done = true;
+            return ok(got);
+        };
+        BodyFraming.Chunked => {
+            mut ChunkedReader cr = ChunkedReader {
+                inner: conn,
+                remaining: self.chunk_remaining,
+                done: false,
+                errored: false,
+            };
+            Result<usize, IoError> r = cr.read(buf);
+            self.chunk_remaining = cr.remaining;
+            if (cr.done) self.done = true;
+            if (r.is_err()) self.errored = true;
+            return r;
+        };
+        BodyFraming.UntilClose => {
+            usize got = conn.read(buf) catch (e) {
+                self.errored = true;
+                return err(e);
+            }
+            if (got == 0) self.done = true;
+            return ok(got);
+        };
+    }
 }
 
 /// Writes an HTTP/1.1 request to `w`. Automatically emits `Content-Length` if `req.body.len > 0`

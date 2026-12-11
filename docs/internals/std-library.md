@@ -37,10 +37,10 @@
 - One file per module (`std.core` → `src/core.vx`); submodules go in a folder next to the parent file
   (`std.collections.list` → `src/collections/list.vx`, `std.math.vec` → `src/math/vec.vx`).
 - Strict dependency order:
-  `core` → `math` (+ `backend.scalar`, `vec`, `mat`, `quat`, `geom`, `ease`, `noise`) → `gc` (only `vx_gc.h`; imported by `mem.heap_allocator` under `@if(define("VEX_GC"))`) → `mem` (+ `heap_allocator`, `fixed_buffer_allocator`, `arena_allocator`) → `string` → `io` → `string.builder` → `fmt` → `hash` → `sort` → `collections.*` (`list`, `fixed_list`, `raw_index`, `map`, `set`, `deque`, `ring`, `priority_queue`, `bit_set`, `sparse_set`) → `rand` → `time` → `path` → `fs` → `os` → `log`; then `thread`, `sync`, `encoding` (+ `hex`, `base64`, `url`), `crypto` (+ `sha256`, `sha1`, `hmac`), `pack` (+ `pack.text`, `pack.wire`; uses `bytes`, `mem`, `string`, `fmt`, `math`), `json` and `toml` (both use `pack` for `@schema` helpers), `net`, `kv` (+ `kv.page`, `kv.store`; uses `bytes`, `sync`, `fs`); `emit` (module kind API: io, os, string, list, builder) and `clib` (just the `c_name` attribute) sit on top.
+  `core` → `math` (+ `backend.scalar`, `vec`, `mat`, `quat`, `geom`, `ease`, `noise`) → `gc` (only `vx_gc.h`; imported by `mem.heap_allocator` under `@if(define("VEX_GC"))`) → `mem` (+ `heap_allocator`, `fixed_buffer_allocator`, `arena_allocator`) → `string` → `io` → `string.builder` → `fmt` → `hash` → `sort` → `collections.*` (`list`, `fixed_list`, `raw_index`, `map`, `set`, `deque`, `ring`, `priority_queue`, `bit_set`, `sparse_set`) → `rand` → `time` → `path` → `fs` → `os` → `log`; then `thread`, `sync`, `encoding` (+ `hex`, `base64`, `url`), `crypto` (+ `sha256`, `sha1`, `hmac`), `pack` (+ `pack.text`, `pack.wire`; uses `bytes`, `mem`, `string`, `fmt`, `math`), `json` and `toml` (both use `pack` for `@schema` helpers), `net`, `http` (+ `http.client`: `net`, `tls`, `fs`, `encoding.url`), `compress`, `archive` (+ `archive.tar`, `archive.zip`: `fs`, `path`, `compress`, `hash`), `kv` (+ `kv.page`, `kv.store`; uses `bytes`, `sync`, `fs`); `emit` (module kind API: io, os, string, list, builder) and `clib` (just the `c_name` attribute) sit on top.
 - `std/emitters/<kind>/main.vx` are module kind emitter programs (`clib`, `gc`), not importable modules; installers and release packaging copy `std/emitters` next to `std/src`. See [`docs/internals/module-kinds.md`](module-kinds.md).
 - `std/src/lib.vx` imports every module so `vmm check` / `vmm test` in `std/` type-checks all of them.
-- Tests live in `std/tests/<module>_test.vx` (net tests use loopback only; the IPv6 one skips without `::1`) plus `std/tests/math/backend_test.vx` and `std/tests/mem/*_allocator_test.vx` (154 tests total, incl. `gc_test.vx` and `emit_test.vx`).
+- Tests live in `std/tests/<module>_test.vx` (net tests use loopback only; the IPv6 one skips without `::1`) plus `std/tests/math/backend_test.vx` and `std/tests/mem/*_allocator_test.vx` (362 tests as of 2026-12-11, incl. `gc_test.vx`, `emit_test.vx`, `http_client_test.vx` (loopback HTTP + HTTPS servers) and `archive_test.vx`).
   `test.sh` and CI also run `vmm test -D VEX_MATH_BACKEND=scalar math` to test the scalar math backend explicitly.
 
 ## Module responsibilities
@@ -63,8 +63,8 @@
 - `std.rand`: `Rng` interface, `SplitMix64`, `Pcg32`, `Xoshiro256pp`, `os_seed`, uniform ranges, floats, `shuffle`, `pick`, `weighted_index`, normal distribution, unit circle/sphere sampling.
 - `std.time`: `Duration`, monotonic `Instant`, `Stopwatch`, `sleep`, wall-clock `unix_time`, `DateTime` (`from_unix_utc`, ISO 8601 `Formattable`).
 - `std.path`: cross-platform path queries (`file_name`, `stem`, `extension`, `parent`, `is_absolute`, `components`) and `StringBuilder`-backed `join` & `normalize`.
-- `std.fs`: `File : io.Reader, io.Writer` (`open`, `close`, `seek`, `tell`, `size`, `flush`), whole-file `read_all`, `read_string`, `write_file`, `append_file`, `metadata`, `exists`, `is_file`, `is_dir`, `make_dir`, `make_dir_all`, `remove_dir`, `remove`, `rename`, `open_dir`, `list_dir`, `cwd`, `set_cwd`, `temp_dir`.
-- `std.os`: `args` (from `vx_argc`/`vx_argv`), `env`, `set_env`, `unset_env`, `exit`, `OS`, `ARCH`, `cpu_count`, `home_dir`.
+- `std.fs`: `File : io.Reader, io.Writer` (`open`, `close`, `seek`, `tell`, `size`, `flush`), whole-file `read_all`, `read_string`, `write_file`, `append_file`, `metadata`, `exists`, `is_file`, `is_dir`, `make_dir`, `make_dir_all`, `remove_dir`, `remove`, `rename` (replaces the target), `write_file_atomic`, `permissions` / `set_permissions` / `set_executable`, `open_dir`, `list_dir`, `cwd`, `set_cwd`, `temp_dir`.
+- `std.os`: `args` (from `vx_argc`/`vx_argv`), `env`, `set_env`, `unset_env`, `exit`, `OS`, `ARCH`, `cpu_count`, `home_dir`, `current_exe`, `is_terminal(StdStream)` (`vx_isatty`).
 - `std.gc`: conservative mark-and-sweep heap (`std/src/vx_gc.h`): `new<T>`, `new_slice<T>`, `alloc_bytes`, `collect`, `set_enabled`, `stats`. Under `VEX_GC` (set by the `gc` module kind) `HeapAllocator` allocates from it and `free` is a no-op.
 - Checked heap (added 2026-12-11): under the opt-in define `VEX_CHECKED_HEAP` (and not `VEX_GC`)
   `HeapAllocator` uses `std/src/vx_checked_heap.h`: a 16-byte header (magic + size) before each block, `0xCD` fill
@@ -89,6 +89,32 @@
   into a caller slice), `TcpStream : Reader, Writer`, `TcpListener`, `UdpSocket`. `WouldBlock` on a blocking socket
   is reported as `TimedOut` (SO_RCVTIMEO expiry).
 - `std.io.IoError` has network variants (`ConnectionRefused` … `HostUnreachable`), mapped in `from_net_errno`.
+- `std.http`: wire types and parser/serializer. `read_response` = `read_response_head` (status line + headers, body
+  empty) + `read_body`. `BodyDecoder` (`body_decoder(&resp, request_method)`: framing `Empty` / `Length` / `Chunked` /
+  `UntilClose` per RFC 9112 6.3) streams a body and holds no pointer to the connection (it is passed to every `read`, and a
+  temporary `ChunkedReader` is rebuilt from the saved chunk state), so it can sit in the same struct as the stream.
+- `std.http.client` (`src/http/client.vx`, a submodule so `std.http` alone never pulls in BearSSL): blocking HTTP/1.1
+  client, one connection per request (`Connection: close`, no pooling). `Conn` is a `TcpStream` plus `Option<TlsStream>`
+  (an `io.Reader`/`Writer`). `open` loops over redirects (`301 302 303 307 308`, relative `Location` resolved by
+  `resolve_location` without dot-segment removal; 303 and POST on 301/302 become GET without body; `https` -> `http` is
+  `InsecureRedirect`; a host or port change drops `Authorization` / `Cookie` / `Proxy-Authorization`) and returns a
+  `Stream` (`http.Response` head + `BodyDecoder` + conn). `send` buffers through `open`. The OS trust store is loaded once
+  per `Client` (`tls.system_roots_pem`) unless `Options.ca_pem` is set. `download` adds `Range: bytes=<size>-` when
+  resuming: `206` must echo the start in `Content-Range`, `200` restarts, `416` with `bytes */<size>` means already
+  complete (any other `416` retries once from zero). `web.fetch.get` is a thin wrapper over it.
+- `std.archive` (`src/archive.vx`): `ArchiveError`, `EntryKind`, `Limits` (zero = 1 GiB per entry, 4 GiB total, 100k
+  entries), `is_safe_path` (relative, no `..`, no drive letter, no backslash/NUL), `entry_path`, MS-DOS time conversion
+  (Hinnant's civil-date algorithms, UTC).
+  - `std.archive.tar`: streaming ustar. Reader: checksum-verified headers, octal or GNU base-256 numbers, PAX `x`
+    records (`path`, `linkpath`, `size`, `mtime`; `g` is skipped), GNU `L`/`K` long names, ustar `prefix`; entry strings
+    come from the allocator passed to `next`. Writer: ustar prefix/name split when possible, else a PAX header (also for
+    long link targets, sizes >= 8 GiB and negative/huge mtimes); `begin_file` + `write` streams with the size declared
+    up front. `extract` refuses links (they could escape the destination).
+  - `std.archive.zip`: in-memory. `open` reads the central directory (EOCD scan over the comment, zip64 locator/record and
+    extra field id 1); data offsets come from the local header (its extra length may differ from the central one).
+    `read` checks size and CRC-32 (`hash.crc32`), deflate output limited to the declared size + 1. Writer: no data
+    descriptors (sizes known), deflate falls back to store when not smaller, UTF-8 flag, `made by` Unix with the mode in
+    the high 16 bits of the external attributes; no zip64 output (`TooLarge` past 4 GiB / 65 535 entries).
 - `std.log`: built on `std.io.Writer` and `std.fs.File`; `Level`, `Sink` interface, `ConsoleSink`, `FileSink`, `BufferSink`, `TeeSink`, `FilterSink`, `CallbackSink`, `ctx.level`, `ctx.log_sink`, `ctx.tag`.
 
 - `std.pack` (`src/pack.vx`, `src/pack/text.vx`, `src/pack/wire.vx`): `@schema`-driven serialization. Attribute slots are fixed by

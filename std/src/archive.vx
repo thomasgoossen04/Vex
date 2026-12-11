@@ -1,0 +1,239 @@
+/// Archive formats: `std.archive.tar` (streaming ustar/PAX, pair it with `std.compress` gzip for
+/// `.tar.gz`) and `std.archive.zip` (in-memory, store + deflate, zip64 reading). This module holds what
+/// both share: `ArchiveError`, `EntryKind`, extraction `Limits` and the path checks that keep an
+/// extracted archive inside its destination directory.
+///
+/// ```vex
+/// import std.archive;
+///
+/// assert(archive.is_safe_path("docs/readme.md"));
+/// assert(!archive.is_safe_path("../etc/passwd"));
+/// assert(!archive.is_safe_path("/etc/passwd"));
+/// assert(!archive.is_safe_path("C:/Windows/win.ini"));
+/// ```
+module std.archive;
+
+import std.core.*;
+import std.fs;
+import std.io.IoError;
+import std.mem.AllocError;
+import std.path;
+import std.string;
+import std.string.builder.StringBuilder;
+
+/// Errors from reading, writing and extracting archives.
+pub enum ArchiveError {
+    /// The data is not a valid archive (bad header, checksum, offsets or truncated).
+    Corrupt,
+    /// A valid archive feature this implementation does not handle (encryption, an unknown
+    /// compression method, hard links, symbolic links when extracting).
+    Unsupported,
+    /// An entry name is absolute, contains `..`, a drive letter or a backslash, so extracting it
+    /// could write outside the destination.
+    UnsafePath,
+    /// An entry or the whole archive exceeds `Limits`, or a size does not fit the format.
+    TooLarge,
+    /// More entries than `Limits.max_entries`.
+    TooManyEntries,
+    /// Decompressed data does not match its stored CRC-32.
+    ChecksumMismatch,
+    /// An allocation failed.
+    OutOfMemory,
+    /// Reading the archive or writing files failed.
+    Io { IoError error },
+}
+
+/// Returns the variant name of `e`.
+pub string error_name(ArchiveError e) {
+    match (e) {
+        ArchiveError.Corrupt => return "Corrupt";
+        ArchiveError.Unsupported => return "Unsupported";
+        ArchiveError.UnsafePath => return "UnsafePath";
+        ArchiveError.TooLarge => return "TooLarge";
+        ArchiveError.TooManyEntries => return "TooManyEntries";
+        ArchiveError.ChecksumMismatch => return "ChecksumMismatch";
+        ArchiveError.OutOfMemory => return "OutOfMemory";
+        ArchiveError.Io => return "Io";
+    }
+}
+
+/// What an archive entry is.
+pub enum EntryKind {
+    File,
+    Dir,
+    Symlink,
+    /// Hard links, devices, FIFOs and other special entries.
+    Other,
+}
+
+/// Bounds on what `extract` accepts, against archive bombs. A zero field means the default.
+pub struct Limits {
+    /// Largest single entry (default 1 GiB).
+    pub u64 max_entry_bytes;
+    /// Largest total of all entries (default 4 GiB).
+    pub u64 max_total_bytes;
+    /// Most entries (default 100 000).
+    pub u32 max_entries;
+}
+
+/// `limits` with every zero field replaced by its default.
+pub Limits effective_limits(Limits limits) {
+    mut Limits l = limits;
+    if (l.max_entry_bytes == 0) l.max_entry_bytes = 1 << 30;
+    if (l.max_total_bytes == 0) l.max_total_bytes = (4 as u64) << 30;
+    if (l.max_entries == 0) l.max_entries = 100000;
+    return l;
+}
+
+/// Returns `true` when `name` is a relative path that stays inside the directory it is extracted to:
+/// not empty, not absolute, no `..` component, no drive letter (`C:`), no backslash and no NUL. `.`
+/// components and a trailing `/` (directories) are allowed.
+pub bool is_safe_path(string name) {
+    if (name.len == 0) return false;
+    if (name[0] == '/') return false;
+    if (name.len >= 2 && name[1] == ':') return false;
+    for (ch in name) {
+        if (ch == '\\' || ch == 0) return false;
+    }
+    mut string.SplitIter it = string.split(name, "/");
+    mut bool any = false;
+    while (true) {
+        Option<string> part = it.next();
+        if (part.is_none()) break;
+        string p = part.unwrap();
+        if (p == "..") return false;
+        if (p.len > 0 && p != ".") any = true;
+    }
+    return any;
+}
+
+/// Joins `dest_dir` and the archive entry `name` (already checked with `is_safe_path`) into `sb`,
+/// dropping a trailing `/`, and returns the path (a view of `sb`).
+@view
+pub Result<string, AllocError> entry_path(mut StringBuilder* sb, string dest_dir, string name) {
+    sb.clear();
+    string trimmed = string.strip_suffix(name, "/") ?? name;
+    return path.join(sb, dest_dir, trimmed);
+}
+
+/// Creates the parent directory of `file_path` (and its parents).
+pub Status<ArchiveError> make_parent_dirs(string file_path) {
+    Option<string> parent = path.parent(file_path);
+    if (parent.is_some() && parent.unwrap().len > 0) {
+        fs.make_dir_all(parent.unwrap()) catch (e) return Status.Err { error: ArchiveError.Io { error: e } };
+    }
+    return Status.Ok;
+}
+
+// ----- MS-DOS timestamps (zip) -----
+
+/// Days since 1970-01-01 of a proleptic Gregorian date (Howard Hinnant's `days_from_civil`).
+pub i64 days_from_civil(i64 year, u32 month, u32 day) {
+    mut i64 y = year;
+    if (month <= 2) y -= 1;
+    mut i64 era = y / 400;
+    if (y < 0 && y % 400 != 0) era -= 1;
+    i64 yoe = y - era * 400;
+    mut i64 mp = (month as i64) + 9;
+    if (month > 2) mp = (month as i64) - 3;
+    i64 doy = (153 * mp + 2) / 5 + (day as i64) - 1;
+    i64 doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    return era * 146097 + doe - 719468;
+}
+
+/// A calendar date and time of day in UTC.
+pub struct Civil {
+    pub i64 year;
+    pub u32 month;
+    pub u32 day;
+    pub u32 hour;
+    pub u32 minute;
+    pub u32 second;
+}
+
+/// Splits Unix seconds into a UTC calendar date and time (`civil_from_days`).
+pub Civil civil_from_unix(i64 secs) {
+    mut i64 days = secs / 86400;
+    mut i64 rem = secs % 86400;
+    if (rem < 0) {
+        rem += 86400;
+        days -= 1;
+    }
+    i64 z = days + 719468;
+    mut i64 era = z / 146097;
+    if (z < 0 && z % 146097 != 0) era -= 1;
+    i64 doe = z - era * 146097;
+    i64 yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    i64 doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    i64 mp = (5 * doy + 2) / 153;
+    i64 d = doy - (153 * mp + 2) / 5 + 1;
+    mut i64 m = mp + 3;
+    if (mp >= 10) m = mp - 9;
+    mut i64 y = yoe + era * 400;
+    if (m <= 2) y += 1;
+    return Civil {
+        year: y,
+        month: m as u32,
+        day: d as u32,
+        hour: (rem / 3600) as u32,
+        minute: ((rem / 60) % 60) as u32,
+        second: (rem % 60) as u32,
+    };
+}
+
+/// MS-DOS date and time fields.
+pub struct DosTime {
+    pub u16 time;
+    pub u16 date;
+}
+
+/// Converts Unix seconds to MS-DOS date/time (2-second resolution, clamped to 1980..2107).
+pub DosTime dos_from_unix(i64 secs) {
+    Civil c = civil_from_unix(secs);
+    if (c.year < 1980) return DosTime { time: 0, date: (1 << 5) | 1 };
+    if (c.year > 2107) return DosTime { time: (23 << 11) | (59 << 5) | 29, date: (127 << 9) | (12 << 5) | 31 };
+    u16 t = ((c.hour << 11) | (c.minute << 5) | (c.second / 2)) as u16;
+    u16 d = ((((c.year - 1980) as u32) << 9) | (c.month << 5) | c.day) as u16;
+    return DosTime { time: t, date: d };
+}
+
+/// Converts MS-DOS date/time to Unix seconds (UTC).
+pub i64 unix_from_dos(DosTime t) {
+    i64 year = 1980 + ((t.date >> 9) as i64);
+    mut u32 month = ((t.date >> 5) & 15) as u32;
+    mut u32 day = (t.date & 31) as u32;
+    if (month == 0) month = 1;
+    if (day == 0) day = 1;
+    i64 days = days_from_civil(year, month, day);
+    i64 secs = ((t.time >> 11) as i64) * 3600 + (((t.time >> 5) & 63) as i64) * 60 + ((t.time & 31) as i64) * 2;
+    return days * 86400 + secs;
+}
+
+test "civil conversions round-trip" {
+    assert_eq(days_from_civil(1970, 1, 1), 0 as i64);
+    assert_eq(days_from_civil(2000, 3, 1), 11017 as i64);
+    Civil c = civil_from_unix(1700000000);
+    assert_eq(c.year, 2023 as i64);
+    assert_eq(c.month, 11 as u32);
+    assert_eq(c.day, 14 as u32);
+    assert_eq(c.hour, 22 as u32);
+    assert_eq(c.minute, 13 as u32);
+    assert_eq(c.second, 20 as u32);
+    DosTime d = dos_from_unix(1700000000);
+    assert_eq(unix_from_dos(d), 1700000000 as i64);
+    assert_eq(unix_from_dos(dos_from_unix(0)), 315532800 as i64);
+}
+
+test "unsafe paths are rejected" {
+    assert(is_safe_path("a/b/c.txt"));
+    assert(is_safe_path("./a/"));
+    assert(is_safe_path("dir/"));
+    assert(!is_safe_path(""));
+    assert(!is_safe_path("."));
+    assert(!is_safe_path("./"));
+    assert(!is_safe_path("a/../../b"));
+    assert(!is_safe_path(".."));
+    assert(!is_safe_path("/abs"));
+    assert(!is_safe_path("a\\b"));
+    assert(!is_safe_path("C:evil"));
+}

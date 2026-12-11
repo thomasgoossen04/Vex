@@ -1,4 +1,4 @@
-/// Outbound HTTP(S) `GET` for identity infrastructure: OIDC discovery documents and remote JWKS,
+/// Outbound HTTP(S) `GET` (over `std.http.client`) for identity infrastructure: OIDC discovery documents and remote JWKS,
 /// with a per-cluster cache in a replicated `web.table` store (so every node and worker shares one
 /// fetched copy and an unknown `kid` cannot stampede the identity provider).
 ///
@@ -19,6 +19,7 @@ import std.bytes;
 import std.core.*;
 import std.fmt;
 import std.http;
+import std.http.client;
 import std.io;
 import std.mem;
 import std.mem.Allocator;
@@ -27,7 +28,6 @@ import std.string as str;
 import std.string.builder;
 import std.string.builder.StringBuilder;
 import std.time;
-import std.tls;
 import web.jwks;
 import web.oidc;
 import web.table;
@@ -53,8 +53,7 @@ pub struct Url {
 
 /// Options for outbound requests.
 pub struct FetchOpts {
-    /// PEM trust anchors for `https://` (empty = no anchors, so verification fails unless
-    /// `insecure_skip_verify`).
+    /// PEM trust anchors for `https://` (empty = the OS trust store).
     pub string ca_pem;
     /// Disable certificate verification (tests only).
     pub bool insecure_skip_verify;
@@ -97,48 +96,43 @@ pub Result<Url, FetchError> parse_url(string url) {
     return ok(Url { tls: use_tls, host: host, port: port, path: path });
 }
 
-/// Performs `GET url` and returns the response body (status must be `200`). Redirects are not
-/// followed. The body is allocated from `alloc`.
+/// Performs `GET url` with `std.http.client` and returns the response body (status must be `200`).
+/// Redirects are not followed. The body is allocated from `alloc`.
 pub Result<string, FetchError> get(mut Allocator alloc, string url, FetchOpts* opts) {
-    Url u = try parse_url(url);
-    mut net.TcpStream tcp = net.connect_host(u.host, u.port) catch return err(FetchError.Connect);
+    _ = try parse_url(url);
     mut u64 to = 5000;
     if (opts.timeout_ms != 0) to = opts.timeout_ms;
-    _ = tcp.set_read_timeout(some(time.from_ms(to as i64)));
-    _ = tcp.set_write_timeout(some(time.from_ms(to as i64)));
-
-    mut StringBuilder req = builder.create(alloc);
-    defer req.destroy();
-    _ = req.append("GET ");
-    _ = req.append(u.path);
-    _ = req.append(" HTTP/1.1\r\nHost: ");
-    _ = req.append(u.host);
-    _ = req.append("\r\nAccept: application/json\r\nConnection: close\r\nUser-Agent: vex-web\r\n\r\n");
-
-    http.Limits lim = http.default_limits();
-    if (u.tls) {
-        tls.ClientConfig cc = tls.ClientConfig {
-            server_name: u.host,
-            ca_cert_pem: opts.ca_pem,
-            insecure_skip_verify: opts.insecure_skip_verify,
-        };
-        mut tls.TlsStream ts = tls.wrap_client(tcp, &cc) catch return err(FetchError.Tls);
-        defer ts.close();
-        io.write_str(&mut ts, req.view()) catch return err(FetchError.Io);
-        return read_ok_body(alloc, &mut ts, lim);
+    mut client.Client c = client.create(alloc, client.Options {
+        ca_pem: opts.ca_pem,
+        insecure_skip_verify: opts.insecure_skip_verify,
+        timeout: time.from_ms(to as i64),
+        connect_timeout: time.from_ms(to as i64),
+        no_redirects: true,
+        user_agent: "vex-web",
+    });
+    defer c.destroy();
+    http.Header[1] hs = [http.Header { name: "Accept", value: "application/json" }];
+    client.Request req = client.Request { method: http.Method.Get, url: url, headers: &hs, body: str.as_bytes("") };
+    mut client.Response resp = c.send(&req) catch (e) {
+        match (e) {
+            client.ClientError.Tls => return err(FetchError.Tls);
+            client.ClientError.NoTrustRoots => return err(FetchError.Tls);
+            client.ClientError.Resolve => return err(FetchError.Connect);
+            client.ClientError.Connect => return err(FetchError.Connect);
+            client.ClientError.BadUrl => return err(FetchError.BadUrl);
+            client.ClientError.UnsupportedScheme => return err(FetchError.BadUrl);
+            else => return err(FetchError.Io);
+        }
     }
-    defer tcp.close();
-    io.write_str(&mut tcp, req.view()) catch return err(FetchError.Io);
-    return read_ok_body(alloc, &mut tcp, lim);
-}
-
-Result<string, FetchError> read_ok_body(mut Allocator alloc, mut io.Reader r, http.Limits lim) {
-    mut http.Response resp = http.read_response(alloc, r, lim) catch return err(FetchError.Io);
-    if (resp.status.code != 200) {
-        resp.destroy(alloc);
+    if (resp.status().code != 200) {
+        resp.destroy();
         return err(FetchError.BadStatus);
     }
-    string body = str.from_bytes(resp.body);
+    // Keep the body (owned by `alloc`), free the rest of the response.
+    string body = resp.text();
+    mut u8[] none_body;
+    resp.msg.body = none_body;
+    resp.destroy();
     return ok(body);
 }
 

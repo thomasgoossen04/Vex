@@ -2,7 +2,8 @@
 /// durable `sync`, `truncate`, advisory `lock_exclusive` / `lock_shared` / `try_lock_*` / `unlock`),
 /// whole-file helpers (`read_all`, `read_string`, `write_file`, `append_file`), metadata (`stat`, `exists`,
 /// `is_file`, `is_dir`), directory management (`make_dir`, `make_dir_all`, `remove_dir`, `DirIter`, `list_dir`),
-/// `remove`, `rename`, `cwd`, `set_cwd`, and `temp_dir`.
+/// `remove`, `rename` (replaces the target), crash-safe `write_file_atomic`, permission bits (`permissions`,
+/// `set_permissions`, `set_executable`), `cwd`, `set_cwd`, and `temp_dir`.
 ///
 /// Note on Windows: currently uses narrow ANSI C/POSIX APIs, so non-ASCII paths may fail on systems
 /// without a UTF-8 codepage.
@@ -18,6 +19,7 @@ import std.io.Writer;
 import std.mem;
 import std.mem.Allocator;
 import std.path;
+import std.rand;
 import std.string;
 import std.time;
 import std.time.Duration;
@@ -373,7 +375,9 @@ pub Status<IoError> remove(string file_path) {
     return Status.Ok;
 }
 
-/// Renames or moves `old_path` to `new_path`.
+/// Renames or moves `old_path` to `new_path`, replacing a file already at `new_path` on every OS
+/// (Windows included). Within one volume the replacement is atomic: other processes see either the
+/// old or the new file, never a mix. Moving across volumes fails (`IoError.Other`).
 @noescape("old_path", "new_path")
 pub Status<IoError> rename(string old_path, string new_path) {
     mut u8[4096] cold = [];
@@ -381,10 +385,112 @@ pub Status<IoError> rename(string old_path, string new_path) {
     try to_cpath(old_path, &mut cold);
     try to_cpath(new_path, &mut cnew);
     sys.vx_sys_set_errno(0);
-    if (stdio.rename(&cold[0] as char*, &cnew[0] as char*) != 0) {
+    if (sys.vx_rename_replace(&cold[0] as char*, &cnew[0] as char*) != 0) {
         return Status.Err { error: io.last_os_error() };
     }
     return Status.Ok;
+}
+
+/// Replaces `file_path` with `bytes` crash-safely: the data goes to a temporary file next to it, is
+/// flushed to disk (`sync`), and is then renamed over `file_path`, so after a crash or power loss the
+/// file holds either the old or the new contents in full. An existing file's permission bits are kept.
+///
+/// ```vex
+/// import std.mem;
+/// import std.string;
+/// import std.testing;
+///
+/// mut testing.TempDir dir = testing.temp_dir(ctx.allocator, "fs_atomic").unwrap();
+/// defer dir.cleanup();
+/// string p = dir.join(ctx.allocator, "settings.toml").unwrap();
+/// defer dir.free_str(ctx.allocator, p);
+/// fs.write_file_atomic(p, string.as_bytes("theme = \"dark\"\n")).unwrap();
+/// fs.write_file_atomic(p, string.as_bytes("theme = \"light\"\n")).unwrap();
+/// string text = fs.read_string(p, ctx.allocator).unwrap();
+/// defer mem.free_slice(ctx.allocator, @slice(text.ptr as mut u8*, text.len));
+/// assert_eq(text, "theme = \"light\"\n");
+/// ```
+@noescape("file_path", "bytes")
+pub Status<IoError> write_file_atomic(string file_path, u8[] bytes) {
+    mut u8[4096] ctmp = [];
+    usize tmp_len = try temp_sibling(file_path, &mut ctmp);
+    string tmp = string.from_bytes(ctmp[0..tmp_len]);
+    mut File f = try open(tmp, Mode.Write);
+    mut bool done = false;
+    defer {
+        if (!done) _ = remove(tmp);
+    }
+    io.write_all(&mut f, bytes) catch (e) { f.close(); return Status.Err { error: e }; }
+    f.sync() catch (e) { f.close(); return Status.Err { error: e }; }
+    f.close();
+    Result<u32, IoError> old_mode = permissions(file_path);
+    if (old_mode.is_ok()) try set_permissions(tmp, old_mode.unwrap());
+    try rename(tmp, file_path);
+    done = true;
+    return sync_parent_dir(file_path);
+}
+
+/// Writes `<file_path>.tmp-<16 random hex digits>` NUL-terminated into `out` and returns its length.
+Result<usize, IoError> temp_sibling(string file_path, mut u8[] out) {
+    string hexd = "0123456789abcdef";
+    usize n = file_path.len + 5 + 16;
+    if (file_path.len == 0) return err(IoError.InvalidInput);
+    if (n >= MAX_PATH_LEN) return err(IoError.PathTooLong);
+    for (i, b in file_path) { out[i] = b; }
+    u8[] suffix = string.as_bytes(".tmp-");
+    for (i, b in suffix) { out[file_path.len + i] = b; }
+    u64 r = rand.os_seed();
+    for (i in 0..16 as usize) {
+        out[file_path.len + 5 + i] = hexd[((r >> ((i * 4) as u64)) & 15) as usize];
+    }
+    out[n] = 0;
+    return ok(n);
+}
+
+/// Flushes the directory holding `file_path` so a rename into it survives a crash (no-op on Windows).
+Status<IoError> sync_parent_dir(string file_path) {
+    mut string dir = path.parent(file_path) ?? ".";
+    if (dir.len == 0) dir = ".";
+    mut u8[4096] cdir = [];
+    try to_cpath(dir, &mut cdir);
+    sys.vx_sys_set_errno(0);
+    if (sys.vx_sync_dir(&cdir[0] as char*) != 0) return Status.Err { error: io.last_os_error() };
+    return Status.Ok;
+}
+
+/// Returns the Unix permission bits of `file_path` (octal `755`, `rwxr-xr-x`, is `0x1ED`). Always `0` on Windows, which
+/// has no such bits.
+@noescape("file_path")
+pub Result<u32, IoError> permissions(string file_path) {
+    mut u8[4096] cpath = [];
+    try to_cpath(file_path, &mut cpath);
+    sys.vx_sys_set_errno(0);
+    mut u32 mode = 0;
+    if (sys.vx_get_mode(&cpath[0] as char*, &mut mode) != 0) return err(io.last_os_error());
+    return ok(mode);
+}
+
+/// Sets the Unix permission bits of `file_path` (`chmod`). Does nothing on Windows.
+@noescape("file_path")
+pub Status<IoError> set_permissions(string file_path, u32 mode) {
+    mut u8[4096] cpath = [];
+    try to_cpath(file_path, &mut cpath);
+    sys.vx_sys_set_errno(0);
+    if (sys.vx_set_mode(&cpath[0] as char*, mode) != 0) return Status.Err { error: io.last_os_error() };
+    return Status.Ok;
+}
+
+/// Marks `file_path` executable for everyone who may read it (like `chmod +x`), or clears every
+/// execute bit when `on` is false. Does nothing on Windows, where the extension decides.
+@noescape("file_path")
+pub Status<IoError> set_executable(string file_path, bool on) {
+    u32 mode = try permissions(file_path);
+    @if(target.os == "windows") {
+        return Status.Ok;
+    }
+    mut u32 next = mode & ~(0x49 as u32);
+    if (on) next = mode | ((mode & 0x124) >> 2);
+    return set_permissions(file_path, next);
 }
 
 /// Creates a single directory at `dir_path`.

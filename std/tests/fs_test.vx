@@ -138,3 +138,56 @@ test "advisory file locks conflict across handles" {
     assert(r7.is_err());
     fs.remove(p).unwrap();
 }
+
+test "rename replaces an existing target" {
+    mut HeapAllocator heap = HeapAllocator {};
+    string a = "vx_fs_test_ren_a.tmp";
+    string b = "vx_fs_test_ren_b.tmp";
+    fs.write_file(a, string.as_bytes("new")).unwrap();
+    fs.write_file(b, string.as_bytes("old")).unwrap();
+    fs.rename(a, b).unwrap();
+    assert(!fs.exists(a));
+    string got = fs.read_string(b, &mut heap).unwrap();
+    defer mem.free_slice<u8>(&mut heap, @slice(got.ptr as mut u8*, got.len));
+    assert_eq(got, "new");
+    fs.remove(b).unwrap();
+}
+
+test "write_file_atomic replaces contents, keeps permissions and leaves no temp files" {
+    mut HeapAllocator heap = HeapAllocator {};
+    string dir = "vx_fs_test_atomic_dir";
+    string p = "vx_fs_test_atomic_dir/data.bin";
+    _ = fs.make_dir_all(dir);
+    fs.write_file_atomic(p, string.as_bytes("one")).unwrap();
+    @if(target.os != "windows") {
+        fs.set_permissions(p, 0x1C0).unwrap();   // rwx------
+    }
+    fs.write_file_atomic(p, string.as_bytes("two two")).unwrap();
+    string got = fs.read_string(p, &mut heap).unwrap();
+    defer mem.free_slice<u8>(&mut heap, @slice(got.ptr as mut u8*, got.len));
+    assert_eq(got, "two two");
+    @if(target.os != "windows") {
+        assert_eq(fs.permissions(p).unwrap(), 0x1C0 as u32);
+    }
+    mut List<DirEntry> entries = fs.list_dir(dir, &mut heap).unwrap();
+    assert_eq(entries.len(), 1 as usize);
+    for (e in entries.items()) { mem.free_slice<u8>(&mut heap, @slice(e.name.ptr as mut u8*, e.name.len)); }
+    entries.destroy();
+    fs.remove(p).unwrap();
+    fs.remove_dir(dir).unwrap();
+}
+
+test "set_executable toggles the execute bits" {
+    string p = "vx_fs_test_exec.tmp";
+    fs.write_file(p, string.as_bytes("#!/bin/sh\n")).unwrap();
+    fs.set_permissions(p, 0x1A4).unwrap();          // rw-r--r--
+    fs.set_executable(p, true).unwrap();
+    @if(target.os != "windows") {
+        assert_eq(fs.permissions(p).unwrap(), 0x1ED as u32);   // rwxr-xr-x
+    }
+    fs.set_executable(p, false).unwrap();
+    @if(target.os != "windows") {
+        assert_eq(fs.permissions(p).unwrap(), 0x1A4 as u32);
+    }
+    fs.remove(p).unwrap();
+}

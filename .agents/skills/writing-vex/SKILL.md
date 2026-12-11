@@ -564,7 +564,7 @@ string t = fmt.bufprint(&mut storage, "{:08}", [fmt.i(n as i64)]);
 - Data, fullstack & cluster (`vex_packages = ["web"]`, `web module name;`): `web.table` (`Store`, `Tx`, `Table<V>`) over `std.kv` + `std.pack`; `web.page` (SSR + `std.pack` hydration); `web.rpc` (typed `std.pack` RPC, wasm32 calls go through host import `env.vex_fetch`); `web.migrate` (`@web.Migrate`); `web.obs` + `web.scatter` + `web.admin_ui` (`/_admin` dashboard, `/_admin/api/runtime`, Prometheus); `web.server` (ingress, `serve_tls`/`serve_tls_one`, separate admin listener).
   - Cluster: `web.node` (`Node` in one value: `mut node.Node* n = try node.Node.create(alloc, opts);`, `defer n.destroy();`; never move it; `pump`, `background`), `web.peer` (`PeerNet`, `set_cluster_key` seals peer frames, `submit_tx`/`submit_op`/`commit_tx`, `attach_store` routes `c.tx` commits through the Raft leader via `Store.remote_commit`), `web.raft` + `web.kv_store.PersistentRaftKv` (+ change feed, split/merge, 2PC ops), `web.cluster`, `web.shard` (multi-Raft `ShardMap`/`ShardedStore`, `split`/`merge`, `commit_cross` two-phase commit), `web.runtime`.
   - Handler APIs: `c.tx`, `c.after("topic", payload)` (transactional outbox) with `@web.Queue("topic")` consumers and `@web.Cron("every 30s" | "*/15 * * * *")` (`web.jobs`), `c.subscribe(TABLE)` live queries (SSE, `web.livequery`), `@web.Ws("/path")` + `ws.upgrade_response(c, room)` + `@web.Live`, `web.entity` (single-owner actors), `web.eventual` (gossip CRDTs, `allow` rate limit).
-  - Identity: `web.auth` (HS256, EdDSA, RS256 `jwt_verify_rs256`, ES256 `jwt_verify_es256`), `web.jwks` (`RSA`/`EC`/`OKP`/`oct`, `verify_jwt`), `web.fetch` (`get`, `jwks_cached`, `discover`), `web.auth.mtls` (client-cert identity, RFC 8705 binding), `web.oidc`, `web.webauthn` (`verify_registration`, `verify_assertion`); `std.crypto.pki` (`rsa_sha256_verify`, `ecdsa_p256_sha256_verify`), `std.tls` client certs and mTLS servers (`peer_certificate`, `peer_common_name`).
+  - Identity: `web.auth` (HS256, EdDSA, RS256 `jwt_verify_rs256`, ES256 `jwt_verify_es256`), `web.jwks` (`RSA`/`EC`/`OKP`/`oct`, `verify_jwt`), `web.fetch` (`get` over `std.http.client`, `jwks_cached`, `discover`), `web.auth.mtls` (client-cert identity, RFC 8705 binding), `web.oidc`, `web.webauthn` (`verify_registration`, `verify_assertion`); `std.crypto.pki` (`rsa_sha256_verify`, `ecdsa_p256_sha256_verify`), `std.tls` client certs and mTLS servers (`peer_certificate`, `peer_common_name`).
   - Daemon: `pkgs/web/vexd` (`--workers` supervisor with proxy, rolling swap, canary, rollback; `--peer-listen/--peers/--cluster-key`; `--tls-cert/--tls-key/--tls-client-ca`; `--sandbox-exec` Landlock+seccomp; releases uploaded to `POST /_admin/api/artifacts/<sha256>` and started as `<bin> --listen 127.0.0.1:<port> --node-id N --data-dir D`, `--migrate` runs migrations once cluster-wide); `vex web build|deploy|status|logs|top|rollback`.
 - Also in `std` & `vmm`: `vmm.toml` `[c] c_sources = [...]` compiles & caches vendored `.c` files per target; `std.os.stats` provides cross-platform CPU/mem/disk/process stats; `std.crypto.{sha512,hkdf,pbkdf2,argon2,aead,ed25519}` (vendored Monocypher 4.0.2) and `std.tls` (vendored BearSSL 0.6, compiled on demand when imported).
 - In a file that uses the `string.format(..)` built-in, do not `import std.string` unqualified (it shadows the built-in): `import std.string as str;`. See `examples/web_hello` and `examples/todo`.
@@ -678,8 +678,8 @@ int main() {
 ### `std.time`, `std.path`, `std.fs`, `std.os`
 - `std.time`: `Duration` (`from_ns/us/ms/secs/secs_f64`, `.as_ns() .as_us() .as_ms() .as_secs() .as_secs_f64() .add() .sub()`), monotonic `Instant` (`time.now()`, `.elapsed() .since(earlier)`; e.g. `time.Instant t0 = time.now(); ... fmt.eprintln("{:.3} s", [fmt.f(t0.elapsed().as_secs_f64())]);`), `Stopwatch` (`time.start_new()` starts it; `.elapsed() .start() .stop() .reset() .lap()`, `lap` restarts the timer), `sleep(dur)`, wall-clock `unix_time()`, `DateTime` (`time.utc_now()`, `time.utc_from_unix(dur) -> Option<DateTime>`, implements `fmt.Formattable` for ISO 8601).
 - `std.path`: `SEP`, `SEP_STR`, `is_sep`, `file_name`, `stem`, `extension`, `parent`, `is_absolute`, `components(p) -> PathIter`, `join(mut StringBuilder*, a, b) -> Result<string, AllocError>`, `normalize(mut StringBuilder*, p) -> Result<string, AllocError>`.
-- `std.fs`: `File` (`fs.open(path, Mode.Read|Write|Append|ReadWrite|CreateReadWrite)`, `.close() .read() .write() .flush() .seek() .tell() .size()`, durable `.sync()` (fsync), `.truncate(len)`, advisory whole-file locks `.lock_exclusive() .lock_shared() .try_lock_exclusive() .try_lock_shared()` (→ `Result<bool, IoError>`, `false` = held elsewhere) `.unlock()`, implements `io.Reader` & `io.Writer`), `read_all(path, alloc)`, `read_string(path, alloc)`, `write_file(path, bytes)`, `append_file(path, bytes)`, `metadata(path) -> Result<Metadata, IoError>`, `exists`, `is_file`, `is_dir`, `make_dir`, `make_dir_all`, `remove_dir`, `remove`, `rename`, `open_dir(path) -> Result<DirIter, IoError>`, `list_dir(path, alloc)`, `cwd(alloc)`, `set_cwd`, `temp_dir()`.
-- `std.os`: `args() -> string[]`, `env(key) -> Option<string>`, `set_env(k, v)`, `unset_env(k)`, `exit(code)`, `OS`, `ARCH`, `cpu_count()`, `home_dir()`.
+- `std.fs`: `File` (`fs.open(path, Mode.Read|Write|Append|ReadWrite|CreateReadWrite)`, `.close() .read() .write() .flush() .seek() .tell() .size()`, durable `.sync()` (fsync), `.truncate(len)`, advisory whole-file locks `.lock_exclusive() .lock_shared() .try_lock_exclusive() .try_lock_shared()` (→ `Result<bool, IoError>`, `false` = held elsewhere) `.unlock()`, implements `io.Reader` & `io.Writer`), `read_all(path, alloc)`, `read_string(path, alloc)`, `write_file(path, bytes)`, crash-safe `write_file_atomic(path, bytes)` (temp file + fsync + rename; keeps the old file's mode), `append_file(path, bytes)`, `metadata(path) -> Result<Metadata, IoError>`, `exists`, `is_file`, `is_dir`, `make_dir`, `make_dir_all`, `remove_dir`, `remove`, `rename` (replaces an existing target on every OS, atomic on one volume), `permissions(path) -> Result<u32, IoError>` / `set_permissions(path, mode)` / `set_executable(path, bool)` (Unix bits; no octal literals, so `0x1ED` = `rwxr-xr-x`, `0x1A4` = `rw-r--r--`; no-ops on Windows), `open_dir(path) -> Result<DirIter, IoError>`, `list_dir(path, alloc)`, `cwd(alloc)`, `set_cwd`, `temp_dir()`.
+- `std.os`: `args() -> string[]`, `env(key) -> Option<string>`, `set_env(k, v)`, `unset_env(k)`, `exit(code)`, `OS`, `ARCH`, `cpu_count()`, `home_dir()`, `current_exe(alloc) -> Result<string, IoError>` (absolute path of the running binary; `IoError.Unsupported` off Linux/macOS/Windows), `is_terminal(os.StdStream.Stdin|Stdout|Stderr) -> bool`.
 
 ### `std.thread` and `std.sync` (OS threads, blocking primitives)
 - Prefer `parallel for` / `scope`+`spawn` for data-parallel work; use these for long-lived threads and waiting.
@@ -832,8 +832,19 @@ c.status().unwrap();
   `Version` (`HTTP_1_0`, `HTTP_1_1`), `Headers` (`headers_create`, `.append`, `.set`, `.remove`, `.get`, `.contains`,
   `.len`, `.at`, `.destroy`), `Request` / `Response` (`.destroy(alloc)`), `read_request`, `read_response`,
   `write_request`, `write_response`, `ChunkedReader : io.Reader`, `ChunkedWriter : io.Writer` (`.finish()`), `default_limits()`.
+  Streaming bodies: `read_response_head(alloc, r, lim)` (status + headers only) then `mut http.BodyDecoder d = http.body_decoder(&resp, method).unwrap();`
+  and `d.read(conn, &mut buf)` (pass the connection on every call; `content_length() -> Option<u64>`, `is_done()`).
+- `std.http.client` (HTTP/1.1 + HTTPS client; imports `std.tls`): `mut client.Client c = client.create(alloc, client.Options {});` +
+  `defer c.destroy();` (`Options`: `ca_pem` (empty = OS trust store), `insecure_skip_verify`, `timeout`, `connect_timeout`,
+  `max_redirects` (0 = 5), `no_redirects`, `limits`, `user_agent`; zero fields = defaults). `c.get(url) -> Result<client.Response, ClientError>`
+  (`.status()`, `.header(name)`, `.body()`, `.text()`, `.url` final URL, `.destroy()`), `c.send(&client.Request { method, url, headers: &hs, body })`,
+  streaming `c.open(&req) -> Result<client.Stream, ClientError>` (`Stream : io.Reader`; `.status()`, `.header()`, `.content_length()`, `.close()`),
+  `c.download(url, dest_path, &client.DownloadOptions { resume, max_bytes, progress: &mut p, headers })` -> `client.Download { size, resumed, status }`
+  (resumes with `Range`; `progress` implements `client.Progress { bool progress(mut self, u64 done, Option<u64> total); }`, return `false` to cancel).
+  `ClientError` has payload variants (`HttpStatus { code }`, `File { error }`): compare with `client.error_name(e) == "TimedOut"` or
+  `client.status_code(e) -> Option<u16>`. Redirects `https` -> `http` are refused (`InsecureRedirect`); one connection per request.
 
-### `std.csv`, `std.toml`, `std.glob`, `std.regex`, `std.compress`, `std.testing`, `std.bench`
+### `std.csv`, `std.toml`, `std.glob`, `std.regex`, `std.compress`, `std.archive`, `std.testing`, `std.bench`
 - `std.csv`: `Reader` (`csv.reader(s)` / `reader_with(s, opts)`, `.next_record(alloc) -> Result<Option<Record>, CsvError>`,
   `Record.fields`, `.destroy(alloc)`), `Writer` (`csv.writer(w)` / `writer_with`, `.write_field`, `.end_record`, `.write_record`, `.set_crlf`).
 - `std.toml`: arena-friendly TOML v1.0 `toml.parse(alloc, text) -> Result<Value, Error>`, `position_of(text, offset)`;
@@ -845,6 +856,18 @@ c.status().unwrap();
   `.find`, `.find_at`, `.captures`, `.captures_at` (`Captures.group(i) -> Option<Match>`), `.find_all`, `.replace`, `.replace_all`.
 - `std.compress`: pure-Vex RFC 1951/1950/1952 `adler32`/`adler32_update`, `deflate_{compress,decompress}`,
   `zlib_{compress,decompress}`, `gzip_{compress,decompress}` (plus `*_with_level`, `*_limited`, and `*_stream` over `io.Reader`/`io.Writer`).
+- `std.archive`: shared `ArchiveError` (`Corrupt Unsupported UnsafePath TooLarge TooManyEntries ChecksumMismatch OutOfMemory Io { error }`;
+  `archive.error_name(e)`), `EntryKind` (`File Dir Symlink Other`), `Limits { max_entry_bytes, max_total_bytes, max_entries }` (zero = defaults),
+  `is_safe_path(name)`.
+  - `std.archive.tar` (streaming ustar + PAX): `mut tar.Writer w = tar.writer(&mut out);` `add_file(name, bytes, mode, mtime)`, `add_dir`,
+    `add_symlink(name, target, mtime)`, `begin_file(name, size, mode, mtime)` + `io.write_all(&mut w, ..)`, `add_tree(alloc, src_dir, prefix)`, `finish()`;
+    `mut tar.Reader r = tar.reader(&mut src);` `r.next(alloc) -> Result<Option<tar.Entry>, ArchiveError>` (`mut tar.Entry e`, `.name .kind .size .mode .mtime .link_target`,
+    `e.destroy(alloc)`), entry data via `r.read(&mut buf)` (`Reader : io.Reader`); `tar.extract(alloc, &mut src, dest_dir, archive.Limits {})`.
+    `.tar.gz`: `compress.gzip_compress` / `gzip_decompress_limited` around it.
+  - `std.archive.zip` (in memory): `mut zip.Writer w = zip.writer(alloc, &mut out);` + `defer w.destroy();`, `add_file(name, bytes, zip.FileOptions { method: zip.Method.Deflate|Store, mode, mtime })`,
+    `add_dir(name, mode, mtime)`, `add_tree(src_dir, prefix)`, `finish()`; `mut zip.Archive a = zip.open(alloc, bytes).unwrap();` + `defer a.destroy();`,
+    `a.len()`, `a.entries()` (`@view`), `a.find(name) -> Option<zip.Entry>`, `a.read(alloc, &entry, max_bytes) -> Result<mut u8[], ArchiveError>` (CRC checked);
+    `zip.extract(alloc, bytes, dest_dir, archive.Limits {})`. Both `extract`s refuse unsafe names and links and restore permission bits.
 - `std.testing`: `TempDir` (`testing.temp_dir(alloc, prefix)`, `.path()`, `.join`, `.write_file`, `.read_string`, `.free_str`, `.cleanup()`),
   assertions `expect`, `expect_eq`, `expect_ne`, `expect_approx_f32/f64`, `expect_contains/starts_with/ends_with`,
   `expect_slice_eq`, `expect_ok/err/some/none`, `run_cases(cases, fn)`.

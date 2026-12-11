@@ -1,0 +1,394 @@
+module std.tests.http_client_test;
+
+import std.core.*;
+import std.fmt;
+import std.fs;
+import std.http;
+import std.http.Header;
+import std.http.Method;
+import std.http.client;
+import std.http.client.ClientError;
+import std.io;
+import std.io.IoError;
+import std.mem;
+import std.net;
+import std.string;
+import std.string.builder;
+import std.string.builder.StringBuilder;
+import std.tls;
+
+usize FILE_LEN = 200000;
+
+/// Formats a short test string. Leaked on purpose: tests stay readable and the strings are tiny.
+string tf(string pattern, fmt.Arg[] args) {
+    return fmt.format(ctx.allocator, pattern, args).unwrap();
+}
+
+u8 file_byte(usize i) {
+    return ((i * 7 + 3) & 0xFF) as u8;
+}
+
+/// A loopback server that answers `count` connections, one request each.
+struct Server {
+    net.TcpListener l;
+    u32 count;
+    u32 served;
+    /// Value of the last `Authorization` header seen (empty when absent).
+    mut u8[128] last_auth;
+    usize last_auth_len;
+    /// Value of the last `Range` header seen.
+    mut u8[64] last_range;
+    usize last_range_len;
+}
+
+Status<IoError> respond(mut io.Writer w, int code, string reason, string headers, u8[] body) {
+    mut StringBuilder sb = builder.create(ctx.allocator);
+    defer sb.destroy();
+    _ = fmt.write(&mut sb, "HTTP/1.1 {} {}\r\nConnection: close\r\n{}", [fmt.i(code as i64), fmt.s(reason), fmt.s(headers)]);
+    if (!string.contains(headers, "Transfer-Encoding") && !string.contains(headers, "Content-Length")) {
+        _ = fmt.write(&mut sb, "Content-Length: {}\r\n", [fmt.u(body.len as u64)]);
+    }
+    _ = sb.append("\r\n");
+    try io.write_str(w, sb.view());
+    if (body.len > 0) try io.write_all(w, body);
+    return w.flush();
+}
+
+void copy_into(mut u8[] dst, mut usize* len, string s) {
+    usize n = min(dst.len, s.len);
+    for (i in 0..n) { dst[i] = s[i]; }
+    *len = n;
+}
+
+void handle(mut Server* srv, mut io.Writer w, http.Request* req) {
+    copy_into(&mut srv.last_auth, &mut srv.last_auth_len, req.headers.get("Authorization") ?? "");
+    string range = req.headers.get("Range") ?? "";
+    copy_into(&mut srv.last_range, &mut srv.last_range_len, range);
+    string path = req.target;
+    string port_text = tf("{}", [fmt.u(srv.l.local_addr().unwrap().port as u64)]);
+    if (path == "/hello") {
+        _ = respond(w, 200, "OK", "Content-Type: text/plain\r\n", string.as_bytes("hello world"));
+    } else if (path == "/chunked") {
+        string body = "5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n";
+        _ = respond(w, 200, "OK", "Transfer-Encoding: chunked\r\n", string.as_bytes(body));
+    } else if (path == "/eof") {
+        _ = io.write_str(w, "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nuntil close");
+    } else if (path == "/redirect") {
+        _ = respond(w, 302, "Found", "Location: /hello\r\n", string.as_bytes(""));
+    } else if (path == "/see-other") {
+        _ = respond(w, 303, "See Other", "Location: hello\r\n", string.as_bytes(""));
+    } else if (path == "/cross") {
+        // Same server under another host name: the client must drop Authorization.
+        string loc = tf("Location: http://localhost:{}/hello\r\n", [fmt.s(port_text)]);
+        _ = respond(w, 307, "Temporary Redirect", loc, string.as_bytes(""));
+    } else if (path == "/loop") {
+        _ = respond(w, 302, "Found", "Location: /loop\r\n", string.as_bytes(""));
+    } else if (path == "/missing") {
+        _ = respond(w, 404, "Not Found", "", string.as_bytes("nope"));
+    } else if (path == "/file" || path == "/file-drop") {
+        mut u8[] data = mem.alloc_slice<u8>(ctx.allocator, FILE_LEN).unwrap();
+        defer mem.free_slice(ctx.allocator, data);
+        for (i in 0..FILE_LEN) { data[i] = file_byte(i); }
+        mut usize start = 0;
+        if (string.starts_with(range, "bytes=")) {
+            string num = string.strip_suffix(string.slice(range, 6, range.len), "-") ?? "";
+            start = string.parse_u64(num, 10).unwrap() as usize;
+        }
+        if (start >= FILE_LEN && range.len > 0) {
+            string h = tf("Content-Range: bytes */{}\r\n", [fmt.u(FILE_LEN as u64)]);
+            _ = respond(w, 416, "Range Not Satisfiable", h, string.as_bytes(""));
+            return;
+        }
+        if (path == "/file-drop" && start == 0) {
+            // Announce the whole file but close after the first 1000 bytes.
+            string h = tf("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", [fmt.u(FILE_LEN as u64)]);
+            _ = io.write_str(w, h);
+            _ = io.write_all(w, data[0..1000]);
+            return;
+        }
+        if (start > 0) {
+            string h = tf(
+                "Content-Range: bytes {}-{}/{}\r\n",
+                [fmt.u(start as u64), fmt.u((FILE_LEN - 1) as u64), fmt.u(FILE_LEN as u64)]
+            );
+            _ = respond(w, 206, "Partial Content", h, data[start..FILE_LEN]);
+        } else {
+            _ = respond(w, 200, "OK", "", data);
+        }
+    } else {
+        _ = respond(w, 500, "Server Error", "", string.as_bytes("unknown path"));
+    }
+}
+
+void serve(mut Server* srv) {
+    for (_ in 0..srv.count) {
+        Result<net.TcpStream, IoError> c = srv.l.accept();
+        if (c.is_err()) return;
+        mut net.TcpStream s = c.unwrap();
+        mut http.Request req = http.read_request(ctx.allocator, &mut s, http.default_limits()).unwrap();
+        handle(srv, &mut s, &req);
+        req.destroy(ctx.allocator);
+        srv.served += 1;
+        s.close();
+    }
+}
+
+Server start(u32 count) {
+    return Server { l: net.listen(net.socket_addr(net.localhost_v4(), 0)).unwrap(), count: count };
+}
+
+string url_of(Server* srv, string path) {
+    return tf("http://127.0.0.1:{}{}", [fmt.u(srv.l.local_addr().unwrap().port as u64), fmt.s(path)]);
+}
+
+void fails_with<T>(Result<T, ClientError> r, string name) {
+    assert(r.is_err(), "expected an error");
+    assert_eq(client.error_name(r.unwrap_err()), name);
+}
+
+string at(string base, string path) {
+    return tf("{}{}", [fmt.s(base), fmt.s(path)]);
+}
+
+test "get reads content-length, chunked and until-close bodies" {
+    mut Server srv = start(3);
+    string base = url_of(&srv, "");
+    mut client.Client c = client.create(ctx.allocator, client.Options {});
+    defer c.destroy();
+    scope {
+        spawn serve(&mut srv);
+        mut client.Response a = c.get(at(base, "/hello")).unwrap();
+        assert_eq(a.status().code, 200 as u16);
+        assert_eq(a.text(), "hello world");
+        assert_eq(a.header("content-type").unwrap(), "text/plain");
+        a.destroy();
+        mut client.Response b = c.get(at(base, "/chunked")).unwrap();
+        assert_eq(b.text(), "hello world");
+        b.destroy();
+        mut client.Response e = c.get(at(base, "/eof")).unwrap();
+        assert_eq(e.text(), "until close");
+        e.destroy();
+    }
+    srv.l.close();
+}
+
+test "redirects are followed, 303 resolves relative paths, loops stop" {
+    // 2 (redirect) + 2 (see-other) + 4 (loop: request + 3 redirects) + 1 (no-redirect client).
+    mut Server srv = start(9);
+    string base = url_of(&srv, "");
+    mut client.Client c = client.create(ctx.allocator, client.Options { max_redirects: 3 });
+    defer c.destroy();
+    mut client.Client nr = client.create(ctx.allocator, client.Options { no_redirects: true });
+    defer nr.destroy();
+    scope {
+        spawn serve(&mut srv);
+        mut client.Response a = c.get(at(base, "/redirect")).unwrap();
+        assert_eq(a.text(), "hello world");
+        assert(string.ends_with(a.url, "/hello"));
+        a.destroy();
+        mut client.Response b = c.get(at(base, "/see-other")).unwrap();
+        assert_eq(b.text(), "hello world");
+        b.destroy();
+        Result<client.Response, ClientError> l = c.get(at(base, "/loop"));
+        fails_with(l, "TooManyRedirects");
+        mut client.Response r = nr.get(at(base, "/redirect")).unwrap();
+        assert_eq(r.status().code, 302 as u16);
+        assert_eq(r.header("Location").unwrap(), "/hello");
+        r.destroy();
+    }
+    assert_eq(srv.served, 9 as u32);
+    srv.l.close();
+}
+
+test "authorization is dropped when a redirect leaves the host" {
+    mut Server srv = start(1);
+    string base = url_of(&srv, "");
+    mut client.Client c = client.create(ctx.allocator, client.Options {});
+    defer c.destroy();
+    Header[1] hs = [Header { name: "Authorization", value: "Bearer secret" }];
+    client.Request same = client.Request { method: Method.Get, url: at(base, "/hello"), headers: &hs, body: string.as_bytes("") };
+    scope {
+        spawn serve(&mut srv);
+        mut client.Response a = c.send(&same).unwrap();
+        a.destroy();
+    }
+    assert_eq(string.from_bytes(srv.last_auth[0..srv.last_auth_len]), "Bearer secret");
+
+    srv.count = 2;
+    client.Request cross = client.Request { method: Method.Get, url: at(base, "/cross"), headers: &hs, body: string.as_bytes("") };
+    scope {
+        spawn serve(&mut srv);
+        mut client.Response b = c.send(&cross).unwrap();
+        assert_eq(b.text(), "hello world");
+        b.destroy();
+    }
+    assert_eq(srv.last_auth_len, 0 as usize);
+    srv.l.close();
+}
+
+test "errors: bad URLs, unsupported schemes, refused connections, error statuses" {
+    mut client.Client c = client.create(ctx.allocator, client.Options {});
+    defer c.destroy();
+    fails_with(c.get("not a url"), "BadUrl");
+    fails_with(c.get("ftp://example.com/x"), "UnsupportedScheme");
+    // A port nothing listens on.
+    mut Server dead = start(0);
+    string u = url_of(&dead, "/x");
+    dead.l.close();
+    fails_with(c.get(u), "Connect");
+
+    mut Server srv = start(1);
+    string base = url_of(&srv, "");
+    scope {
+        spawn serve(&mut srv);
+        client.DownloadOptions o = client.DownloadOptions {};
+        ClientError e = c.download(at(base, "/missing"), "vx_http_client_404.tmp", &o).unwrap_err();
+        assert_eq(client.status_code(e).unwrap(), 404 as u16);
+    }
+    assert(!fs.exists("vx_http_client_404.tmp"));
+    srv.l.close();
+}
+
+struct Counter : client.Progress {
+    u32 calls;
+    u64 last_done;
+    u64 cancel_after;
+}
+
+bool progress(mut Counter* self, u64 done, Option<u64> total) {
+    self.calls += 1;
+    self.last_done = done;
+    assert(total.is_none() || total.unwrap() == FILE_LEN as u64);
+    return self.cancel_after == 0 || done < self.cancel_after;
+}
+
+bool file_is_complete(string p) {
+    mut u8[] got = fs.read_all(p, ctx.allocator).unwrap();
+    defer mem.free_slice(ctx.allocator, got);
+    if (got.len != FILE_LEN) return false;
+    for (i in 0..FILE_LEN) {
+        if (got[i] != file_byte(i)) return false;
+    }
+    return true;
+}
+
+test "download streams to a file, reports progress, and resumes after a dropped connection" {
+    string dest = "vx_http_client_dl.tmp";
+    _ = fs.remove(dest);
+    mut Server srv = start(2);
+    string base = url_of(&srv, "");
+    mut client.Client c = client.create(ctx.allocator, client.Options {});
+    defer c.destroy();
+    client.DownloadOptions plain = client.DownloadOptions { resume: true };
+    mut Counter counter = Counter {};
+    scope {
+        spawn serve(&mut srv);
+        // 1. The connection drops after 1000 bytes: an error, and the partial file is kept.
+        ClientError e = c.download(at(base, "/file-drop"), dest, &plain).unwrap_err();
+        assert(client.error_name(e) == "Io" || client.error_name(e) == "TimedOut");
+        assert_eq(fs.metadata(dest).unwrap().size, 1000 as u64);
+        // 2. Resume: a Range request from byte 1000, with progress.
+        client.DownloadOptions o = client.DownloadOptions { resume: true, progress: &mut counter };
+        client.Download d = c.download(at(base, "/file-drop"), dest, &o).unwrap();
+        assert(d.resumed);
+        assert_eq(d.status, 206 as u16);
+        assert_eq(d.size, FILE_LEN as u64);
+    }
+    assert_eq(string.from_bytes(srv.last_range[0..srv.last_range_len]), "bytes=1000-");
+    assert(counter.calls >= 2);
+    assert_eq(counter.last_done, FILE_LEN as u64);
+    assert(file_is_complete(dest));
+
+    srv.count = 3;
+    mut Counter stopper = Counter { cancel_after: 1 };
+    scope {
+        spawn serve(&mut srv);
+        // 3. Resuming a complete file: 416 with the same total means done.
+        client.Download again = c.download(at(base, "/file"), dest, &plain).unwrap();
+        assert_eq(again.status, 416 as u16);
+        assert_eq(again.size, FILE_LEN as u64);
+        // 4. A cancelled download.
+        client.DownloadOptions oc = client.DownloadOptions { progress: &mut stopper };
+        fails_with(c.download(at(base, "/file"), dest, &oc), "Cancelled");
+        // 5. A size limit.
+        client.DownloadOptions small = client.DownloadOptions { max_bytes: 100 };
+        fails_with(c.download(at(base, "/file"), dest, &small), "BodyTooLarge");
+    }
+    srv.l.close();
+    fs.remove(dest).unwrap();
+}
+
+test "open streams a body as an io.Reader" {
+    mut Header[] no_headers;
+    mut Server srv = start(1);
+    string base = url_of(&srv, "");
+    mut client.Client c = client.create(ctx.allocator, client.Options {});
+    defer c.destroy();
+    scope {
+        spawn serve(&mut srv);
+        client.Request req = client.Request { method: Method.Get, url: at(base, "/file"), headers: no_headers, body: string.as_bytes("") };
+        mut client.Stream s = c.open(&req).unwrap();
+        assert_eq(s.content_length().unwrap(), FILE_LEN as u64);
+        mut u8[] all = io.read_all(&mut s, ctx.allocator).unwrap();
+        assert_eq(all.len, FILE_LEN);
+        assert_eq(all[12345], file_byte(12345));
+        mem.free_slice(ctx.allocator, all);
+        s.close();
+    }
+    srv.l.close();
+}
+
+// ----- https -----
+
+string TEST_CERT_PEM = "-----BEGIN CERTIFICATE-----\nMIIBdzCCAR2gAwIBAgIUcp/HI2aEIUmGUwi2jLDS9xeY6WMwCgYIKoZIzj0EAwIw\nFDESMBAGA1UEAwwJbG9jYWxob3N0MCAXDTI2MTIwNjIyNDgyMVoYDzIxMjYxMTEy\nMjI0ODIxWjAUMRIwEAYDVQQDDAlsb2NhbGhvc3QwWTATBgcqhkjOPQIBBggqhkjO\nPQMBBwNCAAQnGCbvSV3L24gSyf+89PYcZmbpv+QZDPnugXLWECDwtAw4TOz6x/Y3\n9WEGlB66iqHPc1XjKMjwF7jJech5lQKpo0swSTAdBgNVHQ4EFgQUUAv1UBYxDYix\n4Lvl/Sl3eYNHtXowGgYDVR0RBBMwEYIJbG9jYWxob3N0hwR/AAABMAwGA1UdEwQF\nMAMBAf8wCgYIKoZIzj0EAwIDSAAwRQIhALet6q4wfnP9DUboBRfEzAxZp99KEvwT\n/FmDBJ53MxCRAiBmfnWQz1eH1tiXpvqqL1+SbgSYA1WzDLMXCB95lhR0LA==\n-----END CERTIFICATE-----\n";
+
+string TEST_KEY_PEM = "-----BEGIN PRIVATE KEY-----\nMIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgQBFWd6CBBKC1nOb9\nVeRSk7HRDITpgq554bwTdJ5llg+hRANCAAQnGCbvSV3L24gSyf+89PYcZmbpv+QZ\nDPnugXLWECDwtAw4TOz6x/Y39WEGlB66iqHPc1XjKMjwF7jJech5lQKp\n-----END PRIVATE KEY-----\n";
+
+struct TlsServer {
+    tls.TlsListener l;
+    u32 count;
+}
+
+void serve_tls(mut TlsServer* srv) {
+    for (_ in 0..srv.count) {
+        Result<tls.TlsStream, tls.TlsError> c = srv.l.accept();
+        if (c.is_err()) continue;
+        mut tls.TlsStream s = c.unwrap();
+        Result<http.Request, http.HttpError> r = http.read_request(ctx.allocator, &mut s, http.default_limits());
+        if (r.is_ok()) {
+            mut http.Request req = r.unwrap();
+            if (req.target == "/downgrade") {
+                _ = respond(&mut s, 302, "Found", "Location: http://127.0.0.1:1/hello\r\n", string.as_bytes(""));
+            } else {
+                _ = respond(&mut s, 200, "OK", "", string.as_bytes("secure hello"));
+            }
+            req.destroy(ctx.allocator);
+        }
+        s.close();
+    }
+}
+
+test "https verifies the server certificate and refuses downgrade redirects" {
+    tls.ServerConfig scfg = tls.ServerConfig { cert_pem: TEST_CERT_PEM, key_pem: TEST_KEY_PEM };
+    mut TlsServer srv = TlsServer { l: tls.listen(net.socket_addr(net.localhost_v4(), 0), scfg).unwrap(), count: 3 };
+    u16 port = srv.l.local_addr().unwrap().port;
+    string base = tf("https://localhost:{}", [fmt.u(port as u64)]);
+    mut client.Client trusting = client.create(ctx.allocator, client.Options { ca_pem: TEST_CERT_PEM });
+    defer trusting.destroy();
+    mut client.Client strict = client.create(ctx.allocator, client.Options { ca_pem: MTLS_OTHER_CA_PEM });
+    defer strict.destroy();
+    scope {
+        spawn serve_tls(&mut srv);
+        mut client.Response r = trusting.get(tf("{}/hello", [fmt.s(base)])).unwrap();
+        assert_eq(r.text(), "secure hello");
+        r.destroy();
+        // A certificate from an unknown issuer fails the handshake.
+        fails_with(strict.get(tf("{}/hello", [fmt.s(base)])), "Tls");
+        ClientError d = trusting.get(tf("{}/downgrade", [fmt.s(base)])).unwrap_err();
+        assert_eq(client.error_name(d), "InsecureRedirect");
+    }
+    srv.l.close();
+}
+
+/// An unrelated CA (from the mTLS tests), so the server certificate is untrusted.
+string MTLS_OTHER_CA_PEM = "-----BEGIN CERTIFICATE-----\nMIIBaDCCAQ2gAwIBAgIURZ7+yM1sv2XZYUBVsZy85BKY29cwCgYIKoZIzj0EAwIw\nEjEQMA4GA1UEAwwHVGVzdCBDQTAgFw0yNjEyMDYyMzExNTlaGA8yMTI2MTExMjIz\nMTE1OVowEjEQMA4GA1UEAwwHVGVzdCBDQTBZMBMGByqGSM49AgEGCCqGSM49AwEH\nA0IABFNz2UsGh5hi+UNTmPateuLAbtjs/CCQol8ebqG5TwTRPGRLTl7TsWl1bpGT\ngMOs5dE45AmKqMKqo2m6ErxO5qejPzA9MB0GA1UdDgQWBBRIq9AxjhkYGcUgCZGP\nMIqn+42lwTAPBgNVHRMBAf8EBTADAQH/MAsGA1UdDwQEAwIBBjAKBggqhkjOPQQD\nAgNJADBGAiEA9YBdHGWCbZCeHRqX947nN5HI7j0VZxS6yvAyQAfJ/c8CIQDaKsXx\nYi+OpvsguBINQ9Zqf04X0hQJzAGs2iuRsMX9Lw==\n-----END CERTIFICATE-----\n";

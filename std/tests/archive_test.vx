@@ -1,0 +1,311 @@
+module std.tests.archive_test;
+
+import std.archive;
+import std.archive.ArchiveError;
+import std.archive.EntryKind;
+import std.archive.tar;
+import std.archive.zip;
+import std.bytes;
+import std.compress;
+import std.core.*;
+import std.fmt;
+import std.fs;
+import std.io;
+import std.mem;
+import std.string;
+import std.string.builder;
+import std.string.builder.StringBuilder;
+import std.testing;
+
+string LONG_DIR = "a-rather-long-directory-name-that-goes-on/and-on-and-on-for-quite-a-while/still-going-strong";
+string LONG_FILE = "this-file-name-alone-is-long-enough-to-matter.txt";
+
+/// A path longer than ustar can split (no component boundary fits), so it needs a PAX header.
+string pax_name() {
+    mut StringBuilder sb = builder.create(ctx.allocator);
+    for (_ in 0..30) { sb.append("seg-0123456789/").unwrap(); }
+    sb.append("end.bin").unwrap();
+    return sb.finish();
+}
+
+void fails_with<T>(Result<T, ArchiveError> r, string name) {
+    assert(r.is_err(), "expected an error");
+    assert_eq(archive.error_name(r.unwrap_err()), name);
+}
+
+void status_fails_with(Status<ArchiveError> r, string name) {
+    assert(r.is_err(), "expected an error");
+    assert_eq(archive.error_name(r.unwrap_err()), name);
+}
+
+string join(string a, string b) {
+    return fmt.format(ctx.allocator, "{}/{}", [fmt.s(a), fmt.s(b)]).unwrap();
+}
+
+test "tar round-trips long names (ustar prefix and PAX), modes, times and symlinks" {
+    string long_path = join(LONG_DIR, LONG_FILE);
+    string very_long = pax_name();
+    assert(long_path.len > 100);
+    assert(very_long.len > 256);
+    mut StringBuilder out = builder.create(ctx.allocator);
+    defer out.destroy();
+    mut tar.Writer w = tar.writer(&mut out);
+    w.add_dir("top", 0x1ED, 1700000000).unwrap();
+    w.add_file(long_path, string.as_bytes("prefix split"), 0x1ED, 1700000001).unwrap();
+    w.add_file(very_long, string.as_bytes("pax path"), 0x1A4, 1700000002).unwrap();
+    w.add_symlink("top/link", "../elsewhere", 0).unwrap();
+    // Streaming a file: declare the size, then write the data in pieces.
+    w.begin_file("top/streamed.bin", 1000, 0x1A4, 0).unwrap();
+    mut u8[100] piece = [];
+    for (i in 0..10) {
+        bytes.fill(&mut piece, i as u8);
+        io.write_all(&mut w, &piece).unwrap();
+    }
+    w.finish().unwrap();
+    assert_eq(out.len() % 512, 0 as usize);
+
+    mut io.BufferReader src = io.BufferReader { data: string.as_bytes(out.view()) };
+    mut tar.Reader r = tar.reader(&mut src);
+    mut tar.Entry d = r.next(ctx.allocator).unwrap().unwrap();
+    assert_eq(d.name, "top/");
+    assert(d.kind == EntryKind.Dir);
+    assert_eq(d.mtime, 1700000000 as i64);
+    d.destroy(ctx.allocator);
+
+    mut tar.Entry a = r.next(ctx.allocator).unwrap().unwrap();
+    assert_eq(a.name, long_path);
+    assert_eq(a.mode, 0x1ED as u32);
+    assert_eq(a.size, 12 as u64);
+    mut u8[64] buf = [];
+    usize n = r.read(&mut buf).unwrap();
+    assert_eq(string.from_bytes(buf[0..n]), "prefix split");
+    a.destroy(ctx.allocator);
+
+    // Skipping an entry's data without reading it.
+    mut tar.Entry b = r.next(ctx.allocator).unwrap().unwrap();
+    assert_eq(b.name, very_long);
+    assert_eq(b.mtime, 1700000002 as i64);
+    b.destroy(ctx.allocator);
+
+    mut tar.Entry l = r.next(ctx.allocator).unwrap().unwrap();
+    assert(l.kind == EntryKind.Symlink);
+    assert_eq(l.link_target, "../elsewhere");
+    l.destroy(ctx.allocator);
+
+    mut tar.Entry s = r.next(ctx.allocator).unwrap().unwrap();
+    assert_eq(s.size, 1000 as u64);
+    mut u8[] all = io.read_all(&mut r, ctx.allocator).unwrap();
+    assert_eq(all.len, 1000 as usize);
+    assert_eq(all[999], 9 as u8);
+    mem.free_slice(ctx.allocator, all);
+    s.destroy(ctx.allocator);
+
+    var end = r.next(ctx.allocator).unwrap();
+    assert(end.is_none());
+}
+
+test "tar writer rejects unsafe names and short streamed files" {
+    mut StringBuilder out = builder.create(ctx.allocator);
+    defer out.destroy();
+    mut tar.Writer w = tar.writer(&mut out);
+    status_fails_with(w.add_file("../x", string.as_bytes(""), 0, 0), "UnsafePath");
+    status_fails_with(w.add_file("/etc/x", string.as_bytes(""), 0, 0), "UnsafePath");
+    w.begin_file("short.bin", 10, 0, 0).unwrap();
+    io.write_all(&mut w, string.as_bytes("12345")).unwrap();
+    bool too_much = io.write_all(&mut w, string.as_bytes("123456")).is_err();
+    assert(too_much);
+    status_fails_with(w.finish(), "Corrupt");
+}
+
+/// One raw ustar header block for `name` (a regular file of `size` bytes), for archives the writer
+/// refuses to produce.
+void raw_header(mut StringBuilder* out, string name, u64 size) {
+    mut u8[512] h = [];
+    for (i, ch in name) { h[i] = ch; }
+    string mode = "0000644";
+    for (i, ch in mode) { h[100 + i] = ch; }
+    mut u8[12] sz = [];
+    string sz_text = fmt.bufprint(&mut sz, "{:011o}", [fmt.u(size)]);
+    for (i, ch in sz_text) { h[124 + i] = ch; }
+    h[156] = '0';
+    for (i in 148..156 as usize) { h[i] = ' '; }
+    mut u64 sum = 0;
+    for (x in h) { sum += x as u64; }
+    mut u8[8] ck = [];
+    string ck_text = fmt.bufprint(&mut ck, "{:06o}", [fmt.u(sum)]);
+    for (i, ch in ck_text) { h[148 + i] = ch; }
+    h[154] = 0;
+    out.append_bytes(&h).unwrap();
+}
+
+test "tar extract restores files and modes, and refuses unsafe archives" {
+    mut testing.TempDir tmp = testing.temp_dir(ctx.allocator, "tar_extract").unwrap();
+    defer tmp.cleanup();
+    mut StringBuilder out = builder.create(ctx.allocator);
+    defer out.destroy();
+    mut tar.Writer w = tar.writer(&mut out);
+    w.add_file("bin/tool", string.as_bytes("#!/bin/sh\necho hi\n"), 0x1ED, 0).unwrap();
+    w.add_file("share/readme.txt", string.as_bytes("readme"), 0x1A4, 0).unwrap();
+    w.finish().unwrap();
+
+    // gzip it, as a .tar.gz on the wire, and unpack.
+    mut u8[] gz = compress.gzip_compress(ctx.allocator, string.as_bytes(out.view())).unwrap();
+    defer mem.free_slice(ctx.allocator, gz);
+    mut u8[] plain = compress.gzip_decompress(ctx.allocator, gz).unwrap();
+    defer mem.free_slice(ctx.allocator, plain);
+    string dest = tmp.join(ctx.allocator, "out").unwrap();
+    defer tmp.free_str(ctx.allocator, dest);
+    mut io.BufferReader src = io.BufferReader { data: plain };
+    u32 n = tar.extract(ctx.allocator, &mut src, dest, archive.Limits {}).unwrap();
+    assert_eq(n, 2 as u32);
+    string tool = join(dest, "bin/tool");
+    assert_eq(fs.read_string(tool, ctx.allocator).unwrap(), "#!/bin/sh\necho hi\n");
+    @if(target.os != "windows") {
+        assert_eq(fs.permissions(tool).unwrap(), 0x1ED as u32);
+        assert_eq(fs.permissions(join(dest, "share/readme.txt")).unwrap(), 0x1A4 as u32);
+    }
+
+    // Limits.
+    mut io.BufferReader again = io.BufferReader { data: plain };
+    fails_with(tar.extract(ctx.allocator, &mut again, dest, archive.Limits { max_entry_bytes: 10 }), "TooLarge");
+    mut io.BufferReader again2 = io.BufferReader { data: plain };
+    fails_with(tar.extract(ctx.allocator, &mut again2, dest, archive.Limits { max_entries: 1 }), "TooManyEntries");
+
+    // A hand-made archive escaping the destination.
+    mut StringBuilder evil = builder.create(ctx.allocator);
+    defer evil.destroy();
+    raw_header(&mut evil, "../escaped.txt", 0);
+    u8[1024] end_blocks = [];
+    evil.append_bytes(&end_blocks).unwrap();
+    mut io.BufferReader esrc = io.BufferReader { data: string.as_bytes(evil.view()) };
+    fails_with(tar.extract(ctx.allocator, &mut esrc, dest, archive.Limits {}), "UnsafePath");
+    assert(!fs.exists(tmp.join(ctx.allocator, "escaped.txt").unwrap()));
+
+    // A corrupted checksum.
+    mut u8[] broken = mem.alloc_slice<u8>(ctx.allocator, plain.len).unwrap();
+    defer mem.free_slice(ctx.allocator, broken);
+    _ = bytes.copy(broken, plain);
+    broken[0] = 'X';
+    mut io.BufferReader bsrc = io.BufferReader { data: broken };
+    fails_with(tar.extract(ctx.allocator, &mut bsrc, dest, archive.Limits {}), "Corrupt");
+}
+
+test "tar add_tree packs a directory that extracts to the same tree" {
+    mut testing.TempDir tmp = testing.temp_dir(ctx.allocator, "tar_tree").unwrap();
+    defer tmp.cleanup();
+    string root = tmp.join(ctx.allocator, "src").unwrap();
+    fs.make_dir_all(join(root, "sub/deeper")).unwrap();
+    fs.write_file(join(root, "a.txt"), string.as_bytes("A")).unwrap();
+    fs.write_file(join(root, "sub/b.txt"), string.as_bytes("BB")).unwrap();
+    fs.write_file(join(root, "sub/deeper/c.txt"), string.as_bytes("CCC")).unwrap();
+
+    mut StringBuilder out = builder.create(ctx.allocator);
+    defer out.destroy();
+    mut tar.Writer w = tar.writer(&mut out);
+    w.add_tree(ctx.allocator, root, "pkg").unwrap();
+    w.finish().unwrap();
+
+    string dest = tmp.join(ctx.allocator, "dst").unwrap();
+    mut io.BufferReader src = io.BufferReader { data: string.as_bytes(out.view()) };
+    u32 n = tar.extract(ctx.allocator, &mut src, dest, archive.Limits {}).unwrap();
+    assert_eq(n, 5 as u32);   // a.txt, sub/, sub/b.txt, sub/deeper/, sub/deeper/c.txt
+    assert_eq(fs.read_string(join(dest, "pkg/sub/deeper/c.txt"), ctx.allocator).unwrap(), "CCC");
+    assert_eq(fs.read_string(join(dest, "pkg/a.txt"), ctx.allocator).unwrap(), "A");
+}
+
+test "zip round-trips stored and deflated entries, dirs, modes and times" {
+    mut StringBuilder out = builder.create(ctx.allocator);
+    defer out.destroy();
+    mut zip.Writer w = zip.writer(ctx.allocator, &mut out);
+    defer w.destroy();
+    mut StringBuilder big = builder.create(ctx.allocator);
+    defer big.destroy();
+    for (_ in 0..500) { big.append("the same line again and again\n").unwrap(); }
+    w.add_dir("docs", 0, 1700000000).unwrap();
+    w.add_file("docs/big.txt", string.as_bytes(big.view()), zip.FileOptions { mtime: 1700000000 }).unwrap();
+    w.add_file("tiny", string.as_bytes("x"), zip.FileOptions {}).unwrap();
+    w.add_file("bin/run", string.as_bytes("#!/bin/sh\n"), zip.FileOptions { method: zip.Method.Store, mode: 0x1ED }).unwrap();
+    w.finish().unwrap();
+    assert(out.len() < big.len());
+
+    mut zip.Archive a = zip.open(ctx.allocator, string.as_bytes(out.view())).unwrap();
+    defer a.destroy();
+    assert_eq(a.len(), 4 as usize);
+    zip.Entry d = a.find("docs/").unwrap();
+    assert(d.kind == EntryKind.Dir);
+    zip.Entry b = a.find("docs/big.txt").unwrap();
+    assert_eq(b.method, 8 as u16);
+    assert_eq(b.size, big.len() as u64);
+    assert_eq(b.mtime, 1700000000 as i64);
+    mut u8[] text = a.read(ctx.allocator, &b, 1 << 20).unwrap();
+    assert_eq(string.from_bytes(text), big.view());
+    mem.free_slice(ctx.allocator, text);
+    zip.Entry t = a.find("tiny").unwrap();
+    assert_eq(t.method, 0 as u16);   // deflate would grow one byte: stored
+    zip.Entry r = a.find("bin/run").unwrap();
+    assert_eq(r.mode, 0x1ED as u32);
+    fails_with(a.read(ctx.allocator, &b, 100), "TooLarge");
+}
+
+test "zip detects corruption and refuses unsafe names" {
+    mut StringBuilder out = builder.create(ctx.allocator);
+    defer out.destroy();
+    mut zip.Writer w = zip.writer(ctx.allocator, &mut out);
+    defer w.destroy();
+    w.add_file("aa/evil", string.as_bytes("payload payload payload"), zip.FileOptions { method: zip.Method.Store }).unwrap();
+    w.finish().unwrap();
+    status_fails_with(w.add_file("x", string.as_bytes(""), zip.FileOptions {}), "Corrupt");
+
+    mut u8[] data = mem.alloc_slice<u8>(ctx.allocator, out.len()).unwrap();
+    defer mem.free_slice(ctx.allocator, data);
+    _ = bytes.copy(data, string.as_bytes(out.view()));
+    // Flip a payload byte: the CRC no longer matches.
+    usize at = bytes.index_of_slice(data, string.as_bytes("payload")).unwrap();
+    data[at] = 'P';
+    mut zip.Archive a = zip.open(ctx.allocator, data).unwrap();
+    zip.Entry e = a.find("aa/evil").unwrap();
+    fails_with(a.read(ctx.allocator, &e, 1024), "ChecksumMismatch");
+    a.destroy();
+
+    // Rename "aa/evil" to "../evil" in both headers: extraction must refuse it.
+    for (i in 0..data.len - 7) {
+        if (string.from_bytes(data[i..i + 7]) == "aa/evil") {
+            data[i] = '.';
+            data[i + 1] = '.';
+        }
+    }
+    mut testing.TempDir tmp = testing.temp_dir(ctx.allocator, "zip_evil").unwrap();
+    defer tmp.cleanup();
+    string dest = tmp.join(ctx.allocator, "out").unwrap();
+    fails_with(zip.extract(ctx.allocator, data, dest, archive.Limits {}), "UnsafePath");
+
+    // Truncated and non-zip input.
+    fails_with(zip.open(ctx.allocator, data[0..data.len - 5]), "Corrupt");
+    fails_with(zip.open(ctx.allocator, string.as_bytes("definitely not a zip file at all")), "Corrupt");
+}
+
+test "zip add_tree and extract round-trip a directory" {
+    mut testing.TempDir tmp = testing.temp_dir(ctx.allocator, "zip_tree").unwrap();
+    defer tmp.cleanup();
+    string root = tmp.join(ctx.allocator, "src").unwrap();
+    fs.make_dir_all(join(root, "nested")).unwrap();
+    fs.write_file(join(root, "one.txt"), string.as_bytes("1")).unwrap();
+    fs.write_file(join(root, "nested/two.txt"), string.as_bytes("22")).unwrap();
+    fs.set_permissions(join(root, "one.txt"), 0x1C0).unwrap();
+
+    mut StringBuilder out = builder.create(ctx.allocator);
+    defer out.destroy();
+    mut zip.Writer w = zip.writer(ctx.allocator, &mut out);
+    defer w.destroy();
+    w.add_tree(root, "").unwrap();
+    w.finish().unwrap();
+
+    string dest = tmp.join(ctx.allocator, "dst").unwrap();
+    u32 n = zip.extract(ctx.allocator, string.as_bytes(out.view()), dest, archive.Limits {}).unwrap();
+    assert_eq(n, 3 as u32);
+    assert_eq(fs.read_string(join(dest, "nested/two.txt"), ctx.allocator).unwrap(), "22");
+    @if(target.os != "windows") {
+        assert_eq(fs.permissions(join(dest, "one.txt")).unwrap(), 0x1C0 as u32);
+    }
+    fails_with(zip.extract(ctx.allocator, string.as_bytes(out.view()), dest, archive.Limits { max_total_bytes: 2 }), "TooLarge");
+}

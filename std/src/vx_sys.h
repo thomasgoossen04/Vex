@@ -429,6 +429,97 @@ static inline int vx_closedir(void* dirp) {
     return closedir((DIR*)dirp);
 }
 
+// Renames `from` to `to`, replacing `to` when it exists (POSIX `rename`; on Windows `MoveFileExA` with
+// MOVEFILE_REPLACE_EXISTING, since the CRT `rename` refuses an existing target). Atomic on one volume.
+static inline int vx_rename_replace(const char* from, const char* to) {
+#if defined(_WIN32)
+    if (MoveFileExA(from, to, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) return 0;
+    DWORD e = GetLastError();
+    if (e == ERROR_FILE_NOT_FOUND || e == ERROR_PATH_NOT_FOUND) errno = ENOENT;
+    else if (e == ERROR_ACCESS_DENIED || e == ERROR_SHARING_VIOLATION) errno = EACCES;
+    else if (e == ERROR_NOT_SAME_DEVICE) errno = EXDEV;
+    else errno = EIO;
+    return -1;
+#else
+    return rename(from, to);
+#endif
+}
+
+// Asks the OS to make a directory's entries (a completed rename) durable. No-op on Windows, where
+// MOVEFILE_WRITE_THROUGH already covers it.
+static inline int vx_sync_dir(const char* path) {
+#if defined(_WIN32)
+    (void)path;
+    return 0;
+#else
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return -1;
+    int rc = fsync(fd);
+    // Some filesystems refuse fsync on directories; the rename is then as durable as it gets.
+    if (rc != 0 && (errno == EINVAL || errno == EBADF || errno == ENOTSUP)) rc = 0;
+    close(fd);
+    return rc;
+#endif
+}
+
+// Reads the permission bits of `path` into `*out_mode` (0 and success on Windows, which has none).
+static inline int vx_get_mode(const char* path, uint32_t* out_mode) {
+#if defined(_WIN32)
+    (void)path;
+    *out_mode = 0;
+    return 0;
+#else
+    struct stat st;
+    if (stat(path, &st) != 0) return -1;
+    *out_mode = (uint32_t)(st.st_mode & 07777);
+    return 0;
+#endif
+}
+
+// Sets the permission bits of `path` (`chmod`). No-op on Windows.
+static inline int vx_set_mode(const char* path, uint32_t mode) {
+#if defined(_WIN32)
+    (void)path;
+    (void)mode;
+    return 0;
+#else
+    return chmod(path, (mode_t)(mode & 07777));
+#endif
+}
+
+// Writes the absolute path of the running executable into `buf` (NUL-terminated) and returns its
+// length, or -1 (errno set; ENOSYS where the platform has no way to ask, ERANGE when `cap` is too small).
+static inline int64_t vx_current_exe(char* buf, size_t cap) {
+    if (cap < 2) { errno = ERANGE; return -1; }
+#if defined(_WIN32)
+    DWORD n = GetModuleFileNameA(nullptr, buf, (DWORD)cap);
+    if (n == 0) { errno = EIO; return -1; }
+    if (n >= (DWORD)cap) { errno = ERANGE; return -1; }
+    return (int64_t)n;
+#elif defined(__linux__)
+    ssize_t n = readlink("/proc/self/exe", buf, cap - 1);
+    if (n < 0) return -1;
+    if ((size_t)n >= cap - 1) { errno = ERANGE; return -1; }
+    buf[n] = 0;
+    return (int64_t)n;
+#elif defined(__APPLE__)
+    extern int _NSGetExecutablePath(char* buf, uint32_t* bufsize);
+    char raw[4096];
+    uint32_t sz = (uint32_t)sizeof(raw);
+    if (_NSGetExecutablePath(raw, &sz) != 0) { errno = ERANGE; return -1; }
+    char resolved[4096];
+    if (realpath(raw, resolved) == nullptr) return -1;
+    size_t n = strlen(resolved);
+    if (n >= cap) { errno = ERANGE; return -1; }
+    memcpy(buf, resolved, n + 1);
+    return (int64_t)n;
+#else
+    (void)buf;
+    errno = ENOSYS;
+    return -1;
+#endif
+}
+
 // ----- durable file operations -----
 
 // Flushes stdio buffers and asks the OS to write the file's data and metadata to stable storage.

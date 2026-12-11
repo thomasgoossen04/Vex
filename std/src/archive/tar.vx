@@ -1,0 +1,698 @@
+/// Streaming tar archives (POSIX ustar, with PAX extended headers for long names and large sizes;
+/// reads GNU long-name entries too). `Reader` walks an archive from any `io.Reader`, `Writer` writes
+/// one to any `io.Writer`, `extract` unpacks safely into a directory and `add_tree` packs one. For
+/// `.tar.gz` wrap the stream with `std.compress` (`gzip_compress` / `gzip_decompress`).
+///
+/// ```vex
+/// import std.archive;
+/// import std.archive.tar;
+/// import std.io;
+/// import std.string;
+/// import std.string.builder;
+///
+/// mut builder.StringBuilder out = builder.create(ctx.allocator);
+/// defer out.destroy();
+/// mut tar.Writer w = tar.writer(&mut out);
+/// w.add_dir("docs/", 0x1ED, 0).unwrap();
+/// w.add_file("docs/hello.txt", string.as_bytes("hello"), 0x1A4, 0).unwrap();
+/// w.finish().unwrap();
+///
+/// mut io.BufferReader src = io.BufferReader { data: string.as_bytes(out.view()) };
+/// mut tar.Reader r = tar.reader(&mut src);
+/// mut tar.Entry d = r.next(ctx.allocator).unwrap().unwrap();
+/// assert_eq(d.name, "docs/");
+/// assert(d.kind == archive.EntryKind.Dir);
+/// d.destroy(ctx.allocator);
+/// mut tar.Entry f = r.next(ctx.allocator).unwrap().unwrap();
+/// assert_eq(f.name, "docs/hello.txt");
+/// mut u8[16] buf = [];
+/// usize n = r.read(&mut buf).unwrap();
+/// assert_eq(string.from_bytes(buf[0..n]), "hello");
+/// f.destroy(ctx.allocator);
+/// var end = r.next(ctx.allocator).unwrap();
+/// assert(end.is_none());
+/// ```
+module std.archive.tar;
+
+import std.archive;
+import std.archive.ArchiveError;
+import std.archive.EntryKind;
+import std.archive.Limits;
+import std.bytes;
+import std.collections.list.List;
+import std.core.*;
+import std.fmt;
+import std.fs;
+import std.io;
+import std.io.IoError;
+import std.mem;
+import std.mem.Allocator;
+import std.path;
+import std.sort;
+import std.string;
+import std.string.builder;
+import std.string.builder.StringBuilder;
+
+usize BLOCK = 512;
+
+/// One archive member. `name` and `link_target` are allocated from the allocator passed to
+/// `Reader.next`; free them with `destroy`.
+pub struct Entry {
+    pub string name;
+    pub EntryKind kind;
+    pub u64 size;
+    /// Unix permission bits (`0x1ED` = `rwxr-xr-x`).
+    pub u32 mode;
+    /// Modification time, Unix seconds.
+    pub i64 mtime;
+    /// Target of a symbolic or hard link.
+    pub string link_target;
+}
+
+/// Frees the entry's strings.
+pub void destroy(mut Entry* self, mut Allocator alloc) {
+    free_str(alloc, self.name);
+    free_str(alloc, self.link_target);
+    self.name = "";
+    self.link_target = "";
+}
+
+void free_str(mut Allocator alloc, string s) {
+    if (s.len > 0) mem.free_slice(alloc, @slice(s.ptr as mut u8*, s.len));
+}
+
+Result<string, ArchiveError> copy_str(mut Allocator alloc, string s) {
+    if (s.len == 0) return ok("");
+    mut u8[] b = mem.alloc_slice<u8>(alloc, s.len) catch return err(ArchiveError.OutOfMemory);
+    _ = bytes.copy(b, string.as_bytes(s));
+    return ok(string.from_bytes(b));
+}
+
+ArchiveError io_err(IoError e) {
+    if (e == IoError.UnexpectedEof) return ArchiveError.Corrupt;
+    return ArchiveError.Io { error: e };
+}
+
+// ----- header fields -----
+
+/// Parses an octal (or GNU base-256) numeric field.
+Result<u64, ArchiveError> parse_num(u8[] field) {
+    if (field.len > 0 && (field[0] & 0x80) != 0) {
+        // base-256: big-endian two's complement in the remaining bits (only non-negative accepted)
+        if ((field[0] & 0x40) != 0) return err(ArchiveError.Corrupt);
+        mut u64 v = (field[0] & 0x3F) as u64;
+        for (i in 1..field.len) {
+            if (v > (0xFFFFFFFFFFFFFFFF as u64) >> 8) return err(ArchiveError.TooLarge);
+            v = (v << 8) | (field[i] as u64);
+        }
+        return ok(v);
+    }
+    mut u64 v = 0;
+    mut bool seen = false;
+    for (b in field) {
+        if (b == 0 || (b == ' ' && seen)) break;
+        if (b == ' ') continue;
+        if (b < '0' || b > '7') return err(ArchiveError.Corrupt);
+        if (v > (0xFFFFFFFFFFFFFFFF as u64) >> 3) return err(ArchiveError.TooLarge);
+        v = (v << 3) | ((b - '0') as u64);
+        seen = true;
+    }
+    return ok(v);
+}
+
+/// The NUL-terminated string in `field`.
+string cstr(u8[] field) {
+    mut usize n = 0;
+    while (n < field.len && field[n] != 0) { n += 1; }
+    return string.from_bytes(field[0..n]);
+}
+
+bool checksum_ok(u8[] h) {
+    u64 stored = parse_num(h[148..156]) catch return false;
+    mut u64 sum = 0;
+    for (i in 0..BLOCK) {
+        if (i >= 148 && i < 156) {
+            sum += ' ' as u64;
+        } else {
+            sum += h[i] as u64;
+        }
+    }
+    return sum == stored;
+}
+
+bool all_zero(u8[] b) {
+    for (x in b) {
+        if (x != 0) return false;
+    }
+    return true;
+}
+
+// ----- reader -----
+
+/// Walks a tar stream. Call `next` for each entry, then `read` its data (unread data is skipped by
+/// the following `next`).
+pub struct Reader : io.Reader {
+    mut io.Reader inner;
+    u64 remaining;
+    u64 padding;
+    bool done;
+}
+
+/// Creates a reader over the tar stream `inner`.
+pub Reader reader(mut io.Reader inner) {
+    return Reader { inner: inner, remaining: 0, padding: 0, done: false };
+}
+
+Status<ArchiveError> skip(mut Reader* self, u64 n) {
+    mut u8[4096] scratch = [];
+    mut u64 left = n;
+    while (left > 0) {
+        usize want = min(left, scratch.len as u64) as usize;
+        io.read_exact(self.inner, @slice(&mut scratch[0], want)) catch (e) return Status.Err { error: io_err(e) };
+        left -= want as u64;
+    }
+    return Status.Ok;
+}
+
+/// Reads `size` bytes of an extension header's data (plus padding) into memory from `alloc`.
+Result<mut u8[], ArchiveError> read_ext_data(mut Reader* self, mut Allocator alloc, u64 size) {
+    if (size > 1 << 20) return err(ArchiveError.TooLarge);
+    mut u8[] data = mem.alloc_slice<u8>(alloc, size as usize) catch return err(ArchiveError.OutOfMemory);
+    errdefer mem.free_slice(alloc, data);
+    if (size > 0) io.read_exact(self.inner, data) catch (e) return err(io_err(e));
+    try skip(self, pad_of(size));
+    return ok(data);
+}
+
+u64 pad_of(u64 size) {
+    u64 r = size % (BLOCK as u64);
+    if (r == 0) return 0;
+    return (BLOCK as u64) - r;
+}
+
+/// Overrides collected from PAX / GNU extension headers for the next entry.
+struct Pending {
+    string path;
+    string link;
+    Option<u64> size;
+    Option<i64> mtime;
+}
+
+void clear_pending(mut Pending* p, mut Allocator alloc) {
+    free_str(alloc, p.path);
+    free_str(alloc, p.link);
+    p.path = "";
+    p.link = "";
+    p.size = none();
+    p.mtime = none();
+}
+
+/// Applies the records of a PAX extended header (`"<len> key=value\n"`).
+Status<ArchiveError> apply_pax(mut Pending* p, mut Allocator alloc, u8[] data) {
+    mut usize pos = 0;
+    while (pos < data.len) {
+        string rest = string.from_bytes(data[pos..data.len]);
+        usize sp = string.find_byte(rest, ' ') catch return Status.Err { error: ArchiveError.Corrupt };
+        u64 len = string.parse_u64(string.slice(rest, 0, sp), 10) catch return Status.Err { error: ArchiveError.Corrupt };
+        if (len < (sp as u64) + 3 || len > (rest.len as u64)) return Status.Err { error: ArchiveError.Corrupt };
+        string rec = string.slice(rest, sp + 1, (len as usize) - 1);   // without the trailing '\n'
+        usize eq = string.find_byte(rec, '=') catch return Status.Err { error: ArchiveError.Corrupt };
+        string key = string.slice(rec, 0, eq);
+        string val = string.slice(rec, eq + 1, rec.len);
+        if (key == "path") {
+            free_str(alloc, p.path);
+            p.path = try copy_str(alloc, val);
+        } else if (key == "linkpath") {
+            free_str(alloc, p.link);
+            p.link = try copy_str(alloc, val);
+        } else if (key == "size") {
+            p.size = some(string.parse_u64(val, 10) catch return Status.Err { error: ArchiveError.Corrupt });
+        } else if (key == "mtime") {
+            mut string whole = val;
+            Option<usize> dot = string.find_byte(val, '.');
+            if (dot.is_some()) whole = string.slice(val, 0, dot.unwrap());
+            p.mtime = some(string.parse_i64(whole, 10) catch return Status.Err { error: ArchiveError.Corrupt });
+        }
+        pos += len as usize;
+    }
+    return Status.Ok;
+}
+
+/// Advances to the next entry, skipping the rest of the current one. Returns `none` at the end of the
+/// archive. The entry's strings come from `alloc` (free with `Entry.destroy`).
+pub Result<Option<Entry>, ArchiveError> next(mut Reader* self, mut Allocator alloc) {
+    if (self.done) return ok(none<Entry>());
+    try skip(self, self.remaining + self.padding);
+    self.remaining = 0;
+    self.padding = 0;
+    mut Pending pend = Pending { path: "", link: "" };
+    defer clear_pending(&mut pend, alloc);
+    mut u8[512] h = [];
+    for (_ in 0..64) {
+        Result<usize, IoError> first = self.inner.read(&mut h);
+        if (first.is_err()) return err(io_err(first.unwrap_err()));
+        usize got = first.unwrap();
+        if (got == 0) {
+            // A stream that ends without the two zero blocks: tolerated, like most tar readers.
+            self.done = true;
+            return ok(none<Entry>());
+        }
+        if (got < BLOCK) io.read_exact(self.inner, @slice(&mut h[got], BLOCK - got)) catch (e) return err(io_err(e));
+        if (all_zero(&h)) {
+            self.done = true;
+            return ok(none<Entry>());
+        }
+        if (!checksum_ok(&h)) return err(ArchiveError.Corrupt);
+        u8 flag = h[156];
+        u64 size = try parse_num(h[124..136]);
+        if (flag == 'x' || flag == 'g') {
+            mut u8[] data = try read_ext_data(self, alloc, size);
+            defer mem.free_slice(alloc, data);
+            // Global headers ('g') apply to every later entry; this reader only honours per-entry ones.
+            if (flag == 'x') try apply_pax(&mut pend, alloc, data);
+            continue;
+        }
+        if (flag == 'L' || flag == 'K') {
+            mut u8[] data = try read_ext_data(self, alloc, size);
+            defer mem.free_slice(alloc, data);
+            string text = cstr(data);
+            if (flag == 'L') {
+                free_str(alloc, pend.path);
+                pend.path = try copy_str(alloc, text);
+            } else {
+                free_str(alloc, pend.link);
+                pend.link = try copy_str(alloc, text);
+            }
+            continue;
+        }
+
+        mut EntryKind kind = EntryKind.Other;
+        if (flag == '0' || flag == 0 || flag == '7') kind = EntryKind.File;
+        if (flag == '5') kind = EntryKind.Dir;
+        if (flag == '2') kind = EntryKind.Symlink;
+
+        mut string name = "";
+        if (pend.path.len > 0) {
+            name = try copy_str(alloc, pend.path);
+        } else {
+            string base = cstr(h[0..100]);
+            string prefix = cstr(h[345..500]);
+            bool ustar = cstr(h[257..263]) == "ustar";
+            if (ustar && prefix.len > 0) {
+                mut StringBuilder sb = builder.create(alloc);
+                fmt.write(&mut sb, "{}/{}", [fmt.s(prefix), fmt.s(base)]) catch {
+                    sb.destroy();
+                    return err(ArchiveError.OutOfMemory);
+                }
+                name = sb.finish();
+            } else {
+                name = try copy_str(alloc, base);
+            }
+        }
+        // Old archives mark directories only by a trailing slash.
+        if (kind == EntryKind.File && string.ends_with(name, "/")) kind = EntryKind.Dir;
+        mut string link = "";
+        if (pend.link.len > 0) {
+            link = copy_str(alloc, pend.link) catch {
+                free_str(alloc, name);
+                return err(ArchiveError.OutOfMemory);
+            }
+        } else {
+            link = copy_str(alloc, cstr(h[157..257])) catch {
+                free_str(alloc, name);
+                return err(ArchiveError.OutOfMemory);
+            }
+        }
+        u64 real_size = pend.size ?? size;
+        mut i64 mtime = parse_num(h[136..148]).unwrap_or(0) as i64;
+        if (pend.mtime.is_some()) mtime = pend.mtime.unwrap();
+        u32 mode = (parse_num(h[100..108]).unwrap_or(0) & 0xFFF) as u32;
+        // Links, directories and devices carry no data blocks even when a size is set.
+        mut u64 data_len = real_size;
+        if (kind == EntryKind.Dir || kind == EntryKind.Symlink || flag == '1' || flag == '3' || flag == '4' || flag == '6') {
+            data_len = 0;
+        }
+        self.remaining = data_len;
+        self.padding = pad_of(data_len);
+        return ok(some(Entry {
+            name: name,
+            kind: kind,
+            size: data_len,
+            mode: mode,
+            mtime: mtime,
+            link_target: link,
+        }));
+    }
+    return err(ArchiveError.Corrupt);
+}
+
+/// Reads data of the current entry (implements `io.Reader`); `0` at its end.
+pub Result<usize, IoError> read(mut Reader* self, mut u8[] buf) {
+    if (self.remaining == 0 || buf.len == 0) return ok(0 as usize);
+    usize want = min(buf.len as u64, self.remaining) as usize;
+    usize n = try self.inner.read(@slice(&mut buf[0], want));
+    if (n == 0) return err(IoError.UnexpectedEof);
+    self.remaining -= n as u64;
+    return ok(n);
+}
+
+// ----- writer -----
+
+/// Writes a tar stream. Add entries, then call `finish` (writes the end-of-archive blocks). To stream
+/// a large file, call `begin_file` and then `write` exactly `size` bytes (`Writer` is an `io.Writer`).
+pub struct Writer : io.Writer {
+    mut io.Writer out;
+    u64 remaining;
+    u64 padding;
+    bool finished;
+}
+
+/// Creates a writer emitting to `out`.
+pub Writer writer(mut io.Writer out) {
+    return Writer { out: out, remaining: 0, padding: 0, finished: false };
+}
+
+void put_octal(mut u8[] field, u64 v) {
+    // field.len - 1 digits, NUL-terminated
+    usize digits = field.len - 1;
+    mut u64 x = v;
+    mut usize i = digits;
+    while (i > 0) {
+        i -= 1;
+        field[i] = '0' + ((x & 7) as u8);
+        x = x >> 3;
+    }
+    field[digits] = 0;
+}
+
+bool fits_octal(u64 v, usize digits) {
+    return v < ((1 as u64) << ((digits * 3) as u64));
+}
+
+void put_str(mut u8[] field, string s) {
+    for (i, b in s) {
+        if (i >= field.len) break;
+        field[i] = b;
+    }
+}
+
+/// Splits a long path at a `/` into ustar prefix (≤ 155) and name (≤ 100), if possible.
+Option<usize> ustar_split(string name) {
+    if (name.len <= 100) return none();
+    if (name.len > 256) return none();
+    mut usize i = min(name.len - 1, 155);
+    while (i > 0) {
+        if (name[i] == '/' && name.len - i - 1 <= 100 && name.len - i - 1 > 0) return some(i);
+        i -= 1;
+    }
+    return none();
+}
+
+Status<ArchiveError> emit(mut Writer* self, u8[] data) {
+    io.write_all(self.out, data) catch (e) return Status.Err { error: ArchiveError.Io { error: e } };
+    return Status.Ok;
+}
+
+Status<ArchiveError> emit_zeros(mut Writer* self, u64 n) {
+    mut u8[512] z = [];
+    mut u64 left = n;
+    while (left > 0) {
+        usize k = min(left, 512 as u64) as usize;
+        try emit(self, z[0..k]);
+        left -= k as u64;
+    }
+    return Status.Ok;
+}
+
+/// Appends one PAX record `"<len> key=value\n"` to `sb`.
+Status<ArchiveError> pax_record(mut StringBuilder* sb, string key, string value) {
+    usize body = 1 + key.len + 1 + value.len + 1;  // ' ' key '=' value '\n'
+    mut usize len = body + 1;
+    while (true) {
+        mut usize digits = 1;
+        mut usize t = len;
+        while (t >= 10) {
+            t /= 10;
+            digits += 1;
+        }
+        if (digits + body == len) break;
+        len = digits + body;
+    }
+    fmt.write(sb, "{} {}={}\n", [fmt.u(len as u64), fmt.s(key), fmt.s(value)])
+        catch return Status.Err { error: ArchiveError.OutOfMemory };
+    return Status.Ok;
+}
+
+Status<ArchiveError> write_header(mut Writer* self, string name, u8 flag, u64 size, u32 mode, i64 mtime, string link) {
+    if (self.finished) return Status.Err { error: ArchiveError.Corrupt };
+    if (self.remaining > 0) return Status.Err { error: ArchiveError.Corrupt };
+    try emit_zeros(self, self.padding);
+    self.padding = 0;
+
+    Option<usize> split = ustar_split(name);
+    bool name_fits = name.len <= 100 || split.is_some();
+    bool need_pax = !name_fits || link.len > 100 || !fits_octal(size, 11) || mtime < 0 || !fits_octal(mtime as u64, 11);
+    if (need_pax) {
+        mut StringBuilder sb = builder.create(ctx.allocator);
+        defer sb.destroy();
+        if (!name_fits) try pax_record(&mut sb, "path", name);
+        if (link.len > 100) try pax_record(&mut sb, "linkpath", link);
+        if (!fits_octal(size, 11)) {
+            mut u8[24] nb = [];
+            try pax_record(&mut sb, "size", fmt.bufprint(&mut nb, "{}", [fmt.u(size)]));
+        }
+        if (mtime < 0 || !fits_octal(mtime as u64, 11)) {
+            mut u8[24] nb = [];
+            try pax_record(&mut sb, "mtime", fmt.bufprint(&mut nb, "{}", [fmt.i(mtime)]));
+        }
+        u8[] recs = string.as_bytes(sb.view());
+        try put_header(self, "././@PaxHeader", 'x', recs.len as u64, 0x1A4, 0, "", none());
+        try emit(self, recs);
+        try emit_zeros(self, pad_of(recs.len as u64));
+    }
+    mut string short_name = name;
+    if (!name_fits) short_name = string.slice(name, 0, 100);
+    mut string short_link = link;
+    if (link.len > 100) short_link = string.slice(link, 0, 100);
+    mut u64 hsize = size;
+    if (!fits_octal(size, 11)) hsize = 0;
+    mut i64 hmtime = mtime;
+    if (mtime < 0 || !fits_octal(mtime as u64, 11)) hmtime = 0;
+    Option<usize> use_split = if_fits(name_fits, split);
+    try put_header(self, short_name, flag, hsize, mode, hmtime, short_link, use_split);
+    self.remaining = 0;
+    if (flag == '0') {
+        self.remaining = size;
+        self.padding = pad_of(size);
+    }
+    return Status.Ok;
+}
+
+Option<usize> if_fits(bool fits, Option<usize> split) {
+    if (fits) return split;
+    return none();
+}
+
+Status<ArchiveError> put_header(
+    mut Writer* self,
+    string name,
+    u8 flag,
+    u64 size,
+    u32 mode,
+    i64 mtime,
+    string link,
+    Option<usize> split
+) {
+    mut u8[512] h = [];
+    if (split.is_some()) {
+        usize at = split.unwrap();
+        put_str(@slice(&mut h[345], 155), string.slice(name, 0, at));
+        put_str(@slice(&mut h[0], 100), string.slice(name, at + 1, name.len));
+    } else {
+        put_str(@slice(&mut h[0], 100), name);
+    }
+    put_octal(@slice(&mut h[100], 8), (mode & 0xFFF) as u64);
+    put_octal(@slice(&mut h[108], 8), 0);
+    put_octal(@slice(&mut h[116], 8), 0);
+    put_octal(@slice(&mut h[124], 12), size);
+    put_octal(@slice(&mut h[136], 12), mtime as u64);
+    h[156] = flag;
+    put_str(@slice(&mut h[157], 100), link);
+    put_str(@slice(&mut h[257], 6), "ustar");
+    h[263] = '0';
+    h[264] = '0';
+    for (i in 148..156 as usize) { h[i] = ' '; }
+    mut u64 sum = 0;
+    for (b in h) { sum += b as u64; }
+    put_octal(@slice(&mut h[148], 7), sum);
+    h[155] = ' ';
+    return emit(self, &h);
+}
+
+/// Adds a regular file with contents `data` (`mode`: permission bits, `mtime`: Unix seconds).
+pub Status<ArchiveError> add_file(mut Writer* self, string name, u8[] data, u32 mode, i64 mtime) {
+    try self.begin_file(name, data.len as u64, mode, mtime);
+    try emit(self, data);
+    self.remaining = 0;
+    return Status.Ok;
+}
+
+/// Starts a regular file of `size` bytes; `write` its contents next.
+pub Status<ArchiveError> begin_file(mut Writer* self, string name, u64 size, u32 mode, i64 mtime) {
+    if (!archive.is_safe_path(name) || string.ends_with(name, "/")) return Status.Err { error: ArchiveError.UnsafePath };
+    return write_header(self, name, '0', size, mode, mtime, "");
+}
+
+/// Adds a directory (a trailing `/` is added when missing).
+pub Status<ArchiveError> add_dir(mut Writer* self, string name, u32 mode, i64 mtime) {
+    if (!archive.is_safe_path(name)) return Status.Err { error: ArchiveError.UnsafePath };
+    if (string.ends_with(name, "/")) return write_header(self, name, '5', 0, mode, mtime, "");
+    mut StringBuilder sb = builder.create(ctx.allocator);
+    defer sb.destroy();
+    fmt.write(&mut sb, "{}/", [fmt.s(name)]) catch return Status.Err { error: ArchiveError.OutOfMemory };
+    return write_header(self, sb.view(), '5', 0, mode, mtime, "");
+}
+
+/// Adds a symbolic link `name` pointing at `target`.
+pub Status<ArchiveError> add_symlink(mut Writer* self, string name, string target, i64 mtime) {
+    if (!archive.is_safe_path(name)) return Status.Err { error: ArchiveError.UnsafePath };
+    return write_header(self, name, '2', 0, 0x1FF, mtime, target);
+}
+
+/// Writes file data after `begin_file` (implements `io.Writer`). Writing more than the declared size
+/// fails with `IoError.InvalidInput`.
+pub Result<usize, IoError> write(mut Writer* self, u8[] data) {
+    if ((data.len as u64) > self.remaining) return err(IoError.InvalidInput);
+    try io.write_all(self.out, data);
+    self.remaining -= data.len as u64;
+    return ok(data.len);
+}
+
+/// Flushes the underlying writer (implements `io.Writer`).
+pub Status<IoError> flush(mut Writer* self) {
+    return self.out.flush();
+}
+
+/// Writes the end-of-archive marker (two zero blocks) and flushes. Fails if a `begin_file` entry is
+/// short of data.
+pub Status<ArchiveError> finish(mut Writer* self) {
+    if (self.finished) return Status.Ok;
+    if (self.remaining > 0) return Status.Err { error: ArchiveError.Corrupt };
+    try emit_zeros(self, self.padding + 2 * (BLOCK as u64));
+    self.padding = 0;
+    self.finished = true;
+    self.out.flush() catch (e) return Status.Err { error: ArchiveError.Io { error: e } };
+    return Status.Ok;
+}
+
+/// Adds the directory tree at `src_dir` under the archive path `prefix` (empty: at the root), in
+/// sorted order so the same tree always gives the same archive. Files keep their permission bits and
+/// modification times. Symbolic links are followed.
+pub Status<ArchiveError> add_tree(mut Writer* self, mut Allocator alloc, string src_dir, string prefix) {
+    mut List<fs.DirEntry> entries = fs.list_dir(src_dir, alloc) catch (e) return Status.Err { error: ArchiveError.Io { error: e } };
+    defer {
+        for (e in entries.items()) { free_str(alloc, e.name); }
+        entries.destroy();
+    }
+    sort.sort_by(entries.items_mut(), less_entry);
+    mut StringBuilder src = builder.create(alloc);
+    defer src.destroy();
+    mut StringBuilder dst = builder.create(alloc);
+    defer dst.destroy();
+    for (e in entries.items()) {
+        string sp = path.join(&mut src, src_dir, e.name) catch return Status.Err { error: ArchiveError.OutOfMemory };
+        dst.clear();
+        if (prefix.len > 0) {
+            fmt.write(&mut dst, "{}/{}", [fmt.s(string.strip_suffix(prefix, "/") ?? prefix), fmt.s(e.name)])
+                catch return Status.Err { error: ArchiveError.OutOfMemory };
+        } else {
+            dst.append(e.name) catch return Status.Err { error: ArchiveError.OutOfMemory };
+        }
+        fs.Metadata m = fs.metadata(sp) catch (err_) return Status.Err { error: ArchiveError.Io { error: err_ } };
+        u32 mode = fs.permissions(sp).unwrap_or(0);
+        i64 mtime = m.modified.as_secs();
+        if (m.kind == fs.FileKind.Directory) {
+            mut u32 dmode = mode;
+            if (dmode == 0) dmode = 0x1ED;
+            try self.add_dir(dst.view(), dmode, mtime);
+            // Recursion needs its own copies: `src` / `dst` are reused by the callee's caller loop.
+            string sub_src = try copy_str(alloc, sp);
+            defer free_str(alloc, sub_src);
+            string sub_dst = try copy_str(alloc, dst.view());
+            defer free_str(alloc, sub_dst);
+            try self.add_tree(alloc, sub_src, sub_dst);
+        } else if (m.kind == fs.FileKind.File) {
+            mut u32 fmode = mode;
+            if (fmode == 0) fmode = 0x1A4;
+            try self.begin_file(dst.view(), m.size, fmode, mtime);
+            mut fs.File f = fs.open(sp, fs.Mode.Read) catch (err_) return Status.Err { error: ArchiveError.Io { error: err_ } };
+            defer f.close();
+            mut u8[16384] scratch = [];
+            mut u64 left = m.size;
+            while (left > 0) {
+                usize want = min(left, scratch.len as u64) as usize;
+                io.read_exact(&mut f, @slice(&mut scratch[0], want)) catch (err_) return Status.Err { error: io_err(err_) };
+                try emit(self, scratch[0..want]);
+                left -= want as u64;
+            }
+            self.remaining = 0;
+        }
+    }
+    return Status.Ok;
+}
+
+bool less_entry(fs.DirEntry* a, fs.DirEntry* b) {
+    return string.compare(a.name, b.name) == Ordering.Less;
+}
+
+// ----- extraction -----
+
+/// Unpacks the tar stream `src` into `dest_dir` (created if missing) and returns the number of
+/// entries written. Every name is checked with `archive.is_safe_path` (`ArchiveError.UnsafePath`), sizes
+/// against `limits`, and permission bits are restored (so executables stay executable). Symbolic and
+/// hard links are refused (`ArchiveError.Unsupported`): they could point outside `dest_dir`.
+pub Result<u32, ArchiveError> extract(mut Allocator alloc, mut io.Reader src, string dest_dir, Limits limits) {
+    Limits lim = archive.effective_limits(limits);
+    fs.make_dir_all(dest_dir) catch (e) return err(ArchiveError.Io { error: e });
+    mut Reader r = reader(src);
+    mut StringBuilder sb = builder.create(alloc);
+    defer sb.destroy();
+    mut u32 count = 0;
+    mut u64 total = 0;
+    while (true) {
+        Option<Entry> next_entry = try r.next(alloc);
+        if (next_entry.is_none()) break;
+        mut Entry e = next_entry.unwrap();
+        defer e.destroy(alloc);
+        count += 1;
+        if (count > lim.max_entries) return err(ArchiveError.TooManyEntries);
+        if (e.name == "./" || e.name == ".") continue;
+        if (!archive.is_safe_path(e.name)) return err(ArchiveError.UnsafePath);
+        if (e.kind == EntryKind.Symlink || e.kind == EntryKind.Other) return err(ArchiveError.Unsupported);
+        if (e.size > lim.max_entry_bytes) return err(ArchiveError.TooLarge);
+        total += e.size;
+        if (total > lim.max_total_bytes) return err(ArchiveError.TooLarge);
+        string out_path = archive.entry_path(&mut sb, dest_dir, e.name) catch return err(ArchiveError.OutOfMemory);
+        if (e.kind == EntryKind.Dir) {
+            fs.make_dir_all(out_path) catch (err_) return err(ArchiveError.Io { error: err_ });
+            continue;
+        }
+        try archive.make_parent_dirs(out_path);
+        mut fs.File f = fs.open(out_path, fs.Mode.Write) catch (err_) return err(ArchiveError.Io { error: err_ });
+        mut u8[16384] buf = [];
+        while (true) {
+            usize n = r.read(&mut buf) catch (err_) {
+                f.close();
+                return err(io_err(err_));
+            }
+            if (n == 0) break;
+            io.write_all(&mut f, buf[0..n]) catch (err_) {
+                f.close();
+                return err(ArchiveError.Io { error: err_ });
+            }
+        }
+        f.close();
+        if (e.mode != 0) fs.set_permissions(out_path, e.mode & 0x1FF) catch (err_) return err(ArchiveError.Io { error: err_ });
+    }
+    return ok(count);
+}

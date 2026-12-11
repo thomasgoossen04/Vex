@@ -451,14 +451,9 @@ u8[] copy_bytes(mut Allocator alloc, u8[] b) {
     return c;
 }
 
-/// `chmod +x path` (std has no permission API yet).
+/// Marks `path` executable (`fs.set_executable`). `alloc` is unused and kept for compatibility.
 pub bool make_executable(mut Allocator alloc, string path) {
-    mut process.Command cmd = process.command(alloc, "chmod");
-    defer cmd.destroy();
-    _ = cmd.arg("+x");
-    _ = cmd.arg(path);
-    Result<process.ExitStatus, io.IoError> st = cmd.status();
-    return st.is_ok() && st.unwrap().success();
+    return fs.set_executable(path, true).is_ok();
 }
 
 /// One supervisor step: proxy traffic, control file, worker liveness. Call every few milliseconds.

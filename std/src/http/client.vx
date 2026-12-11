@@ -1,0 +1,802 @@
+/// A blocking HTTP/1.1 client for `http://` and `https://` URLs, over `std.net` and `std.tls`
+/// (`https` verifies certificates against the OS trust store by default).
+///
+/// - `get` / `send` read the whole response into memory (bounded by `Options.limits`).
+/// - `open` streams the response body (`Stream` is an `io.Reader`), for bodies of any size.
+/// - `download` writes a response to a file, resumes an interrupted download with an HTTP `Range`
+///   request, and reports progress (or cancels) through the `Progress` interface.
+///
+/// Redirects (`301 302 303 307 308`) are followed up to `Options.max_redirects` times (default 5);
+/// a redirect from `https` to `http` is refused (`ClientError.InsecureRedirect`), and `Authorization`
+/// / `Cookie` headers are dropped when a redirect leaves the original host. Each request uses its own
+/// connection (`Connection: close`).
+///
+/// ```vex no_run
+/// import std.http.client;
+///
+/// mut client.Client c = client.create(ctx.allocator, client.Options {});
+/// defer c.destroy();
+/// mut client.Response r = c.get("https://example.com/").unwrap();
+/// defer r.destroy();
+/// assert(r.status().is_success());
+/// string html = r.text();
+/// ```
+module std.http.client;
+
+import std.collections.list;
+import std.collections.list.List;
+import std.core.*;
+import std.encoding.url;
+import std.fmt;
+import std.fs;
+import std.http;
+import std.http.Header;
+import std.http.Method;
+import std.io;
+import std.io.IoError;
+import std.mem;
+import std.mem.Allocator;
+import std.net;
+import std.string;
+import std.string.builder;
+import std.string.builder.StringBuilder;
+import std.time;
+import std.time.Duration;
+import std.tls;
+import std.tls.TlsStream;
+
+/// Errors from `Client` requests.
+pub enum ClientError {
+    /// The URL could not be parsed or has no host.
+    BadUrl,
+    /// The URL scheme is not `http` or `https`.
+    UnsupportedScheme,
+    /// The host name did not resolve.
+    Resolve,
+    /// No connection could be made to any address of the host.
+    Connect,
+    /// A connect, read or write timed out (`Options.connect_timeout` / `Options.timeout`).
+    TimedOut,
+    /// The TLS handshake failed (untrusted or invalid certificate, protocol mismatch).
+    Tls,
+    /// `https` was requested but the OS trust store could not be loaded and `Options.ca_pem` is empty.
+    NoTrustRoots,
+    /// The connection failed while sending or receiving.
+    Io,
+    /// The server sent a malformed HTTP response.
+    Protocol,
+    /// More than `Options.max_redirects` redirects.
+    TooManyRedirects,
+    /// A redirect from `https` to `http`.
+    InsecureRedirect,
+    /// The body exceeds `Options.limits.max_body_bytes` (`get` / `send`) or `DownloadOptions.max_bytes`.
+    BodyTooLarge,
+    /// `download` got a response that is not a success (after redirects).
+    HttpStatus { u16 code },
+    /// A `Progress` callback returned `false`.
+    Cancelled,
+    /// Writing the downloaded file failed.
+    File { IoError error },
+    /// An allocation failed.
+    OutOfMemory,
+}
+
+/// Returns the variant name of `e` (`"HttpStatus"`, `"TimedOut"`, ...).
+pub string error_name(ClientError e) {
+    match (e) {
+        ClientError.BadUrl => return "BadUrl";
+        ClientError.UnsupportedScheme => return "UnsupportedScheme";
+        ClientError.Resolve => return "Resolve";
+        ClientError.Connect => return "Connect";
+        ClientError.TimedOut => return "TimedOut";
+        ClientError.Tls => return "Tls";
+        ClientError.NoTrustRoots => return "NoTrustRoots";
+        ClientError.Io => return "Io";
+        ClientError.Protocol => return "Protocol";
+        ClientError.TooManyRedirects => return "TooManyRedirects";
+        ClientError.InsecureRedirect => return "InsecureRedirect";
+        ClientError.BodyTooLarge => return "BodyTooLarge";
+        ClientError.HttpStatus => return "HttpStatus";
+        ClientError.Cancelled => return "Cancelled";
+        ClientError.File => return "File";
+        ClientError.OutOfMemory => return "OutOfMemory";
+    }
+}
+
+/// Returns the HTTP status code carried by `ClientError.HttpStatus`, else `none`.
+pub Option<u16> status_code(ClientError e) {
+    match (e) {
+        ClientError.HttpStatus { code } => return some(code);
+        else => return none();
+    }
+}
+
+/// Client settings. Every zero field means "the default", so `Options {}` is a good start.
+pub struct Options {
+    /// PEM trust anchors for `https`. Empty: the OS trust store (`tls.system_roots_pem`), loaded on
+    /// the first `https` request and kept by the `Client`.
+    pub string ca_pem;
+    /// Skip certificate verification. Only for tests against self-signed servers.
+    pub bool insecure_skip_verify;
+    /// Timeout of each socket read and write (zero: 30 s).
+    pub Duration timeout;
+    /// Timeout of each connection attempt (zero: 10 s).
+    pub Duration connect_timeout;
+    /// Redirects followed per request (zero: 5).
+    pub u32 max_redirects;
+    /// Return redirect responses instead of following them.
+    pub bool no_redirects;
+    /// Limits on response headers and on bodies read by `get` / `send` (all zero: `http.default_limits()`).
+    pub http.Limits limits;
+    /// `User-Agent` header (empty: `vex-http/1`).
+    pub string user_agent;
+}
+
+/// An HTTP client: settings plus the cached trust store. Create with `create`, release with `destroy`.
+/// Use one `Client` from one thread at a time.
+pub struct Client {
+    mut Allocator alloc;
+    Options opts;
+    mut u8[] roots;
+    bool roots_loaded;
+}
+
+/// Creates a client that allocates from `alloc`.
+pub Client create(mut Allocator alloc, Options opts) {
+    return Client { alloc: alloc, opts: opts, roots_loaded: false };
+}
+
+/// Releases the cached trust store.
+pub void destroy(mut Client* self) {
+    if (self.roots.len > 0) mem.free_slice(self.alloc, self.roots);
+    self.roots_loaded = false;
+}
+
+/// One request. `headers` are sent after the client's own (`Host`, `User-Agent`, `Connection`,
+/// `Accept-Encoding: identity`, `Content-Length`).
+pub struct Request {
+    pub Method method;
+    pub string url;
+    pub Header[] headers;
+    pub u8[] body;
+}
+
+// ----- connections -----
+
+/// A plain or TLS connection.
+struct Conn : io.Reader, io.Writer {
+    net.TcpStream tcp;
+    Option<TlsStream> secure;
+}
+
+Result<usize, IoError> read(mut Conn* self, mut u8[] buf) {
+    if (mut TlsStream* t = self.secure.as_mut_ptr()) return t.read(buf);
+    return self.tcp.read(buf);
+}
+
+Result<usize, IoError> write(mut Conn* self, u8[] data) {
+    if (mut TlsStream* t = self.secure.as_mut_ptr()) return t.write(data);
+    return self.tcp.write(data);
+}
+
+Status<IoError> flush(mut Conn* self) {
+    if (mut TlsStream* t = self.secure.as_mut_ptr()) return t.flush();
+    return self.tcp.flush();
+}
+
+void close(mut Conn* self) {
+    if (mut TlsStream* t = self.secure.as_mut_ptr()) {
+        t.close();
+        return;
+    }
+    self.tcp.close();
+}
+
+/// The parts of a URL a request needs (views of the URL text).
+struct Target {
+    bool tls;
+    string host;
+    u16 port;
+    bool default_port;
+    string path;
+    string query;
+}
+
+Result<Target, ClientError> parse_target(string text) {
+    url.Url u = url.parse(text) catch return err(ClientError.BadUrl);
+    mut bool use_tls = false;
+    if (string.eq_ignore_ascii_case(u.scheme, "https")) {
+        use_tls = true;
+    } else if (!string.eq_ignore_ascii_case(u.scheme, "http")) {
+        if (u.scheme.len == 0) return err(ClientError.BadUrl);
+        return err(ClientError.UnsupportedScheme);
+    }
+    if (u.host.len == 0) return err(ClientError.BadUrl);
+    mut u16 port = 80;
+    if (use_tls) port = 443;
+    bool explicit = u.port.is_some();
+    if (explicit) port = u.port.unwrap();
+    return ok(Target {
+        tls: use_tls,
+        host: u.host,
+        port: port,
+        default_port: !explicit,
+        path: u.path,
+        query: u.query,
+    });
+}
+
+Duration or_default(Duration d, i64 default_ms) {
+    if (d.as_ns() <= 0) return time.from_ms(default_ms);
+    return d;
+}
+
+ClientError io_to_client(IoError e) {
+    if (e == IoError.TimedOut || e == IoError.WouldBlock) return ClientError.TimedOut;
+    return ClientError.Io;
+}
+
+Result<Conn, ClientError> connect(mut Client* self, Target* t) {
+    mut net.SocketAddr[8] addrs = [];
+    usize n = net.resolve(t.host, t.port, &mut addrs) catch return err(ClientError.Resolve);
+    if (n == 0) return err(ClientError.Resolve);
+    Duration cto = or_default(self.opts.connect_timeout, 10000);
+    Duration rto = or_default(self.opts.timeout, 30000);
+    mut ClientError last = ClientError.Connect;
+    for (i in 0..n) {
+        Result<net.TcpStream, IoError> r = net.connect_timeout(addrs[i], cto);
+        if (r.is_err()) {
+            if (r.unwrap_err() == IoError.TimedOut) last = ClientError.TimedOut;
+            continue;
+        }
+        net.TcpStream tcp = r.unwrap();
+        _ = tcp.set_read_timeout(some(rto));
+        _ = tcp.set_write_timeout(some(rto));
+        _ = tcp.set_nodelay(true);
+        if (!t.tls) return ok(Conn { tcp: tcp, secure: none() });
+        string roots = try trust_roots(self);
+        tls.ClientConfig cfg = tls.ClientConfig {
+            server_name: t.host,
+            ca_cert_pem: roots,
+            insecure_skip_verify: self.opts.insecure_skip_verify,
+        };
+        TlsStream ts = tls.wrap_client(tcp, &cfg) catch return err(ClientError.Tls);
+        return ok(Conn { tcp: tcp, secure: some(ts) });
+    }
+    return err(last);
+}
+
+Result<string, ClientError> trust_roots(mut Client* self) {
+    if (self.opts.insecure_skip_verify) return ok(self.opts.ca_pem);
+    if (self.opts.ca_pem.len > 0) return ok(self.opts.ca_pem);
+    if (!self.roots_loaded) {
+        string pem = tls.system_roots_pem(self.alloc) catch return err(ClientError.NoTrustRoots);
+        self.roots = @slice(pem.ptr as mut u8*, pem.len);
+        self.roots_loaded = true;
+    }
+    return ok(string.from_bytes(self.roots));
+}
+
+bool is_hop_header_dropped_cross_origin(string name) {
+    return string.eq_ignore_ascii_case(name, "Authorization") || string.eq_ignore_ascii_case(name, "Cookie")
+        || string.eq_ignore_ascii_case(name, "Proxy-Authorization");
+}
+
+bool is_managed_header(string name) {
+    return string.eq_ignore_ascii_case(name, "Host") || string.eq_ignore_ascii_case(name, "Connection")
+        || string.eq_ignore_ascii_case(name, "Content-Length") || string.eq_ignore_ascii_case(name, "Transfer-Encoding");
+}
+
+Status<ClientError> send_head(
+    mut Client* self,
+    mut Conn* c,
+    Target* t,
+    Method method,
+    Header[] headers,
+    bool cross_origin,
+    u8[] body
+) {
+    mut StringBuilder sb = builder.create(self.alloc);
+    defer sb.destroy();
+    mut string query_sep = "";
+    if (t.query.len > 0) query_sep = "?";
+    mut string path = t.path;
+    if (path.len == 0) path = "/";
+    mut string lb = "";
+    mut string rb = "";
+    if (string.contains(t.host, ":")) {
+        lb = "[";
+        rb = "]";
+    }
+    fmt.write(
+        &mut sb,
+        "{} {}{}{} HTTP/1.1\r\nHost: {}{}{}",
+        [fmt.s(method.as_str()), fmt.s(path), fmt.s(query_sep), fmt.s(t.query), fmt.s(lb), fmt.s(t.host), fmt.s(rb)]
+    ) catch return Status.Err { error: ClientError.OutOfMemory };
+    if (!t.default_port) {
+        fmt.write(&mut sb, ":{}", [fmt.u(t.port as u64)]) catch return Status.Err { error: ClientError.OutOfMemory };
+    }
+    mut string ua = self.opts.user_agent;
+    if (ua.len == 0) ua = "vex-http/1";
+    bool has_ua = has_header(headers, "User-Agent");
+    bool has_ae = has_header(headers, "Accept-Encoding");
+    if (!has_ua) {
+        fmt.write(&mut sb, "\r\nUser-Agent: {}", [fmt.s(ua)]) catch return Status.Err { error: ClientError.OutOfMemory };
+    }
+    if (!has_ae) sb.append("\r\nAccept-Encoding: identity") catch return Status.Err { error: ClientError.OutOfMemory };
+    sb.append("\r\nConnection: close") catch return Status.Err { error: ClientError.OutOfMemory };
+    for (h in headers) {
+        if (is_managed_header(h.name)) continue;
+        if (cross_origin && is_hop_header_dropped_cross_origin(h.name)) continue;
+        fmt.write(&mut sb, "\r\n{}: {}", [fmt.s(h.name), fmt.s(h.value)])
+            catch return Status.Err { error: ClientError.OutOfMemory };
+    }
+    if (body.len > 0 || method == Method.Post || method == Method.Put || method == Method.Patch) {
+        fmt.write(&mut sb, "\r\nContent-Length: {}", [fmt.u(body.len as u64)])
+            catch return Status.Err { error: ClientError.OutOfMemory };
+    }
+    sb.append("\r\n\r\n") catch return Status.Err { error: ClientError.OutOfMemory };
+    io.write_all(c, string.as_bytes(sb.view())) catch (e) return Status.Err { error: io_to_client(e) };
+    if (body.len > 0) io.write_all(c, body) catch (e) return Status.Err { error: io_to_client(e) };
+    c.flush() catch (e) return Status.Err { error: io_to_client(e) };
+    return Status.Ok;
+}
+
+bool has_header(Header[] headers, string name) {
+    for (h in headers) {
+        if (string.eq_ignore_ascii_case(h.name, name)) return true;
+    }
+    return false;
+}
+
+http.Limits effective_limits(Client* self) {
+    http.Limits l = self.opts.limits;
+    if (l.max_header_bytes == 0 && l.max_headers == 0 && l.max_body_bytes == 0) return http.default_limits();
+    return l;
+}
+
+bool is_followed_redirect(u16 code) {
+    return code == 301 || code == 302 || code == 303 || code == 307 || code == 308;
+}
+
+// ----- URL resolution -----
+
+/// Resolves the redirect target `loc` against the absolute URL `base` (RFC 3986 section 5, without
+/// dot-segment removal), allocated from `alloc`.
+Result<string, ClientError> resolve_location(mut Allocator alloc, string base, string loc) {
+    mut StringBuilder sb = builder.create(alloc);
+    errdefer sb.destroy();
+    url.Url b = url.parse(base) catch return err(ClientError.BadUrl);
+    if (string.contains(loc, "://")) {
+        sb.append(loc) catch return err(ClientError.OutOfMemory);
+        return ok(sb.finish());
+    }
+    if (string.starts_with(loc, "//")) {
+        fmt.write(&mut sb, "{}:{}", [fmt.s(b.scheme), fmt.s(loc)]) catch return err(ClientError.OutOfMemory);
+        return ok(sb.finish());
+    }
+    // scheme://authority of the base
+    usize scheme_end = string.find(base, "://") catch return err(ClientError.BadUrl);
+    string after = string.slice(base, scheme_end + 3, base.len);
+    mut usize auth_len = after.len;
+    for (i, ch in after) {
+        if (ch == '/' || ch == '?' || ch == '#') {
+            auth_len = i;
+            break;
+        }
+    }
+    string origin = string.slice(base, 0, scheme_end + 3 + auth_len);
+    sb.append(origin) catch return err(ClientError.OutOfMemory);
+    if (string.starts_with(loc, "/")) {
+        sb.append(loc) catch return err(ClientError.OutOfMemory);
+    } else if (string.starts_with(loc, "?")) {
+        mut string p = b.path;
+        if (p.len == 0) p = "/";
+        fmt.write(&mut sb, "{}{}", [fmt.s(p), fmt.s(loc)]) catch return err(ClientError.OutOfMemory);
+    } else {
+        mut string dir = "/";
+        Option<usize> slash = string.rfind_byte(b.path, '/');
+        if (slash.is_some()) dir = string.slice(b.path, 0, slash.unwrap() + 1);
+        fmt.write(&mut sb, "{}{}", [fmt.s(dir), fmt.s(loc)]) catch return err(ClientError.OutOfMemory);
+    }
+    return ok(sb.finish());
+}
+
+string copy_str(mut Allocator alloc, string s) {
+    if (s.len == 0) return "";
+    mut u8[] b = mem.alloc_slice<u8>(alloc, s.len).expect("std.http.client: out of memory");
+    for (i, ch in s) { b[i] = ch; }
+    return string.from_bytes(b);
+}
+
+void free_str(mut Allocator alloc, string s) {
+    if (s.len > 0) mem.free_slice(alloc, @slice(s.ptr as mut u8*, s.len));
+}
+
+// ----- streaming responses -----
+
+/// A response whose body is read on demand: an `io.Reader` over the decoded body. `head` holds the
+/// status and headers, `url` the final URL after redirects. Always `close()` it.
+pub struct Stream : io.Reader {
+    pub http.Response head;
+    pub string url;
+    Conn conn;
+    http.BodyDecoder body;
+    mut Allocator alloc;
+}
+
+/// The response status.
+pub http.StatusCode status(Stream* self) {
+    return self.head.status;
+}
+
+/// The first value of response header `name` (case-insensitive).
+pub Option<string> header(Stream* self, string name) {
+    return self.head.headers.get(name);
+}
+
+/// The body length from `Content-Length`, or `none` when the server did not announce it.
+pub Option<u64> content_length(Stream* self) {
+    return self.body.content_length();
+}
+
+/// Reads decoded body bytes (implements `io.Reader`); `0` at the end of the body.
+pub Result<usize, IoError> read(mut Stream* self, mut u8[] buf) {
+    return self.body.read(&mut self.conn, buf);
+}
+
+/// Closes the connection and frees the response.
+pub void close(mut Stream* self) {
+    self.conn.close();
+    self.head.destroy(self.alloc);
+    free_str(self.alloc, self.url);
+    self.url = "";
+}
+
+/// Sends `req`, follows redirects, and returns the response once its headers have arrived.
+pub Result<Stream, ClientError> open(mut Client* self, Request* req) {
+    mut string cur = copy_str(self.alloc, req.url);
+    if (cur.len == 0) return err(ClientError.BadUrl);
+    mut Method method = req.method;
+    u8[] mut body = req.body;
+    mut bool cross_origin = false;
+    mut bool started_tls = false;
+    mut u32 max_hops = self.opts.max_redirects;
+    if (max_hops == 0) max_hops = 5;
+    if (self.opts.no_redirects) max_hops = 0;
+    http.Limits lim = effective_limits(self);
+
+    mut u32 hop = 0;
+    while (true) {
+        Result<Target, ClientError> tr = parse_target(cur);
+        if (tr.is_err()) {
+            free_str(self.alloc, cur);
+            return err(tr.unwrap_err());
+        }
+        Target t = tr.unwrap();
+        if (hop == 0) started_tls = t.tls;
+        if (started_tls && !t.tls) {
+            free_str(self.alloc, cur);
+            return err(ClientError.InsecureRedirect);
+        }
+        Result<Conn, ClientError> cr = connect(self, &t);
+        if (cr.is_err()) {
+            free_str(self.alloc, cur);
+            return err(cr.unwrap_err());
+        }
+        mut Conn c = cr.unwrap();
+        Status<ClientError> sent = send_head(self, &mut c, &t, method, req.headers, cross_origin, body);
+        if (sent.is_err()) {
+            c.close();
+            free_str(self.alloc, cur);
+            return err(sent.unwrap_err());
+        }
+        Result<http.Response, http.HttpError> hr = http.read_response_head(self.alloc, &mut c, lim);
+        if (hr.is_err()) {
+            c.close();
+            free_str(self.alloc, cur);
+            if (hr.unwrap_err() == http.HttpError.Io) return err(ClientError.Io);
+            return err(ClientError.Protocol);
+        }
+        mut http.Response head = hr.unwrap();
+        u16 code = head.status.code;
+        if (max_hops > 0 && is_followed_redirect(code)) {
+            Option<string> loc = head.headers.get("Location");
+            if (loc.is_some()) {
+                if (hop >= max_hops) {
+                    head.destroy(self.alloc);
+                    c.close();
+                    free_str(self.alloc, cur);
+                    return err(ClientError.TooManyRedirects);
+                }
+                Result<string, ClientError> next = resolve_location(self.alloc, cur, string.trim(loc.unwrap()));
+                head.destroy(self.alloc);
+                c.close();
+                if (next.is_err()) {
+                    free_str(self.alloc, cur);
+                    return err(next.unwrap_err());
+                }
+                string nurl = next.unwrap();
+                Result<Target, ClientError> nt = parse_target(nurl);
+                if (nt.is_ok()) {
+                    Target n = nt.unwrap();
+                    if (!string.eq_ignore_ascii_case(n.host, t.host) || n.port != t.port) cross_origin = true;
+                }
+                free_str(self.alloc, cur);
+                cur = nurl;
+                if (code == 303 || ((code == 301 || code == 302) && method == Method.Post)) {
+                    if (method != Method.Head) method = Method.Get;
+                    u8[] none_body = string.as_bytes("");
+                    body = none_body;
+                }
+                hop += 1;
+                continue;
+            }
+        }
+        Result<http.BodyDecoder, http.HttpError> dec = http.body_decoder(&head, method);
+        if (dec.is_err()) {
+            head.destroy(self.alloc);
+            c.close();
+            free_str(self.alloc, cur);
+            return err(ClientError.Protocol);
+        }
+        return ok(Stream { head: head, url: cur, conn: c, body: dec.unwrap(), alloc: self.alloc });
+    }
+    return err(ClientError.Io);
+}
+
+// ----- buffered responses -----
+
+/// A response read into memory. Release it with `destroy`.
+pub struct Response {
+    pub http.Response msg;
+    /// The final URL after redirects.
+    pub string url;
+    mut Allocator alloc;
+}
+
+/// The response status.
+pub http.StatusCode status(Response* self) {
+    return self.msg.status;
+}
+
+/// The first value of response header `name` (case-insensitive).
+pub Option<string> header(Response* self, string name) {
+    return self.msg.headers.get(name);
+}
+
+/// The body bytes.
+pub u8[] body(Response* self) {
+    return self.msg.body;
+}
+
+/// The body as text (not validated as UTF-8).
+pub string text(Response* self) {
+    return string.from_bytes(self.msg.body);
+}
+
+/// Frees the response.
+pub void destroy(mut Response* self) {
+    self.msg.destroy(self.alloc);
+    free_str(self.alloc, self.url);
+    self.url = "";
+}
+
+/// Sends `req` and reads the whole response body (at most `Options.limits.max_body_bytes`).
+pub Result<Response, ClientError> send(mut Client* self, Request* req) {
+    mut Stream s = try self.open(req);
+    usize max = effective_limits(self).max_body_bytes;
+    mut StringBuilder sb = builder.create(self.alloc);
+    mut u8[16384] buf = [];
+    while (true) {
+        usize n = s.read(&mut buf) catch (e) {
+            sb.destroy();
+            s.close();
+            return err(io_to_client(e));
+        }
+        if (n == 0) break;
+        if (sb.len() + n > max) {
+            sb.destroy();
+            s.close();
+            return err(ClientError.BodyTooLarge);
+        }
+        sb.append_bytes(buf[0..n]) catch {
+            sb.destroy();
+            s.close();
+            return err(ClientError.OutOfMemory);
+        }
+    }
+    s.conn.close();
+    string data = sb.finish();
+    mut http.Response msg = s.head;
+    msg.body = @slice(data.ptr as mut u8*, data.len);
+    return ok(Response { msg: msg, url: s.url, alloc: self.alloc });
+}
+
+/// `GET url`, read into memory.
+pub Result<Response, ClientError> get(mut Client* self, string url_text) {
+    mut Header[] no_headers;
+    mut u8[] no_body;
+    Request req = Request { method: Method.Get, url: url_text, headers: no_headers, body: no_body };
+    return self.send(&req);
+}
+
+// ----- downloads -----
+
+/// Receives download progress. Return `false` to cancel the download (`ClientError.Cancelled`).
+pub interface Progress {
+    bool progress(mut self, u64 done, Option<u64> total);
+}
+
+/// Settings for `download`.
+pub struct DownloadOptions {
+    /// Continue a partial file at the destination with a `Range` request (falls back to a full
+    /// download when the server ignores ranges).
+    pub bool resume;
+    /// Fail with `ClientError.BodyTooLarge` past this many bytes in the file (zero: no limit).
+    pub u64 max_bytes;
+    /// Called after every block written, and once before the first one.
+    pub mut Progress? progress;
+    /// Extra request headers.
+    pub Header[] headers;
+}
+
+/// What `download` did.
+pub struct Download {
+    /// Size of the finished file in bytes.
+    pub u64 size;
+    /// `true` when an existing partial file was continued.
+    pub bool resumed;
+    /// The final HTTP status (`200`, `206`, or `416` when the file was already complete).
+    pub u16 status;
+}
+
+/// Downloads `url_text` into the file `dest_path` and flushes it to disk. On failure the partial
+/// file stays, so a later call with `resume` continues it; download to a temporary name and rename
+/// it when complete if readers must never see a partial file.
+///
+/// ```vex no_run
+/// import std.http.client;
+///
+/// mut client.Client c = client.create(ctx.allocator, client.Options {});
+/// defer c.destroy();
+/// client.DownloadOptions o = client.DownloadOptions { resume: true };
+/// client.Download d = c.download("https://example.com/big.tar.gz", "big.tar.gz.part", &o).unwrap();
+/// ```
+pub Result<Download, ClientError> download(mut Client* self, string url_text, string dest_path, DownloadOptions* o) {
+    mut u64 existing = 0;
+    if (o.resume) {
+        Result<fs.Metadata, IoError> m = fs.metadata(dest_path);
+        if (m.is_ok() && m.unwrap().kind == fs.FileKind.File) existing = m.unwrap().size;
+    }
+    Result<Download, ClientError> first = download_from(self, url_text, dest_path, o, existing);
+    if (first.is_err() && existing > 0) {
+        // The server refused the range (`416` for a mismatched file): start over once.
+        if (status_code(first.unwrap_err()).unwrap_or(0) == 416) {
+            return download_from(self, url_text, dest_path, o, 0);
+        }
+    }
+    return first;
+}
+
+Result<Download, ClientError> download_from(
+    mut Client* self,
+    string url_text,
+    string dest_path,
+    DownloadOptions* o,
+    u64 existing
+) {
+    mut List<Header> hs = list.create<Header>(self.alloc);
+    defer hs.destroy();
+    for (h in o.headers) {
+        if (string.eq_ignore_ascii_case(h.name, "Range")) continue;
+        hs.push(h) catch return err(ClientError.OutOfMemory);
+    }
+    mut u8[64] range_buf = [];
+    if (existing > 0) {
+        string range = fmt.bufprint(&mut range_buf, "bytes={}-", [fmt.u(existing)]);
+        hs.push(Header { name: "Range", value: range }) catch return err(ClientError.OutOfMemory);
+    }
+    mut u8[] no_body;
+    Request req = Request { method: Method.Get, url: url_text, headers: hs.items(), body: no_body };
+    mut Stream s = try self.open(&req);
+    defer s.close();
+    u16 code = s.head.status.code;
+
+    mut bool append = false;
+    mut u64 done = 0;
+    if (existing > 0 && code == 416) {
+        // Already complete when the server's total equals what we have.
+        Option<u64> total = parse_content_range_total(s.header("Content-Range") ?? "");
+        if (total.is_some() && total.unwrap() == existing) return ok(Download { size: existing, resumed: true, status: code });
+        return err(ClientError.HttpStatus { code: code });
+    }
+    if (existing > 0 && code == 206) {
+        Option<u64> start = parse_content_range_start(s.header("Content-Range") ?? "");
+        if (start.is_none() || start.unwrap() != existing) return err(ClientError.Protocol);
+        append = true;
+        done = existing;
+    } else if (code < 200 || code >= 300 || code == 206) {
+        return err(ClientError.HttpStatus { code: code });
+    }
+
+    mut Option<u64> total = none();
+    Option<u64> cl = s.content_length();
+    if (cl.is_some()) total = some(done + cl.unwrap());
+    if (o.max_bytes > 0 && total.is_some() && total.unwrap() > o.max_bytes) return err(ClientError.BodyTooLarge);
+
+    mut fs.Mode mode = fs.Mode.Write;
+    if (append) mode = fs.Mode.Append;
+    mut fs.File f = fs.open(dest_path, mode) catch (e) return err(ClientError.File { error: e });
+    defer f.close();
+
+    if (mut Progress p = o.progress) {
+        if (!p.progress(done, total)) return err(ClientError.Cancelled);
+    }
+    mut u8[65536] buf = [];
+    while (true) {
+        usize n = s.read(&mut buf) catch (e) return err(io_to_client(e));
+        if (n == 0) break;
+        if (o.max_bytes > 0 && done + (n as u64) > o.max_bytes) return err(ClientError.BodyTooLarge);
+        io.write_all(&mut f, buf[0..n]) catch (e) return err(ClientError.File { error: e });
+        done += n as u64;
+        if (mut Progress p = o.progress) {
+            if (!p.progress(done, total)) return err(ClientError.Cancelled);
+        }
+    }
+    f.sync() catch (e) return err(ClientError.File { error: e });
+    return ok(Download { size: done, resumed: append, status: code });
+}
+
+/// `bytes 100-199/1000` → `100`.
+Option<u64> parse_content_range_start(string v) {
+    string rest = string.strip_prefix(string.trim(v), "bytes ") ?? "";
+    usize dash = string.find_byte(rest, '-') catch return none();
+    return string.parse_u64(string.trim(string.slice(rest, 0, dash)), 10).to_option();
+}
+
+/// `bytes */1000` or `bytes 0-9/1000` → `1000` (`none` for `*`).
+Option<u64> parse_content_range_total(string v) {
+    usize slash = string.rfind_byte(v, '/') catch return none();
+    return string.parse_u64(string.trim(string.slice(v, slash + 1, v.len)), 10).to_option();
+}
+
+test "targets split scheme, host, port, path and query" {
+    Target t = parse_target("https://example.com:8443/a/b?x=1").unwrap();
+    assert(t.tls);
+    assert_eq(t.host, "example.com");
+    assert_eq(t.port, 8443 as u16);
+    assert(!t.default_port);
+    assert_eq(t.path, "/a/b");
+    assert_eq(t.query, "x=1");
+    Target d = parse_target("http://[::1]/").unwrap();
+    assert_eq(d.host, "::1");
+    assert_eq(d.port, 80 as u16);
+    assert(parse_target("ftp://x/").is_err());
+    assert(parse_target("/relative").is_err());
+}
+
+test "redirect locations resolve against the request URL" {
+    mut Allocator a = ctx.allocator;
+    string base = "https://h.example:8443/dir/file?q=1";
+    string[5] locs = ["https://other/x", "//cdn.example/y", "/abs", "rel.bin", "?page=2"];
+    string[5] want = [
+        "https://other/x",
+        "https://cdn.example/y",
+        "https://h.example:8443/abs",
+        "https://h.example:8443/dir/rel.bin",
+        "https://h.example:8443/dir/file?page=2",
+    ];
+    for (i, loc in locs) {
+        string got = resolve_location(a, base, loc).unwrap();
+        assert_eq(got, want[i]);
+        free_str(a, got);
+    }
+}
+
+test "content ranges parse" {
+    assert_eq(parse_content_range_start("bytes 100-199/1000").unwrap(), 100 as u64);
+    assert_eq(parse_content_range_total("bytes 100-199/1000").unwrap(), 1000 as u64);
+    assert_eq(parse_content_range_total("bytes */42").unwrap(), 42 as u64);
+    assert(parse_content_range_total("bytes 0-1/*").is_none());
+}
