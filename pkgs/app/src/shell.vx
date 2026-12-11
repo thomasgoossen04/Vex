@@ -1,0 +1,387 @@
+/// OS shell integration and per-user installer helpers built on `update.apply.launcher`.
+///
+/// Covers:
+/// - Opening URLs in the default browser (`open_url`) and revealing files in the file manager
+///   (`reveal_in_file_manager`).
+/// - Desktop / Start-menu entries, file associations, and custom URL schemes (`myapp://...`).
+/// - Start-at-login registration (XDG autostart on Linux, LaunchAgent plist on macOS, Run key on
+///   Windows).
+/// - Per-user install & clean uninstall combining `update.apply.launcher` with shell registration.
+///
+/// ```vex
+/// import std.mem.arena_allocator.ArenaAllocator;
+/// import std.mem.heap_allocator.HeapAllocator;
+/// import std.string as str;
+/// import app.shell;
+///
+/// mut HeapAllocator heap = HeapAllocator {};
+/// mut ArenaAllocator arena = ArenaAllocator { child: &mut heap };
+/// defer arena.destroy();
+///
+/// shell.FileAssoc[1] assocs = [shell.FileAssoc {
+///     extension: ".vdoc",
+///     mime_type: "application/x-vdoc",
+///     description: "Vex Document",
+/// }];
+/// shell.Shortcut sc = shell.Shortcut {
+///     app_id: "vex-office",
+///     name: "Vex Office",
+///     exe_path: "/opt/vex-office/vex-office",
+///     url_scheme: "vexoffice",
+///     file_assocs: &assocs,
+/// };
+/// string desktop = shell.render_desktop_entry(&sc, &mut arena);
+/// assert(str.contains(desktop, "x-scheme-handler/vexoffice"));
+/// assert(str.contains(desktop, "application/x-vdoc"));
+/// ```
+module app.shell;
+
+import std.core.*;
+import std.fmt;
+import std.fs;
+import std.mem.Allocator;
+import std.os;
+import std.path;
+import std.process;
+import std.string as str;
+import std.string.builder;
+import std.string.builder.StringBuilder;
+import update.apply.launcher;
+import app.Error;
+
+@c_import("vx_app_sys.h") as sys;
+
+/// One file extension association.
+pub struct FileAssoc {
+    /// File extension including leading dot (e.g. `".vdoc"`).
+    pub string extension;
+    /// MIME type (e.g. `"application/x-vdoc"`).
+    pub string mime_type;
+    /// Human-readable file type description.
+    pub string description;
+    /// Optional icon path.
+    pub string icon_path;
+}
+
+/// Application shell metadata used for shortcuts, file associations, and custom URL schemes.
+pub struct Shortcut {
+    /// Unique identifier (e.g. `"vex-office"` or `"com.example.office"`).
+    pub string app_id;
+    /// Display name (e.g. `"Vex Office"`).
+    pub string name;
+    /// Optional short description.
+    pub string comment;
+    /// Absolute path to the executable (or launcher).
+    pub string exe_path;
+    /// Optional icon path.
+    pub string icon_path;
+    /// Optional XDG categories (default `"Utility;"`).
+    pub string categories;
+    /// Optional custom URL scheme without `://` (e.g. `"vexoffice"` for `vexoffice://...`).
+    pub string url_scheme;
+    /// Optional file associations.
+    pub FileAssoc[] file_assocs;
+}
+
+void copy_cstr(string s, mut u8[] buf) {
+    mut usize n = s.len;
+    if (n >= buf.len) n = buf.len - 1;
+    for (i in 0..n) buf[i] = s[i];
+    buf[n] = 0;
+}
+
+/// Opens `url` in the user's default web browser (or OS handler for custom URL schemes).
+pub Status<Error> open_url(string url) {
+    if (url.len == 0) return Status.Err { error: Error.BadConfig };
+    mut u8[2048] buf = [];
+    copy_cstr(url, &mut buf);
+    if (sys.vx_shell_open(&buf[0] as char*) != 0) {
+        return Status.Err { error: Error.Unsupported };
+    }
+    return Status.Ok;
+}
+
+/// Reveals `file_path` (or its parent directory) in the platform's file manager.
+pub Status<Error> reveal_in_file_manager(string file_path) {
+    if (file_path.len == 0) return Status.Err { error: Error.BadConfig };
+    mut string target = file_path;
+    if (!fs.is_dir(file_path)) {
+        string parent = path.parent(file_path) ?? "";
+        if (parent.len > 0) target = parent;
+    }
+    return open_url(target);
+}
+
+/// Renders an XDG `.desktop` file for Linux (including `MimeType=` for file associations and
+/// `x-scheme-handler/<url_scheme>`).
+pub string render_desktop_entry(Shortcut* sc, mut Allocator alloc) {
+    mut StringBuilder sb = builder.create(alloc);
+    _ = sb.append("[Desktop Entry]\nType=Application\n");
+    _ = fmt.write(&mut sb, "Name={}\n", [fmt.s(sc.name)]);
+    if (sc.comment.len > 0) {
+        _ = fmt.write(&mut sb, "Comment={}\n", [fmt.s(sc.comment)]);
+    }
+    _ = fmt.write(&mut sb, "Exec=\"{}\" %U\n", [fmt.s(sc.exe_path)]);
+    if (sc.icon_path.len > 0) {
+        _ = fmt.write(&mut sb, "Icon={}\n", [fmt.s(sc.icon_path)]);
+    }
+    mut string cats = sc.categories;
+    if (cats.len == 0) cats = "Utility;";
+    _ = fmt.write(&mut sb, "Categories={}\n", [fmt.s(cats)]);
+    _ = sb.append("Terminal=false\n");
+
+    if (sc.file_assocs.len > 0 || sc.url_scheme.len > 0) {
+        _ = sb.append("MimeType=");
+        for (a in sc.file_assocs) {
+            if (a.mime_type.len > 0) {
+                _ = sb.append(a.mime_type);
+                _ = sb.append_byte(';');
+            }
+        }
+        if (sc.url_scheme.len > 0) {
+            _ = fmt.write(&mut sb, "x-scheme-handler/{};", [fmt.s(sc.url_scheme)]);
+        }
+        _ = sb.append_byte('\n');
+    }
+    return sb.finish();
+}
+
+/// Renders a macOS `Info.plist` for an `.app` bundle (with `CFBundleDocumentTypes` and
+/// `CFBundleURLTypes`).
+pub string render_info_plist(Shortcut* sc, string bundle_id, string version, mut Allocator alloc) {
+    mut StringBuilder sb = builder.create(alloc);
+    string exe_name = path.file_name(sc.exe_path);
+    mut string bin = exe_name;
+    if (bin.len == 0) bin = sc.app_id;
+
+    _ = sb.append("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
+    _ = sb.append("<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n");
+    _ = sb.append("<plist version=\"1.0\">\n<dict>\n");
+    _ = fmt.write(&mut sb, "  <key>CFBundleName</key><string>{}</string>\n", [fmt.s(sc.name)]);
+    _ = fmt.write(&mut sb, "  <key>CFBundleDisplayName</key><string>{}</string>\n", [fmt.s(sc.name)]);
+    _ = fmt.write(&mut sb, "  <key>CFBundleIdentifier</key><string>{}</string>\n", [fmt.s(bundle_id)]);
+    _ = fmt.write(&mut sb, "  <key>CFBundleVersion</key><string>{}</string>\n", [fmt.s(version)]);
+    _ = fmt.write(&mut sb, "  <key>CFBundleShortVersionString</key><string>{}</string>\n", [fmt.s(version)]);
+    _ = fmt.write(&mut sb, "  <key>CFBundleExecutable</key><string>{}</string>\n", [fmt.s(bin)]);
+    _ = sb.append("  <key>CFBundlePackageType</key><string>APPL</string>\n");
+    _ = sb.append("  <key>NSHighResolutionCapable</key><true/>\n");
+    if (sc.icon_path.len > 0) {
+        string icon_file = path.file_name(sc.icon_path);
+        _ = fmt.write(&mut sb, "  <key>CFBundleIconFile</key><string>{}</string>\n", [fmt.s(icon_file)]);
+    }
+    if (sc.file_assocs.len > 0) {
+        _ = sb.append("  <key>CFBundleDocumentTypes</key>\n  <array>\n");
+        for (a in sc.file_assocs) {
+            string ext = str.strip_prefix(a.extension, ".") ?? a.extension;
+            _ = sb.append("    <dict>\n");
+            _ = fmt.write(&mut sb, "      <key>CFBundleTypeName</key><string>{}</string>\n", [fmt.s(a.description)]);
+            _ = sb.append("      <key>CFBundleTypeRole</key><string>Editor</string>\n");
+            _ = sb.append("      <key>CFBundleTypeExtensions</key><array>\n");
+            _ = fmt.write(&mut sb, "        <string>{}</string>\n", [fmt.s(ext)]);
+            _ = sb.append("      </array>\n    </dict>\n");
+        }
+        _ = sb.append("  </array>\n");
+    }
+    if (sc.url_scheme.len > 0) {
+        _ = sb.append("  <key>CFBundleURLTypes</key>\n  <array>\n    <dict>\n");
+        _ = fmt.write(&mut sb, "      <key>CFBundleURLName</key><string>{}</string>\n", [fmt.s(bundle_id)]);
+        _ = sb.append("      <key>CFBundleURLSchemes</key><array>\n");
+        _ = fmt.write(&mut sb, "        <string>{}</string>\n", [fmt.s(sc.url_scheme)]);
+        _ = sb.append("      </array>\n    </dict>\n  </array>\n");
+    }
+    _ = sb.append("</dict>\n</plist>\n");
+    return sb.finish();
+}
+
+/// Renders a Windows per-user `.reg` script registering file associations, custom URL scheme, and
+/// an "Apps & features" uninstall entry under `HKCU\Software\Classes` and
+/// `HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall`.
+pub string render_windows_registry(Shortcut* sc, string version, string uninstall_cmd, mut Allocator alloc) {
+    mut StringBuilder sb = builder.create(alloc);
+    _ = sb.append("Windows Registry Editor Version 5.00\r\n\r\n");
+
+    for (a in sc.file_assocs) {
+        _ = fmt.write(&mut sb, "[HKEY_CURRENT_USER\\Software\\Classes\\{}]\r\n", [fmt.s(a.extension)]);
+        _ = fmt.write(&mut sb, "@=\"{}.Document\"\r\n\r\n", [fmt.s(sc.app_id)]);
+    }
+    if (sc.file_assocs.len > 0) {
+        _ = fmt.write(&mut sb, "[HKEY_CURRENT_USER\\Software\\Classes\\{}.Document\\shell\\open\\command]\r\n", [fmt.s(sc.app_id)]);
+        _ = fmt.write(&mut sb, "@=\"\\\"{}\\\" \\\"%1\\\"\"\r\n\r\n", [fmt.s(sc.exe_path)]);
+    }
+    if (sc.url_scheme.len > 0) {
+        _ = fmt.write(&mut sb, "[HKEY_CURRENT_USER\\Software\\Classes\\{}]\r\n", [fmt.s(sc.url_scheme)]);
+        _ = fmt.write(&mut sb, "@=\"URL:{} Protocol\"\r\n\"URL Protocol\"=\"\"\r\n\r\n", [fmt.s(sc.name)]);
+        _ = fmt.write(&mut sb, "[HKEY_CURRENT_USER\\Software\\Classes\\{}\\shell\\open\\command]\r\n", [fmt.s(sc.url_scheme)]);
+        _ = fmt.write(&mut sb, "@=\"\\\"{}\\\" \\\"%1\\\"\"\r\n\r\n", [fmt.s(sc.exe_path)]);
+    }
+    if (uninstall_cmd.len > 0) {
+        _ = fmt.write(&mut sb, "[HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\{}]\r\n", [fmt.s(sc.app_id)]);
+        _ = fmt.write(&mut sb, "\"DisplayName\"=\"{}\"\r\n", [fmt.s(sc.name)]);
+        _ = fmt.write(&mut sb, "\"DisplayVersion\"=\"{}\"\r\n", [fmt.s(version)]);
+        _ = fmt.write(&mut sb, "\"UninstallString\"=\"{}\"\r\n\r\n", [fmt.s(uninstall_cmd)]);
+    }
+    return sb.finish();
+}
+
+/// Registers the application's desktop shortcut, file associations, and custom URL scheme for the
+/// current user (writes `.desktop` on Linux; no-op returning `Ok` when home is unavailable).
+pub Status<Error> register_desktop_entry(Shortcut* sc, mut Allocator alloc) {
+    if (sc.app_id.len == 0 || sc.exe_path.len == 0) return Status.Err { error: Error.BadConfig };
+    @if(target.os == "linux") {
+        string home = os.home_dir() ?? "";
+        if (home.len == 0) return Status.Err { error: Error.Unsupported };
+        mut StringBuilder db = builder.create(alloc);
+        _ = path.join(&mut db, home, ".local/share/applications");
+        string apps_dir = db.finish();
+        fs.make_dir_all(apps_dir) catch (e) { return Status.Err { error: Error.Io { error: e } }; }
+
+        mut StringBuilder fb = builder.create(alloc);
+        _ = fmt.write(&mut fb, "{}.desktop", [fmt.s(sc.app_id)]);
+        mut StringBuilder pb = builder.create(alloc);
+        _ = path.join(&mut pb, apps_dir, fb.finish());
+        string desktop_path = pb.finish();
+
+        string content = render_desktop_entry(sc, alloc);
+        fs.write_file_atomic(desktop_path, str.as_bytes(content)) catch (e) {
+            return Status.Err { error: Error.Io { error: e } };
+        }
+        // Best-effort xdg-mime registration for custom URL scheme
+        if (sc.url_scheme.len > 0) {
+            mut StringBuilder mb = builder.create(alloc);
+            _ = fmt.write(&mut mb, "x-scheme-handler/{}", [fmt.s(sc.url_scheme)]);
+            mut StringBuilder dfb = builder.create(alloc);
+            _ = fmt.write(&mut dfb, "{}.desktop", [fmt.s(sc.app_id)]);
+            mut process.Command cmd = process.command(alloc, "xdg-mime");
+            defer cmd.destroy();
+            _ = cmd.arg("default");
+            _ = cmd.arg(dfb.finish());
+            _ = cmd.arg(mb.finish());
+            _ = cmd.status();
+        }
+        return Status.Ok;
+    } @else {
+        return Status.Ok;
+    }
+}
+
+/// Removes the per-user desktop entry registered by `register_desktop_entry`.
+pub Status<Error> unregister_desktop_entry(string app_id, mut Allocator alloc) {
+    if (app_id.len == 0) return Status.Err { error: Error.BadConfig };
+    @if(target.os == "linux") {
+        string home = os.home_dir() ?? "";
+        if (home.len == 0) return Status.Ok;
+        mut StringBuilder fb = builder.create(alloc);
+        _ = fmt.write(&mut fb, ".local/share/applications/{}.desktop", [fmt.s(app_id)]);
+        mut StringBuilder pb = builder.create(alloc);
+        _ = path.join(&mut pb, home, fb.finish());
+        string p = pb.finish();
+        if (fs.exists(p)) {
+            fs.remove(p) catch (e) { return Status.Err { error: Error.Io { error: e } }; }
+        }
+        return Status.Ok;
+    } @else {
+        return Status.Ok;
+    }
+}
+
+/// Enables or disables starting the application automatically at user login.
+pub Status<Error> set_start_at_login(string app_id, string name, string exe_path, bool enabled, mut Allocator alloc) {
+    if (app_id.len == 0) return Status.Err { error: Error.BadConfig };
+    string home = os.home_dir() ?? "";
+    if (home.len == 0) return Status.Err { error: Error.Unsupported };
+
+    @if(target.os == "linux") {
+        mut StringBuilder db = builder.create(alloc);
+        _ = path.join(&mut db, home, ".config/autostart");
+        string dir = db.finish();
+        mut StringBuilder fb = builder.create(alloc);
+        _ = fmt.write(&mut fb, "{}.desktop", [fmt.s(app_id)]);
+        mut StringBuilder pb = builder.create(alloc);
+        _ = path.join(&mut pb, dir, fb.finish());
+        string p = pb.finish();
+        if (!enabled) {
+            if (fs.exists(p)) {
+                fs.remove(p) catch (e) { return Status.Err { error: Error.Io { error: e } }; }
+            }
+            return Status.Ok;
+        }
+        fs.make_dir_all(dir) catch (e) { return Status.Err { error: Error.Io { error: e } }; }
+        Shortcut sc = Shortcut { app_id: app_id, name: name, exe_path: exe_path };
+        string content = render_desktop_entry(&sc, alloc);
+        fs.write_file_atomic(p, str.as_bytes(content)) catch (e) {
+            return Status.Err { error: Error.Io { error: e } };
+        }
+        return Status.Ok;
+    } @else @if(target.os == "macos") {
+        mut StringBuilder db = builder.create(alloc);
+        _ = path.join(&mut db, home, "Library/LaunchAgents");
+        string dir = db.finish();
+        mut StringBuilder fb = builder.create(alloc);
+        _ = fmt.write(&mut fb, "{}.plist", [fmt.s(app_id)]);
+        mut StringBuilder pb = builder.create(alloc);
+        _ = path.join(&mut pb, dir, fb.finish());
+        string p = pb.finish();
+        if (!enabled) {
+            if (fs.exists(p)) {
+                fs.remove(p) catch (e) { return Status.Err { error: Error.Io { error: e } }; }
+            }
+            return Status.Ok;
+        }
+        fs.make_dir_all(dir) catch (e) { return Status.Err { error: Error.Io { error: e } }; }
+        mut StringBuilder sb = builder.create(alloc);
+        _ = sb.append("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<plist version=\"1.0\"><dict>\n");
+        _ = fmt.write(&mut sb, "  <key>Label</key><string>{}</string>\n", [fmt.s(app_id)]);
+        _ = fmt.write(&mut sb, "  <key>ProgramArguments</key><array><string>{}</string></array>\n", [fmt.s(exe_path)]);
+        _ = sb.append("  <key>RunAtLoad</key><true/>\n</dict></plist>\n");
+        fs.write_file_atomic(p, str.as_bytes(sb.view())) catch (e) {
+            return Status.Err { error: Error.Io { error: e } };
+        }
+        return Status.Ok;
+    } @else {
+        return Status.Ok;
+    }
+}
+
+/// Per-user installer flow built on `update.apply.launcher.install` plus desktop entry registration.
+pub Status<Error> install_per_user(
+    string install_root,
+    string staged_dir,
+    string version,
+    string product,
+    string exe_rel,
+    string data_dir,
+    Shortcut* sc,
+    mut Allocator alloc
+) {
+    launcher.Install opts = launcher.Install {
+        product: product,
+        exe: exe_rel,
+        data_dir: data_dir,
+        keep: 2,
+        max_attempts: 3,
+    };
+    launcher.install(install_root, opts, version, staged_dir, alloc) catch {
+        return Status.Err { error: Error.BadConfig };
+    };
+    return register_desktop_entry(sc, alloc);
+}
+
+/// Clean per-user uninstall built on `update.apply.launcher.uninstall`, removing desktop entries
+/// and autostart hooks (and optionally preserving user data).
+pub Status<Error> uninstall_per_user(
+    string install_root,
+    string app_id,
+    bool keep_user_data,
+    string data_dir,
+    mut Allocator alloc
+) {
+    _ = unregister_desktop_entry(app_id, alloc);
+    _ = set_start_at_login(app_id, "", "", false, alloc);
+    launcher.uninstall(install_root, alloc) catch {
+        return Status.Err { error: Error.BadConfig };
+    };
+    if (!keep_user_data && data_dir.len > 0 && fs.is_dir(data_dir)) {
+        _ = fs.remove_dir(data_dir);
+    }
+    return Status.Ok;
+}

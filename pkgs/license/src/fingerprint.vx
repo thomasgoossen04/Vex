@@ -1,0 +1,71 @@
+/// Machine fingerprinting and human-readable device labels.
+///
+/// The raw OS machine identifier (`std.os.machine_id`) is never sent over the network directly:
+/// `compute` hashes it with an application-specific salt (`SHA-256`) so different products cannot
+/// correlate a user's machine across vendors.
+///
+/// ```vex
+/// import std.mem.arena_allocator.ArenaAllocator;
+/// import std.mem.heap_allocator.HeapAllocator;
+/// import license.fingerprint;
+///
+/// mut HeapAllocator heap = HeapAllocator {};
+/// mut ArenaAllocator arena = ArenaAllocator { child: &mut heap };
+/// defer arena.destroy();
+///
+/// string a = fingerprint.from_raw("com.example.app", "machine-123", &mut arena).unwrap();
+/// string b = fingerprint.from_raw("com.example.other", "machine-123", &mut arena).unwrap();
+/// assert_eq(a.len, 64);
+/// assert(a != b);
+/// ```
+module license.fingerprint;
+
+import std.core.*;
+import std.crypto.sha256;
+import std.encoding.hex;
+import std.mem.Allocator;
+import std.os;
+import std.string.builder;
+import std.string.builder.StringBuilder;
+import license.Error;
+
+/// Computes the 64-character lowercase hex fingerprint from an explicit `app_salt` and `raw_id`.
+pub Result<string, Error> from_raw(string app_salt, string raw_id, mut Allocator alloc) {
+    if (raw_id.len == 0) return err(Error.NoMachineId);
+    mut var h = sha256.create();
+    h.update_str("vex.license.fp.v1\n");
+    h.update_str(app_salt);
+    h.update_str("\n");
+    h.update_str(raw_id);
+    sha256.Digest d = h.finish();
+    string out = hex.encode_alloc(alloc, &d.bytes) catch return err(Error.OutOfMemory);
+    return ok(out);
+}
+
+/// Reads the OS machine identifier and hashes it with `app_salt`.
+pub Result<string, Error> compute(string app_salt, mut Allocator alloc) {
+    string raw = os.machine_id(alloc) catch return err(Error.NoMachineId);
+    return from_raw(app_salt, raw, alloc);
+}
+
+/// Returns a human-readable device label (`"<user>@<host>"`, or `"unknown"`) for a "your devices"
+/// list on the license server. Never fails.
+pub string device_label(mut Allocator alloc) {
+    mut StringBuilder sb = builder.create(alloc);
+    var u = os.user_name(alloc);
+    var h = os.hostname(alloc);
+    bool has_u = u.is_ok() && u.unwrap().len > 0;
+    bool has_h = h.is_ok() && h.unwrap().len > 0;
+    if (has_u && has_h) {
+        _ = sb.append(u.unwrap());
+        _ = sb.append("@");
+        _ = sb.append(h.unwrap());
+    } else if (has_h) {
+        _ = sb.append(h.unwrap());
+    } else if (has_u) {
+        _ = sb.append(u.unwrap());
+    } else {
+        _ = sb.append("unknown");
+    }
+    return sb.finish();
+}

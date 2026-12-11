@@ -1,0 +1,68 @@
+/// Desktop application stack for Vex: standard paths, layered settings, single-instance IPC,
+/// rotating logs, document recovery, crash reporting, recent documents, shell integration,
+/// packaging/installers, and `uic` screens for updates, licensing, recovery, and settings.
+///
+/// | Module | What it does |
+/// |--------|--------------|
+/// | `app` | shared `Error` and lifecycle glue |
+/// | `app.paths` | per-OS config/data/cache/logs/temp dirs + portable mode |
+/// | `app.settings` | typed `@schema` + TOML settings with migrations, policy layer, and hot reload |
+/// | `app.instance` | single-instance lock + local IPC argument forwarding |
+/// | `app.log` | rotating file sink for `std.log` with in-memory crash tail |
+/// | `app.recovery` | autosave journals, crash-safe saves with backup, post-crash recovery |
+/// | `app.crash` | OS signal / exception handler, panic reports, opt-in HTTP upload |
+/// | `app.recent` | persisted recent documents list |
+/// | `app.shell` | file associations, custom URL schemes, autostart, shortcuts, open/reveal |
+/// | `app.lifecycle` | `app.lifecycle.start` / `shutdown` / `run` orchestrating the full stack |
+/// | `app.ui` | `uic` panels & dialogs for updates, licensing, crash reports, recovery, settings |
+module app;
+
+import std.io;
+import std.io.IoError;
+
+pub import app.paths;
+pub import app.settings;
+pub import app.instance;
+pub import app.log;
+pub import app.recovery;
+pub import app.crash;
+pub import app.recent;
+pub import app.shell;
+pub import app.lifecycle;
+pub import app.ui;
+
+/// Why an `app` operation failed.
+pub enum Error {
+    /// Underlying file or OS I/O error.
+    Io { IoError error },
+    /// Invalid or missing configuration / malformed settings file.
+    BadConfig,
+    /// Platform or desktop environment does not support the requested operation.
+    Unsupported,
+    /// Network request failed (e.g. crash report upload).
+    Network,
+    /// Memory allocation failed.
+    OutOfMemory,
+}
+
+/// Returns the variant name of `e`.
+pub string error_name(Error e) {
+    match (e) {
+        Error.Io => return "Io",
+        Error.BadConfig => return "BadConfig",
+        Error.Unsupported => return "Unsupported",
+        Error.Network => return "Network",
+        Error.OutOfMemory => return "OutOfMemory",
+    }
+}
+
+/// Returns a short user-facing description of `e`.
+pub string describe(Error e) {
+    match (e) {
+        Error.Io { error } => return io.error_name(error),
+        Error.BadConfig => return "invalid application configuration",
+        Error.Unsupported => return "operation is not supported on this platform",
+        Error.Network => return "network request failed",
+        Error.OutOfMemory => return "out of memory",
+    }
+}

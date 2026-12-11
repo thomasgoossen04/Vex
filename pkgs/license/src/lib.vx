@@ -1,0 +1,139 @@
+/// Offline-checkable software licensing: short-lived signed leases, trials, perpetual offline
+/// licenses, entitlements, grace periods, and clock-rollback detection.
+///
+/// The model is simple: the vendor's license server signs a short-lived **lease** (via `signed`)
+/// bound to the product and the machine's salted fingerprint. The application verifies the lease
+/// offline against public keys compiled into the binary; "works N days offline" falls directly out
+/// of the lease duration plus the configured grace period. Fully offline perpetual or site licenses
+/// are supported as signed `License` documents (issued with `vxlicense`).
+///
+/// | Module | What it does |
+/// |--------|--------------|
+/// | `license` | the shared `Error` |
+/// | `license.token` | signed `License` and `Lease` documents and entitlement helpers |
+/// | `license.fingerprint` | app-salted machine fingerprint and device label |
+/// | `license.state` | atomic, HMAC-protected local state (`license-state.json`) |
+/// | `license.check` | offline verification: `Valid`, `RenewSoon`, `Grace`, `Expired`, `Invalid`, `Unlicensed` |
+/// | `license.client` | HTTP activation, renewal, deactivation, trials, and air-gapped offline import/export |
+///
+/// ## Degradation policy (recommended)
+///
+/// Never delete or lock users out of their own documents when a license expires or enters grace.
+/// Recommended behaviour:
+/// - `Valid` / `RenewSoon`: full functionality (renew silently in the background on `RenewSoon`).
+/// - `Grace { days_left }`: full functionality with a non-blocking banner showing days remaining.
+/// - `Expired` / `Unlicensed`: read-only and export-only mode so users can always open, view, and
+///   export their existing files.
+///
+/// ## Scope and honesty
+///
+/// Client-side license checks deter casual copying and accidental seat over-allocation only.
+/// Any user with control over the local machine can patch the binary or mock system calls; do not
+/// treat client-side checks as a hard security boundary for sensitive secrets.
+///
+/// ```vex no_run
+/// import std.mem.arena_allocator.ArenaAllocator;
+/// import std.mem.heap_allocator.HeapAllocator;
+/// import signed;
+/// import license.client;
+/// import license.check;
+///
+/// mut HeapAllocator heap = HeapAllocator {};
+/// mut ArenaAllocator arena = ArenaAllocator { child: &mut heap };
+/// defer arena.destroy();
+///
+/// signed.Key[1] keys = [signed.Key { id: "2026", public_key: "11qYAYKxCrfVS/7TyWQHOg7hcvPapiMlrwIaaPcHURo=" }];
+/// mut client.Client lc = client.create(client.Config {
+///     product: "editor",
+///     server_url: "https://license.example.com",
+///     keys: signed.Keyring { keys: &keys },
+///     data_dir: "/home/me/.local/share/editor",
+///     app_salt: "com.example.editor",
+/// }, &mut heap);
+///
+/// check.CheckResult res = lc.check(&mut arena).unwrap();
+/// bool can_export_pdf = res.has("export.pdf");
+/// ```
+module license;
+
+import std.http.client as http_client;
+import std.io;
+import std.io.IoError;
+import signed;
+
+pub import license.token;
+pub import license.fingerprint;
+pub import license.state;
+pub import license.check;
+pub import license.client;
+
+/// Why a licensing operation failed.
+pub enum Error {
+    /// Network or HTTP request failed.
+    Network { http_client.ClientError error },
+    /// The license server rejected the request with an HTTP error status.
+    ServerRejected { u16 status, string message },
+    /// A signed license or lease envelope failed signature verification.
+    Signature { signed.Error error },
+    /// The signed document is not a valid license or lease payload.
+    BadToken,
+    /// The license or lease is for a different product.
+    WrongProduct,
+    /// The lease or hardware-bound license is for a different machine.
+    WrongMachine,
+    /// The local state file failed its integrity MAC check.
+    TamperedState,
+    /// The system clock appears to have moved backwards past the allowed tolerance.
+    ClockRollback,
+    /// Could not read a stable machine identifier from the OS.
+    NoMachineId,
+    /// No active license or lease is present for an operation that requires one (e.g. `renew`).
+    Unlicensed,
+    /// Reading or writing local state failed.
+    Io { IoError error },
+    /// Invalid configuration (missing `product`, `data_dir`, `server_url`, etc.).
+    BadConfig,
+    /// Memory allocation failed.
+    OutOfMemory,
+}
+
+/// Returns the variant name of `e` (`"TamperedState"`, `"WrongMachine"`, ...).
+pub string error_name(Error e) {
+    match (e) {
+        Error.Network => return "Network",
+        Error.ServerRejected => return "ServerRejected",
+        Error.Signature => return "Signature",
+        Error.BadToken => return "BadToken",
+        Error.WrongProduct => return "WrongProduct",
+        Error.WrongMachine => return "WrongMachine",
+        Error.TamperedState => return "TamperedState",
+        Error.ClockRollback => return "ClockRollback",
+        Error.NoMachineId => return "NoMachineId",
+        Error.Unlicensed => return "Unlicensed",
+        Error.Io => return "Io",
+        Error.BadConfig => return "BadConfig",
+        Error.OutOfMemory => return "OutOfMemory",
+    }
+}
+
+/// Returns a short user-facing description of `e`.
+pub string describe(Error e) {
+    match (e) {
+        Error.Network { error } => return http_client.error_name(error),
+        Error.ServerRejected { message } => {
+            if (message.len > 0) return message;
+            return "license server rejected the request";
+        }
+        Error.Signature { error } => return signed.error_name(error),
+        Error.BadToken => return "malformed license or lease token",
+        Error.WrongProduct => return "license is for another product",
+        Error.WrongMachine => return "license is bound to another machine",
+        Error.TamperedState => return "local license state was modified",
+        Error.ClockRollback => return "system clock moved backwards; online renewal required",
+        Error.NoMachineId => return "could not determine machine identifier",
+        Error.Unlicensed => return "no active license",
+        Error.Io { error } => return io.error_name(error),
+        Error.BadConfig => return "invalid license client configuration",
+        Error.OutOfMemory => return "out of memory",
+    }
+}

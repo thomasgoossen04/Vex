@@ -39,5 +39,7 @@ in [`spec/`](../../spec/); these notes cover implementation choices that are not
 - [Mail package](mail.md)
 - [Signed documents package](signed.md): envelope and keyring formats, trust model
 - [Update package](update.md): manifest format, trust model, state files
+- [License package](license.md): lease & offline license tokens, HMAC state, clock rollback, `vxlicense`
+- [Desktop app package](app.md): paths, layered settings, single instance IPC, rotating logs, recovery, crash reports, shell integration, `uic` screens, `vxbundle`
 - GPU package: [shader emitters](gpu-shader-emitters.md), [clip space](gpu-clip-space.md),
   [renderer features](gpu-renderer-features.md), [Metal backend](gpu-metal-backend.md), [window](gpu-window.md)

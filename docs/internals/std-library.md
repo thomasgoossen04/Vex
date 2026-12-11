@@ -67,7 +67,7 @@
 - `std.time`: `Duration`, monotonic `Instant`, `Stopwatch`, `sleep`, wall-clock `unix_time`, `DateTime` (`from_unix_utc`, ISO 8601 `Formattable`).
 - `std.path`: cross-platform path queries (`file_name`, `stem`, `extension`, `parent`, `is_absolute`, `components`) and `StringBuilder`-backed `join` & `normalize`.
 - `std.fs`: `File : io.Reader, io.Writer` (`open`, `close`, `seek`, `tell`, `size`, `flush`), whole-file `read_all`, `read_string`, `write_file`, `append_file`, `metadata`, `exists`, `is_file`, `is_dir`, `make_dir`, `make_dir_all`, `remove_dir`, `remove`, `rename` (replaces the target), `write_file_atomic`, `permissions` / `set_permissions` / `set_executable`, `open_dir`, `list_dir`, `cwd`, `set_cwd`, `temp_dir`.
-- `std.os`: `args` (from `vx_argc`/`vx_argv`), `env`, `set_env`, `unset_env`, `exit`, `OS`, `ARCH`, `cpu_count`, `home_dir`, `current_exe`, `is_terminal(StdStream)` (`vx_isatty`).
+- `std.os`: `args` (from `vx_argc`/`vx_argv`), `env`, `set_env`, `unset_env`, `exit`, `OS`, `ARCH`, `cpu_count`, `home_dir`, `current_exe`, `is_terminal(StdStream)` (`vx_isatty`), `machine_id` (`/etc/machine-id` or `/var/lib/dbus/machine-id` on Linux, `gethostuuid` on macOS, `MachineGuid` registry key via `advapi32.dll` on Windows), `hostname`, `user_name`.
 - `std.gc`: conservative mark-and-sweep heap (`std/src/vx_gc.h`): `new<T>`, `new_slice<T>`, `alloc_bytes`, `collect`, `set_enabled`, `stats`. Under `VEX_GC` (set by the `gc` module kind) `HeapAllocator` allocates from it and `free` is a no-op.
 - Checked heap (added 2026-12-11): under the opt-in define `VEX_CHECKED_HEAP` (and not `VEX_GC`)
   `HeapAllocator` uses `std/src/vx_checked_heap.h`: a 16-byte header (magic + size) before each block, `0xCD` fill

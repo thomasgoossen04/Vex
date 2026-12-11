@@ -1,0 +1,197 @@
+/// Crash handler and opt-in crash report submission.
+///
+/// `install` registers OS crash handlers (`SIGSEGV`/`SIGABRT`/`SIGFPE`/`SIGILL`/`SIGBUS` on Unix
+/// with `backtrace` where available; `SetUnhandledExceptionFilter` on Windows) that write a small
+/// plain-text report into `<logs_dir>/crashes/`. Application-level panics or caught fatal errors
+/// can also be recorded through `write_report`.
+///
+/// On the next launch, `pending_reports` returns any crash files found so the UI can show an
+/// opt-in prompt and call `upload_report` (over `std.http.client`) or `dismiss_report`.
+///
+/// ```vex
+/// import std.fs;
+/// import std.mem.arena_allocator.ArenaAllocator;
+/// import std.mem.heap_allocator.HeapAllocator;
+/// import std.path;
+/// import std.string.builder;
+/// import app.crash;
+///
+/// mut HeapAllocator heap = HeapAllocator {};
+/// mut ArenaAllocator arena = ArenaAllocator { child: &mut heap };
+/// defer arena.destroy();
+///
+/// mut builder.StringBuilder sb = builder.create(&mut arena);
+/// _ = path.join(&mut sb, fs.temp_dir(), "vex-crash-doc").unwrap();
+/// string dir = sb.finish();
+///
+/// string p = crash.write_report(dir, "editor", "1.0.0", "panic: test", "log line 1\n", &mut arena).unwrap();
+/// crash.Report[] pending = crash.pending_reports(dir, &mut arena).unwrap();
+/// assert(pending.len >= 1);
+/// crash.dismiss_report(p).unwrap();
+/// ```
+module app.crash;
+
+import std.collections.list;
+import std.collections.list.List;
+import std.core.*;
+import std.fmt;
+import std.fs;
+import std.http.Header;
+import std.http.Method;
+import std.http.client as http_client;
+import std.mem.Allocator;
+import std.os;
+import std.path;
+import std.string as str;
+import std.string.builder;
+import std.string.builder.StringBuilder;
+import std.time;
+import app.Error;
+
+@c_import("vx_app_sys.h") as sys;
+
+/// One pending crash report found on disk.
+pub struct Report {
+    /// Full path to the report file.
+    pub string path;
+    /// File name (e.g. `"crash-1700000000.txt"`).
+    pub string name;
+    /// Full plain-text contents of the report.
+    pub string body;
+}
+
+string crash_dir(string logs_dir, mut Allocator alloc) {
+    mut StringBuilder sb = builder.create(alloc);
+    _ = path.join(&mut sb, logs_dir, "crashes");
+    return sb.finish();
+}
+
+void copy_cstr(string s, mut u8[] buf) {
+    mut usize n = s.len;
+    if (n >= buf.len) n = buf.len - 1;
+    for (i in 0..n) buf[i] = s[i];
+    buf[n] = 0;
+}
+
+/// Installs the OS signal / unhandled-exception crash handler, pre-allocating the target report
+/// path and metadata (`app`, `version`, `os`, `arch`) in static C buffers so the handler itself
+/// performs zero heap allocations.
+pub Status<Error> install(string logs_dir, string app_name, string version, mut Allocator alloc) {
+    if (logs_dir.len == 0) return Status.Err { error: Error.BadConfig };
+    string dir = crash_dir(logs_dir, alloc);
+    fs.make_dir_all(dir) catch (e) {
+        return Status.Err { error: Error.Io { error: e } };
+    }
+
+    mut StringBuilder nb = builder.create(alloc);
+    _ = fmt.write(&mut nb, "crash-{}.txt", [fmt.i(time.unix_time().as_secs())]);
+    mut StringBuilder pb = builder.create(alloc);
+    _ = path.join(&mut pb, dir, nb.finish());
+    string report_path = pb.finish();
+
+    mut StringBuilder mb = builder.create(alloc);
+    _ = fmt.write(&mut mb, "app={}\nversion={}\nos={}\narch={}", [
+        fmt.s(app_name), fmt.s(version), fmt.s(os.OS), fmt.s(os.ARCH)
+    ]);
+    string meta = mb.finish();
+
+    mut u8[1024] cpath = [];
+    mut u8[512] cmeta = [];
+    copy_cstr(report_path, &mut cpath);
+    copy_cstr(meta, &mut cmeta);
+    sys.vx_crash_install(&cpath[0] as char*, &cmeta[0] as char*);
+    return Status.Ok;
+}
+
+/// Writes a crash or panic report explicitly (including the recent log tail) into `<logs_dir>/crashes/`.
+pub Result<string, Error> write_report(
+    string logs_dir,
+    string app_name,
+    string version,
+    string reason,
+    string recent_logs,
+    mut Allocator alloc
+) {
+    if (logs_dir.len == 0) return err(Error.BadConfig);
+    string dir = crash_dir(logs_dir, alloc);
+    fs.make_dir_all(dir) catch (e) { return err(Error.Io { error: e }); }
+
+    i64 ts = time.unix_time().as_ns();
+    mut StringBuilder nb = builder.create(alloc);
+    _ = fmt.write(&mut nb, "crash-{}.txt", [fmt.i(ts)]);
+    mut StringBuilder pb = builder.create(alloc);
+    _ = path.join(&mut pb, dir, nb.finish());
+    string out_path = pb.finish();
+
+    mut StringBuilder body = builder.create(alloc);
+    _ = fmt.write(&mut body, "kind=panic\napp={}\nversion={}\nos={}\narch={}\nreason={}\n", [
+        fmt.s(app_name), fmt.s(version), fmt.s(os.OS), fmt.s(os.ARCH), fmt.s(reason)
+    ]);
+    if (recent_logs.len > 0) {
+        _ = body.append("\nrecent_logs:\n");
+        _ = body.append(recent_logs);
+    }
+    fs.write_file_atomic(out_path, str.as_bytes(body.view())) catch (e) {
+        return err(Error.Io { error: e });
+    }
+    return ok(out_path);
+}
+
+/// Lists pending crash reports in `<logs_dir>/crashes/`.
+pub Result<Report[], Error> pending_reports(string logs_dir, mut Allocator alloc) {
+    string dir = crash_dir(logs_dir, alloc);
+    mut List<Report> out = list.create<Report>(alloc);
+    if (!fs.is_dir(dir)) {
+        Report[] res = out.take_items() catch return err(Error.OutOfMemory);
+        return ok(res);
+    }
+    mut List<fs.DirEntry> entries = fs.list_dir(dir, alloc) catch (e) {
+        return err(Error.Io { error: e });
+    }
+    for (de in entries.items()) {
+        string name = de.name;
+        if (!str.ends_with(name, ".txt")) continue;
+        mut StringBuilder pb = builder.create(alloc);
+        _ = path.join(&mut pb, dir, name);
+        string full = pb.finish();
+        var body_r = fs.read_string(full, alloc);
+        if (body_r.is_err()) continue;
+        _ = out.push(Report { path: full, name: name, body: body_r.unwrap() });
+    }
+    Report[] res = out.take_items() catch return err(Error.OutOfMemory);
+    return ok(res);
+}
+
+/// Deletes a crash report after sending or when the user declines to send it.
+pub Status<Error> dismiss_report(string report_path) {
+    if (!fs.exists(report_path)) return Status.Ok;
+    fs.remove(report_path) catch (e) {
+        return Status.Err { error: Error.Io { error: e } };
+    }
+    return Status.Ok;
+}
+
+/// Uploads a crash report (opt-in only!) via HTTP POST to `url` (`Content-Type: text/plain`).
+/// On 2xx success, deletes the local report file.
+pub Status<Error> upload_report(string url, Report* report, http_client.Options http_opts, mut Allocator alloc) {
+    if (url.len == 0) return Status.Err { error: Error.BadConfig };
+    mut http_client.Client hc = http_client.create(alloc, http_opts);
+    defer hc.destroy();
+
+    Header[1] hdrs = [Header { name: "Content-Type", value: "text/plain; charset=utf-8" }];
+    http_client.Request req = http_client.Request {
+        method: Method.Post,
+        url: url,
+        headers: &hdrs,
+        body: str.as_bytes(report.body),
+    };
+    mut http_client.Response resp = hc.send(&req) catch {
+        return Status.Err { error: Error.Network };
+    }
+    u16 code = resp.status().code;
+    resp.destroy();
+    if (code < 200 || code >= 300) {
+        return Status.Err { error: Error.Network };
+    }
+    return dismiss_report(report.path);
+}

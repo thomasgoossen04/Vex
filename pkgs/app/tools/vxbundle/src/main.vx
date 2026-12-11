@@ -1,0 +1,171 @@
+/// Desktop application bundler CLI: produces macOS `.app` bundles, Linux AppDir / `.desktop`
+/// directories, and Windows per-user launcher staging trees with registry scripts.
+///
+/// Code signing and notarization are performed with the platform tools once bundled:
+/// - macOS: `codesign --deep --force --options runtime --sign "Developer ID Application: ..." App.app`
+///   and `xcrun notarytool submit App.zip --apple-id ... --team-id ... --wait`
+/// - Windows: `signtool sign /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 installer.exe`
+/// - Linux: `appimagetool AppDir MyApp-x86_64.AppImage`
+module main;
+
+import std.core.*;
+import std.fmt;
+import std.fs;
+import std.io;
+import std.mem.Allocator;
+import std.mem.arena_allocator.ArenaAllocator;
+import std.mem.heap_allocator.HeapAllocator;
+import std.os;
+import std.path;
+import std.string as str;
+import std.string.builder;
+import std.string.builder.StringBuilder;
+import app.shell;
+
+void print_usage() {
+    io.eprintln("usage: vxbundle <macos|linux|windows> --exe BIN --name NAME --id ID --out DIR [options]");
+    io.eprintln("options:");
+    io.eprintln("  --version VER     semantic version (default 0.1.0)");
+    io.eprintln("  --icon FILE       icon file to bundle (.icns / .png / .ico)");
+    io.eprintln("  --scheme SCHEME   custom URL scheme (e.g. myapp)");
+    io.eprintln("  --ext .EXT        file extension association");
+    io.eprintln("  --mime MIME       MIME type for --ext (default application/octet-stream)");
+}
+
+Option<string> flag_value(string[] args, string flag) {
+    mut usize i = 0;
+    while (i + 1 < args.len) {
+        if (args[i] == flag) return some(args[i + 1]);
+        i += 1;
+    }
+    return none();
+}
+
+bool copy_file(string src, string dst, mut Allocator alloc) {
+    u8[] data = fs.read_all(src, alloc) catch return false;
+    string parent = path.parent(dst) ?? "";
+    if (parent.len > 0) {
+        if (fs.make_dir_all(parent).is_err()) return false;
+    }
+    return fs.write_file_atomic(dst, data).is_ok();
+}
+
+string join2(string a, string b, mut Allocator alloc) {
+    mut StringBuilder sb = builder.create(alloc);
+    _ = path.join(&mut sb, a, b);
+    return sb.finish();
+}
+
+int main() {
+    string[] args = os.args();
+    if (args.len < 2) {
+        print_usage();
+        return 2;
+    }
+    mut HeapAllocator heap = HeapAllocator {};
+    mut ArenaAllocator arena = ArenaAllocator { child: &mut heap };
+    defer arena.destroy();
+
+    string target = args[1];
+    string[] rest = args[2..args.len];
+    string exe = flag_value(rest, "--exe") ?? "";
+    string name = flag_value(rest, "--name") ?? "";
+    string id = flag_value(rest, "--id") ?? "";
+    string out_dir = flag_value(rest, "--out") ?? "";
+    string version = flag_value(rest, "--version") ?? "0.1.0";
+    string icon = flag_value(rest, "--icon") ?? "";
+    string scheme = flag_value(rest, "--scheme") ?? "";
+    string ext = flag_value(rest, "--ext") ?? "";
+    string mime = flag_value(rest, "--mime") ?? "application/octet-stream";
+
+    if (exe.len == 0 || name.len == 0 || id.len == 0 || out_dir.len == 0) {
+        print_usage();
+        return 2;
+    }
+    if (!fs.is_file(exe)) {
+        fmt.eprintln("executable not found: {}", [fmt.s(exe)]);
+        return 1;
+    }
+
+    mut shell.FileAssoc[1] assocs = [shell.FileAssoc {
+        extension: ext,
+        mime_type: mime,
+        description: name,
+    }];
+    shell.FileAssoc[] mut assoc_slice = assocs[0..0];
+    if (ext.len > 0) assoc_slice = assocs[0..1];
+
+    string exe_name = path.file_name(exe);
+    shell.Shortcut sc = shell.Shortcut {
+        app_id: id,
+        name: name,
+        exe_path: exe_name,
+        icon_path: icon,
+        url_scheme: scheme,
+        file_assocs: assoc_slice,
+    };
+
+    if (target == "macos") {
+        string contents = join2(out_dir, "Contents", &mut arena);
+        string macos_dir = join2(contents, "MacOS", &mut arena);
+        string res_dir = join2(contents, "Resources", &mut arena);
+        _ = fs.make_dir_all(macos_dir);
+        _ = fs.make_dir_all(res_dir);
+
+        string dst_exe = join2(macos_dir, exe_name, &mut arena);
+        if (!copy_file(exe, dst_exe, &mut arena)) {
+            io.eprintln("failed to copy executable");
+            return 1;
+        }
+        _ = fs.set_executable(dst_exe, true);
+        if (icon.len > 0 && fs.is_file(icon)) {
+            _ = copy_file(icon, join2(res_dir, path.file_name(icon), &mut arena), &mut arena);
+        }
+        string plist = shell.render_info_plist(&sc, id, version, &mut arena);
+        _ = fs.write_file_atomic(join2(contents, "Info.plist", &mut arena), str.as_bytes(plist));
+        fmt.println("Bundled macOS app -> {}", [fmt.s(out_dir)]);
+        return 0;
+    }
+
+    if (target == "linux") {
+        string usr_bin = join2(out_dir, "usr/bin", &mut arena);
+        _ = fs.make_dir_all(usr_bin);
+        string dst_exe = join2(usr_bin, exe_name, &mut arena);
+        if (!copy_file(exe, dst_exe, &mut arena)) {
+            io.eprintln("failed to copy executable");
+            return 1;
+        }
+        _ = fs.set_executable(dst_exe, true);
+        if (icon.len > 0 && fs.is_file(icon)) {
+            _ = copy_file(icon, join2(out_dir, path.file_name(icon), &mut arena), &mut arena);
+        }
+        string desktop = shell.render_desktop_entry(&sc, &mut arena);
+        mut StringBuilder dfb = builder.create(&mut arena);
+        _ = fmt.write(&mut dfb, "{}.desktop", [fmt.s(id)]);
+        _ = fs.write_file_atomic(join2(out_dir, dfb.finish(), &mut arena), str.as_bytes(desktop));
+
+        mut StringBuilder ar = builder.create(&mut arena);
+        _ = fmt.write(&mut ar, "#!/bin/sh\nexec \"$(dirname \"$0\")/usr/bin/{}\" \"$@\"\n", [fmt.s(exe_name)]);
+        string apprun = join2(out_dir, "AppRun", &mut arena);
+        _ = fs.write_file_atomic(apprun, str.as_bytes(ar.view()));
+        _ = fs.set_executable(apprun, true);
+        fmt.println("Bundled Linux AppDir -> {}", [fmt.s(out_dir)]);
+        return 0;
+    }
+
+    if (target == "windows") {
+        _ = fs.make_dir_all(out_dir);
+        string dst_exe = join2(out_dir, exe_name, &mut arena);
+        if (!copy_file(exe, dst_exe, &mut arena)) {
+            io.eprintln("failed to copy executable");
+            return 1;
+        }
+        string reg = shell.render_windows_registry(&sc, version, "vxlauncher.exe --uninstall", &mut arena);
+        _ = fs.write_file_atomic(join2(out_dir, "register.reg", &mut arena), str.as_bytes(reg));
+        fmt.println("Staged Windows bundle -> {}", [fmt.s(out_dir)]);
+        return 0;
+    }
+
+    print_usage();
+    return 2;
+}

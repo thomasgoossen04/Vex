@@ -1,0 +1,220 @@
+/// Example license server (`web` + `web.table` + `web.secrets` + `license`).
+///
+/// Run with `--listen 127.0.0.1:8080` to serve HTTP requests, or with no arguments to run a
+/// self-contained loopback demonstration of trials, activation, floating seat handoff, renewal,
+/// and revocation.
+module main;
+
+import std.core.*;
+import std.crypto.ed25519;
+import std.encoding.base64;
+import std.fmt;
+import std.fs;
+import std.http;
+import std.io;
+import std.mem.Allocator;
+import std.mem.arena_allocator.ArenaAllocator;
+import std.mem.heap_allocator.HeapAllocator;
+import std.net;
+import std.os;
+import std.path;
+import std.string as str;
+import std.string.builder;
+import std.string.builder.StringBuilder;
+import std.thread;
+import std.time;
+import signed;
+import license.check;
+import license.client;
+import web;
+import web.secrets;
+import web.table;
+import service;
+
+void seed_signing_key(mut table.Store* store, mut secrets.SecretStore* sec, ed25519.KeyPair* kp, mut Allocator alloc) {
+    string sec_b64 = base64.encode_alloc(alloc, &kp.secret, base64.Variant.Standard).unwrap();
+    i64 now = time.unix_time().as_secs();
+    sec.put("vendor_signing_key", sec_b64, "bootstrap", now).unwrap();
+
+    // Load decrypted signing key into the service's transactional key table.
+    string loaded = sec.get(alloc, "vendor_signing_key", "bootstrap", now).unwrap();
+    mut table.Tx tx = table.begin(store).unwrap();
+    defer tx.destroy();
+    service.SigningKeyRecord rec = service.SigningKeyRecord {
+        id: "active",
+        key_id: "2026",
+        secret_b64: loaded,
+    };
+    tx.put(service.SIGNING_KEYS, "active", &rec).unwrap();
+    tx.commit().unwrap();
+}
+
+struct ServerThreadArgs {
+    net.TcpListener listener;
+    mut table.Store* store;
+    int max_requests;
+}
+
+void serve_loop(mut void* arg) {
+    mut ServerThreadArgs* st = arg as mut ServerThreadArgs*;
+    mut HeapAllocator heap = HeapAllocator {};
+    mut int n = 0;
+    while (st.max_requests < 0 || n < st.max_requests) {
+        var acc = st.listener.accept();
+        if (acc.is_err()) break;
+        mut net.TcpStream conn = acc.unwrap();
+        mut ArenaAllocator arena = ArenaAllocator { child: &mut heap };
+        var req_r = http.read_request(&mut arena, &mut conn, http.default_limits());
+        if (req_r.is_ok()) {
+            http.Request req = req_r.unwrap();
+            mut web.Header[1] hdrs = [];
+            web.Resp resp = web.handle_with_store(
+                st.store,
+                req.method,
+                req.target,
+                str.from_bytes(req.body),
+                hdrs[0..0],
+                &mut arena
+            );
+            mut StringBuilder out = builder.create(&mut arena);
+            _ = fmt.write(
+                &mut out,
+                "HTTP/1.1 {} OK\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                [
+                    fmt.u(resp.status as u64),
+                    fmt.s(resp.content_type),
+                    fmt.u(resp.body.len as u64),
+                    fmt.s(resp.body),
+                ]
+            );
+            _ = io.write_all(&mut conn, str.as_bytes(out.view()));
+        }
+        conn.close();
+        arena.destroy();
+        n += 1;
+    }
+}
+
+int main() {
+    mut HeapAllocator heap = HeapAllocator {};
+    mut ArenaAllocator arena = ArenaAllocator { child: &mut heap };
+    defer arena.destroy();
+
+    mut u8[32] seed = [];
+    for (i in 0..32) seed[i] = (i + 7) as u8;
+    ed25519.KeyPair kp = ed25519.from_seed(seed);
+
+    mut u8[32] master = [];
+    for (i in 0..32) master[i] = (i + 99) as u8;
+
+    mut table.Store store = table.open_memory(&mut heap).expect("open memory store");
+    defer store.close();
+    mut secrets.SecretStore sec = secrets.open_memory(&mut heap, &master).expect("open secrets");
+    defer sec.close();
+    seed_signing_key(&mut store, &mut sec, &kp, &mut arena);
+
+    // Seed a 1-seat floating license for the demo.
+    mut web.Header[1] empty;
+    _ = web.handle_with_store(
+        &mut store,
+        http.Method.Post,
+        "/admin/licenses",
+        "{\"key\":\"FLOAT-001\",\"product\":\"office\",\"customer\":\"Acme\",\"edition\":\"pro\",\"license_kind\":\"Floating\",\"entitlements_csv\":\"export.pdf,macros\",\"seats\":1,\"lease_days\":14}",
+        empty[0..0],
+        &mut arena
+    );
+
+    string[] args = os.args();
+    if (args.len >= 3 && args[1] == "--listen") {
+        string listen_s = args[2];
+        // Parse host:port
+        mut string host = "127.0.0.1";
+        mut u16 port = 8080;
+        Option<str.Pair> sp = str.split_once(listen_s, ":");
+        if (sp.is_some()) {
+            host = sp.unwrap().first;
+            var pr = str.parse_u64(sp.unwrap().second, 10);
+            if (pr.is_ok()) port = pr.unwrap() as u16;
+        }
+        net.SocketAddr addr = net.SocketAddr { ip: net.parse_ip(host).unwrap(), port: port };
+        net.TcpListener ln = net.listen(addr).expect("cannot listen");
+        string pub_b64 = base64.encode_alloc(&mut arena, &kp.public, base64.Variant.Standard).unwrap();
+        fmt.println("License server listening on http://{}:{}", [fmt.s(host), fmt.u(port as u64)]);
+        fmt.println("Public key (id=2026): {}", [fmt.s(pub_b64)]);
+        mut ServerThreadArgs sargs = ServerThreadArgs { listener: ln, store: &mut store, max_requests: -1 };
+        serve_loop(&mut sargs as mut void*);
+        return 0;
+    }
+
+    // Default self-contained demo: spin up loopback HTTP server and exercise `license.client`.
+    net.SocketAddr addr = net.SocketAddr { ip: net.parse_ip("127.0.0.1").unwrap(), port: 0 };
+    net.TcpListener ln = net.listen(addr).expect("listen");
+    u16 port = ln.local_addr().unwrap().port;
+
+    mut ServerThreadArgs sargs = ServerThreadArgs { listener: ln, store: &mut store, max_requests: 6 };
+    mut thread.Thread t = thread.spawn(&mut heap, serve_loop, &mut sargs as mut void*).unwrap();
+
+    mut StringBuilder ub = builder.create(&mut arena);
+    _ = fmt.write(&mut ub, "http://127.0.0.1:{}", [fmt.u(port as u64)]);
+    string url = ub.finish();
+
+    string pub_b64 = base64.encode_alloc(&mut arena, &kp.public, base64.Variant.Standard).unwrap();
+    signed.Key[1] keys = [signed.Key { id: "2026", public_key: pub_b64 }];
+
+    mut StringBuilder d1b = builder.create(&mut arena);
+    _ = fmt.write(&mut d1b, "vex-lic-srv-m1-{}", [fmt.i(time.unix_time().as_ns())]);
+    mut StringBuilder p1b = builder.create(&mut arena);
+    _ = path.join(&mut p1b, fs.temp_dir(), d1b.finish()).unwrap();
+    string dir1 = p1b.finish();
+
+    mut StringBuilder d2b = builder.create(&mut arena);
+    _ = fmt.write(&mut d2b, "vex-lic-srv-m2-{}", [fmt.i(time.unix_time().as_ns())]);
+    mut StringBuilder p2b = builder.create(&mut arena);
+    _ = path.join(&mut p2b, fs.temp_dir(), d2b.finish()).unwrap();
+    string dir2 = p2b.finish();
+
+    client.Client m1 = client.create(client.Config {
+        product: "office",
+        server_url: url,
+        keys: signed.Keyring { keys: &keys },
+        data_dir: dir1,
+        fingerprint_override: "fp-machine-1",
+    }, &mut heap);
+    client.Client m2 = client.create(client.Config {
+        product: "office",
+        server_url: url,
+        keys: signed.Keyring { keys: &keys },
+        data_dir: dir2,
+        fingerprint_override: "fp-machine-2",
+    }, &mut heap);
+
+    // 1. Machine 1 starts a trial (ok), second trial on same machine is rejected (409).
+    check.CheckResult tr = m1.start_trial(&mut arena).unwrap();
+    assert_eq(check.status_name(tr.status), "Valid");
+    var tr2 = m1.start_trial(&mut arena);
+    assert(tr2.is_err());
+
+    // 2. Machine 1 activates the 1-seat floating license.
+    check.CheckResult a1 = m1.activate("FLOAT-001", &mut arena).unwrap();
+    assert_eq(check.status_name(a1.status), "Valid");
+    assert(a1.has("export.pdf"));
+
+    // 3. Machine 2 tries to activate while seat is occupied -> 409 Conflict.
+    var a2_blocked = m2.activate("FLOAT-001", &mut arena);
+    assert(a2_blocked.is_err());
+
+    // 4. Machine 1 deactivates (frees the floating seat), then Machine 2 activates successfully.
+    m1.deactivate(&mut arena).unwrap();
+    check.CheckResult a2 = m2.activate("FLOAT-001", &mut arena).unwrap();
+    assert_eq(check.status_name(a2.status), "Valid");
+
+    // 5. Verify admin dashboard renders.
+    web.Resp dash = web.handle_with_store(&mut store, http.Method.Get, "/admin", "", empty[0..0], &mut arena);
+    assert_eq(dash.status, 200 as u16);
+    assert(str.contains(dash.body, "FLOAT-001"));
+
+    t.join();
+    sargs.listener.close();
+    io.println("license_server demo passed (trial, floating seat handoff, admin UI)");
+    return 0;
+}

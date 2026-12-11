@@ -34,3 +34,25 @@ test "is_terminal answers for every stream" {
     _ = os.is_terminal(os.StdStream.Stdout);
     _ = os.is_terminal(os.StdStream.Stderr);
 }
+
+test "machine_id, hostname and user_name" {
+    string host = os.hostname(ctx.allocator).unwrap();
+    defer mem.free_slice(ctx.allocator, @slice(host.ptr as mut u8*, host.len));
+    assert(host.len > 0);
+
+    string user = os.user_name(ctx.allocator).unwrap();
+    defer mem.free_slice(ctx.allocator, @slice(user.ptr as mut u8*, user.len));
+    assert(user.len > 0);
+
+    // /etc/machine-id may be absent in minimal containers, so tolerate NotFound there,
+    // but when present it must be non-empty and stable across calls.
+    var mid1 = os.machine_id(ctx.allocator);
+    if (mid1.is_ok()) {
+        string a = mid1.unwrap();
+        defer mem.free_slice(ctx.allocator, @slice(a.ptr as mut u8*, a.len));
+        string b = os.machine_id(ctx.allocator).unwrap();
+        defer mem.free_slice(ctx.allocator, @slice(b.ptr as mut u8*, b.len));
+        assert(a.len > 0);
+        assert_eq(a, b);
+    }
+}

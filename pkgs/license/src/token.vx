@@ -1,0 +1,228 @@
+/// Signed `License` and `Lease` payload structures carried inside `signed.Envelope`s.
+///
+/// Every payload carries a `kind` field (`"vex.license"` or `"vex.lease"`) so a document signed for
+/// one purpose (such as an update manifest) can never be accepted as a license or lease.
+///
+/// ```vex
+/// import std.mem.arena_allocator.ArenaAllocator;
+/// import std.mem.heap_allocator.HeapAllocator;
+/// import license.token;
+///
+/// mut HeapAllocator heap = HeapAllocator {};
+/// mut ArenaAllocator arena = ArenaAllocator { child: &mut heap };
+/// defer arena.destroy();
+///
+/// string[2] ents = ["export.pdf", "macros"];
+/// token.Lease lease = token.Lease {
+///     kind: token.KIND_LEASE,
+///     license_id: "lic-1",
+///     product: "editor",
+///     customer: "Acme Corp",
+///     edition: "pro",
+///     license_kind: "Subscription",
+///     seats: 5,
+///     machine_fingerprint: "abc",
+///     issued: 1000,
+///     valid_until: 2000,
+///     renew_after: 1500,
+///     server_time: 1000,
+///     entitlements: &ents,
+/// };
+/// assert(token.has_entitlement(lease.entitlements, "export.pdf"));
+/// assert(!token.has_entitlement(lease.entitlements, "unknown"));
+/// ```
+module license.token;
+
+import std.core.*;
+import std.json;
+import std.mem.Allocator;
+import std.string.builder;
+import std.string.builder.StringBuilder;
+import signed;
+import license.Error;
+
+/// Document kind tag inside a signed `License` payload.
+pub string KIND_LICENSE = "vex.license";
+/// Document kind tag inside a signed `Lease` payload.
+pub string KIND_LEASE = "vex.lease";
+
+/// Commercial license model.
+pub enum Kind {
+    Trial,
+    Subscription,
+    Perpetual,
+    Site,
+    Floating,
+}
+
+/// Returns the canonical string name of `k` (`"Trial"`, `"Subscription"`, ...).
+pub string kind_name(Kind k) {
+    match (k) {
+        Kind.Trial => return "Trial",
+        Kind.Subscription => return "Subscription",
+        Kind.Perpetual => return "Perpetual",
+        Kind.Site => return "Site",
+        Kind.Floating => return "Floating",
+    }
+}
+
+/// Parses a `Kind` name (defaults to `none` for unknown values).
+pub Option<Kind> parse_kind(string s) {
+    if (s == "Trial") return some(Kind.Trial);
+    if (s == "Subscription") return some(Kind.Subscription);
+    if (s == "Perpetual") return some(Kind.Perpetual);
+    if (s == "Site") return some(Kind.Site);
+    if (s == "Floating") return some(Kind.Floating);
+    return none();
+}
+
+/// A vendor-signed license document (can be used directly offline for `Perpetual` / `Site`
+/// licenses, or stored alongside a server-issued `Lease`).
+pub struct License {
+    /// Must equal `KIND_LICENSE` (`"vex.license"`).
+    pub string kind;
+    /// Unique license identifier (e.g. UUID or serial).
+    pub string license_id;
+    /// Product slug (must match the application's configured product).
+    pub string product;
+    /// Customer display name (informational only).
+    pub string customer;
+    /// Product edition (e.g. `"standard"`, `"pro"`, `"enterprise"`).
+    pub string edition;
+    /// License kind name: `"Trial"`, `"Subscription"`, `"Perpetual"`, `"Site"`, or `"Floating"`.
+    pub string license_kind;
+    /// Feature flags granted by this license (e.g. `["export.pdf", "macros"]`).
+    pub string[] entitlements;
+    /// Seat count (0 or 1 for single-seat).
+    pub u32 seats;
+    /// Unix timestamp (seconds) when issued.
+    pub i64 issued;
+    /// Unix timestamp (seconds) when the license expires (`0` = perpetual / never expires).
+    pub i64 expires;
+    /// Unix timestamp (seconds) until which software updates are included (`0` = unspecified).
+    pub i64 updates_until;
+    /// Optional machine fingerprint; when non-empty, the license only validates on that machine.
+    pub string machine_fingerprint;
+}
+
+/// A short-lived vendor-signed lease issued by the license server for one machine.
+pub struct Lease {
+    /// Must equal `KIND_LEASE` (`"vex.lease"`).
+    pub string kind;
+    /// License identifier this lease belongs to.
+    pub string license_id;
+    /// Product slug (must match the application's configured product).
+    pub string product;
+    /// Customer display name (informational only).
+    pub string customer;
+    /// Product edition.
+    pub string edition;
+    /// License kind name (`"Trial"`, `"Subscription"`, `"Perpetual"`, `"Site"`, `"Floating"`).
+    pub string license_kind;
+    /// Feature flags snapshot granted for this lease.
+    pub string[] entitlements;
+    /// Seat count of the underlying license.
+    pub u32 seats;
+    /// Salted machine fingerprint this lease is bound to (required).
+    pub string machine_fingerprint;
+    /// Unix timestamp (seconds) when the lease was issued.
+    pub i64 issued;
+    /// Unix timestamp (seconds) until which the lease is valid offline.
+    pub i64 valid_until;
+    /// Unix timestamp (seconds) after which the client should opportunistically renew.
+    pub i64 renew_after;
+    /// Server wall-clock Unix timestamp (seconds) at issuance, used to seed clock-rollback checks.
+    pub i64 server_time;
+    /// Unix timestamp (seconds) until which software updates are included (`0` = unspecified).
+    pub i64 updates_until;
+}
+
+/// Returns `true` if `feature` is present in `entitlements` (or if `"*"` wildcard is present).
+pub bool has_entitlement(string[] entitlements, string feature) {
+    for (e in entitlements) {
+        if (e == feature || e == "*") return true;
+    }
+    return false;
+}
+
+/// Serializes `self` to compact JSON allocated from `alloc`.
+pub Result<string, Error> to_json(License* self, mut Allocator alloc) {
+    mut StringBuilder sb = builder.create(alloc);
+    mut json.Writer w = json.writer(&mut sb, 0);
+    w.encode(self);
+    if (w.status().is_err()) {
+        sb.destroy();
+        return err(Error.OutOfMemory);
+    }
+    return ok(sb.finish());
+}
+
+/// Serializes `self` to compact JSON allocated from `alloc`.
+pub Result<string, Error> to_json(Lease* self, mut Allocator alloc) {
+    mut StringBuilder sb = builder.create(alloc);
+    mut json.Writer w = json.writer(&mut sb, 0);
+    w.encode(self);
+    if (w.status().is_err()) {
+        sb.destroy();
+        return err(Error.OutOfMemory);
+    }
+    return ok(sb.finish());
+}
+
+/// Verifies a signed `License` envelope JSON string against `keys` at Unix time `now`, checking
+/// `kind == KIND_LICENSE` and `product == expected_product`.
+pub Result<License, Error> verify_license(
+    string envelope_json,
+    signed.Keyring* keys,
+    string expected_product,
+    i64 now,
+    mut Allocator alloc
+) {
+    signed.Envelope env = signed.parse(envelope_json, alloc) catch (e) {
+        return err(Error.Signature { error: e });
+    }
+    License lic = signed.decode_at<License>(&env, keys, now, alloc) catch (e) {
+        return err(Error.Signature { error: e });
+    }
+    if (lic.kind != KIND_LICENSE || lic.license_id.len == 0) {
+        return err(Error.BadToken);
+    }
+    if (parse_kind(lic.license_kind).is_none()) {
+        return err(Error.BadToken);
+    }
+    if (expected_product.len > 0 && lic.product != expected_product) {
+        return err(Error.WrongProduct);
+    }
+    return ok(lic);
+}
+
+/// Verifies a signed `Lease` envelope JSON string against `keys` at Unix time `now`, checking
+/// `kind == KIND_LEASE`, `product == expected_product`, and `machine_fingerprint == expected_fp`.
+pub Result<Lease, Error> verify_lease(
+    string envelope_json,
+    signed.Keyring* keys,
+    string expected_product,
+    string expected_fp,
+    i64 now,
+    mut Allocator alloc
+) {
+    signed.Envelope env = signed.parse(envelope_json, alloc) catch (e) {
+        return err(Error.Signature { error: e });
+    }
+    Lease lease = signed.decode_at<Lease>(&env, keys, now, alloc) catch (e) {
+        return err(Error.Signature { error: e });
+    }
+    if (lease.kind != KIND_LEASE || lease.license_id.len == 0 || lease.machine_fingerprint.len == 0) {
+        return err(Error.BadToken);
+    }
+    if (parse_kind(lease.license_kind).is_none()) {
+        return err(Error.BadToken);
+    }
+    if (expected_product.len > 0 && lease.product != expected_product) {
+        return err(Error.WrongProduct);
+    }
+    if (expected_fp.len > 0 && lease.machine_fingerprint != expected_fp) {
+        return err(Error.WrongMachine);
+    }
+    return ok(lease);
+}

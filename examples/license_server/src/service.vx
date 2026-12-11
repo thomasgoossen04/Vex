@@ -1,0 +1,472 @@
+/// License server written as a `web module` over `web.table` + `signed` + `license.token`.
+///
+/// Endpoints:
+/// - `POST /activate`: validates a license key, checks active seat count (pruning expired leases
+///   for floating/concurrent licenses), records the activation, and returns a signed `Lease`.
+/// - `POST /renew`: renews an existing lease and refreshes `valid_until` / `renew_after`.
+/// - `POST /deactivate`: removes the machine's activation, immediately freeing the seat.
+/// - `POST /trial`: issues a 14-day trial lease (strictly one trial per product + fingerprint).
+/// - `GET /admin`: HTML admin dashboard listing issued licenses and active seats.
+/// - `POST /admin/licenses`: issues a new license record (JSON).
+/// - `POST /admin/licenses/:key/revoke`: revokes a license key.
+/// - `GET /admin/activations`: returns active seats as JSON.
+web module service;
+
+import std.collections.list;
+import std.collections.list.List;
+import std.core.*;
+import std.encoding.base64;
+import std.fmt;
+import std.mem.Allocator;
+import std.string as str;
+import std.string.builder;
+import std.string.builder.StringBuilder;
+import std.time;
+import signed;
+import license.token;
+import web.mw;
+import web.table;
+
+@web.Table(consistency: web.Consistency.Strong, name: "licenses")
+pub struct LicenseRecord {
+    @web.Key pub string key;
+    pub string license_id;
+    pub string product;
+    pub string customer;
+    pub string edition;
+    pub string license_kind;
+    pub string entitlements_csv;
+    pub u32 seats;
+    pub i64 expires;
+    pub i64 updates_until;
+    pub u32 lease_days;
+    pub bool revoked;
+}
+
+@web.Table(consistency: web.Consistency.Strong, name: "activations")
+pub struct ActivationRecord {
+    @web.Key pub string id;
+    pub string license_key;
+    pub string license_id;
+    pub string product;
+    pub string fingerprint;
+    pub string label;
+    pub i64 issued;
+    pub i64 valid_until;
+}
+
+@web.Table(consistency: web.Consistency.Strong, name: "trials")
+pub struct TrialRecord {
+    @web.Key pub string id;
+    pub string product;
+    pub string fingerprint;
+    pub string label;
+    pub i64 issued;
+    pub i64 valid_until;
+}
+
+@web.Table(consistency: web.Consistency.Strong, name: "signing_keys")
+pub struct SigningKeyRecord {
+    @web.Key pub string id;
+    pub string key_id;
+    pub string secret_b64;
+}
+
+pub table.Table<LicenseRecord> LICENSES = table.Table<LicenseRecord> { name: "licenses" };
+pub table.Table<ActivationRecord> ACTIVATIONS = table.Table<ActivationRecord> { name: "activations" };
+pub table.Table<TrialRecord> TRIALS = table.Table<TrialRecord> { name: "trials" };
+pub table.Table<SigningKeyRecord> SIGNING_KEYS = table.Table<SigningKeyRecord> { name: "signing_keys" };
+
+struct ActivateReq {
+    string license_key;
+    string product;
+    string fingerprint;
+    string label;
+}
+
+struct RenewReq {
+    string license_key;
+    string license_id;
+    string product;
+    string fingerprint;
+}
+
+struct TrialReq {
+    string product;
+    string fingerprint;
+    string label;
+}
+
+struct IssueReq {
+    string key;
+    string license_id;
+    string product;
+    string customer;
+    string edition;
+    string license_kind;
+    string entitlements_csv;
+    u32 seats;
+    i64 expires;
+    i64 updates_until;
+    u32 lease_days;
+}
+
+struct ErrorResp {
+    string error;
+}
+
+struct OkResp {
+    bool ok;
+}
+
+struct ActivationListResp {
+    ActivationRecord[] items;
+}
+
+@web.Middleware("request_id", weight: 1, global: true)
+web.Flow req_id(mut web.Ctx* c) {
+    return mw.request_id(c);
+}
+
+web.Resp json_err(mut web.Ctx* c, u16 code, string msg) {
+    ErrorResp e = ErrorResp { error: msg };
+    return c.json_resp<ErrorResp>(&e).with_status(code);
+}
+
+string[] split_entitlements(string csv, mut Allocator alloc) {
+    mut List<string> out = list.create<string>(alloc);
+    if (csv.len > 0) {
+        mut var it = str.split(csv, ",");
+        while (true) {
+            Option<string> p = it.next();
+            if (p.is_none()) break;
+            string t = str.trim(p.unwrap());
+            if (t.len > 0) _ = out.push(t);
+        }
+    }
+    return out.take_items().unwrap();
+}
+
+string make_pair_key(string a, string b, mut Allocator alloc) {
+    mut StringBuilder sb = builder.create(alloc);
+    _ = sb.append(a);
+    _ = sb.append("|");
+    _ = sb.append(b);
+    return sb.finish();
+}
+
+Result<string, string> sign_lease_envelope(
+    mut table.Tx* tx,
+    token.Lease* lease,
+    mut Allocator alloc
+) {
+    Option<SigningKeyRecord> kopt = tx.get(SIGNING_KEYS, "active") catch return err("key lookup failed");
+    if (kopt.is_none()) return err("signing key not configured");
+    SigningKeyRecord kr = kopt.unwrap();
+
+    mut u8[64] secret = [];
+    usize n = base64.decode(kr.secret_b64, &mut secret, base64.Variant.Standard) catch {
+        return err("invalid signing key");
+    };
+    if (n != 64) return err("invalid signing key length");
+
+    string payload = lease.to_json(alloc) catch return err("serialize lease failed");
+    signed.Envelope env = signed.sign(str.as_bytes(payload), secret, kr.key_id, alloc) catch {
+        return err("sign lease failed");
+    };
+    string out = signed.to_json(&env, alloc) catch return err("serialize envelope failed");
+    return ok(out);
+}
+
+@web.Post("/activate")
+web.Resp activate(mut web.Ctx* c) {
+    ActivateReq req = c.json_body<ActivateReq>() catch return json_err(c, 400, "invalid JSON");
+    if (req.license_key.len == 0 || req.product.len == 0 || req.fingerprint.len == 0) {
+        return json_err(c, 400, "license_key, product, and fingerprint are required");
+    }
+    if (mut table.Tx* tx = c.tx) {
+        Option<LicenseRecord> lopt = tx.get(LICENSES, req.license_key) catch return json_err(c, 500, "storage error");
+        if (lopt.is_none()) return json_err(c, 404, "unknown license key");
+        LicenseRecord lic = lopt.unwrap();
+        if (lic.revoked) return json_err(c, 403, "license has been revoked");
+        if (lic.product != req.product) return json_err(c, 403, "license is for another product");
+
+        i64 now = time.unix_time().as_secs();
+        if (lic.expires > 0 && now > lic.expires) return json_err(c, 403, "license has expired");
+
+        // Count active (non-expired) seats for this key; prune expired floating seats.
+        ActivationRecord[] all = tx.list(ACTIVATIONS) catch return json_err(c, 500, "storage error");
+        mut u32 active_other = 0;
+        for (a in all) {
+            if (a.license_key != lic.key) continue;
+            if (a.valid_until > 0 && a.valid_until < now) {
+                _ = tx.del(ACTIVATIONS, a.id);
+                continue;
+            }
+            if (a.fingerprint != req.fingerprint) {
+                active_other += 1;
+            }
+        }
+        mut u32 max_seats = lic.seats;
+        if (max_seats == 0) max_seats = 1;
+        if (active_other >= max_seats) {
+            return json_err(c, 409, "all seats for this license are currently in use");
+        }
+
+        mut u32 ldays = lic.lease_days;
+        if (ldays == 0) ldays = 14;
+        mut i64 valid_until = now + (ldays as i64) * 86400;
+        if (lic.expires > 0 && lic.expires < valid_until) valid_until = lic.expires;
+        i64 renew_after = now + ((ldays as i64) * 86400) / 4;
+
+        string act_id = make_pair_key(lic.key, req.fingerprint, c.alloc);
+        ActivationRecord act = ActivationRecord {
+            id: act_id,
+            license_key: lic.key,
+            license_id: lic.license_id,
+            product: lic.product,
+            fingerprint: req.fingerprint,
+            label: req.label,
+            issued: now,
+            valid_until: valid_until,
+        };
+        tx.put(ACTIVATIONS, act_id, &act) catch return json_err(c, 500, "storage error");
+
+        token.Lease lease = token.Lease {
+            kind: token.KIND_LEASE,
+            license_id: lic.license_id,
+            product: lic.product,
+            customer: lic.customer,
+            edition: lic.edition,
+            license_kind: lic.license_kind,
+            entitlements: split_entitlements(lic.entitlements_csv, c.alloc),
+            seats: max_seats,
+            machine_fingerprint: req.fingerprint,
+            issued: now,
+            valid_until: valid_until,
+            renew_after: renew_after,
+            server_time: now,
+            updates_until: lic.updates_until,
+        };
+        string env_json = sign_lease_envelope(tx, &lease, c.alloc) catch (msg) {
+            return json_err(c, 500, msg);
+        };
+        return web.json(env_json);
+    }
+    return json_err(c, 500, "no transaction");
+}
+
+@web.Post("/renew")
+web.Resp renew(mut web.Ctx* c) {
+    RenewReq req = c.json_body<RenewReq>() catch return json_err(c, 400, "invalid JSON");
+    if (req.license_key.len == 0 || req.product.len == 0 || req.fingerprint.len == 0) {
+        return json_err(c, 400, "license_key, product, and fingerprint are required");
+    }
+    if (mut table.Tx* tx = c.tx) {
+        Option<LicenseRecord> lopt = tx.get(LICENSES, req.license_key) catch return json_err(c, 500, "storage error");
+        if (lopt.is_none()) return json_err(c, 404, "unknown license key");
+        LicenseRecord lic = lopt.unwrap();
+        if (lic.revoked) return json_err(c, 403, "license has been revoked");
+        if (lic.product != req.product) return json_err(c, 403, "license is for another product");
+
+        i64 now = time.unix_time().as_secs();
+        if (lic.expires > 0 && now > lic.expires) return json_err(c, 403, "license has expired");
+
+        string act_id = make_pair_key(lic.key, req.fingerprint, c.alloc);
+        Option<ActivationRecord> aopt = tx.get(ACTIVATIONS, act_id) catch return json_err(c, 500, "storage error");
+        if (aopt.is_none()) return json_err(c, 404, "machine is not activated");
+        ActivationRecord prev = aopt.unwrap();
+
+        mut u32 ldays = lic.lease_days;
+        if (ldays == 0) ldays = 14;
+        mut i64 valid_until = now + (ldays as i64) * 86400;
+        if (lic.expires > 0 && lic.expires < valid_until) valid_until = lic.expires;
+        i64 renew_after = now + ((ldays as i64) * 86400) / 4;
+
+        ActivationRecord updated = ActivationRecord {
+            id: act_id,
+            license_key: lic.key,
+            license_id: lic.license_id,
+            product: lic.product,
+            fingerprint: req.fingerprint,
+            label: prev.label,
+            issued: now,
+            valid_until: valid_until,
+        };
+        tx.put(ACTIVATIONS, act_id, &updated) catch return json_err(c, 500, "storage error");
+
+        mut u32 max_seats = lic.seats;
+        if (max_seats == 0) max_seats = 1;
+        token.Lease lease = token.Lease {
+            kind: token.KIND_LEASE,
+            license_id: lic.license_id,
+            product: lic.product,
+            customer: lic.customer,
+            edition: lic.edition,
+            license_kind: lic.license_kind,
+            entitlements: split_entitlements(lic.entitlements_csv, c.alloc),
+            seats: max_seats,
+            machine_fingerprint: req.fingerprint,
+            issued: now,
+            valid_until: valid_until,
+            renew_after: renew_after,
+            server_time: now,
+            updates_until: lic.updates_until,
+        };
+        string env_json = sign_lease_envelope(tx, &lease, c.alloc) catch (msg) {
+            return json_err(c, 500, msg);
+        };
+        return web.json(env_json);
+    }
+    return json_err(c, 500, "no transaction");
+}
+
+@web.Post("/deactivate")
+web.Resp deactivate(mut web.Ctx* c) {
+    RenewReq req = c.json_body<RenewReq>() catch return json_err(c, 400, "invalid JSON");
+    if (req.license_key.len == 0 || req.fingerprint.len == 0) {
+        return json_err(c, 400, "license_key and fingerprint are required");
+    }
+    if (mut table.Tx* tx = c.tx) {
+        string act_id = make_pair_key(req.license_key, req.fingerprint, c.alloc);
+        tx.del(ACTIVATIONS, act_id) catch return json_err(c, 500, "storage error");
+        OkResp okr = OkResp { ok: true };
+        return c.json_resp<OkResp>(&okr);
+    }
+    return json_err(c, 500, "no transaction");
+}
+
+@web.Post("/trial")
+web.Resp trial(mut web.Ctx* c) {
+    TrialReq req = c.json_body<TrialReq>() catch return json_err(c, 400, "invalid JSON");
+    if (req.product.len == 0 || req.fingerprint.len == 0) {
+        return json_err(c, 400, "product and fingerprint are required");
+    }
+    if (mut table.Tx* tx = c.tx) {
+        string tid = make_pair_key(req.product, req.fingerprint, c.alloc);
+        Option<TrialRecord> existing = tx.get(TRIALS, tid) catch return json_err(c, 500, "storage error");
+        if (existing.is_some()) {
+            return json_err(c, 409, "a trial has already been used on this machine");
+        }
+        i64 now = time.unix_time().as_secs();
+        i64 valid_until = now + 14 * 86400;
+        TrialRecord rec = TrialRecord {
+            id: tid,
+            product: req.product,
+            fingerprint: req.fingerprint,
+            label: req.label,
+            issued: now,
+            valid_until: valid_until,
+        };
+        tx.put(TRIALS, tid, &rec) catch return json_err(c, 500, "storage error");
+
+        string[1] ents = ["*"];
+        token.Lease lease = token.Lease {
+            kind: token.KIND_LEASE,
+            license_id: tid,
+            product: req.product,
+            customer: "Trial",
+            edition: "trial",
+            license_kind: "Trial",
+            entitlements: &ents,
+            seats: 1,
+            machine_fingerprint: req.fingerprint,
+            issued: now,
+            valid_until: valid_until,
+            renew_after: now + 7 * 86400,
+            server_time: now,
+            updates_until: 0,
+        };
+        string env_json = sign_lease_envelope(tx, &lease, c.alloc) catch (msg) {
+            return json_err(c, 500, msg);
+        };
+        return web.json(env_json);
+    }
+    return json_err(c, 500, "no transaction");
+}
+
+@web.Post("/admin/licenses")
+web.Resp admin_issue(mut web.Ctx* c) {
+    IssueReq req = c.json_body<IssueReq>() catch return json_err(c, 400, "invalid JSON");
+    if (req.key.len == 0 || req.product.len == 0) {
+        return json_err(c, 400, "key and product are required");
+    }
+    mut string kind_s = req.license_kind;
+    if (kind_s.len == 0) kind_s = "Subscription";
+    if (token.parse_kind(kind_s).is_none()) return json_err(c, 400, "invalid license_kind");
+
+    if (mut table.Tx* tx = c.tx) {
+        mut string lid = req.license_id;
+        if (lid.len == 0) lid = req.key;
+        mut u32 seats = req.seats;
+        if (seats == 0) seats = 1;
+        mut u32 ldays = req.lease_days;
+        if (ldays == 0) ldays = 14;
+        LicenseRecord rec = LicenseRecord {
+            key: req.key,
+            license_id: lid,
+            product: req.product,
+            customer: req.customer,
+            edition: req.edition,
+            license_kind: kind_s,
+            entitlements_csv: req.entitlements_csv,
+            seats: seats,
+            expires: req.expires,
+            updates_until: req.updates_until,
+            lease_days: ldays,
+            revoked: false,
+        };
+        tx.put(LICENSES, rec.key, &rec) catch return json_err(c, 500, "storage error");
+        return c.json_resp<LicenseRecord>(&rec).with_status(201);
+    }
+    return json_err(c, 500, "no transaction");
+}
+
+@web.Post("/admin/licenses/:key/revoke")
+web.Resp admin_revoke(mut web.Ctx* c) {
+    string key = c.param("key") ?? "";
+    if (key.len == 0) return json_err(c, 400, "missing key");
+    if (mut table.Tx* tx = c.tx) {
+        Option<LicenseRecord> opt = tx.get(LICENSES, key) catch return json_err(c, 500, "storage error");
+        if (opt.is_none()) return json_err(c, 404, "unknown license key");
+        mut LicenseRecord rec = opt.unwrap();
+        rec.revoked = true;
+        tx.put(LICENSES, key, &rec) catch return json_err(c, 500, "storage error");
+        OkResp okr = OkResp { ok: true };
+        return c.json_resp<OkResp>(&okr);
+    }
+    return json_err(c, 500, "no transaction");
+}
+
+@web.Get("/admin/activations")
+web.Resp admin_activations(mut web.Ctx* c) {
+    if (mut table.Tx* tx = c.tx) {
+        ActivationRecord[] all = tx.list(ACTIVATIONS) catch return json_err(c, 500, "storage error");
+        ActivationListResp resp = ActivationListResp { items: all };
+        return c.json_resp<ActivationListResp>(&resp);
+    }
+    return json_err(c, 500, "no transaction");
+}
+
+@web.Page("/admin")
+web.Resp admin_page(mut web.Ctx* c) {
+    if (mut table.Tx* tx = c.tx) {
+        LicenseRecord[] lics = tx.list(LICENSES) catch return web.status(500);
+        ActivationRecord[] acts = tx.list(ACTIVATIONS) catch return web.status(500);
+        mut StringBuilder sb = builder.create(c.alloc);
+        _ = sb.append("<!doctype html><html><head><meta charset=\"utf-8\"><title>Vex License Server</title></head><body>");
+        _ = fmt.write(&mut sb, "<h1>License Server</h1><p>Licenses: {} | Active seats: {}</p><ul>", [
+            fmt.u(lics.len as u64), fmt.u(acts.len as u64)
+        ]);
+        for (l in lics) {
+            mut string st = "active";
+            if (l.revoked) st = "revoked";
+            _ = fmt.write(&mut sb, "<li><b>{}</b> ({}, {}, {} seats) — {}</li>", [
+                fmt.s(l.key), fmt.s(l.product), fmt.s(l.license_kind), fmt.u(l.seats as u64), fmt.s(st)
+            ]);
+        }
+        _ = sb.append("</ul></body></html>");
+        return web.html(sb.finish());
+    }
+    return web.status(500);
+}

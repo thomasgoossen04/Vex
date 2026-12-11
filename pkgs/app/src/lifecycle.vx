@@ -1,0 +1,193 @@
+/// Application lifecycle orchestration: starts subsystems in dependency order and shuts them down
+/// cleanly in reverse.
+///
+/// Startup order:
+/// 1. `app.paths` (and wire `ui.store.set_data_dir` + `ui.store.set_app_id`)
+/// 2. `app.log` (rotating file sink)
+/// 3. `app.instance` (optional single-instance lock + IPC forwarding; returns `StartResult.Secondary`
+///    so a duplicate launch can exit immediately)
+/// 4. `app.crash` (OS signal / unhandled-exception handler)
+/// 5. `license.client` (optional offline license check)
+/// 6. `update.apply.launcher.report_started` (when launched via `vxlauncher`)
+/// 7. `update.client` (optional background update check)
+///
+/// Shutdown runs in reverse: close single-instance guard, flush & close rotating log sink.
+module app.lifecycle;
+
+import std.core.*;
+import std.log;
+import std.mem.Allocator;
+import std.os;
+import license.check;
+import license.client as lic_client;
+import update.apply.launcher;
+import update.client as upd_client;
+import update.policy as upd_policy;
+import ui;
+import ui.store as ui_store;
+import app.Error;
+import app.crash;
+import app.instance;
+import app.log as app_log;
+import app.paths;
+
+/// Configuration for `start` / `run`.
+pub struct Config {
+    /// Application identifier (used for directories, single-instance lock, and `ui.store`).
+    pub string app_id;
+    /// Display name (window title, crash reports).
+    pub string name;
+    /// Semantic version string (e.g. `"1.0.0"`).
+    pub string version;
+    /// Enforce a single running instance per user (default `false` if omitted; set `true` for desktop apps).
+    pub bool single_instance;
+    /// Log level for the rotating file sink (default `Level.Info`).
+    pub log.Level log_level;
+    /// Optional license configuration (when `product.len > 0`, checked on startup).
+    pub lic_client.Config license;
+    /// Optional update configuration (when `product.len > 0` and `feed_url.len > 0`, checked on startup).
+    pub upd_client.Config update;
+}
+
+/// Live handles owned by a running application. Pass to `shutdown` on exit.
+pub struct Runtime {
+    pub paths.Paths dirs;
+    pub app_log.RotatingFileSink log_sink;
+    pub bool has_log;
+    pub instance.Guard instance_guard;
+    pub bool has_instance;
+    pub check.CheckResult license_status;
+    pub bool has_license;
+    pub Option<upd_client.Release> available_update;
+    pub crash.Report[] pending_crashes;
+}
+
+/// Outcome of `start`.
+pub enum StartResult {
+    /// Primary instance initialized and ready to run.
+    Ready { Runtime runtime },
+    /// A primary instance is already running and received our arguments; exit cleanly with 0.
+    Secondary,
+}
+
+/// Initializes the desktop application stack in order.
+pub Result<StartResult, Error> start(Config* cfg, mut Allocator alloc) {
+    if (cfg.app_id.len == 0) return err(Error.BadConfig);
+
+    // 1. Paths + ui.store wiring
+    paths.Paths dirs = try paths.resolve(cfg.app_id, alloc);
+    try dirs.ensure_all();
+    ui_store.set_app_id(dirs.app_id);
+    ui_store.set_data_dir(dirs.data);
+
+    // 2. Rotating log file
+    mut app_log.RotatingFileSink sink = try app_log.open(dirs.logs, dirs.app_id, 0, 0, alloc);
+    mut bool has_log = true;
+
+    // 3. Single instance
+    mut instance.Guard inst_guard = instance.empty();
+    mut bool has_inst = false;
+    if (cfg.single_instance) {
+        string[] argv = os.args();
+        string[] mut fwd = argv[0..0];
+        if (argv.len > 1) fwd = argv[1..argv.len];
+        instance.Role role = instance.acquire(dirs.data, dirs.app_id, fwd, alloc) catch (e) {
+            sink.close();
+            return err(e);
+        }
+        match (role) {
+            instance.Role.Secondary => {
+                sink.close();
+                return ok(StartResult.Secondary);
+            }
+            instance.Role.Primary { guard } => {
+                inst_guard = guard;
+                has_inst = true;
+            }
+        }
+    }
+
+    // 4. Crash handler + inspect pending reports from prior runs
+    mut string disp_name = cfg.name;
+    if (disp_name.len == 0) disp_name = cfg.app_id;
+    mut string ver = cfg.version;
+    if (ver.len == 0) ver = "0.0.0";
+    _ = crash.install(dirs.logs, disp_name, ver, alloc);
+    crash.Report[] pending = try crash.pending_reports(dirs.logs, alloc);
+
+    // 5. Confirm healthy launch if started via vxlauncher
+    _ = launcher.report_started(alloc);
+
+    // 6. License check (offline)
+    mut check.CheckResult lic_res = check.CheckResult { status: check.LicenseStatus.Unlicensed };
+    mut bool has_lic = false;
+    if (cfg.license.product.len > 0) {
+        mut lic_client.Config lcfg = cfg.license;
+        if (lcfg.data_dir.len == 0) lcfg.data_dir = dirs.data;
+        lic_client.Client lc = lic_client.create(lcfg, alloc);
+        var cr = lc.check(alloc);
+        if (cr.is_ok()) {
+            lic_res = cr.unwrap();
+            has_lic = true;
+        }
+    }
+
+    // 7. Update check (only when feed_url is configured and policy is not Off)
+    mut Option<upd_client.Release> avail = none();
+    if (cfg.update.product.len > 0 && cfg.update.feed_url.len > 0) {
+        mut upd_client.Config ucfg = cfg.update;
+        if (ucfg.data_dir.len == 0) ucfg.data_dir = dirs.data;
+        if (ucfg.policy.mode != upd_policy.Mode.Off) {
+            mut upd_client.Client uc = upd_client.create(ucfg, alloc);
+            var ur = uc.check(alloc);
+            if (ur.is_ok()) {
+                match (ur.unwrap()) {
+                    upd_client.Check.Available { release } => { avail = some(release); }
+                    upd_client.Check.UpToDate => {}
+                }
+            }
+        }
+    }
+
+    return ok(StartResult.Ready {
+        runtime: Runtime {
+            dirs: dirs,
+            log_sink: sink,
+            has_log: has_log,
+            instance_guard: inst_guard,
+            has_instance: has_inst,
+            license_status: lic_res,
+            has_license: has_lic,
+            available_update: avail,
+            pending_crashes: pending,
+        },
+    });
+}
+
+/// Shuts down the application stack cleanly in reverse order of `start`.
+pub void shutdown(mut Runtime* rt) {
+    if (rt.has_instance) {
+        rt.instance_guard.close();
+        rt.has_instance = false;
+    }
+    if (rt.has_log) {
+        rt.log_sink.close();
+        rt.has_log = false;
+    }
+}
+
+/// Convenience entry point: runs `start`, launches `ui.run(&mut view, ui_cfg)` if primary, and
+/// calls `shutdown` when the window closes.
+pub Status<Error> run<V: ui.View>(Config* cfg, mut V* view, ui.AppConfig ui_cfg, mut Allocator alloc) {
+    mut StartResult sr = start(cfg, alloc) catch (e) {
+        return Status.Err { error: e };
+    }
+    match (&mut sr) {
+        StartResult.Secondary => return Status.Ok,
+        StartResult.Ready { runtime } => {
+            defer shutdown(runtime);
+            _ = ui.run(view, ui_cfg);
+            return Status.Ok;
+        }
+    }
+}

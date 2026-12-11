@@ -1,0 +1,4 @@
+[package]
+name = "office_app"
+version = "1.0.0"
+vex_packages = ["app"]

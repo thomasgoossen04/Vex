@@ -1,0 +1,226 @@
+/// Offline license and lease evaluation: `Status`, `CheckResult`, grace periods, clock-rollback
+/// detection, and feature entitlement queries.
+///
+/// ```vex
+/// import license.check;
+///
+/// string[1] ents = ["export.pdf"];
+/// check.CheckResult res = check.CheckResult {
+///     status: check.LicenseStatus.Valid,
+///     edition: "pro",
+///     entitlements: &ents,
+/// };
+/// assert(res.is_usable());
+/// assert(res.has("export.pdf"));
+/// assert(!res.has("macros"));
+/// ```
+module license.check;
+
+import std.mem.Allocator;
+import signed;
+import license.Error;
+import license.state.State;
+import license.token;
+
+/// Default offline grace period after `valid_until` (7 days).
+pub u32 DEFAULT_GRACE_DAYS = 7;
+
+/// Default backwards clock jump tolerance (1 hour) before requiring an online renewal.
+pub i64 DEFAULT_CLOCK_TOLERANCE_SECS = 3600;
+
+/// Why a license or lease was deemed `Invalid`.
+pub enum Reason {
+    BadSignature,
+    WrongProduct,
+    WrongMachine,
+    ClockRollback,
+    Tampered,
+    Malformed,
+}
+
+/// Returns the variant name of `r`.
+pub string reason_name(Reason r) {
+    match (r) {
+        Reason.BadSignature => return "BadSignature",
+        Reason.WrongProduct => return "WrongProduct",
+        Reason.WrongMachine => return "WrongMachine",
+        Reason.ClockRollback => return "ClockRollback",
+        Reason.Tampered => return "Tampered",
+        Reason.Malformed => return "Malformed",
+    }
+}
+
+/// Result of checking the current license state.
+pub enum LicenseStatus {
+    /// Active and within its normal validity window.
+    Valid,
+    /// Valid, but past `renew_after` — renew opportunistically in the background.
+    RenewSoon,
+    /// Past `valid_until` but still within the configured grace period.
+    Grace { i64 days_left },
+    /// Past the grace period (or license expired); degrade to read-only / export-only.
+    Expired,
+    /// Present, but failed cryptographic, product, machine, or clock-rollback checks.
+    Invalid { Reason reason },
+    /// No license or lease is installed.
+    Unlicensed,
+}
+
+/// Returns the variant name of `s`.
+pub string status_name(LicenseStatus s) {
+    match (s) {
+        LicenseStatus.Valid => return "Valid",
+        LicenseStatus.RenewSoon => return "RenewSoon",
+        LicenseStatus.Grace => return "Grace",
+        LicenseStatus.Expired => return "Expired",
+        LicenseStatus.Invalid => return "Invalid",
+        LicenseStatus.Unlicensed => return "Unlicensed",
+    }
+}
+
+/// Full outcome of a license check, including metadata and granted entitlements.
+pub struct CheckResult {
+    pub LicenseStatus status;
+    pub string license_id;
+    pub string customer;
+    pub string edition;
+    pub token.Kind kind;
+    pub u32 seats;
+    pub i64 valid_until;
+    pub i64 renew_after;
+    pub i64 updates_until;
+    pub string[] entitlements;
+}
+
+/// Returns `true` when the application should allow full editing (`Valid`, `RenewSoon`, or `Grace`).
+pub bool is_usable(CheckResult* self) {
+    match (self.status) {
+        LicenseStatus.Valid => return true,
+        LicenseStatus.RenewSoon => return true,
+        LicenseStatus.Grace => return true,
+        else => return false,
+    }
+}
+
+/// Returns `true` when the license is usable AND grants `feature`.
+pub bool has(CheckResult* self, string feature) {
+    if (!self.is_usable()) return false;
+    return token.has_entitlement(self.entitlements, feature);
+}
+
+/// Evaluation parameters. Zero values select defaults.
+pub struct Policy {
+    /// Product slug to match.
+    pub string product;
+    /// Expected machine fingerprint.
+    pub string fingerprint;
+    /// Offline grace period after `valid_until` in days (0 = `DEFAULT_GRACE_DAYS`).
+    pub u32 grace_days;
+    /// Backwards clock tolerance in seconds (0 = `DEFAULT_CLOCK_TOLERANCE_SECS`).
+    pub i64 clock_tolerance_secs;
+}
+
+Reason error_to_reason(Error e) {
+    match (e) {
+        Error.Signature => return Reason.BadSignature,
+        Error.WrongProduct => return Reason.WrongProduct,
+        Error.WrongMachine => return Reason.WrongMachine,
+        Error.ClockRollback => return Reason.ClockRollback,
+        Error.TamperedState => return Reason.Tampered,
+        else => return Reason.Malformed,
+    }
+}
+
+LicenseStatus evaluate_window(i64 now, i64 valid_until, i64 renew_after, u32 grace_days) {
+    if (valid_until > 0 && now > valid_until) {
+        i64 grace_secs = (grace_days as i64) * 86400;
+        i64 grace_end = valid_until + grace_secs;
+        if (now <= grace_end) {
+            i64 rem = grace_end - now;
+            i64 days = (rem + 86399) / 86400;
+            return LicenseStatus.Grace { days_left: days };
+        }
+        return LicenseStatus.Expired;
+    }
+    if (renew_after > 0 && now >= renew_after) {
+        return LicenseStatus.RenewSoon;
+    }
+    return LicenseStatus.Valid;
+}
+
+/// Evaluates `st` offline at Unix time `now` against `keys` and `pol`.
+pub CheckResult evaluate(
+    State* st,
+    signed.Keyring* keys,
+    Policy* pol,
+    i64 now,
+    mut Allocator alloc
+) {
+    mut u32 grace = pol.grace_days;
+    if (grace == 0) grace = DEFAULT_GRACE_DAYS;
+    mut i64 tol = pol.clock_tolerance_secs;
+    if (tol == 0) tol = DEFAULT_CLOCK_TOLERANCE_SECS;
+
+    if (st.lease_envelope.len == 0 && st.license_envelope.len == 0) {
+        return CheckResult { status: LicenseStatus.Unlicensed };
+    }
+
+    // Prefer a server-issued lease when present.
+    if (st.lease_envelope.len > 0) {
+        token.Lease lease = token.verify_lease(
+            st.lease_envelope, keys, pol.product, pol.fingerprint, now, alloc
+        ) catch (e) {
+            return CheckResult { status: LicenseStatus.Invalid { reason: error_to_reason(e) } };
+        }
+        mut i64 hwm = st.high_water_time;
+        if (lease.server_time > hwm) hwm = lease.server_time;
+        if (lease.issued > hwm) hwm = lease.issued;
+
+        mut LicenseStatus status = evaluate_window(now, lease.valid_until, lease.renew_after, grace);
+        if (hwm > 0 && now + tol < hwm) {
+            status = LicenseStatus.Invalid { reason: Reason.ClockRollback };
+        }
+        return CheckResult {
+            status: status,
+            license_id: lease.license_id,
+            customer: lease.customer,
+            edition: lease.edition,
+            kind: token.parse_kind(lease.license_kind) ?? token.Kind.Subscription,
+            seats: lease.seats,
+            valid_until: lease.valid_until,
+            renew_after: lease.renew_after,
+            updates_until: lease.updates_until,
+            entitlements: lease.entitlements,
+        };
+    }
+
+    // Fallback: standalone signed offline License (e.g. Perpetual / Site).
+    token.License lic = token.verify_license(
+        st.license_envelope, keys, pol.product, now, alloc
+    ) catch (e) {
+        return CheckResult { status: LicenseStatus.Invalid { reason: error_to_reason(e) } };
+    }
+    if (lic.machine_fingerprint.len > 0 && pol.fingerprint.len > 0 && lic.machine_fingerprint != pol.fingerprint) {
+        return CheckResult { status: LicenseStatus.Invalid { reason: Reason.WrongMachine } };
+    }
+
+    mut i64 hwm = st.high_water_time;
+    if (lic.issued > hwm) hwm = lic.issued;
+
+    mut LicenseStatus status = evaluate_window(now, lic.expires, 0, grace);
+    if (lic.expires > 0 && hwm > 0 && now + tol < hwm) {
+        status = LicenseStatus.Invalid { reason: Reason.ClockRollback };
+    }
+    return CheckResult {
+        status: status,
+        license_id: lic.license_id,
+        customer: lic.customer,
+        edition: lic.edition,
+        kind: token.parse_kind(lic.license_kind) ?? token.Kind.Perpetual,
+        seats: lic.seats,
+        valid_until: lic.expires,
+        renew_after: 0,
+        updates_until: lic.updates_until,
+        entitlements: lic.entitlements,
+    };
+}

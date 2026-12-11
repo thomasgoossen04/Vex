@@ -58,6 +58,7 @@ pub enum Scope {
 pub usize MAX_KEY_LEN = 512;
 
 mut string g_app_id = "app";
+mut string g_data_dir_override = "";
 mut bool g_ephemeral = false;
 mut Store? g_local = null;
 mut Store? g_session = null;
@@ -66,6 +67,12 @@ mut Store? g_session = null;
 /// Stores that are already open keep the id they were opened with.
 pub void set_app_id(string id) {
     g_app_id = sanitize_id(id);
+}
+
+/// Override the native data directory where `Scope.Local` stores `ui-local.kv` (used by `app.paths`
+/// so portable mode and `app.lifecycle` share one directory).
+pub void set_data_dir(string dir) {
+    g_data_dir_override = dir;
 }
 
 /// Make `local()` and `session()` memory-only. Static HTML export uses it so the page never bakes in the
@@ -209,7 +216,8 @@ pub string data_dir(string app_id) {
 
 mut Store* open_scope(Scope scope) {
     if (scope == Scope.Local && !g_ephemeral) {
-        mut string dir = data_dir(g_app_id);
+        mut string dir = g_data_dir_override;
+        if (dir.len == 0) { dir = data_dir(g_app_id); }
         if (fs.make_dir_all(dir).is_ok()) {
             return open_file(fmt.format(ctx.allocator, "{}/ui-local.kv", [fmt.s(dir)]).expect("oom"));
         }

@@ -43,6 +43,7 @@
 #include <unistd.h>
 #include <fcntl.h>
 #include <sys/file.h>
+#include <pwd.h>
 #endif
 #if defined(__linux__)
 #include <sys/random.h>
@@ -696,6 +697,157 @@ static inline size_t vx_cpu_count(void) {
     return n > 0 ? (size_t)n : 1;
 #else
     return 1;
+#endif
+}
+
+// Reads a trimmed text file into `buf` (NUL-terminated) and returns its length, or -1 on error.
+#if defined(__linux__)
+static inline int64_t vx_read_trimmed_file(const char* path, char* buf, size_t cap) {
+    FILE* f = fopen(path, "rb");
+    if (f == nullptr) return -1;
+    size_t n = fread(buf, 1, cap - 1, f);
+    fclose(f);
+    size_t lo = 0;
+    while (lo < n && (buf[lo] == ' ' || buf[lo] == '\t' || buf[lo] == '\r' || buf[lo] == '\n')) lo++;
+    while (n > lo && (buf[n - 1] == ' ' || buf[n - 1] == '\t' || buf[n - 1] == '\r' || buf[n - 1] == '\n')) n--;
+    size_t len = n - lo;
+    if (len == 0) { errno = ENOENT; return -1; }
+    if (lo > 0) memmove(buf, buf + lo, len);
+    buf[len] = 0;
+    return (int64_t)len;
+}
+#endif
+
+// Writes a stable per-machine identifier into `buf` (NUL-terminated) and returns its length,
+// or -1 with errno set (ENOSYS on unsupported platforms, ERANGE if `cap` is too small).
+static inline int64_t vx_machine_id(char* buf, size_t cap) {
+    if (cap < 2) { errno = ERANGE; return -1; }
+#if defined(__linux__)
+    int64_t n = vx_read_trimmed_file("/etc/machine-id", buf, cap);
+    if (n > 0) return n;
+    n = vx_read_trimmed_file("/var/lib/dbus/machine-id", buf, cap);
+    if (n > 0) return n;
+    errno = ENOENT;
+    return -1;
+#elif defined(__APPLE__)
+    if (cap < 37) { errno = ERANGE; return -1; }
+    unsigned char uuid[16];
+    struct timespec wait = {0, 0};
+    if (gethostuuid(uuid, &wait) != 0) return -1;
+    int n = snprintf(
+        buf, cap,
+        "%02x%02x%02x%02x-%02x%02x-%02x%02x-%02x%02x-%02x%02x%02x%02x%02x%02x",
+        uuid[0], uuid[1], uuid[2], uuid[3], uuid[4], uuid[5], uuid[6], uuid[7],
+        uuid[8], uuid[9], uuid[10], uuid[11], uuid[12], uuid[13], uuid[14], uuid[15]
+    );
+    if (n < 0 || (size_t)n >= cap) { errno = ERANGE; return -1; }
+    return (int64_t)n;
+#elif defined(_WIN32)
+    typedef LONG (WINAPI *vx_reg_open_fn)(HKEY, LPCSTR, DWORD, REGSAM, PHKEY);
+    typedef LONG (WINAPI *vx_reg_query_fn)(HKEY, LPCSTR, LPDWORD, LPDWORD, LPBYTE, LPDWORD);
+    typedef LONG (WINAPI *vx_reg_close_fn)(HKEY);
+    HMODULE adv = LoadLibraryA("advapi32.dll");
+    if (adv == nullptr) { errno = ENOSYS; return -1; }
+    vx_reg_open_fn p_open = (vx_reg_open_fn)(void*)GetProcAddress(adv, "RegOpenKeyExA");
+    vx_reg_query_fn p_query = (vx_reg_query_fn)(void*)GetProcAddress(adv, "RegQueryValueExA");
+    vx_reg_close_fn p_close = (vx_reg_close_fn)(void*)GetProcAddress(adv, "RegCloseKey");
+    if (p_open == nullptr || p_query == nullptr || p_close == nullptr) {
+        FreeLibrary(adv);
+        errno = ENOSYS;
+        return -1;
+    }
+    HKEY hkey = nullptr;
+    LONG rc = p_open(HKEY_LOCAL_MACHINE, "SOFTWARE\\Microsoft\\Cryptography", 0, KEY_READ | 0x0100, &hkey);
+    if (rc != ERROR_SUCCESS) {
+        rc = p_open(HKEY_LOCAL_MACHINE, "SOFTWARE\\Microsoft\\Cryptography", 0, KEY_READ, &hkey);
+    }
+    if (rc != ERROR_SUCCESS) {
+        FreeLibrary(adv);
+        errno = ENOENT;
+        return -1;
+    }
+    DWORD type = 0;
+    DWORD sz = (DWORD)cap;
+    rc = p_query(hkey, "MachineGuid", nullptr, &type, (LPBYTE)buf, &sz);
+    p_close(hkey);
+    FreeLibrary(adv);
+    if (rc == ERROR_MORE_DATA) { errno = ERANGE; return -1; }
+    if (rc != ERROR_SUCCESS || sz == 0) { errno = ENOENT; return -1; }
+    size_t len = (size_t)sz;
+    if (len > cap - 1) len = cap - 1;
+    while (len > 0 && (buf[len - 1] == '\0' || buf[len - 1] == ' ' || buf[len - 1] == '\r' || buf[len - 1] == '\n')) {
+        len--;
+    }
+    if (len == 0) { errno = ENOENT; return -1; }
+    buf[len] = 0;
+    return (int64_t)len;
+#else
+    (void)buf;
+    errno = ENOSYS;
+    return -1;
+#endif
+}
+
+// Writes the host name into `buf` (NUL-terminated) and returns its length, or -1 on error.
+static inline int64_t vx_hostname(char* buf, size_t cap) {
+    if (cap < 2) { errno = ERANGE; return -1; }
+#if defined(_WIN32)
+    DWORD sz = (DWORD)cap;
+    if (GetComputerNameExA(ComputerNameDnsHostname, buf, &sz)) {
+        return (int64_t)sz;
+    }
+    sz = (DWORD)cap;
+    if (GetComputerNameA(buf, &sz)) {
+        return (int64_t)sz;
+    }
+    errno = GetLastError() == ERROR_MORE_DATA ? ERANGE : EIO;
+    return -1;
+#else
+    if (gethostname(buf, cap - 1) != 0) return -1;
+    buf[cap - 1] = 0;
+    return (int64_t)strlen(buf);
+#endif
+}
+
+// Writes the current OS user name into `buf` (NUL-terminated) and returns its length, or -1 on error.
+static inline int64_t vx_user_name(char* buf, size_t cap) {
+    if (cap < 2) { errno = ERANGE; return -1; }
+#if defined(_WIN32)
+    DWORD n = GetEnvironmentVariableA("USERNAME", buf, (DWORD)cap);
+    if (n > 0 && n < (DWORD)cap) return (int64_t)n;
+    typedef BOOL (WINAPI *vx_get_user_fn)(LPSTR, LPDWORD);
+    HMODULE adv = LoadLibraryA("advapi32.dll");
+    if (adv != nullptr) {
+        vx_get_user_fn p_user = (vx_get_user_fn)(void*)GetProcAddress(adv, "GetUserNameA");
+        if (p_user != nullptr) {
+            DWORD sz = (DWORD)cap;
+            BOOL ok = p_user(buf, &sz);
+            FreeLibrary(adv);
+            if (ok && sz > 1) return (int64_t)(sz - 1);
+            errno = EIO;
+            return -1;
+        }
+        FreeLibrary(adv);
+    }
+    errno = ENOENT;
+    return -1;
+#else
+    struct passwd pw;
+    struct passwd* res = nullptr;
+    char tmp[1024];
+    if (getpwuid_r(geteuid(), &pw, tmp, sizeof(tmp), &res) == 0 && res != nullptr && res->pw_name != nullptr) {
+        size_t len = strlen(res->pw_name);
+        if (len >= cap) { errno = ERANGE; return -1; }
+        memcpy(buf, res->pw_name, len + 1);
+        return (int64_t)len;
+    }
+    const char* env = getenv("USER");
+    if (env == nullptr || env[0] == '\0') env = getenv("LOGNAME");
+    if (env == nullptr || env[0] == '\0') { errno = ENOENT; return -1; }
+    size_t len = strlen(env);
+    if (len >= cap) { errno = ERANGE; return -1; }
+    memcpy(buf, env, len + 1);
+    return (int64_t)len;
 #endif
 }
 

@@ -1,0 +1,147 @@
+/// Persisted recent documents list (MRU, deduplicated, bounded, atomic save).
+///
+/// Stored in `<data_dir>/recent.json` via `std.fs.write_file_atomic`.
+///
+/// ```vex
+/// import std.fs;
+/// import std.mem.arena_allocator.ArenaAllocator;
+/// import std.mem.heap_allocator.HeapAllocator;
+/// import std.path;
+/// import std.string.builder;
+/// import app.recent;
+///
+/// mut HeapAllocator heap = HeapAllocator {};
+/// mut ArenaAllocator arena = ArenaAllocator { child: &mut heap };
+/// defer arena.destroy();
+///
+/// mut builder.StringBuilder sb = builder.create(&mut arena);
+/// _ = path.join(&mut sb, fs.temp_dir(), "vex-recent-doc").unwrap();
+/// string dir = sb.finish();
+///
+/// recent.record(dir, "/tmp/a.md", "a.md", 10, &mut arena).unwrap();
+/// recent.record(dir, "/tmp/b.md", "b.md", 10, &mut arena).unwrap();
+/// recent.Item[] items = recent.load(dir, &mut arena).unwrap();
+/// assert_eq(items.len, 2);
+/// assert_eq(items[0].path, "/tmp/b.md");
+/// ```
+module app.recent;
+
+import std.collections.list;
+import std.collections.list.List;
+import std.core.*;
+import std.fs;
+import std.json;
+import std.mem.Allocator;
+import std.path;
+import std.string as str;
+import std.string.builder;
+import std.string.builder.StringBuilder;
+import std.time;
+import app.Error;
+
+/// Default maximum number of recent documents kept.
+pub usize DEFAULT_LIMIT = 20;
+
+/// One recent document entry.
+pub struct Item {
+    pub string path;
+    pub string title;
+    pub i64 opened_at;
+}
+
+struct RecentFile {
+    Item[] items;
+}
+
+string recent_path(string data_dir, mut Allocator alloc) {
+    mut StringBuilder sb = builder.create(alloc);
+    _ = path.join(&mut sb, data_dir, "recent.json");
+    return sb.finish();
+}
+
+/// Loads the MRU recent documents list from `<data_dir>/recent.json`.
+pub Result<Item[], Error> load(string data_dir, mut Allocator alloc) {
+    mut List<Item> empty = list.create<Item>(alloc);
+    if (data_dir.len == 0) return err(Error.BadConfig);
+    string p = recent_path(data_dir, alloc);
+    if (!fs.exists(p)) {
+        Item[] res = empty.take_items() catch return err(Error.OutOfMemory);
+        return ok(res);
+    }
+    string text = fs.read_string(p, alloc) catch (e) {
+        return err(Error.Io { error: e });
+    }
+    json.Value v = json.parse(alloc, text) catch {
+        Item[] res = empty.take_items() catch return err(Error.OutOfMemory);
+        return ok(res);
+    }
+    mut RecentFile rf = RecentFile {};
+    if (json.decode(&v, &mut rf, alloc).is_err()) {
+        Item[] res = empty.take_items() catch return err(Error.OutOfMemory);
+        return ok(res);
+    }
+    return ok(rf.items);
+}
+
+Status<Error> save_items(string data_dir, Item[] items, mut Allocator alloc) {
+    fs.make_dir_all(data_dir) catch (e) {
+        return Status.Err { error: Error.Io { error: e } };
+    }
+    RecentFile rf = RecentFile { items: items };
+    mut StringBuilder sb = builder.create(alloc);
+    mut json.Writer w = json.writer(&mut sb, 2);
+    w.encode(&rf);
+    if (w.status().is_err()) return Status.Err { error: Error.OutOfMemory };
+    fs.write_file_atomic(recent_path(data_dir, alloc), str.as_bytes(sb.view())) catch (e) {
+        return Status.Err { error: Error.Io { error: e } };
+    }
+    return Status.Ok;
+}
+
+/// Records `doc_path` at the front of the recent list, deduplicating any previous occurrence and
+/// capping the list at `limit` (0 = `DEFAULT_LIMIT`).
+pub Status<Error> record(string data_dir, string doc_path, string title, usize limit, mut Allocator alloc) {
+    if (data_dir.len == 0 || doc_path.len == 0) return Status.Err { error: Error.BadConfig };
+    mut usize max_n = limit;
+    if (max_n == 0) max_n = DEFAULT_LIMIT;
+
+    Item[] prev = load(data_dir, alloc) catch (e) {
+        return Status.Err { error: e };
+    }
+    mut List<Item> next = list.create<Item>(alloc);
+    mut string t = title;
+    if (t.len == 0) {
+        t = path.file_name(doc_path);
+        if (t.len == 0) t = doc_path;
+    }
+    _ = next.push(Item {
+        path: doc_path,
+        title: t,
+        opened_at: time.unix_time().as_secs(),
+    });
+    for (it in prev) {
+        if (it.path == doc_path) continue;
+        if (next.len >= max_n) break;
+        _ = next.push(it);
+    }
+    return save_items(data_dir, next.items(), alloc);
+}
+
+/// Removes one path from the recent list.
+pub Status<Error> remove(string data_dir, string doc_path, mut Allocator alloc) {
+    Item[] prev = load(data_dir, alloc) catch (e) {
+        return Status.Err { error: e };
+    }
+    mut List<Item> next = list.create<Item>(alloc);
+    for (it in prev) {
+        if (it.path == doc_path) continue;
+        _ = next.push(it);
+    }
+    return save_items(data_dir, next.items(), alloc);
+}
+
+/// Clears the entire recent documents list.
+pub Status<Error> clear(string data_dir, mut Allocator alloc) {
+    mut List<Item> empty = list.create<Item>(alloc);
+    return save_items(data_dir, empty.items(), alloc);
+}

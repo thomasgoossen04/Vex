@@ -1,0 +1,452 @@
+/// License client: online activation, lease renewal, deactivation, trials, and air-gapped
+/// offline request/lease file exchange.
+///
+/// Calls are synchronous and block on HTTP I/O (`std.http.client`), so an application can run
+/// `maybe_renew` on a background thread without pulling in any UI dependency.
+///
+/// ```vex no_run
+/// import std.mem.arena_allocator.ArenaAllocator;
+/// import std.mem.heap_allocator.HeapAllocator;
+/// import signed;
+/// import license.client;
+///
+/// mut HeapAllocator heap = HeapAllocator {};
+/// mut ArenaAllocator arena = ArenaAllocator { child: &mut heap };
+/// defer arena.destroy();
+///
+/// signed.Key[1] keys = [signed.Key { id: "2026", public_key: "11qYAYKxCrfVS/7TyWQHOg7hcvPapiMlrwIaaPcHURo=" }];
+/// mut client.Client c = client.create(client.Config {
+///     product: "editor",
+///     server_url: "https://license.example.com",
+///     keys: signed.Keyring { keys: &keys },
+///     data_dir: "/tmp/editor-lic",
+///     app_salt: "com.example.editor",
+/// }, &mut heap);
+///
+/// var res = c.check(&mut arena).unwrap();
+/// _ = res.is_usable();
+/// ```
+module license.client;
+
+import std.core.*;
+import std.fs;
+import std.http.Header;
+import std.http.Method;
+import std.http.client as http_client;
+import std.json;
+import std.mem.Allocator;
+import std.string;
+import std.string.builder;
+import std.string.builder.StringBuilder;
+import std.time;
+import signed;
+import license.Error;
+import license.check as lic_check;
+import license.check.CheckResult;
+import license.check.Policy as CheckPolicy;
+import license.check.Reason as CheckReason;
+import license.check.LicenseStatus;
+import license.fingerprint;
+import license.state;
+import license.state.State;
+import license.token;
+
+/// Kind tag for air-gapped offline activation request files.
+pub string KIND_OFFLINE_REQUEST = "vex.license.request";
+
+/// Configuration for `Client`.
+pub struct Config {
+    /// Product slug (must match the signed license/lease `product` field).
+    pub string product;
+    /// Base URL of the license server (e.g. `"https://license.example.com"`, no trailing slash needed).
+    pub string server_url;
+    /// Vendor public keys compiled into the application.
+    pub signed.Keyring keys;
+    /// Directory where `license-state.json` is persisted.
+    pub string data_dir;
+    /// Application-specific salt for machine fingerprinting (e.g. `"com.acme.editor"`).
+    pub string app_salt;
+    /// Offline grace period after `valid_until` in days (0 = 7).
+    pub u32 grace_days;
+    /// Backwards clock tolerance in seconds (0 = 3600).
+    pub i64 clock_tolerance_secs;
+    /// Optional explicit machine fingerprint override (for tests or environments without `/etc/machine-id`).
+    pub string fingerprint_override;
+    /// HTTP client options (timeouts, custom CA, etc.).
+    pub http_client.Options http;
+}
+
+/// Air-gapped offline activation request exported by `export_request`.
+pub struct OfflineRequest {
+    pub string kind;
+    pub string product;
+    pub string license_key;
+    pub string fingerprint;
+    pub string label;
+}
+
+/// JSON request bodies sent to the license server.
+struct ActivateBody {
+    string license_key;
+    string product;
+    string fingerprint;
+    string label;
+}
+
+struct RenewBody {
+    string license_key;
+    string license_id;
+    string product;
+    string fingerprint;
+}
+
+struct TrialBody {
+    string product;
+    string fingerprint;
+    string label;
+}
+
+struct ServerErrorBody {
+    string error;
+}
+
+/// Stateful license client.
+pub struct Client {
+    pub Config cfg;
+    mut Allocator base_alloc;
+}
+
+/// Creates a new `Client`.
+pub Client create(Config cfg, mut Allocator alloc) {
+    return Client { cfg: cfg, base_alloc: alloc };
+}
+
+/// Returns this machine's salted fingerprint (using `cfg.fingerprint_override` when set).
+pub Result<string, Error> machine_fingerprint(Client* self, mut Allocator alloc) {
+    if (self.cfg.fingerprint_override.len > 0) {
+        return ok(self.cfg.fingerprint_override);
+    }
+    mut string salt = self.cfg.app_salt;
+    if (salt.len == 0) salt = self.cfg.product;
+    return fingerprint.compute(salt, alloc);
+}
+
+CheckPolicy make_policy(Client* self, string fp) {
+    return CheckPolicy {
+        product: self.cfg.product,
+        fingerprint: fp,
+        grace_days: self.cfg.grace_days,
+        clock_tolerance_secs: self.cfg.clock_tolerance_secs,
+    };
+}
+
+/// Checks the locally stored license/lease at explicit Unix time `now`, advancing the clock
+/// high-water mark when `now` moves forward.
+pub Result<CheckResult, Error> check_at(Client* self, i64 now, mut Allocator alloc) {
+    string fp = try self.machine_fingerprint(alloc);
+    State st = state.load(self.cfg.data_dir, fp, alloc) catch (e) {
+        match (e) {
+            Error.TamperedState => {
+                return ok(CheckResult {
+                    status: LicenseStatus.Invalid { reason: CheckReason.Tampered },
+                });
+            }
+            else => return err(e),
+        }
+    }
+    CheckPolicy pol = make_policy(self, fp);
+    CheckResult res = lic_check.evaluate(&st, &self.cfg.keys, &pol, now, alloc);
+
+    // Advance the high-water mark when a license/lease is installed and time moved forward.
+    if ((st.lease_envelope.len > 0 || st.license_envelope.len > 0) && now > st.high_water_time) {
+        State updated = State {
+            license_envelope: st.license_envelope,
+            lease_envelope: st.lease_envelope,
+            license_key: st.license_key,
+            high_water_time: now,
+        };
+        _ = state.save(self.cfg.data_dir, fp, &updated, alloc);
+    }
+    return ok(res);
+}
+
+/// Checks the locally stored license/lease against the current system wall clock.
+pub Result<CheckResult, Error> check(Client* self, mut Allocator alloc) {
+    return self.check_at(time.unix_time().as_secs(), alloc);
+}
+
+/// Convenience helper: returns `true` when the local license is usable and grants `feature`.
+pub bool has(Client* self, string feature, mut Allocator alloc) {
+    CheckResult r = self.check(alloc) catch return false;
+    return r.has(feature);
+}
+
+Result<string, Error> endpoint_url(Client* self, string suffix, mut Allocator alloc) {
+    if (self.cfg.server_url.len == 0) return err(Error.BadConfig);
+    mut StringBuilder sb = builder.create(alloc);
+    string base = string.strip_suffix(self.cfg.server_url, "/") ?? self.cfg.server_url;
+    _ = sb.append(base);
+    _ = sb.append(suffix);
+    return ok(sb.finish());
+}
+
+Result<string, Error> post_json(Client* self, string suffix, string body_json, mut Allocator alloc) {
+    string url = try endpoint_url(self, suffix, alloc);
+    mut http_client.Client hc = http_client.create(alloc, self.cfg.http);
+    defer hc.destroy();
+
+    Header[2] hdrs = [
+        Header { name: "Content-Type", value: "application/json" },
+        Header { name: "Accept", value: "application/json" },
+    ];
+    http_client.Request req = http_client.Request {
+        method: Method.Post,
+        url: url,
+        headers: &hdrs,
+        body: string.as_bytes(body_json),
+    };
+    mut http_client.Response resp = hc.send(&req) catch (e) {
+        return err(Error.Network { error: e });
+    }
+    u16 code = resp.status().code;
+    string text = resp.text();
+    // Copy response text into `alloc` before destroying `resp`.
+    mut StringBuilder copy = builder.create(alloc);
+    _ = copy.append(text);
+    string out = copy.finish();
+    resp.destroy();
+
+    if (code < 200 || code >= 300) {
+        mut string msg = out;
+        var parsed = json.parse(alloc, out);
+        if (parsed.is_ok()) {
+            json.Value v = parsed.unwrap();
+            mut ServerErrorBody eb = ServerErrorBody {};
+            if (json.decode(&v, &mut eb, alloc).is_ok() && eb.error.len > 0) {
+                msg = eb.error;
+            }
+        }
+        return err(Error.ServerRejected { status: code, message: msg });
+    }
+    return ok(out);
+}
+
+Result<CheckResult, Error> store_lease_envelope(
+    Client* self,
+    string fp,
+    string license_key,
+    string envelope_json,
+    i64 now,
+    mut Allocator alloc
+) {
+    token.Lease lease = try token.verify_lease(
+        envelope_json, &self.cfg.keys, self.cfg.product, fp, now, alloc
+    );
+    mut i64 hwm = now;
+    if (lease.server_time > hwm) hwm = lease.server_time;
+    if (lease.issued > hwm) hwm = lease.issued;
+
+    State st = State {
+        license_envelope: "",
+        lease_envelope: envelope_json,
+        license_key: license_key,
+        high_water_time: hwm,
+    };
+    try state.save(self.cfg.data_dir, fp, &st, alloc);
+    CheckPolicy pol = make_policy(self, fp);
+    return ok(lic_check.evaluate(&st, &self.cfg.keys, &pol, now, alloc));
+}
+
+/// Activates `license_key` against `<server_url>/activate`, verifies the signed lease, persists it,
+/// and returns the resulting `CheckResult`.
+pub Result<CheckResult, Error> activate(Client* self, string license_key, mut Allocator alloc) {
+    if (license_key.len == 0) return err(Error.BadConfig);
+    string fp = try self.machine_fingerprint(alloc);
+    string label = fingerprint.device_label(alloc);
+    ActivateBody body = ActivateBody {
+        license_key: license_key,
+        product: self.cfg.product,
+        fingerprint: fp,
+        label: label,
+    };
+    mut StringBuilder sb = builder.create(alloc);
+    mut json.Writer w = json.writer(&mut sb, 0);
+    w.encode(&body);
+    if (w.status().is_err()) return err(Error.OutOfMemory);
+
+    string resp_json = try post_json(self, "/activate", sb.view(), alloc);
+    i64 now = time.unix_time().as_secs();
+    return store_lease_envelope(self, fp, license_key, resp_json, now, alloc);
+}
+
+/// Renews the currently stored lease against `<server_url>/renew`. On success, resets the clock
+/// high-water mark to the server time so a prior `ClockRollback` is cleared.
+pub Result<CheckResult, Error> renew(Client* self, mut Allocator alloc) {
+    string fp = try self.machine_fingerprint(alloc);
+    State st = try state.load(self.cfg.data_dir, fp, alloc);
+    if (st.lease_envelope.len == 0 && st.license_key.len == 0) {
+        return err(Error.Unlicensed);
+    }
+    mut string lic_id = "";
+    if (st.lease_envelope.len > 0) {
+        i64 now_peek = time.unix_time().as_secs();
+        var l = token.verify_lease(st.lease_envelope, &self.cfg.keys, self.cfg.product, fp, now_peek, alloc);
+        if (l.is_ok()) lic_id = l.unwrap().license_id;
+    }
+    RenewBody body = RenewBody {
+        license_key: st.license_key,
+        license_id: lic_id,
+        product: self.cfg.product,
+        fingerprint: fp,
+    };
+    mut StringBuilder sb = builder.create(alloc);
+    mut json.Writer w = json.writer(&mut sb, 0);
+    w.encode(&body);
+    if (w.status().is_err()) return err(Error.OutOfMemory);
+
+    string resp_json = try post_json(self, "/renew", sb.view(), alloc);
+    i64 now = time.unix_time().as_secs();
+    return store_lease_envelope(self, fp, st.license_key, resp_json, now, alloc);
+}
+
+/// Deactivates this machine's seat on `<server_url>/deactivate` and clears local license state.
+pub Status<Error> deactivate(Client* self, mut Allocator alloc) {
+    string fp = self.machine_fingerprint(alloc) catch (e) {
+        return Status.Err { error: e };
+    }
+    State st = state.load(self.cfg.data_dir, fp, alloc) catch (e) {
+        return Status.Err { error: e };
+    }
+    if (st.lease_envelope.len == 0 && st.license_key.len == 0) {
+        return Status.Err { error: Error.Unlicensed };
+    }
+    mut string lic_id = "";
+    if (st.lease_envelope.len > 0) {
+        i64 now_peek = time.unix_time().as_secs();
+        var l = token.verify_lease(st.lease_envelope, &self.cfg.keys, self.cfg.product, fp, now_peek, alloc);
+        if (l.is_ok()) lic_id = l.unwrap().license_id;
+    }
+    RenewBody body = RenewBody {
+        license_key: st.license_key,
+        license_id: lic_id,
+        product: self.cfg.product,
+        fingerprint: fp,
+    };
+    mut StringBuilder sb = builder.create(alloc);
+    mut json.Writer w = json.writer(&mut sb, 0);
+    w.encode(&body);
+    if (w.status().is_err()) return Status.Err { error: Error.OutOfMemory };
+
+    _ = post_json(self, "/deactivate", sb.view(), alloc) catch (e) {
+        return Status.Err { error: e };
+    };
+    return state.clear(self.cfg.data_dir, alloc);
+}
+
+/// Requests a trial lease from `<server_url>/trial` (one trial per machine fingerprint).
+pub Result<CheckResult, Error> start_trial(Client* self, mut Allocator alloc) {
+    string fp = try self.machine_fingerprint(alloc);
+    string label = fingerprint.device_label(alloc);
+    TrialBody body = TrialBody {
+        product: self.cfg.product,
+        fingerprint: fp,
+        label: label,
+    };
+    mut StringBuilder sb = builder.create(alloc);
+    mut json.Writer w = json.writer(&mut sb, 0);
+    w.encode(&body);
+    if (w.status().is_err()) return err(Error.OutOfMemory);
+
+    string resp_json = try post_json(self, "/trial", sb.view(), alloc);
+    i64 now = time.unix_time().as_secs();
+    return store_lease_envelope(self, fp, "", resp_json, now, alloc);
+}
+
+/// Checks the license and opportunistically renews if `RenewSoon`, `Grace`, or `ClockRollback`.
+/// Network errors during `RenewSoon` are swallowed silently and the current `RenewSoon` result is
+/// returned; during `Grace` or `ClockRollback`, the current status is returned if offline.
+pub Result<CheckResult, Error> maybe_renew(Client* self, mut Allocator alloc) {
+    CheckResult cur = try self.check(alloc);
+    mut bool should_try = false;
+    match (cur.status) {
+        LicenseStatus.RenewSoon => { should_try = true; }
+        LicenseStatus.Grace => { should_try = true; }
+        LicenseStatus.Invalid { reason } => {
+            if (reason == CheckReason.ClockRollback) should_try = true;
+        }
+        else => {}
+    }
+    if (!should_try || self.cfg.server_url.len == 0) {
+        return ok(cur);
+    }
+    var renewed = self.renew(alloc);
+    if (renewed.is_ok()) return renewed;
+    return ok(cur);
+}
+
+/// Air-gapped offline activation step 1: writes an unsigned JSON request file containing the
+/// product, license key, machine fingerprint, and device label to `out_path`.
+pub Status<Error> export_request(Client* self, string license_key, string out_path, mut Allocator alloc) {
+    string fp = self.machine_fingerprint(alloc) catch (e) {
+        return Status.Err { error: e };
+    }
+    OfflineRequest req = OfflineRequest {
+        kind: KIND_OFFLINE_REQUEST,
+        product: self.cfg.product,
+        license_key: license_key,
+        fingerprint: fp,
+        label: fingerprint.device_label(alloc),
+    };
+    mut StringBuilder sb = builder.create(alloc);
+    mut json.Writer w = json.writer(&mut sb, 2);
+    w.encode(&req);
+    if (w.status().is_err()) return Status.Err { error: Error.OutOfMemory };
+    fs.write_file_atomic(out_path, string.as_bytes(sb.view())) catch (e) {
+        return Status.Err { error: Error.Io { error: e } };
+    }
+    return Status.Ok;
+}
+
+/// Air-gapped offline activation step 2: imports a signed `Lease` or standalone `License` envelope
+/// from JSON bytes, verifies it against `cfg.keys`, `cfg.product`, and this machine's fingerprint,
+/// and persists it to local state.
+pub Result<CheckResult, Error> import_lease_bytes(Client* self, string envelope_json, mut Allocator alloc) {
+    string fp = try self.machine_fingerprint(alloc);
+    i64 now = time.unix_time().as_secs();
+
+    // Try as Lease first; if BadToken, try as standalone offline License.
+    var lease_r = token.verify_lease(envelope_json, &self.cfg.keys, self.cfg.product, fp, now, alloc);
+    if (lease_r.is_ok()) {
+        return store_lease_envelope(self, fp, "", envelope_json, now, alloc);
+    }
+    Error lease_err = lease_r.unwrap_err();
+    match (lease_err) {
+        Error.BadToken => {}
+        else => return err(lease_err),
+    }
+
+    token.License lic = try token.verify_license(envelope_json, &self.cfg.keys, self.cfg.product, now, alloc);
+    if (lic.machine_fingerprint.len > 0 && lic.machine_fingerprint != fp) {
+        return err(Error.WrongMachine);
+    }
+    mut i64 hwm = now;
+    if (lic.issued > hwm) hwm = lic.issued;
+    State st = State {
+        license_envelope: envelope_json,
+        lease_envelope: "",
+        license_key: "",
+        high_water_time: hwm,
+    };
+    try state.save(self.cfg.data_dir, fp, &st, alloc);
+    CheckPolicy pol = make_policy(self, fp);
+    return ok(lic_check.evaluate(&st, &self.cfg.keys, &pol, now, alloc));
+}
+
+/// Air-gapped offline activation step 2: reads a signed `Lease` or standalone `License` file from
+/// `in_path` and imports it via `import_lease_bytes`.
+pub Result<CheckResult, Error> import_lease(Client* self, string in_path, mut Allocator alloc) {
+    string text = fs.read_string(in_path, alloc) catch (e) {
+        return err(Error.Io { error: e });
+    }
+    return self.import_lease_bytes(text, alloc);
+}

@@ -1,0 +1,220 @@
+/// Rotating file sink for `std.log`, with an in-memory tail ring buffer for crash reports.
+///
+/// Writes timestamped lines (`2026-12-11T17:00:00Z [INFO] tag: message`) to `<logs_dir>/<name>.log`.
+/// When the active file reaches `max_bytes`, it rotates `.1` .. `.<max_files>` automatically.
+///
+/// ```vex
+/// import std.fs;
+/// import std.log;
+/// import std.mem.arena_allocator.ArenaAllocator;
+/// import std.mem.heap_allocator.HeapAllocator;
+/// import std.path;
+/// import std.string.builder;
+/// import app.log as app_log;
+///
+/// mut HeapAllocator heap = HeapAllocator {};
+/// mut ArenaAllocator arena = ArenaAllocator { child: &mut heap };
+/// defer arena.destroy();
+///
+/// mut builder.StringBuilder sb = builder.create(&mut arena);
+/// _ = path.join(&mut sb, fs.temp_dir(), "vex-app-log-doc").unwrap();
+/// string dir = sb.finish();
+/// mut app_log.RotatingFileSink sink = app_log.open(dir, "app", 65536, 3, &mut heap).unwrap();
+/// defer sink.close();
+/// sink.write(log.Level.Info, "main", "started");
+/// assert(sink.recent_count() >= 1);
+/// ```
+module app.log;
+
+import std.core.*;
+import std.fmt;
+import std.fs;
+import std.io;
+import std.log;
+import std.log.Level;
+import std.log.Sink;
+import std.mem;
+import std.mem.Allocator;
+import std.path;
+import std.string as str;
+import std.string.builder;
+import std.string.builder.StringBuilder;
+import std.time;
+import app.Error;
+
+/// Default max size per log file (5 MiB).
+pub u64 DEFAULT_MAX_BYTES = 5 * 1024 * 1024;
+/// Default number of rotated backups to keep.
+pub u32 DEFAULT_MAX_FILES = 5;
+
+/// Number of recent log lines kept in memory for crash reports.
+pub usize TAIL_CAPACITY = 64;
+
+/// A rotating file sink implementing `std.log.Sink`.
+pub struct RotatingFileSink : Sink {
+    string logs_dir;
+    string base_name;
+    string current_path;
+    u64 max_bytes;
+    u32 max_files;
+    u64 current_size;
+    fs.File file;
+    bool open;
+    mut Allocator alloc;
+    string[64] tail;
+    usize tail_head;
+    usize tail_count;
+}
+
+string make_log_path(string dir, string base, u32 index, mut Allocator alloc) {
+    mut StringBuilder nb = builder.create(alloc);
+    if (index == 0) {
+        _ = fmt.write(&mut nb, "{}.log", [fmt.s(base)]);
+    } else {
+        _ = fmt.write(&mut nb, "{}.log.{}", [fmt.s(base), fmt.u(index as u64)]);
+    }
+    string name = nb.finish();
+    mut StringBuilder pb = builder.create(alloc);
+    _ = path.join(&mut pb, dir, name);
+    return pb.finish();
+}
+
+/// Opens (or creates) a rotating log file under `logs_dir`.
+pub Result<RotatingFileSink, Error> open(
+    string logs_dir,
+    string base_name,
+    u64 max_bytes,
+    u32 max_files,
+    mut Allocator alloc
+) {
+    if (logs_dir.len == 0 || base_name.len == 0) return err(Error.BadConfig);
+    fs.make_dir_all(logs_dir) catch (e) { return err(Error.Io { error: e }); }
+
+    mut u64 mb = max_bytes;
+    if (mb == 0) mb = DEFAULT_MAX_BYTES;
+    mut u32 mf = max_files;
+    if (mf == 0) mf = DEFAULT_MAX_FILES;
+
+    string cur = make_log_path(logs_dir, base_name, 0, alloc);
+    mut u64 cur_size = 0;
+    var md = fs.metadata(cur);
+    if (md.is_ok()) cur_size = md.unwrap().size;
+
+    fs.File f = fs.open(cur, fs.Mode.Append) catch (e) {
+        return err(Error.Io { error: e });
+    }
+    return ok(RotatingFileSink {
+        logs_dir: logs_dir,
+        base_name: base_name,
+        current_path: cur,
+        max_bytes: mb,
+        max_files: mf,
+        current_size: cur_size,
+        file: f,
+        open: true,
+        alloc: alloc,
+        tail_head: 0,
+        tail_count: 0,
+    });
+}
+
+void rotate(mut RotatingFileSink* self) {
+    if (self.open) {
+        self.file.close();
+        self.open = false;
+    }
+    // Shift .<k-1> -> .<k> from highest down to 1.
+    mut u32 i = self.max_files;
+    while (i > 0) {
+        string dst = make_log_path(self.logs_dir, self.base_name, i, self.alloc);
+        string src = make_log_path(self.logs_dir, self.base_name, i - 1, self.alloc);
+        if (fs.exists(src)) {
+            _ = fs.rename(src, dst);
+        }
+        mem.free_slice(self.alloc, @slice(dst.ptr as mut u8*, dst.len));
+        mem.free_slice(self.alloc, @slice(src.ptr as mut u8*, src.len));
+        i -= 1;
+    }
+    var fr = fs.open(self.current_path, fs.Mode.Write);
+    if (fr.is_ok()) {
+        self.file = fr.unwrap();
+        self.open = true;
+        self.current_size = 0;
+    }
+}
+
+/// Writes one log entry to the active file (rotating if needed) and records it in the tail ring.
+pub void write(mut RotatingFileSink* self, Level level, string tag, string msg) {
+    time.DateTime dt = time.utc_now();
+    mut StringBuilder line = builder.create(self.alloc);
+    if (tag.len > 0) {
+        _ = fmt.write(&mut line, "{} [{}] {}: {}\n", [
+            fmt.any(&dt), fmt.s(log.level_name(level)), fmt.s(tag), fmt.s(msg)
+        ]);
+    } else {
+        _ = fmt.write(&mut line, "{} [{}] {}\n", [
+            fmt.any(&dt), fmt.s(log.level_name(level)), fmt.s(msg)
+        ]);
+    }
+    string text = line.finish();
+
+    if (self.open) {
+        if (self.current_size + (text.len as u64) > self.max_bytes) {
+            rotate(self);
+        }
+        if (self.open) {
+            _ = io.write_all(&mut self.file, str.as_bytes(text));
+            _ = self.file.flush();
+            self.current_size += text.len as u64;
+        }
+    }
+
+    // Store in the in-memory tail ring buffer.
+    usize slot = self.tail_head;
+    if (self.tail_count == TAIL_CAPACITY && self.tail[slot].len > 0) {
+        string old = self.tail[slot];
+        mem.free_slice(self.alloc, @slice(old.ptr as mut u8*, old.len));
+    }
+    self.tail[slot] = text;
+    self.tail_head = (self.tail_head + 1) % TAIL_CAPACITY;
+    if (self.tail_count < TAIL_CAPACITY) self.tail_count += 1;
+}
+
+/// Returns the number of recent log lines buffered in memory.
+pub usize recent_count(RotatingFileSink* self) {
+    return self.tail_count;
+}
+
+/// Formats the recent in-memory log lines (oldest first) into one string allocated from `out_alloc`.
+pub string recent_text(RotatingFileSink* self, mut Allocator out_alloc) {
+    mut StringBuilder sb = builder.create(out_alloc);
+    if (self.tail_count == 0) return sb.finish();
+    mut usize start = 0;
+    if (self.tail_count == TAIL_CAPACITY) start = self.tail_head;
+    for (i in 0..self.tail_count) {
+        usize idx = (start + i) % TAIL_CAPACITY;
+        _ = sb.append(self.tail[idx]);
+    }
+    return sb.finish();
+}
+
+/// Closes the log file and frees buffered tail lines.
+pub void close(mut RotatingFileSink* self) {
+    if (self.open) {
+        self.file.close();
+        self.open = false;
+    }
+    for (i in 0..TAIL_CAPACITY) {
+        if (self.tail[i].len > 0) {
+            string s = self.tail[i];
+            mem.free_slice(self.alloc, @slice(s.ptr as mut u8*, s.len));
+            self.tail[i] = "";
+        }
+    }
+    self.tail_count = 0;
+    self.tail_head = 0;
+    if (self.current_path.len > 0) {
+        mem.free_slice(self.alloc, @slice(self.current_path.ptr as mut u8*, self.current_path.len));
+        self.current_path = "";
+    }
+}

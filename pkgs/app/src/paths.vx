@@ -1,0 +1,183 @@
+/// Per-OS application directories (`config`, `data`, `cache`, `logs`, `temp`, `machine_config`)
+/// with portable mode support.
+///
+/// Platform conventions:
+/// - **Linux**: `$XDG_CONFIG_HOME` (`~/.config`), `$XDG_DATA_HOME` (`~/.local/share`),
+///   `$XDG_CACHE_HOME` (`~/.cache`), logs under `<data>/logs`, machine policy under `/etc/<id>`.
+/// - **macOS**: `~/Library/Application Support/<id>`, `~/Library/Caches/<id>`,
+///   `~/Library/Logs/<id>`, machine policy under `/Library/Application Support/<id>`.
+/// - **Windows**: `%APPDATA%\<id>` (config & data), `%LOCALAPPDATA%\<id>\cache`,
+///   `%LOCALAPPDATA%\<id>\logs`, machine policy under `%PROGRAMDATA%\<id>`.
+/// - **Portable mode**: when a `portable` or `.portable` marker file sits next to the running
+///   executable, all user directories resolve under `<exe_dir>/data/{config,data,cache,logs,temp}`.
+///
+/// ```vex
+/// import std.mem.arena_allocator.ArenaAllocator;
+/// import std.mem.heap_allocator.HeapAllocator;
+/// import app.paths;
+///
+/// mut HeapAllocator heap = HeapAllocator {};
+/// mut ArenaAllocator arena = ArenaAllocator { child: &mut heap };
+/// defer arena.destroy();
+///
+/// paths.Paths p = paths.resolve("my-editor", &mut arena).unwrap();
+/// assert(p.config.len > 0);
+/// assert(p.data.len > 0);
+/// assert(p.logs.len > 0);
+/// ```
+module app.paths;
+
+import std.core.*;
+import std.fs;
+import std.mem.Allocator;
+import std.os;
+import std.path;
+import std.string.builder;
+import std.string.builder.StringBuilder;
+import app.Error;
+
+/// Resolved standard directories for an application.
+pub struct Paths {
+    /// Sanitized application identifier.
+    pub string app_id;
+    /// User configuration directory (e.g. `settings.toml`).
+    pub string config;
+    /// User persistent data directory (e.g. license state, update state, `ui-local.kv`, recovery).
+    pub string data;
+    /// Re-creatable cache directory.
+    pub string cache;
+    /// Rotating log files and crash reports directory.
+    pub string logs;
+    /// App-scoped temporary directory.
+    pub string temp;
+    /// Machine-wide read-only admin policy directory (e.g. `/etc/<id>`).
+    pub string machine_config;
+    /// `true` when running in portable mode (data stored next to the executable).
+    pub bool portable;
+}
+
+/// Sanitizes an application id to `[A-Za-z0-9._-]`.
+pub string sanitize_id(string raw, mut Allocator alloc) {
+    if (raw.len == 0) return "app";
+    mut StringBuilder sb = builder.create(alloc);
+    for (ch in raw) {
+        bool ok = (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z')
+            || (ch >= '0' && ch <= '9') || ch == '-' || ch == '_' || ch == '.';
+        if (ok) {
+            _ = sb.append_byte(ch);
+        } else {
+            _ = sb.append_byte('_');
+        }
+    }
+    return sb.finish();
+}
+
+string join2(string a, string b, mut Allocator alloc) {
+    mut StringBuilder sb = builder.create(alloc);
+    _ = path.join(&mut sb, a, b);
+    return sb.finish();
+}
+
+string join3(string a, string b, string c, mut Allocator alloc) {
+    string ab = join2(a, b, alloc);
+    return join2(ab, c, alloc);
+}
+
+/// Returns `true` when a `portable` or `.portable` marker file exists beside `os.current_exe()`.
+pub bool is_portable(mut Allocator alloc) {
+    var exe_r = os.current_exe(alloc);
+    if (exe_r.is_err()) return false;
+    string dir = path.parent(exe_r.unwrap()) ?? "";
+    if (dir.len == 0) return false;
+    if (fs.exists(join2(dir, "portable", alloc))) return true;
+    if (fs.exists(join2(dir, ".portable", alloc))) return true;
+    return false;
+}
+
+/// Resolves portable directories rooted under `root_dir` (`<root_dir>/{config,data,cache,logs,temp}`).
+pub Paths resolve_portable(string app_id, string root_dir, mut Allocator alloc) {
+    string id = sanitize_id(app_id, alloc);
+    string base = join2(root_dir, "data", alloc);
+    return Paths {
+        app_id: id,
+        config: join2(base, "config", alloc),
+        data: join2(base, "data", alloc),
+        cache: join2(base, "cache", alloc),
+        logs: join2(base, "logs", alloc),
+        temp: join2(base, "temp", alloc),
+        machine_config: join2(base, "policy", alloc),
+        portable: true,
+    };
+}
+
+/// Resolves per-OS application directories for `app_id` (automatically using portable mode when a
+/// `portable` / `.portable` marker file sits next to the executable).
+pub Result<Paths, Error> resolve(string app_id, mut Allocator alloc) {
+    if (app_id.len == 0) return err(Error.BadConfig);
+    if (is_portable(alloc)) {
+        string exe = os.current_exe(alloc) catch return err(Error.BadConfig);
+        return ok(resolve_portable(app_id, path.parent(exe) ?? ".", alloc));
+    }
+
+    string id = sanitize_id(app_id, alloc);
+    string home = os.home_dir() ?? ".";
+    string tmp_root = fs.temp_dir();
+
+    @if(target.os == "windows") {
+        string roaming = os.env("APPDATA") ?? home;
+        string local = os.env("LOCALAPPDATA") ?? roaming;
+        string progdata = os.env("PROGRAMDATA") ?? "C:\\ProgramData";
+        string cfg = join2(roaming, id, alloc);
+        return ok(Paths {
+            app_id: id,
+            config: cfg,
+            data: cfg,
+            cache: join3(local, id, "cache", alloc),
+            logs: join3(local, id, "logs", alloc),
+            temp: join2(tmp_root, id, alloc),
+            machine_config: join2(progdata, id, alloc),
+            portable: false,
+        });
+    } @else @if(target.os == "macos") {
+        string app_sup = join3(home, "Library/Application Support", id, alloc);
+        return ok(Paths {
+            app_id: id,
+            config: app_sup,
+            data: app_sup,
+            cache: join3(home, "Library/Caches", id, alloc),
+            logs: join3(home, "Library/Logs", id, alloc),
+            temp: join2(tmp_root, id, alloc),
+            machine_config: join2("/Library/Application Support", id, alloc),
+            portable: false,
+        });
+    } @else {
+        mut string xdg_cfg = os.env("XDG_CONFIG_HOME") ?? "";
+        if (xdg_cfg.len == 0) xdg_cfg = join2(home, ".config", alloc);
+        mut string xdg_data = os.env("XDG_DATA_HOME") ?? "";
+        if (xdg_data.len == 0) xdg_data = join2(home, ".local/share", alloc);
+        mut string xdg_cache = os.env("XDG_CACHE_HOME") ?? "";
+        if (xdg_cache.len == 0) xdg_cache = join2(home, ".cache", alloc);
+
+        string data_dir = join2(xdg_data, id, alloc);
+        return ok(Paths {
+            app_id: id,
+            config: join2(xdg_cfg, id, alloc),
+            data: data_dir,
+            cache: join2(xdg_cache, id, alloc),
+            logs: join2(data_dir, "logs", alloc),
+            temp: join2(tmp_root, id, alloc),
+            machine_config: join2("/etc", id, alloc),
+            portable: false,
+        });
+    }
+}
+
+/// Creates `config`, `data`, `cache`, `logs`, and `temp` directories if they do not exist.
+pub Status<Error> ensure_all(Paths* self) {
+    fs.make_dir_all(self.config) catch (e) { return Status.Err { error: Error.Io { error: e } }; }
+    fs.make_dir_all(self.data) catch (e) { return Status.Err { error: Error.Io { error: e } }; }
+    fs.make_dir_all(self.cache) catch (e) { return Status.Err { error: Error.Io { error: e } }; }
+    fs.make_dir_all(self.logs) catch (e) { return Status.Err { error: Error.Io { error: e } }; }
+    fs.make_dir_all(self.temp) catch (e) { return Status.Err { error: Error.Io { error: e } }; }
+    return Status.Ok;
+}

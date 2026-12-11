@@ -1,0 +1,185 @@
+/// Atomic, HMAC-protected local license state (`license-state.json`).
+///
+/// The state file stores the current signed license / lease envelopes, the license key (for
+/// renewals and deactivation), and a clock high-water mark (`high_water_time`). Every write is
+/// authenticated with HMAC-SHA256 using a key derived from the machine's fingerprint and written
+/// via `std.fs.write_file_atomic`, so casual edits to the JSON or high-water mark are detected.
+///
+/// ```vex
+/// import std.fs;
+/// import std.mem.arena_allocator.ArenaAllocator;
+/// import std.mem.heap_allocator.HeapAllocator;
+/// import std.path;
+/// import std.string.builder;
+/// import license.state;
+///
+/// mut HeapAllocator heap = HeapAllocator {};
+/// mut ArenaAllocator arena = ArenaAllocator { child: &mut heap };
+/// defer arena.destroy();
+///
+/// mut builder.StringBuilder sb = builder.create(&mut arena);
+/// string dir = path.join(&mut sb, fs.temp_dir(), "vex-lic-state-doc").unwrap();
+/// _ = fs.make_dir_all(dir);
+/// state.State st = state.State { license_key: "KEY-1", high_water_time: 1700000000 };
+/// state.save(dir, "fp-abc", &st, &mut arena).unwrap();
+/// state.State got = state.load(dir, "fp-abc", &mut arena).unwrap();
+/// assert_eq(got.license_key, "KEY-1");
+/// assert_eq(got.high_water_time, 1700000000);
+/// ```
+module license.state;
+
+import std.core.*;
+import std.crypto;
+import std.crypto.hmac;
+import std.crypto.sha256;
+import std.encoding.hex;
+import std.fmt;
+import std.fs;
+import std.json;
+import std.mem.Allocator;
+import std.path;
+import std.string;
+import std.string.builder;
+import std.string.builder.StringBuilder;
+import license.Error;
+
+/// File name inside `data_dir`.
+pub string STATE_FILE = "license-state.json";
+
+/// Persisted license state.
+pub struct State {
+    /// Raw signed `License` envelope JSON (optional; used for offline perpetual/site licenses).
+    pub string license_envelope;
+    /// Raw signed `Lease` envelope JSON (optional; issued by the license server).
+    pub string lease_envelope;
+    /// License key used for activation, renewal, and deactivation (optional).
+    pub string license_key;
+    /// Highest wall-clock or server Unix timestamp (seconds) observed so far.
+    pub i64 high_water_time;
+}
+
+/// On-disk JSON wrapper including the hex-encoded HMAC-SHA256 tag.
+struct StoredState {
+    u32 version;
+    string license_envelope;
+    string lease_envelope;
+    string license_key;
+    i64 high_water_time;
+    string mac;
+}
+
+sha256.Digest derive_mac_key(string fingerprint) {
+    mut var h = sha256.create();
+    h.update_str("vex.license.state.mac.v1\n");
+    h.update_str(fingerprint);
+    return h.finish();
+}
+
+sha256.Digest compute_mac(string fingerprint, State* st, mut Allocator alloc) {
+    sha256.Digest key = derive_mac_key(fingerprint);
+    mut StringBuilder msg = builder.create(alloc);
+    _ = msg.append("v1\n");
+    _ = fmt.write(&mut msg, "{}\n", [fmt.i(st.high_water_time)]);
+    _ = fmt.write(&mut msg, "{}:", [fmt.u(st.license_key.len as u64)]);
+    _ = msg.append(st.license_key);
+    _ = msg.append("\n");
+    _ = fmt.write(&mut msg, "{}:", [fmt.u(st.license_envelope.len as u64)]);
+    _ = msg.append(st.license_envelope);
+    _ = msg.append("\n");
+    _ = fmt.write(&mut msg, "{}:", [fmt.u(st.lease_envelope.len as u64)]);
+    _ = msg.append(st.lease_envelope);
+    return hmac.sha256(&key.bytes, string.as_bytes(msg.view()));
+}
+
+Result<string, Error> state_path(string data_dir, mut Allocator alloc) {
+    if (data_dir.len == 0) return err(Error.BadConfig);
+    mut StringBuilder sb = builder.create(alloc);
+    _ = path.join(&mut sb, data_dir, STATE_FILE) catch {
+        sb.destroy();
+        return err(Error.OutOfMemory);
+    };
+    return ok(sb.finish());
+}
+
+/// Loads and MAC-verifies the license state from `data_dir`. Returns an empty `State {}` if the
+/// file does not exist yet, or `Error.TamperedState` if the file was modified or moved from
+/// another machine.
+pub Result<State, Error> load(string data_dir, string fingerprint, mut Allocator alloc) {
+    string p = try state_path(data_dir, alloc);
+    if (!fs.exists(p)) {
+        return ok(State {});
+    }
+    string text = fs.read_string(p, alloc) catch (e) {
+        return err(Error.Io { error: e });
+    }
+    json.Value v = json.parse(alloc, text) catch {
+        return err(Error.TamperedState);
+    }
+    mut StoredState stored = StoredState {};
+    json.decode(&v, &mut stored, alloc) catch {
+        return err(Error.TamperedState);
+    }
+    if (stored.version != 1 || stored.mac.len != 64) {
+        return err(Error.TamperedState);
+    }
+    State st = State {
+        license_envelope: stored.license_envelope,
+        lease_envelope: stored.lease_envelope,
+        license_key: stored.license_key,
+        high_water_time: stored.high_water_time,
+    };
+    sha256.Digest expected = compute_mac(fingerprint, &st, alloc);
+    mut u8[32] actual = [];
+    usize decoded = hex.decode(stored.mac, &mut actual) catch {
+        return err(Error.TamperedState);
+    }
+    if (decoded != 32 || !crypto.constant_time_eq(&expected.bytes, &actual)) {
+        return err(Error.TamperedState);
+    }
+    return ok(st);
+}
+
+/// Computes the integrity MAC and writes `st` atomically to `<data_dir>/license-state.json`.
+pub Status<Error> save(string data_dir, string fingerprint, State* st, mut Allocator alloc) {
+    if (data_dir.len == 0) return Status.Err { error: Error.BadConfig };
+    fs.make_dir_all(data_dir) catch (e) {
+        return Status.Err { error: Error.Io { error: e } };
+    }
+    string p = state_path(data_dir, alloc) catch (e) {
+        return Status.Err { error: e };
+    }
+    sha256.Digest tag = compute_mac(fingerprint, st, alloc);
+    string mac_hex = hex.encode_alloc(alloc, &tag.bytes) catch {
+        return Status.Err { error: Error.OutOfMemory };
+    }
+    StoredState stored = StoredState {
+        version: 1,
+        license_envelope: st.license_envelope,
+        lease_envelope: st.lease_envelope,
+        license_key: st.license_key,
+        high_water_time: st.high_water_time,
+        mac: mac_hex,
+    };
+    mut StringBuilder sb = builder.create(alloc);
+    mut json.Writer w = json.writer(&mut sb, 2);
+    w.encode(&stored);
+    if (w.status().is_err()) {
+        return Status.Err { error: Error.OutOfMemory };
+    }
+    fs.write_file_atomic(p, string.as_bytes(sb.view())) catch (e) {
+        return Status.Err { error: Error.Io { error: e } };
+    }
+    return Status.Ok;
+}
+
+/// Removes the license state file if present.
+pub Status<Error> clear(string data_dir, mut Allocator alloc) {
+    string p = state_path(data_dir, alloc) catch (e) {
+        return Status.Err { error: e };
+    }
+    if (!fs.exists(p)) return Status.Ok;
+    fs.remove(p) catch (e) {
+        return Status.Err { error: Error.Io { error: e } };
+    }
+    return Status.Ok;
+}

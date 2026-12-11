@@ -1,0 +1,456 @@
+module license_test;
+
+import std.core.*;
+import std.crypto.ed25519;
+import std.encoding.base64;
+import std.fmt;
+import std.fs;
+import std.http;
+import std.io;
+import std.json;
+import std.mem.Allocator;
+import std.mem.arena_allocator.ArenaAllocator;
+import std.mem.heap_allocator.HeapAllocator;
+import std.net;
+import std.path;
+import std.string;
+import std.string.builder;
+import std.string.builder.StringBuilder;
+import std.thread;
+import std.time;
+import signed;
+import license;
+import license.check;
+import license.check.CheckResult;
+import license.check.Reason;
+import license.client;
+import license.fingerprint;
+import license.state;
+import license.token;
+
+struct TestKeypair {
+    ed25519.KeyPair kp;
+    signed.Key[1] keys;
+}
+
+TestKeypair make_test_key(u8 seed_byte, mut Allocator alloc) {
+    mut u8[32] seed = [];
+    for (i in 0..32) seed[i] = seed_byte;
+    ed25519.KeyPair kp = ed25519.from_seed(seed);
+    string pub_b64 = base64.encode_alloc(alloc, &kp.public, base64.Variant.Standard).unwrap();
+    return TestKeypair {
+        kp: kp,
+        keys: [signed.Key { id: "k1", public_key: pub_b64, not_after: 0 }],
+    };
+}
+
+string sign_lease(TestKeypair* tk, token.Lease* lease, mut Allocator alloc) {
+    string payload = lease.to_json(alloc).unwrap();
+    signed.Envelope env = signed.sign(string.as_bytes(payload), tk.kp.secret, "k1", alloc).unwrap();
+    return signed.to_json(&env, alloc).unwrap();
+}
+
+string sign_license(TestKeypair* tk, token.License* lic, mut Allocator alloc) {
+    string payload = lic.to_json(alloc).unwrap();
+    signed.Envelope env = signed.sign(string.as_bytes(payload), tk.kp.secret, "k1", alloc).unwrap();
+    return signed.to_json(&env, alloc).unwrap();
+}
+
+string fresh_dir(string tag, mut Allocator alloc) {
+    mut StringBuilder sb = builder.create(alloc);
+    _ = fmt.write(&mut sb, "vex-lic-test-{}-{}", [fmt.s(tag), fmt.i(time.unix_time().as_ns())]);
+    string name = sb.finish();
+    mut StringBuilder pb = builder.create(alloc);
+    _ = path.join(&mut pb, fs.temp_dir(), name).unwrap();
+    string dir = pb.finish();
+    fs.make_dir_all(dir).unwrap();
+    return dir;
+}
+
+test "lease status transitions: Valid -> RenewSoon -> Grace -> Expired" {
+    mut HeapAllocator heap = HeapAllocator {};
+    mut ArenaAllocator arena = ArenaAllocator { child: &mut heap };
+    defer arena.destroy();
+
+    TestKeypair tk = make_test_key(0x11, &mut arena);
+    signed.Keyring ring = signed.Keyring { keys: &tk.keys };
+    string fp = fingerprint.from_raw("app.test", "machine-1", &mut arena).unwrap();
+    string[2] ents = ["export.pdf", "macros"];
+    token.Lease lease = token.Lease {
+        kind: token.KIND_LEASE,
+        license_id: "lic-100",
+        product: "editor",
+        customer: "Acme",
+        edition: "pro",
+        license_kind: "Subscription",
+        entitlements: &ents,
+        seats: 3,
+        machine_fingerprint: fp,
+        issued: 1000000,
+        renew_after: 1000000 + 3 * 86400,
+        valid_until: 1000000 + 14 * 86400,
+        server_time: 1000000,
+    };
+    string env = sign_lease(&tk, &lease, &mut arena);
+    state.State st = state.State { lease_envelope: env, high_water_time: 1000000 };
+    check.Policy pol = check.Policy { product: "editor", fingerprint: fp, grace_days: 7 };
+
+    // Valid
+    CheckResult r1 = check.evaluate(&st, &ring, &pol, 1000000 + 86400, &mut arena);
+    assert_eq(check.status_name(r1.status), "Valid");
+    assert(r1.is_usable());
+    assert(r1.has("export.pdf"));
+    assert(!r1.has("nope"));
+
+    // RenewSoon
+    CheckResult r2 = check.evaluate(&st, &ring, &pol, 1000000 + 4 * 86400, &mut arena);
+    assert_eq(check.status_name(r2.status), "RenewSoon");
+    assert(r2.is_usable());
+
+    // Grace (2 days past valid_until -> 5 days left of 7)
+    CheckResult r3 = check.evaluate(&st, &ring, &pol, 1000000 + 16 * 86400, &mut arena);
+    assert_eq(check.status_name(r3.status), "Grace");
+    assert(r3.is_usable());
+    match (r3.status) {
+        LicenseStatus.Grace { days_left } => { assert_eq(days_left, 5); }
+        else => { panic("expected Grace"); }
+    }
+
+    // Expired (8 days past valid_until)
+    CheckResult r4 = check.evaluate(&st, &ring, &pol, 1000000 + 22 * 86400, &mut arena);
+    assert_eq(check.status_name(r4.status), "Expired");
+    assert(!r4.is_usable());
+    assert(!r4.has("export.pdf"));
+}
+
+test "rejects forged signature, wrong product, other machine, and clock rollback" {
+    mut HeapAllocator heap = HeapAllocator {};
+    mut ArenaAllocator arena = ArenaAllocator { child: &mut heap };
+    defer arena.destroy();
+
+    TestKeypair good = make_test_key(0x22, &mut arena);
+    TestKeypair evil = make_test_key(0x33, &mut arena);
+    signed.Keyring ring = signed.Keyring { keys: &good.keys };
+    string fp = fingerprint.from_raw("app.test", "machine-A", &mut arena).unwrap();
+    string other_fp = fingerprint.from_raw("app.test", "machine-B", &mut arena).unwrap();
+
+    token.Lease lease = token.Lease {
+        kind: token.KIND_LEASE,
+        license_id: "lic-200",
+        product: "editor",
+        edition: "pro",
+        license_kind: "Subscription",
+        machine_fingerprint: fp,
+        issued: 2000000,
+        renew_after: 2000000 + 3 * 86400,
+        valid_until: 2000000 + 14 * 86400,
+        server_time: 2000000,
+    };
+
+    // Forged signature (signed with evil key)
+    string forged = sign_lease(&evil, &lease, &mut arena);
+    state.State st_forged = state.State { lease_envelope: forged };
+    check.Policy pol = check.Policy { product: "editor", fingerprint: fp };
+    CheckResult rf = check.evaluate(&st_forged, &ring, &pol, 2000100, &mut arena);
+    match (rf.status) {
+        LicenseStatus.Invalid { reason } => { assert(reason == Reason.BadSignature); }
+        else => { panic("expected BadSignature"); }
+    }
+
+    // Wrong product
+    string good_env = sign_lease(&good, &lease, &mut arena);
+    state.State st_good = state.State { lease_envelope: good_env, high_water_time: 2000000 };
+    check.Policy wrong_prod = check.Policy { product: "other_app", fingerprint: fp };
+    CheckResult rp = check.evaluate(&st_good, &ring, &wrong_prod, 2000100, &mut arena);
+    match (rp.status) {
+        LicenseStatus.Invalid { reason } => { assert(reason == Reason.WrongProduct); }
+        else => { panic("expected WrongProduct"); }
+    }
+
+    // Wrong machine
+    check.Policy wrong_fp = check.Policy { product: "editor", fingerprint: other_fp };
+    CheckResult rm = check.evaluate(&st_good, &ring, &wrong_fp, 2000100, &mut arena);
+    match (rm.status) {
+        LicenseStatus.Invalid { reason } => { assert(reason == Reason.WrongMachine); }
+        else => { panic("expected WrongMachine"); }
+    }
+
+    // Clock rollback (2 hours behind high-water mark, tolerance is 1 hour)
+    CheckResult rc = check.evaluate(&st_good, &ring, &pol, 2000000 - 7200, &mut arena);
+    match (rc.status) {
+        LicenseStatus.Invalid { reason } => { assert(reason == Reason.ClockRollback); }
+        else => { panic("expected ClockRollback"); }
+    }
+}
+
+test "tampered local state file is detected" {
+    mut HeapAllocator heap = HeapAllocator {};
+    mut ArenaAllocator arena = ArenaAllocator { child: &mut heap };
+    defer arena.destroy();
+
+    string dir = fresh_dir("tamper", &mut arena);
+    string fp = "fp-tamper-test";
+    state.State st = state.State { license_key: "ORIG-KEY", high_water_time: 5000000 };
+    state.save(dir, fp, &st, &mut arena).unwrap();
+
+    // Tamper with high_water_time directly on disk
+    mut StringBuilder pb = builder.create(&mut arena);
+    _ = path.join(&mut pb, dir, state.STATE_FILE).unwrap();
+    string p = pb.finish();
+    string raw = fs.read_string(p, &mut arena).unwrap();
+    // Replace "5000000" with "1000000"
+    mut StringBuilder mod = builder.create(&mut arena);
+    Option<usize> idx = string.find(raw, "5000000");
+    if (idx.is_some()) {
+        usize i = idx.unwrap();
+        _ = mod.append(string.slice(raw, 0, i));
+        _ = mod.append("1000000");
+        _ = mod.append(string.slice(raw, i + 7, raw.len));
+    }
+    fs.write_file(p, string.as_bytes(mod.view())).unwrap();
+
+    var loaded = state.load(dir, fp, &mut arena);
+    assert(loaded.is_err());
+    assert_eq(license.error_name(loaded.unwrap_err()), "TamperedState");
+}
+
+test "offline request export and lease / perpetual license import" {
+    mut HeapAllocator heap = HeapAllocator {};
+    mut ArenaAllocator arena = ArenaAllocator { child: &mut heap };
+    defer arena.destroy();
+
+    TestKeypair tk = make_test_key(0x44, &mut arena);
+    string dir = fresh_dir("offline", &mut arena);
+    string fp = fingerprint.from_raw("app.offline", "airgap-1", &mut arena).unwrap();
+
+    client.Client c = client.create(client.Config {
+        product: "editor",
+        keys: signed.Keyring { keys: &tk.keys },
+        data_dir: dir,
+        fingerprint_override: fp,
+    }, &mut heap);
+
+    // Initially unlicensed
+    CheckResult r0 = c.check(&mut arena).unwrap();
+    assert_eq(check.status_name(r0.status), "Unlicensed");
+
+    // Step 1: export request
+    mut StringBuilder rp = builder.create(&mut arena);
+    _ = path.join(&mut rp, dir, "request.json").unwrap();
+    string req_path = rp.finish();
+    c.export_request("OFFLINE-KEY-1", req_path, &mut arena).unwrap();
+
+    string req_text = fs.read_string(req_path, &mut arena).unwrap();
+    json.Value rv = json.parse(&mut arena, req_text).unwrap();
+    mut client.OfflineRequest parsed = client.OfflineRequest {};
+    json.decode(&rv, &mut parsed, &mut arena).unwrap();
+    assert_eq(parsed.kind, client.KIND_OFFLINE_REQUEST);
+    assert_eq(parsed.product, "editor");
+    assert_eq(parsed.license_key, "OFFLINE-KEY-1");
+    assert_eq(parsed.fingerprint, fp);
+
+    // Step 2: vendor signs a perpetual offline License and user imports it
+    string[1] ents = ["*"];
+    token.License lic = token.License {
+        kind: token.KIND_LICENSE,
+        license_id: "perm-1",
+        product: "editor",
+        customer: "Airgap Labs",
+        edition: "enterprise",
+        license_kind: "Perpetual",
+        entitlements: &ents,
+        seats: 10,
+        issued: 1700000000,
+        expires: 0,
+        machine_fingerprint: parsed.fingerprint,
+    };
+    string lic_env = sign_license(&tk, &lic, &mut arena);
+    mut StringBuilder lp = builder.create(&mut arena);
+    _ = path.join(&mut lp, dir, "license.json").unwrap();
+    string lic_path = lp.finish();
+    fs.write_file(lic_path, string.as_bytes(lic_env)).unwrap();
+
+    CheckResult r1 = c.import_lease(lic_path, &mut arena).unwrap();
+    assert_eq(check.status_name(r1.status), "Valid");
+    assert_eq(r1.customer, "Airgap Labs");
+    assert(r1.has("export.pdf"));
+    bool has_any = c.has("anything", &mut arena);
+    assert(has_any);
+}
+
+// ----- Loopback license server test -----
+
+struct LoopbackServer {
+    net.TcpListener listener;
+    u8[64] secret_key;
+    int requests_to_serve;
+    int activated_count;
+    int renewed_count;
+    int deactivated_count;
+    int trial_count;
+}
+
+void run_mock_server(mut void* arg) {
+    mut LoopbackServer* srv = arg as mut LoopbackServer*;
+    mut HeapAllocator heap = HeapAllocator {};
+    mut int served = 0;
+    while (served < srv.requests_to_serve) {
+        var acc = srv.listener.accept();
+        if (acc.is_err()) break;
+        mut net.TcpStream conn = acc.unwrap();
+        mut ArenaAllocator arena = ArenaAllocator { child: &mut heap };
+        var req_r = http.read_request(&mut arena, &mut conn, http.default_limits());
+        if (req_r.is_ok()) {
+            http.Request req = req_r.unwrap();
+            string body = string.from_bytes(req.body);
+            i64 now = time.unix_time().as_secs();
+            mut string fp = "";
+            var jv = json.parse(&mut arena, body);
+            if (jv.is_ok()) {
+                json.Value v = jv.unwrap();
+                fp = v.get("fingerprint").as_str() ?? "";
+            }
+
+            mut string resp_body = "{}";
+            if (req.target == "/activate") {
+                srv.activated_count += 1;
+                string[1] ents = ["export.pdf"];
+                token.Lease lease = token.Lease {
+                    kind: token.KIND_LEASE,
+                    license_id: "lic-live-1",
+                    product: "editor",
+                    customer: "Live User",
+                    edition: "pro",
+                    license_kind: "Subscription",
+                    entitlements: &ents,
+                    seats: 1,
+                    machine_fingerprint: fp,
+                    issued: now,
+                    renew_after: now + 3 * 86400,
+                    valid_until: now + 14 * 86400,
+                    server_time: now,
+                };
+                string payload = lease.to_json(&mut arena).unwrap();
+                signed.Envelope env = signed.sign(string.as_bytes(payload), srv.secret_key, "k1", &mut arena).unwrap();
+                resp_body = signed.to_json(&env, &mut arena).unwrap();
+            } else if (req.target == "/renew") {
+                srv.renewed_count += 1;
+                string[2] ents = ["export.pdf", "macros"];
+                token.Lease lease = token.Lease {
+                    kind: token.KIND_LEASE,
+                    license_id: "lic-live-1",
+                    product: "editor",
+                    customer: "Live User",
+                    edition: "pro",
+                    license_kind: "Subscription",
+                    entitlements: &ents,
+                    seats: 1,
+                    machine_fingerprint: fp,
+                    issued: now,
+                    renew_after: now + 3 * 86400,
+                    valid_until: now + 14 * 86400,
+                    server_time: now,
+                };
+                string payload = lease.to_json(&mut arena).unwrap();
+                signed.Envelope env = signed.sign(string.as_bytes(payload), srv.secret_key, "k1", &mut arena).unwrap();
+                resp_body = signed.to_json(&env, &mut arena).unwrap();
+            } else if (req.target == "/deactivate") {
+                srv.deactivated_count += 1;
+                resp_body = "{\"ok\":true}";
+            } else if (req.target == "/trial") {
+                srv.trial_count += 1;
+                string[1] ents = ["export.pdf"];
+                token.Lease lease = token.Lease {
+                    kind: token.KIND_LEASE,
+                    license_id: "trial-1",
+                    product: "editor",
+                    customer: "Trial",
+                    edition: "trial",
+                    license_kind: "Trial",
+                    entitlements: &ents,
+                    seats: 1,
+                    machine_fingerprint: fp,
+                    issued: now,
+                    renew_after: now + 7 * 86400,
+                    valid_until: now + 14 * 86400,
+                    server_time: now,
+                };
+                string payload = lease.to_json(&mut arena).unwrap();
+                signed.Envelope env = signed.sign(string.as_bytes(payload), srv.secret_key, "k1", &mut arena).unwrap();
+                resp_body = signed.to_json(&env, &mut arena).unwrap();
+            }
+
+            mut StringBuilder out = builder.create(&mut arena);
+            _ = fmt.write(
+                &mut out,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                [fmt.u(resp_body.len as u64), fmt.s(resp_body)]
+            );
+            _ = io.write_all(&mut conn, string.as_bytes(out.view()));
+        }
+        conn.close();
+        arena.destroy();
+        served += 1;
+    }
+}
+
+test "activate, renew, deactivate, and trial against loopback server" {
+    mut HeapAllocator heap = HeapAllocator {};
+    mut ArenaAllocator arena = ArenaAllocator { child: &mut heap };
+    defer arena.destroy();
+
+    TestKeypair tk = make_test_key(0x55, &mut arena);
+    net.SocketAddr addr = net.SocketAddr { ip: net.parse_ip("127.0.0.1").unwrap(), port: 0 };
+    net.TcpListener ln = net.listen(addr).unwrap();
+    u16 port = ln.local_addr().unwrap().port;
+
+    mut LoopbackServer srv = LoopbackServer {
+        listener: ln,
+        secret_key: tk.kp.secret,
+        requests_to_serve: 4,
+    };
+    mut thread.Thread t = thread.spawn(&mut heap, run_mock_server, &mut srv as mut void*).unwrap();
+
+    mut StringBuilder ub = builder.create(&mut arena);
+    _ = fmt.write(&mut ub, "http://127.0.0.1:{}", [fmt.u(port as u64)]);
+    string url = ub.finish();
+
+    string dir = fresh_dir("loopback", &mut arena);
+    string fp = fingerprint.from_raw("app.live", "box-1", &mut arena).unwrap();
+    client.Client c = client.create(client.Config {
+        product: "editor",
+        server_url: url,
+        keys: signed.Keyring { keys: &tk.keys },
+        data_dir: dir,
+        fingerprint_override: fp,
+    }, &mut heap);
+
+    // 1. Start trial
+    CheckResult rt = c.start_trial(&mut arena).unwrap();
+    assert_eq(check.status_name(rt.status), "Valid");
+    assert_eq(rt.edition, "trial");
+
+    // 2. Activate paid key
+    CheckResult ra = c.activate("PRO-KEY-123", &mut arena).unwrap();
+    assert_eq(check.status_name(ra.status), "Valid");
+    assert_eq(ra.edition, "pro");
+    assert(ra.has("export.pdf"));
+    assert(!ra.has("macros"));
+
+    // 3. Renew (gains "macros" entitlement)
+    CheckResult rr = c.renew(&mut arena).unwrap();
+    assert_eq(check.status_name(rr.status), "Valid");
+    assert(rr.has("macros"));
+
+    // 4. Deactivate
+    c.deactivate(&mut arena).unwrap();
+    CheckResult rd = c.check(&mut arena).unwrap();
+    assert_eq(check.status_name(rd.status), "Unlicensed");
+
+    t.join();
+    srv.listener.close();
+    assert_eq(srv.trial_count, 1);
+    assert_eq(srv.activated_count, 1);
+    assert_eq(srv.renewed_count, 1);
+    assert_eq(srv.deactivated_count, 1);
+}

@@ -1,0 +1,182 @@
+/// Single-instance guard per user with local IPC argument forwarding.
+///
+/// The first launch acquires an advisory exclusive lock on `<data_dir>/instance.lock` and opens a
+/// local IPC listener (Unix domain socket on Linux/macOS, named pipe on Windows). Any second launch
+/// detects the lock, sends its command-line arguments (files to open, custom URLs) to the primary
+/// instance over the IPC channel, and receives `Role.Secondary` so it can exit cleanly.
+///
+/// ```vex
+/// import std.fs;
+/// import std.mem.arena_allocator.ArenaAllocator;
+/// import std.mem.heap_allocator.HeapAllocator;
+/// import std.path;
+/// import std.string.builder;
+/// import app.instance;
+///
+/// mut HeapAllocator heap = HeapAllocator {};
+/// mut ArenaAllocator arena = ArenaAllocator { child: &mut heap };
+/// defer arena.destroy();
+///
+/// mut builder.StringBuilder sb = builder.create(&mut arena);
+/// _ = path.join(&mut sb, fs.temp_dir(), "vex-inst-doc").unwrap();
+/// string dir = sb.finish();
+///
+/// string[1] args = ["doc.txt"];
+/// mut instance.Role r = instance.acquire(dir, "doc-app", &args, &mut arena).unwrap();
+/// match (&mut r) {
+///     instance.Role.Primary { guard } => {
+///         guard.close();
+///     }
+///     instance.Role.Secondary => {}
+/// }
+/// ```
+module app.instance;
+
+import std.collections.list;
+import std.collections.list.List;
+import std.core.*;
+import std.fs;
+import std.mem;
+import std.mem.Allocator;
+import std.path;
+import std.string as str;
+import std.string.builder;
+import std.string.builder.StringBuilder;
+import app.Error;
+
+@c_import("vx_app_sys.h") as sys;
+
+/// Active single-instance lock + local IPC listener held by the primary process.
+pub struct Guard {
+    fs.File lock_file;
+    bool lock_open;
+    i64 ipc_handle;
+    string ipc_path;
+}
+
+/// Returns an inactive `Guard` placeholder (safe to pass to `close`).
+pub Guard empty() {
+    return Guard { ipc_handle: -1 };
+}
+
+/// Result of `acquire`.
+pub enum Role {
+    /// This process is the primary instance; keep `guard` alive until shutdown and call `poll`.
+    Primary { Guard guard },
+    /// Another instance is already running; arguments were forwarded to it and this process should exit.
+    Secondary,
+}
+
+string make_ipc_path(string data_dir, string app_id, mut Allocator alloc) {
+    @if(target.os == "windows") {
+        mut StringBuilder sb = builder.create(alloc);
+        _ = sb.append("\\\\.\\pipe\\vex-app-");
+        _ = sb.append(app_id);
+        return sb.finish();
+    } @else {
+        mut StringBuilder sb = builder.create(alloc);
+        _ = path.join(&mut sb, data_dir, "instance.sock");
+        return sb.finish();
+    }
+}
+
+string to_cstr_buf(string s, mut u8[] buf) {
+    mut usize n = s.len;
+    if (n >= buf.len) n = buf.len - 1;
+    for (i in 0..n) buf[i] = s[i];
+    buf[n] = 0;
+    return str.from_bytes(buf[0..n]);
+}
+
+/// Acquires the single-instance lock in `data_dir`. If another instance already holds it, forwards
+/// `forward_args` (newline-separated) to the running instance and returns `Role.Secondary`.
+pub Result<Role, Error> acquire(
+    string data_dir,
+    string app_id,
+    string[] forward_args,
+    mut Allocator alloc
+) {
+    if (data_dir.len == 0 || app_id.len == 0) return err(Error.BadConfig);
+    fs.make_dir_all(data_dir) catch (e) { return err(Error.Io { error: e }); }
+
+    mut StringBuilder lpb = builder.create(alloc);
+    _ = path.join(&mut lpb, data_dir, "instance.lock");
+    string lock_path = lpb.finish();
+
+    mut fs.File f = fs.open(lock_path, fs.Mode.CreateReadWrite) catch (e) {
+        return err(Error.Io { error: e });
+    }
+    bool got = f.try_lock_exclusive() catch (e) {
+        f.close();
+        return err(Error.Io { error: e });
+    }
+
+    string ipc_path = make_ipc_path(data_dir, app_id, alloc);
+    mut u8[512] cpath = [];
+    _ = to_cstr_buf(ipc_path, &mut cpath);
+
+    if (!got) {
+        // Another instance holds the lock: forward our arguments over IPC.
+        f.close();
+        mut StringBuilder payload = builder.create(alloc);
+        for (a in forward_args) {
+            _ = payload.append(a);
+            _ = payload.append_byte('\n');
+        }
+        string msg = payload.view();
+        _ = sys.vx_ipc_send(&cpath[0] as char*, msg.ptr as char*, msg.len);
+        return ok(Role.Secondary);
+    }
+
+    i64 handle = sys.vx_ipc_listen(&cpath[0] as char*);
+    return ok(Role.Primary {
+        guard: Guard {
+            lock_file: f,
+            lock_open: true,
+            ipc_handle: handle,
+            ipc_path: ipc_path,
+        },
+    });
+}
+
+string[1] EMPTY_STRS = [];
+
+/// Non-blocking poll for arguments forwarded by a secondary launch. Returns an empty slice when no
+/// secondary launch connected since the last poll.
+pub string[] poll(mut Guard* self, mut Allocator alloc) {
+    if (self.ipc_handle < 0) return EMPTY_STRS[0..0];
+    mut u8[512] cpath = [];
+    _ = to_cstr_buf(self.ipc_path, &mut cpath);
+    mut u8[4096] buf = [];
+    i64 n = sys.vx_ipc_poll(self.ipc_handle, &cpath[0] as char*, &mut buf[0] as mut char*, buf.len);
+    if (n <= 0) return EMPTY_STRS[0..0];
+    // Copy raw bytes into `alloc` so returned argument views outlive `buf`.
+    mut u8[] owned = mem.alloc_slice<u8>(alloc, n as usize) catch return EMPTY_STRS[0..0];
+    for (i in 0..(n as usize)) owned[i] = buf[i];
+    string raw = str.from_bytes(owned);
+
+    mut List<string> out = list.create<string>(alloc);
+    mut var it = str.split(raw, "\n");
+    while (true) {
+        Option<string> line = it.next();
+        if (line.is_none()) break;
+        string s = line.unwrap();
+        if (s.len > 0) _ = out.push(s);
+    }
+    return out.take_items() catch return EMPTY_STRS[0..0];
+}
+
+/// Releases the IPC listener and advisory lock file.
+pub void close(mut Guard* self) {
+    if (self.ipc_handle >= 0) {
+        mut u8[512] cpath = [];
+        _ = to_cstr_buf(self.ipc_path, &mut cpath);
+        sys.vx_ipc_close(self.ipc_handle, &cpath[0] as char*);
+        self.ipc_handle = -1;
+    }
+    if (self.lock_open) {
+        _ = self.lock_file.unlock();
+        self.lock_file.close();
+        self.lock_open = false;
+    }
+}

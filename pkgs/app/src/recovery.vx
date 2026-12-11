@@ -1,0 +1,204 @@
+/// Crash-safe document saves and autosave recovery journals.
+///
+/// - `save_safe(path, bytes, keep_backup, alloc)`: writes via `std.fs.write_file_atomic` and, when
+///   `keep_backup` is `true` and `path` already exists, copies the previous version to `<path>.bak`
+///   first.
+/// - Autosave journals live under `<data_dir>/recovery/<doc_id>.journal.json` (metadata + content
+///   base64). Call `autosave` on an interval or idle, and `clear_journal` once the user saves or
+///   closes the document cleanly.
+/// - On startup, `list_recoverable(data_dir, alloc)` returns any journals left behind by a crash
+///   so the app can offer to recover unsaved documents.
+///
+/// ```vex
+/// import std.fs;
+/// import std.mem.arena_allocator.ArenaAllocator;
+/// import std.mem.heap_allocator.HeapAllocator;
+/// import std.path;
+/// import std.string;
+/// import std.string.builder;
+/// import app.recovery;
+///
+/// mut HeapAllocator heap = HeapAllocator {};
+/// mut ArenaAllocator arena = ArenaAllocator { child: &mut heap };
+/// defer arena.destroy();
+///
+/// mut builder.StringBuilder sb = builder.create(&mut arena);
+/// _ = path.join(&mut sb, fs.temp_dir(), "vex-rec-doc").unwrap();
+/// string dir = sb.finish();
+///
+/// recovery.autosave(dir, "doc-1", "Notes.md", "", string.as_bytes("hello"), &mut arena).unwrap();
+/// recovery.Entry[] found = recovery.list_recoverable(dir, &mut arena).unwrap();
+/// assert_eq(found.len, 1);
+/// assert_eq(found[0].title, "Notes.md");
+/// recovery.clear_journal(dir, "doc-1", &mut arena).unwrap();
+/// ```
+module app.recovery;
+
+import std.collections.list;
+import std.collections.list.List;
+import std.core.*;
+import std.encoding.base64;
+import std.fs;
+import std.json;
+import std.mem.Allocator;
+import std.path;
+import std.string as str;
+import std.string.builder;
+import std.string.builder.StringBuilder;
+import std.time;
+import app.Error;
+
+/// One recoverable unsaved document journal.
+pub struct Entry {
+    /// Stable document identifier (used as journal file stem).
+    pub string doc_id;
+    /// Display title (e.g. `"Untitled 1"` or `"report.md"`).
+    pub string title;
+    /// Original file path on disk (empty for an untitled document).
+    pub string original_path;
+    /// Unix timestamp (seconds) of the last autosave.
+    pub i64 saved_at;
+    /// Recovered raw document bytes.
+    pub u8[] content;
+}
+
+struct JournalFile {
+    string doc_id;
+    string title;
+    string original_path;
+    i64 saved_at;
+    string content_b64;
+}
+
+string recovery_dir(string data_dir, mut Allocator alloc) {
+    mut StringBuilder sb = builder.create(alloc);
+    _ = path.join(&mut sb, data_dir, "recovery");
+    return sb.finish();
+}
+
+string journal_path(string data_dir, string doc_id, mut Allocator alloc) {
+    mut StringBuilder nb = builder.create(alloc);
+    for (ch in doc_id) {
+        bool ok = (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z')
+            || (ch >= '0' && ch <= '9') || ch == '-' || ch == '_';
+        if (ok) {
+            _ = nb.append_byte(ch);
+        } else {
+            _ = nb.append_byte('_');
+        }
+    }
+    _ = nb.append(".journal.json");
+    mut StringBuilder pb = builder.create(alloc);
+    _ = path.join(&mut pb, recovery_dir(data_dir, alloc), nb.finish());
+    return pb.finish();
+}
+
+/// Crash-safe save: optionally copies the existing file at `target_path` to `<target_path>.bak`,
+/// then writes `bytes` atomically (temp file + fsync + rename).
+pub Status<Error> save_safe(string target_path, u8[] bytes, bool keep_backup, mut Allocator alloc) {
+    if (target_path.len == 0) return Status.Err { error: Error.BadConfig };
+    string parent = path.parent(target_path) ?? "";
+    if (parent.len > 0) {
+        fs.make_dir_all(parent) catch (e) {
+            return Status.Err { error: Error.Io { error: e } };
+        }
+    }
+    if (keep_backup && fs.is_file(target_path)) {
+        mut StringBuilder bb = builder.create(alloc);
+        _ = bb.append(target_path);
+        _ = bb.append(".bak");
+        string bak_path = bb.finish();
+        var old_r = fs.read_all(target_path, alloc);
+        if (old_r.is_ok()) {
+            _ = fs.write_file_atomic(bak_path, old_r.unwrap());
+        }
+    }
+    fs.write_file_atomic(target_path, bytes) catch (e) {
+        return Status.Err { error: Error.Io { error: e } };
+    }
+    return Status.Ok;
+}
+
+/// Writes an atomic autosave journal for `doc_id` under `<data_dir>/recovery/`.
+pub Status<Error> autosave(
+    string data_dir,
+    string doc_id,
+    string title,
+    string original_path,
+    u8[] content,
+    mut Allocator alloc
+) {
+    if (data_dir.len == 0 || doc_id.len == 0) return Status.Err { error: Error.BadConfig };
+    string dir = recovery_dir(data_dir, alloc);
+    fs.make_dir_all(dir) catch (e) {
+        return Status.Err { error: Error.Io { error: e } };
+    }
+    string b64 = base64.encode_alloc(alloc, content, base64.Variant.Standard) catch {
+        return Status.Err { error: Error.OutOfMemory };
+    };
+    JournalFile jf = JournalFile {
+        doc_id: doc_id,
+        title: title,
+        original_path: original_path,
+        saved_at: time.unix_time().as_secs(),
+        content_b64: b64,
+    };
+    mut StringBuilder sb = builder.create(alloc);
+    mut json.Writer w = json.writer(&mut sb, 0);
+    w.encode(&jf);
+    if (w.status().is_err()) return Status.Err { error: Error.OutOfMemory };
+
+    string jp = journal_path(data_dir, doc_id, alloc);
+    fs.write_file_atomic(jp, str.as_bytes(sb.view())) catch (e) {
+        return Status.Err { error: Error.Io { error: e } };
+    }
+    return Status.Ok;
+}
+
+/// Removes the autosave journal for `doc_id` (call after a clean save or close).
+pub Status<Error> clear_journal(string data_dir, string doc_id, mut Allocator alloc) {
+    string jp = journal_path(data_dir, doc_id, alloc);
+    if (!fs.exists(jp)) return Status.Ok;
+    fs.remove(jp) catch (e) {
+        return Status.Err { error: Error.Io { error: e } };
+    }
+    return Status.Ok;
+}
+
+/// Lists all recoverable autosave journals left in `<data_dir>/recovery/`.
+pub Result<Entry[], Error> list_recoverable(string data_dir, mut Allocator alloc) {
+    string dir = recovery_dir(data_dir, alloc);
+    mut List<Entry> out = list.create<Entry>(alloc);
+    if (!fs.is_dir(dir)) {
+        Entry[] res = out.take_items() catch return err(Error.OutOfMemory);
+        return ok(res);
+    }
+    mut List<fs.DirEntry> entries = fs.list_dir(dir, alloc) catch (e) {
+        return err(Error.Io { error: e });
+    }
+    for (de in entries.items()) {
+        string name = de.name;
+        if (!str.ends_with(name, ".journal.json")) continue;
+        mut StringBuilder pb = builder.create(alloc);
+        _ = path.join(&mut pb, dir, name);
+        string full = pb.finish();
+        var text_r = fs.read_string(full, alloc);
+        if (text_r.is_err()) continue;
+        var jv_r = json.parse(alloc, text_r.unwrap());
+        if (jv_r.is_err()) continue;
+        json.Value jv = jv_r.unwrap();
+        mut JournalFile jf = JournalFile {};
+        if (json.decode(&jv, &mut jf, alloc).is_err()) continue;
+        var raw_r = base64.decode_alloc(alloc, jf.content_b64, base64.Variant.Standard);
+        if (raw_r.is_err()) continue;
+        _ = out.push(Entry {
+            doc_id: jf.doc_id,
+            title: jf.title,
+            original_path: jf.original_path,
+            saved_at: jf.saved_at,
+            content: raw_r.unwrap(),
+        });
+    }
+    Entry[] res = out.take_items() catch return err(Error.OutOfMemory);
+    return ok(res);
+}

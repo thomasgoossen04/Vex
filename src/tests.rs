@@ -160,7 +160,7 @@ fn every_example_is_a_vmm_project_that_builds() {
         .map(|e| e.file_name().to_string_lossy().into_owned())
         .collect();
     names.sort();
-    assert_eq!(names, ["basics", "billion_rows", "clib", "ecs", "fractal", "gc", "gpu", "hello", "parallel", "raytracing", "savegame", "self_updating_cli", "showcase", "systems", "todo", "triangle", "ui_demo", "ui_docs", "web_hello"]);
+    assert_eq!(names, ["basics", "billion_rows", "clib", "ecs", "fractal", "gc", "gpu", "hello", "license_server", "office_app", "parallel", "raytracing", "savegame", "self_updating_cli", "showcase", "systems", "todo", "triangle", "ui_demo", "ui_docs", "web_hello"]);
     for name in &names {
         let proj = resolve_project_with_cache(&examples.join(name), false, &cache_dir).unwrap();
         let art = build_project(&proj, false, false).unwrap_or_else(|e| panic!("{name}: {e}"));
@@ -189,7 +189,7 @@ fn every_example_is_a_vmm_project_that_builds() {
             assert!(art.exe_file.is_file(), "{name}: {}", art.exe_file.display());
         } else {
             let mut cmd = Command::new(&art.exe_file);
-            if name == "ecs" || name == "triangle" || name == "raytracing" || name == "ui_demo" || name == "ui_docs" {
+            if name == "ecs" || name == "triangle" || name == "raytracing" || name == "ui_demo" || name == "ui_docs" || name == "office_app" {
                 cmd.env("VEX_HEADLESS", "1");
             }
             let run = cmd.output().unwrap();
@@ -5576,6 +5576,26 @@ fn update_package_tests_pass() {
     let art = build_project(&proj, false, true).unwrap_or_else(|e| panic!("update tests: {e}"));
     let run = Command::new(&art.exe_file).output().unwrap();
     assert!(run.status.success(), "update tests: {}", String::from_utf8_lossy(&run.stdout));
+}
+
+#[test]
+fn license_package_tests_pass() {
+    use crate::vmm::{build_project, resolve_project_with_cache};
+    let dir = crate::driver::bundled_package_dir("license").expect("pkgs/license should be discovered");
+    let proj = resolve_project_with_cache(&dir, false, &scratch("license-pkg-cache")).unwrap();
+    let art = build_project(&proj, false, true).unwrap_or_else(|e| panic!("license tests: {e}"));
+    let run = Command::new(&art.exe_file).output().unwrap();
+    assert!(run.status.success(), "license tests: {}", String::from_utf8_lossy(&run.stdout));
+}
+
+#[test]
+fn app_package_tests_pass() {
+    use crate::vmm::{build_project, resolve_project_with_cache};
+    let dir = crate::driver::bundled_package_dir("app").expect("pkgs/app should be discovered");
+    let proj = resolve_project_with_cache(&dir, false, &scratch("app-pkg-cache")).unwrap();
+    let art = build_project(&proj, false, true).unwrap_or_else(|e| panic!("app tests: {e}"));
+    let run = Command::new(&art.exe_file).output().unwrap();
+    assert!(run.status.success(), "app tests: {}", String::from_utf8_lossy(&run.stdout));
 }
 
 /// Copies a vmm project (its manifest and `src/`) into `to`, so a test can edit and build it without

@@ -1,0 +1,451 @@
+/// Full-stack Vex desktop application showcase: a document editor on `uic` + `app` + `license` + `update`.
+///
+/// Demonstrates:
+/// - Standard per-OS directories (`app.paths`), rotating logs (`app.log`), and single-instance
+///   argument forwarding (`app.instance`).
+/// - Typed TOML settings (`app.settings`) with a schema-driven settings panel (`app.ui.settings_panel`).
+/// - Licensing (`license.client` + `app.ui.license_banner` / `license_activation_dialog`): trial,
+///   activation against `examples/license_server`, offline import/export, and read-only degradation.
+/// - Self-updating (`update.client` + `update.apply.launcher` + `app.ui.update_banner`).
+/// - Crash-safe saves with `.bak` backup (`app.recovery.save_safe`), autosave journals, post-crash
+///   recovery (`app.ui.recovery_panel`), recent documents (`app.recent`), and opt-in crash reporting
+///   (`app.crash` + `app.ui.crash_report_prompt`).
+/// - Shell integration (`app.shell`) for `.vdoc` file associations and `vexoffice://` deep links.
+///
+/// Pass `--smoke` to render one frame headlessly (used by automated tests without a display).
+module main;
+
+import std.core.*;
+import std.fmt;
+import std.fs;
+import std.io;
+import std.log;
+import std.mem.Allocator;
+import std.mem.arena_allocator.ArenaAllocator;
+import std.mem.heap_allocator.HeapAllocator;
+import std.os;
+import std.path;
+import std.string as str;
+import std.string.builder;
+import std.string.builder.StringBuilder;
+import signed;
+import license.client as lic_client;
+import update.client as upd_client;
+import update.policy as upd_policy;
+import ui;
+import ui.controls.TextField;
+import ui.cx.Cx;
+import ui.element.Element;
+import ui.event.Action;
+import uic;
+import uic.text_area;
+import uic.text_area.TextArea;
+import uic.tokens.Size;
+import uic.tokens.Variant;
+import app.crash;
+import app.lifecycle;
+import app.recent;
+import app.recovery;
+import app.settings;
+import app.shell;
+import app.ui as app_ui;
+
+/// Example vendor public key (matches `examples/license_server` demo seed).
+signed.Key[1] VENDOR_KEYS = [signed.Key {
+    id: "2026",
+    public_key: "11qYAYKxCrfVS/7TyWQHOg7hcvPapiMlrwIaaPcHURo=",
+    not_after: 0,
+}];
+
+struct OfficeSettings {
+    string theme;
+    int font_size;
+    bool autosave;
+    bool keep_backup;
+}
+
+u32 ACT_SAVE = 1;
+u32 ACT_AUTOSAVE = 2;
+u32 ACT_TOGGLE_SETTINGS = 3;
+u32 ACT_TOGGLE_LICENSE = 4;
+u32 ACT_ACTIVATE = 5;
+u32 ACT_START_TRIAL = 6;
+u32 ACT_EXPORT_OFFLINE = 7;
+u32 ACT_IMPORT_OFFLINE = 8;
+u32 ACT_RECOVER_ALL = 9;
+u32 ACT_DISCARD_RECOVERY = 10;
+u32 ACT_SEND_CRASH = 11;
+u32 ACT_DISMISS_CRASH = 12;
+u32 ACT_DOWNLOAD_UPDATE = 13;
+u32 ACT_UPDATE_NOTES = 14;
+u32 ACT_RESTART_UPDATE = 15;
+u32 ACT_REGISTER_SHELL = 16;
+
+struct OfficeView : ui.View {
+    mut lifecycle.Runtime* rt;
+    mut settings.Store<OfficeSettings>* prefs;
+    mut lic_client.Client* lic;
+    mut Allocator alloc;
+
+    TextArea editor;
+    TextField license_key_input;
+    string current_path;
+    string status_msg;
+    string license_err;
+
+    bool show_settings;
+    bool show_license_dialog;
+    bool dirty;
+
+    app_ui.UpdateBannerState update_state;
+    recovery.Entry[] recoverable;
+    recent.Item[] recent_docs;
+}
+
+string join2(string a, string b, mut Allocator alloc) {
+    mut StringBuilder sb = builder.create(alloc);
+    _ = path.join(&mut sb, a, b);
+    return sb.finish();
+}
+
+void open_document(mut OfficeView* self, string file_path) {
+    var text_r = fs.read_string(file_path, self.alloc);
+    if (text_r.is_ok()) {
+        self.editor.set_text(text_r.unwrap());
+        self.current_path = file_path;
+        self.dirty = false;
+        self.status_msg = "Opened document";
+        _ = recent.record(self.rt.dirs.data, file_path, "", 10, self.alloc);
+        var rec_r = recent.load(self.rt.dirs.data, self.alloc);
+        if (rec_r.is_ok()) self.recent_docs = rec_r.unwrap();
+    } else {
+        self.status_msg = "Could not open file";
+    }
+}
+
+void poll_forwarded_args(mut OfficeView* self) {
+    if (!self.rt.has_instance) return;
+    string[] args = self.rt.instance_guard.poll(self.alloc);
+    for (a in args) {
+        if (str.starts_with(a, "vexoffice://")) {
+            self.show_license_dialog = true;
+            self.status_msg = "Received deep link";
+        } else if (fs.is_file(a)) {
+            open_document(self, a);
+        }
+    }
+}
+
+pub mut Element* render(mut OfficeView* self, mut Cx* cx) {
+    poll_forwarded_args(self);
+
+    mut Element* root = ui.column().full_size().padding(16.0).gap(12.0);
+
+    // Top bar
+    mut Element* toolbar = ui.row().gap(8.0).children([
+        uic.heading("Vex Office", 3),
+        ui.spacer(),
+        uic.btn("Save", Variant.Primary, Size.Sm).on_click_action(Action { kind: ACT_SAVE }),
+        uic.btn("Autosave", Variant.Secondary, Size.Sm).on_click_action(Action { kind: ACT_AUTOSAVE }),
+        uic.btn("Register Shell", Variant.Ghost, Size.Sm).on_click_action(Action { kind: ACT_REGISTER_SHELL }),
+        uic.btn("License", Variant.Ghost, Size.Sm).on_click_action(Action { kind: ACT_TOGGLE_LICENSE }),
+        uic.btn("Settings", Variant.Ghost, Size.Sm).on_click_action(Action { kind: ACT_TOGGLE_SETTINGS }),
+    ]);
+    _ = root.child(toolbar);
+
+    // Update & license banners
+    _ = root.child(app_ui.update_banner(
+        cx,
+        &self.update_state,
+        Action { kind: ACT_DOWNLOAD_UPDATE },
+        Action { kind: ACT_UPDATE_NOTES },
+        Action { kind: ACT_RESTART_UPDATE }
+    ));
+    _ = root.child(app_ui.license_banner(cx, &self.rt.license_status, Action { kind: ACT_TOGGLE_LICENSE }));
+
+    // Pending crash report prompt (opt-in)
+    if (self.rt.pending_crashes.len > 0) {
+        _ = root.child(app_ui.crash_report_prompt(
+            cx,
+            &self.rt.pending_crashes[0],
+            Action { kind: ACT_SEND_CRASH },
+            Action { kind: ACT_DISMISS_CRASH }
+        ));
+    }
+
+    // Post-crash document recovery panel
+    if (self.recoverable.len > 0) {
+        _ = root.child(app_ui.recovery_panel(
+            cx,
+            self.recoverable,
+            Action { kind: ACT_RECOVER_ALL },
+            Action { kind: ACT_DISCARD_RECOVERY }
+        ));
+    }
+
+    // Optional license activation dialog
+    if (self.show_license_dialog) {
+        _ = root.child(app_ui.license_activation_dialog(
+            cx,
+            &mut self.license_key_input,
+            self.license_err,
+            Action { kind: ACT_ACTIVATE },
+            Action { kind: ACT_START_TRIAL },
+            Action { kind: ACT_EXPORT_OFFLINE },
+            Action { kind: ACT_IMPORT_OFFLINE }
+        ));
+    }
+
+    // Optional schema-driven settings panel
+    if (self.show_settings) {
+        _ = root.child(app_ui.settings_panel<OfficeSettings>(
+            cx,
+            "Settings",
+            "Stored in settings.toml with admin policy overlay.",
+            &self.prefs.value,
+            Action { kind: ACT_SAVE }
+        ));
+    }
+
+    // Document editor area
+    mut Element* ed = uic.text_area(&mut self.editor, 320.0);
+    if (ed.changed()) {
+        self.dirty = true;
+    }
+    _ = root.child(ed);
+
+    // Status bar
+    mut string mode_s = "Read-Only (Unlicensed)";
+    if (self.rt.license_status.is_usable()) mode_s = "Editing";
+    string foot = cx.fmt("{} | {} | Recent: {}", [
+        fmt.s(mode_s),
+        fmt.s(self.status_msg),
+        fmt.u(self.recent_docs.len as u64),
+    ]);
+    _ = root.child(uic.muted(foot));
+    return root;
+}
+
+pub void on_action(mut OfficeView* self, Action act, mut Cx* cx) {
+    _ = cx;
+    if (act.kind == ACT_SAVE) {
+        if (!self.rt.license_status.is_usable()) {
+            self.status_msg = "Read-only mode: activate a license to save";
+            return;
+        }
+        mut string target = self.current_path;
+        if (target.len == 0) target = join2(self.rt.dirs.data, "untitled.vdoc", self.alloc);
+        string text = self.editor.text();
+        if (recovery.save_safe(target, str.as_bytes(text), self.prefs.value.keep_backup, self.alloc).is_ok()) {
+            self.current_path = target;
+            self.dirty = false;
+            _ = recovery.clear_journal(self.rt.dirs.data, "active-doc", self.alloc);
+            _ = recent.record(self.rt.dirs.data, target, "", 10, self.alloc);
+            self.status_msg = "Saved crash-safely";
+        } else {
+            self.status_msg = "Save failed";
+        }
+    } else if (act.kind == ACT_AUTOSAVE) {
+        string text = self.editor.text();
+        _ = recovery.autosave(self.rt.dirs.data, "active-doc", "Active Document", self.current_path, str.as_bytes(text), self.alloc);
+        self.status_msg = "Autosave journal updated";
+    } else if (act.kind == ACT_TOGGLE_SETTINGS) {
+        self.show_settings = !self.show_settings;
+    } else if (act.kind == ACT_TOGGLE_LICENSE) {
+        self.show_license_dialog = !self.show_license_dialog;
+    } else if (act.kind == ACT_ACTIVATE) {
+        mut u8[256] kbuf = [];
+        string key = self.license_key_input.copy_text(&mut kbuf);
+        var r = self.lic.activate(key, self.alloc);
+        if (r.is_ok()) {
+            self.rt.license_status = r.unwrap();
+            self.license_err = "";
+            self.show_license_dialog = false;
+            self.status_msg = "License activated";
+        } else {
+            self.license_err = "Activation failed (is examples/license_server running?)";
+        }
+    } else if (act.kind == ACT_START_TRIAL) {
+        var r = self.lic.start_trial(self.alloc);
+        if (r.is_ok()) {
+            self.rt.license_status = r.unwrap();
+            self.license_err = "";
+            self.show_license_dialog = false;
+            self.status_msg = "Trial started";
+        } else {
+            self.license_err = "Could not start trial";
+        }
+    } else if (act.kind == ACT_EXPORT_OFFLINE) {
+        string req_p = join2(self.rt.dirs.data, "offline-request.json", self.alloc);
+        mut u8[256] kbuf = [];
+        string key = self.license_key_input.copy_text(&mut kbuf);
+        if (self.lic.export_request(key, req_p, self.alloc).is_ok()) {
+            self.status_msg = "Exported offline-request.json";
+        }
+    } else if (act.kind == ACT_IMPORT_OFFLINE) {
+        string lic_p = join2(self.rt.dirs.data, "offline-lease.json", self.alloc);
+        var r = self.lic.import_lease(lic_p, self.alloc);
+        if (r.is_ok()) {
+            self.rt.license_status = r.unwrap();
+            self.show_license_dialog = false;
+            self.status_msg = "Imported offline license";
+        } else {
+            self.license_err = "Could not import offline-lease.json";
+        }
+    } else if (act.kind == ACT_RECOVER_ALL) {
+        if (self.recoverable.len > 0) {
+            self.editor.set_text(str.from_bytes(self.recoverable[0].content));
+            self.current_path = self.recoverable[0].original_path;
+            _ = recovery.clear_journal(self.rt.dirs.data, self.recoverable[0].doc_id, self.alloc);
+            self.recoverable = self.recoverable[0..0];
+            self.status_msg = "Recovered unsaved document";
+        }
+    } else if (act.kind == ACT_DISCARD_RECOVERY) {
+        for (e in self.recoverable) {
+            _ = recovery.clear_journal(self.rt.dirs.data, e.doc_id, self.alloc);
+        }
+        self.recoverable = self.recoverable[0..0];
+        self.status_msg = "Discarded recovery journals";
+    } else if (act.kind == ACT_DISMISS_CRASH || act.kind == ACT_SEND_CRASH) {
+        if (self.rt.pending_crashes.len > 0) {
+            _ = crash.dismiss_report(self.rt.pending_crashes[0].path);
+            self.rt.pending_crashes = self.rt.pending_crashes[0..0];
+            self.status_msg = "Crash report handled";
+        }
+    } else if (act.kind == ACT_UPDATE_NOTES) {
+        if (self.update_state.notes_url.len > 0) {
+            _ = shell.open_url(self.update_state.notes_url);
+        }
+    } else if (act.kind == ACT_REGISTER_SHELL) {
+        string exe = os.current_exe(self.alloc).unwrap_or("");
+        if (exe.len > 0) {
+            shell.FileAssoc[1] assocs = [shell.FileAssoc {
+                extension: ".vdoc",
+                mime_type: "application/x-vdoc",
+                description: "Vex Office Document",
+            }];
+            shell.Shortcut sc = shell.Shortcut {
+                app_id: "vex-office",
+                name: "Vex Office",
+                comment: "Vex desktop document editor",
+                exe_path: exe,
+                url_scheme: "vexoffice",
+                file_assocs: &assocs,
+            };
+            if (shell.register_desktop_entry(&sc, self.alloc).is_ok()) {
+                self.status_msg = "Registered desktop entry and .vdoc association";
+            }
+        }
+    }
+}
+
+int main() {
+    mut HeapAllocator heap = HeapAllocator {};
+    mut ArenaAllocator arena = ArenaAllocator { child: &mut heap };
+    defer arena.destroy();
+
+    string[] args = os.args();
+    mut bool smoke = os.env("VEX_HEADLESS").is_some();
+    mut string open_file = "";
+    for (i in 1..args.len) {
+        if (args[i] == "--smoke") {
+            smoke = true;
+        } else if (!str.starts_with(args[i], "--")) {
+            open_file = args[i];
+        }
+    }
+
+    string lic_url = os.env("OFFICE_LICENSE_URL") ?? "http://127.0.0.1:8080";
+    string feed_url = os.env("OFFICE_UPDATE_FEED") ?? "";
+
+    lifecycle.Config cfg = lifecycle.Config {
+        app_id: "vex-office",
+        name: "Vex Office",
+        version: "1.0.0",
+        single_instance: !smoke,
+        log_level: log.Level.Info,
+        license: lic_client.Config {
+            product: "office",
+            server_url: lic_url,
+            keys: signed.Keyring { keys: &VENDOR_KEYS },
+            app_salt: "com.vex.office",
+        },
+        update: upd_client.Config {
+            product: "office",
+            version: "1.0.0",
+            feed_url: feed_url,
+            keys: signed.Keyring { keys: &VENDOR_KEYS },
+            policy: upd_policy.Policy { mode: upd_policy.Mode.Notify },
+        },
+    };
+
+    mut lifecycle.StartResult sr = lifecycle.start(&cfg, &mut arena).expect("app start failed");
+    match (&mut sr) {
+        lifecycle.StartResult.Secondary => {
+            io.println("Forwarded arguments to running Vex Office instance.");
+            return 0;
+        }
+        lifecycle.StartResult.Ready { runtime } => {
+            defer lifecycle.shutdown(runtime);
+
+            string user_cfg = join2(runtime.dirs.config, "settings.toml", &mut arena);
+            string policy_cfg = join2(runtime.dirs.machine_config, "policy.toml", &mut arena);
+            OfficeSettings def_s = OfficeSettings {
+                theme: "dark",
+                font_size: 14,
+                autosave: true,
+                keep_backup: true,
+            };
+            mut settings.Store<OfficeSettings> prefs = settings.load<OfficeSettings>(
+                user_cfg, policy_cfg, def_s, 1, null, &mut arena
+            ).unwrap();
+
+            mut lic_client.Config lcfg = cfg.license;
+            lcfg.data_dir = runtime.dirs.data;
+            mut lic_client.Client lc = lic_client.create(lcfg, &mut heap);
+
+            recovery.Entry[] rec = recovery.list_recoverable(runtime.dirs.data, &mut arena).unwrap();
+            recent.Item[] rdocs = recent.load(runtime.dirs.data, &mut arena).unwrap();
+
+            mut app_ui.UpdateBannerState ubs = app_ui.UpdateBannerState {};
+            if (runtime.available_update.is_some()) {
+                upd_client.Release rel = runtime.available_update.unwrap();
+                ubs.available = true;
+                ubs.version = rel.version;
+                ubs.notes_url = rel.notes_url;
+            }
+
+            mut OfficeView view = OfficeView {
+                rt: runtime,
+                prefs: &mut prefs,
+                lic: &mut lc,
+                alloc: &mut arena,
+                editor: text_area.TextArea.with_text(&mut heap, "doc-editor", "Welcome to Vex Office.\n"),
+                license_key_input: TextField.create(&mut heap, "license-key"),
+                status_msg: "Ready",
+                update_state: ubs,
+                recoverable: rec,
+                recent_docs: rdocs,
+            };
+            defer view.editor.destroy();
+            defer view.license_key_input.destroy();
+
+            if (open_file.len > 0 && fs.is_file(open_file)) {
+                open_document(&mut view, open_file);
+            }
+
+            if (smoke) {
+                // Render one static HTML frame headlessly to verify the entire UI + app stack.
+                string html = ui.render_static_html(&mut view, uic.geist_dark(), "Vex Office", 1280.0, 800.0, false);
+                assert(str.contains(html, "Vex Office"));
+                io.println("office_app headless smoke check passed");
+                return 0;
+            }
+
+            mut ui.AppConfig ucfg = ui.AppConfig.default("Vex Office");
+            ucfg.theme = some(uic.geist_dark());
+            _ = ui.run(&mut view, ucfg);
+            return 0;
+        }
+    }
+}

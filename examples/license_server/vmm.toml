@@ -1,0 +1,4 @@
+[package]
+name = "license_server"
+version = "0.1.0"
+vex_packages = ["web", "license"]

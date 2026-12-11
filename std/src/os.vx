@@ -187,3 +187,66 @@ pub bool is_terminal(StdStream stream) {
         StdStream.Stderr => return sys.vx_isatty(2);
     }
 }
+
+/// Returns a stable per-machine identifier from the operating system (`/etc/machine-id` or
+/// `/var/lib/dbus/machine-id` on Linux, `IOPlatformUUID` via `gethostuuid` on macOS, `MachineGuid`
+/// from the registry on Windows), allocated from `alloc`. Callers should hash it with an
+/// application-specific salt rather than sending the raw value over the network.
+///
+/// ```vex
+/// import std.mem;
+///
+/// var r = os.machine_id(ctx.allocator);
+/// if (r.is_ok()) {
+///     string id = r.unwrap();
+///     defer mem.free_slice(ctx.allocator, @slice(id.ptr as mut u8*, id.len));
+///     assert(id.len > 0);
+/// }
+/// ```
+pub Result<string, IoError> machine_id(mut Allocator alloc) {
+    mut u8[256] buf = [];
+    sys.vx_sys_set_errno(0);
+    i64 n = sys.vx_machine_id(&mut buf[0] as mut char*, buf.len);
+    if (n < 0) return err(io.last_os_error());
+    mut u8[] out = mem.alloc_slice<u8>(alloc, n as usize) catch return err(IoError.Other);
+    for (i in 0..(n as usize)) { out[i] = buf[i]; }
+    return ok(string.from_bytes(out));
+}
+
+/// Returns the machine's host name, allocated from `alloc`.
+///
+/// ```vex
+/// import std.mem;
+///
+/// string host = os.hostname(ctx.allocator).unwrap();
+/// defer mem.free_slice(ctx.allocator, @slice(host.ptr as mut u8*, host.len));
+/// assert(host.len > 0);
+/// ```
+pub Result<string, IoError> hostname(mut Allocator alloc) {
+    mut u8[256] buf = [];
+    sys.vx_sys_set_errno(0);
+    i64 n = sys.vx_hostname(&mut buf[0] as mut char*, buf.len);
+    if (n < 0) return err(io.last_os_error());
+    mut u8[] out = mem.alloc_slice<u8>(alloc, n as usize) catch return err(IoError.Other);
+    for (i in 0..(n as usize)) { out[i] = buf[i]; }
+    return ok(string.from_bytes(out));
+}
+
+/// Returns the current operating system user's login name, allocated from `alloc`.
+///
+/// ```vex
+/// import std.mem;
+///
+/// string user = os.user_name(ctx.allocator).unwrap();
+/// defer mem.free_slice(ctx.allocator, @slice(user.ptr as mut u8*, user.len));
+/// assert(user.len > 0);
+/// ```
+pub Result<string, IoError> user_name(mut Allocator alloc) {
+    mut u8[256] buf = [];
+    sys.vx_sys_set_errno(0);
+    i64 n = sys.vx_user_name(&mut buf[0] as mut char*, buf.len);
+    if (n < 0) return err(io.last_os_error());
+    mut u8[] out = mem.alloc_slice<u8>(alloc, n as usize) catch return err(IoError.Other);
+    for (i in 0..(n as usize)) { out[i] = buf[i]; }
+    return ok(string.from_bytes(out));
+}

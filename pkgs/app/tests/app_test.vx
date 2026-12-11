@@ -1,0 +1,277 @@
+module app_test;
+
+import std.core.*;
+import std.fmt;
+import std.fs;
+import std.log;
+import std.mem.Allocator;
+import std.mem.arena_allocator.ArenaAllocator;
+import std.mem.heap_allocator.HeapAllocator;
+import std.path;
+import std.string as str;
+import std.string.builder;
+import std.string.builder.StringBuilder;
+import std.time;
+import std.toml;
+import app.crash;
+import app.instance;
+import app.log as app_log;
+import app.paths;
+import app.recent;
+import app.recovery;
+import app.settings;
+import app.shell;
+
+string fresh_dir(string tag, mut Allocator alloc) {
+    mut StringBuilder nb = builder.create(alloc);
+    _ = fmt.write(&mut nb, "vex-app-test-{}-{}", [fmt.s(tag), fmt.i(time.unix_time().as_ns())]);
+    mut StringBuilder pb = builder.create(alloc);
+    _ = path.join(&mut pb, fs.temp_dir(), nb.finish());
+    string dir = pb.finish();
+    fs.make_dir_all(dir).unwrap();
+    return dir;
+}
+
+string join2(string a, string b, mut Allocator alloc) {
+    mut StringBuilder sb = builder.create(alloc);
+    _ = path.join(&mut sb, a, b);
+    return sb.finish();
+}
+
+test "paths resolve and portable mode" {
+    mut HeapAllocator heap = HeapAllocator {};
+    mut ArenaAllocator arena = ArenaAllocator { child: &mut heap };
+    defer arena.destroy();
+
+    paths.Paths p = paths.resolve("My App!", &mut arena).unwrap();
+    assert_eq(p.app_id, "My_App_");
+    assert(p.config.len > 0);
+    assert(p.data.len > 0);
+    assert(p.cache.len > 0);
+    assert(p.logs.len > 0);
+
+    string root = fresh_dir("portable", &mut arena);
+    paths.Paths pp = paths.resolve_portable("editor", root, &mut arena);
+    assert(pp.portable);
+    pp.ensure_all().unwrap();
+    assert(fs.is_dir(pp.config));
+    assert(fs.is_dir(pp.data));
+    assert(fs.is_dir(pp.logs));
+}
+
+struct EditorSettings {
+    string theme;
+    int font_size;
+    bool telemetry;
+}
+
+void migrate_v1_to_v2(u32 from_ver, toml.Value* raw, mut EditorSettings* out) {
+    if (from_ver < 2) {
+        Option<i64> legacy_size = raw.get("legacy_font").as_i64();
+        if (legacy_size.is_some()) {
+            out.font_size = legacy_size.unwrap() as int;
+        }
+    }
+}
+
+struct ChangeCounter {
+    int calls;
+    int last_size;
+}
+
+void on_settings_changed(EditorSettings* s, mut void* c) {
+    mut ChangeCounter* cc = c as mut ChangeCounter*;
+    cc.calls += 1;
+    cc.last_size = s.font_size;
+}
+
+test "settings defaults, atomic save, migration, policy overlay and hot reload" {
+    mut HeapAllocator heap = HeapAllocator {};
+    mut ArenaAllocator arena = ArenaAllocator { child: &mut heap };
+    defer arena.destroy();
+
+    string dir = fresh_dir("settings", &mut arena);
+    string user_p = join2(dir, "settings.toml", &mut arena);
+    string policy_p = join2(dir, "policy.toml", &mut arena);
+
+    // Write a v1 user file with legacy_font and telemetry = true
+    fs.write_file(user_p, str.as_bytes("schema_version = 1\ntheme = \"nord\"\nlegacy_font = 18\ntelemetry = true\n")).unwrap();
+    // Write a read-only admin policy forcing telemetry = false
+    fs.write_file(policy_p, str.as_bytes("telemetry = false\n")).unwrap();
+
+    EditorSettings def = EditorSettings { theme: "dark", font_size: 14, telemetry: true };
+    mut settings.Store<EditorSettings> st = settings.load<EditorSettings>(
+        user_p, policy_p, def, 2, migrate_v1_to_v2, &mut arena
+    ).unwrap();
+    assert_eq(st.value.theme, "nord");
+    assert_eq(st.value.font_size, 18);     // migrated from legacy_font
+    assert_eq(st.value.telemetry, false);  // admin policy overrode user file!
+
+    // Save v2 settings
+    st.value.font_size = 20;
+    st.save(&mut arena).unwrap();
+
+    // Register change callback and simulate external edit
+    mut ChangeCounter cc = ChangeCounter {};
+    st.on_change = on_settings_changed;
+    st.on_change_ctx = &mut cc as mut void*;
+    st.last_mtime_ns = 0; // force mtime difference regardless of filesystem timestamp granularity
+    fs.write_file(user_p, str.as_bytes("schema_version = 2\ntheme = \"light\"\nfont_size = 22\ntelemetry = true\n")).unwrap();
+
+    bool reloaded = st.reload_if_changed(&mut arena).unwrap();
+    assert(reloaded);
+    assert_eq(st.value.theme, "light");
+    assert_eq(st.value.font_size, 22);
+    assert_eq(st.value.telemetry, false); // policy still wins on reload
+    assert_eq(cc.calls, 1);
+    assert_eq(cc.last_size, 22);
+}
+
+test "single instance lock and IPC argument forwarding" {
+    mut HeapAllocator heap = HeapAllocator {};
+    mut ArenaAllocator arena = ArenaAllocator { child: &mut heap };
+    defer arena.destroy();
+
+    string dir = fresh_dir("instance", &mut arena);
+    string[1] init_args = ["initial.vdoc"];
+    mut instance.Role r1 = instance.acquire(dir, "test-inst", &init_args, &mut arena).unwrap();
+    match (&mut r1) {
+        instance.Role.Primary { guard } => {
+            defer guard.close();
+            // Second launch detects primary and forwards its arguments
+            string[2] fwd_args = ["/tmp/doc1.vdoc", "vexoffice://activate?key=ABC"];
+            instance.Role r2 = instance.acquire(dir, "test-inst", &fwd_args, &mut arena).unwrap();
+            match (r2) {
+                instance.Role.Secondary => {}
+                instance.Role.Primary => { panic("expected Secondary"); }
+            }
+            // Primary polls and receives the forwarded arguments
+            string[] got = guard.poll(&mut arena);
+            assert_eq(got.len, 2);
+            assert_eq(got[0], "/tmp/doc1.vdoc");
+            assert_eq(got[1], "vexoffice://activate?key=ABC");
+        }
+        instance.Role.Secondary => { panic("expected Primary"); }
+    }
+}
+
+test "rotating log sink rotates files and buffers recent lines" {
+    mut HeapAllocator heap = HeapAllocator {};
+    mut ArenaAllocator arena = ArenaAllocator { child: &mut heap };
+    defer arena.destroy();
+
+    string dir = fresh_dir("logs", &mut arena);
+    mut app_log.RotatingFileSink sink = app_log.open(dir, "office", 120, 2, &mut heap).unwrap();
+    defer sink.close();
+
+    sink.write(log.Level.Info, "boot", "first log line with enough bytes to fill");
+    sink.write(log.Level.Info, "boot", "second log line that triggers rotation easily");
+    sink.write(log.Level.Error, "boot", "third log line after rotation");
+
+    assert_eq(sink.recent_count(), 3);
+    string tail = sink.recent_text(&mut arena);
+    assert(str.contains(tail, "first log line"));
+    assert(str.contains(tail, "third log line"));
+    string log0 = join2(dir, "office.log", &mut arena);
+    string log1 = join2(dir, "office.log.1", &mut arena);
+    assert(fs.is_file(log0));
+    assert(fs.is_file(log1));
+}
+
+test "recovery autosave journals and crash-safe save with backup" {
+    mut HeapAllocator heap = HeapAllocator {};
+    mut ArenaAllocator arena = ArenaAllocator { child: &mut heap };
+    defer arena.destroy();
+
+    string dir = fresh_dir("recovery", &mut arena);
+    string doc_path = join2(dir, "report.vdoc", &mut arena);
+
+    recovery.save_safe(doc_path, str.as_bytes("v1 content"), true, &mut arena).unwrap();
+    recovery.save_safe(doc_path, str.as_bytes("v2 content"), true, &mut arena).unwrap();
+    string cur_text = fs.read_string(doc_path, &mut arena).unwrap();
+    string bak_path = join2(dir, "report.vdoc.bak", &mut arena);
+    string bak_text = fs.read_string(bak_path, &mut arena).unwrap();
+    assert_eq(cur_text, "v2 content");
+    assert_eq(bak_text, "v1 content");
+
+    recovery.autosave(dir, "doc-42", "report.vdoc", doc_path, str.as_bytes("unsaved v3"), &mut arena).unwrap();
+    recovery.Entry[] found = recovery.list_recoverable(dir, &mut arena).unwrap();
+    assert_eq(found.len, 1);
+    assert_eq(found[0].doc_id, "doc-42");
+    assert_eq(str.from_bytes(found[0].content), "unsaved v3");
+
+    recovery.clear_journal(dir, "doc-42", &mut arena).unwrap();
+    recovery.Entry[] after = recovery.list_recoverable(dir, &mut arena).unwrap();
+    assert_eq(after.len, 0);
+}
+
+test "crash report write, list and dismiss" {
+    mut HeapAllocator heap = HeapAllocator {};
+    mut ArenaAllocator arena = ArenaAllocator { child: &mut heap };
+    defer arena.destroy();
+
+    string dir = fresh_dir("crash", &mut arena);
+    string rep_path = crash.write_report(dir, "office", "1.0.0", "panic: oob", "last line\n", &mut arena).unwrap();
+    crash.Report[] pending = crash.pending_reports(dir, &mut arena).unwrap();
+    assert_eq(pending.len, 1);
+    assert(str.contains(pending[0].body, "panic: oob"));
+    assert(str.contains(pending[0].body, "last line"));
+
+    crash.dismiss_report(rep_path).unwrap();
+    crash.Report[] after = crash.pending_reports(dir, &mut arena).unwrap();
+    assert_eq(after.len, 0);
+}
+
+test "recent documents MRU deduplication and limit" {
+    mut HeapAllocator heap = HeapAllocator {};
+    mut ArenaAllocator arena = ArenaAllocator { child: &mut heap };
+    defer arena.destroy();
+
+    string dir = fresh_dir("recent", &mut arena);
+    recent.record(dir, "/docs/a.vdoc", "a.vdoc", 2, &mut arena).unwrap();
+    recent.record(dir, "/docs/b.vdoc", "b.vdoc", 2, &mut arena).unwrap();
+    recent.record(dir, "/docs/a.vdoc", "a.vdoc", 2, &mut arena).unwrap();
+    recent.Item[] items = recent.load(dir, &mut arena).unwrap();
+    assert_eq(items.len, 2);
+    assert_eq(items[0].path, "/docs/a.vdoc");
+    assert_eq(items[1].path, "/docs/b.vdoc");
+
+    recent.record(dir, "/docs/c.vdoc", "c.vdoc", 2, &mut arena).unwrap();
+    recent.Item[] capped = recent.load(dir, &mut arena).unwrap();
+    assert_eq(capped.len, 2);
+    assert_eq(capped[0].path, "/docs/c.vdoc");
+    assert_eq(capped[1].path, "/docs/a.vdoc");
+}
+
+test "shell integration templates for Linux, macOS and Windows" {
+    mut HeapAllocator heap = HeapAllocator {};
+    mut ArenaAllocator arena = ArenaAllocator { child: &mut heap };
+    defer arena.destroy();
+
+    shell.FileAssoc[1] assocs = [shell.FileAssoc {
+        extension: ".vdoc",
+        mime_type: "application/x-vdoc",
+        description: "Vex Document",
+    }];
+    shell.Shortcut sc = shell.Shortcut {
+        app_id: "vex-office",
+        name: "Vex Office",
+        exe_path: "/opt/vex-office/office_app",
+        url_scheme: "vexoffice",
+        file_assocs: &assocs,
+    };
+
+    string desktop = shell.render_desktop_entry(&sc, &mut arena);
+    assert(str.contains(desktop, "Name=Vex Office"));
+    assert(str.contains(desktop, "x-scheme-handler/vexoffice;"));
+
+    string plist = shell.render_info_plist(&sc, "com.vex.office", "1.0.0", &mut arena);
+    assert(str.contains(plist, "<string>com.vex.office</string>"));
+    assert(str.contains(plist, "<string>vdoc</string>"));
+    assert(str.contains(plist, "<string>vexoffice</string>"));
+
+    string reg = shell.render_windows_registry(&sc, "1.0.0", "vxlauncher.exe --uninstall", &mut arena);
+    assert(str.contains(reg, "Software\\Classes\\.vdoc"));
+    assert(str.contains(reg, "URL Protocol"));
+    assert(str.contains(reg, "CurrentVersion\\Uninstall\\vex-office"));
+}

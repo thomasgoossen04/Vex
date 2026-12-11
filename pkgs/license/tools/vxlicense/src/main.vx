@@ -1,0 +1,304 @@
+/// Vendor CLI for Vex software licensing: `keygen`, `issue`, `inspect`, and `verify`.
+///
+/// ```sh
+/// vxlicense keygen --id 2026 --key vendor.key --keyring keys.json
+/// vxlicense issue --key vendor.key --product editor --customer "Acme" --edition pro \
+///     --kind Perpetual --seats 5 --entitlements export.pdf,macros --out acme.lic.json
+/// vxlicense inspect acme.lic.json
+/// vxlicense verify acme.lic.json --keyring keys.json --product editor
+/// ```
+module main;
+
+import std.collections.list;
+import std.collections.list.List;
+import std.core.*;
+import std.crypto;
+import std.crypto.ed25519;
+import std.encoding.base64;
+import std.fmt;
+import std.fs;
+import std.io;
+import std.json;
+import std.mem.Allocator;
+import std.mem.arena_allocator.ArenaAllocator;
+import std.mem.heap_allocator.HeapAllocator;
+import std.os;
+import std.string as str;
+import std.string.builder;
+import std.string.builder.StringBuilder;
+import std.time;
+import std.uuid;
+import signed;
+import license;
+import license.token;
+
+/// Secret key file format written by `keygen` and read by `issue`.
+struct SecretKeyFile {
+    string id;
+    string secret_key;
+    string public_key;
+}
+
+void print_usage() {
+    io.eprintln("usage: vxlicense <command> [options]");
+    io.eprintln("commands:");
+    io.eprintln("  keygen  --id ID --key SECRET.key --keyring KEYS.json");
+    io.eprintln("  issue   --key SECRET.key --product PROD --out FILE.json");
+    io.eprintln("          [--customer NAME] [--edition ED] [--kind Perpetual|Site|Subscription|Trial|Floating]");
+    io.eprintln("          [--seats N] [--entitlements a,b] [--expires-days N] [--fingerprint FP] [--id LIC_ID]");
+    io.eprintln("  inspect FILE.json");
+    io.eprintln("  verify  FILE.json --keyring KEYS.json [--product PROD] [--fingerprint FP]");
+}
+
+Option<string> flag_value(string[] args, string flag) {
+    mut usize i = 0;
+    while (i + 1 < args.len) {
+        if (args[i] == flag) return some(args[i + 1]);
+        i += 1;
+    }
+    return none();
+}
+
+int cmd_keygen(string[] args, mut Allocator alloc) {
+    string key_id = flag_value(args, "--id") ?? "default";
+    string key_path = flag_value(args, "--key") ?? "";
+    string ring_path = flag_value(args, "--keyring") ?? "";
+    if (key_path.len == 0 || ring_path.len == 0) {
+        io.eprintln("keygen requires --key and --keyring");
+        return 2;
+    }
+
+    mut u8[32] seed = [];
+    if (crypto.fill_random(&mut seed).is_err()) {
+        io.eprintln("failed to read OS randomness");
+        return 1;
+    }
+    ed25519.KeyPair kp = ed25519.from_seed(seed);
+    string sec_b64 = base64.encode_alloc(alloc, &kp.secret, base64.Variant.Standard).unwrap();
+    string pub_b64 = base64.encode_alloc(alloc, &kp.public, base64.Variant.Standard).unwrap();
+
+    SecretKeyFile skf = SecretKeyFile { id: key_id, secret_key: sec_b64, public_key: pub_b64 };
+    mut StringBuilder skb = builder.create(alloc);
+    mut json.Writer skw = json.writer(&mut skb, 2);
+    skw.encode(&skf);
+    if (fs.write_file_atomic(key_path, str.as_bytes(skb.view())).is_err()) {
+        io.eprintln("failed to write secret key file");
+        return 1;
+    }
+    _ = fs.set_permissions(key_path, 0x180); // 0600
+
+    signed.Key[1] keys = [signed.Key { id: key_id, public_key: pub_b64, not_after: 0 }];
+    signed.Keyring ring = signed.Keyring { keys: &keys, threshold: 1 };
+    mut StringBuilder rb = builder.create(alloc);
+    mut json.Writer rw = json.writer(&mut rb, 2);
+    rw.encode(&ring);
+    if (fs.write_file_atomic(ring_path, str.as_bytes(rb.view())).is_err()) {
+        io.eprintln("failed to write keyring file");
+        return 1;
+    }
+    fmt.println("Generated key `{}` -> {} (keyring: {})", [fmt.s(key_id), fmt.s(key_path), fmt.s(ring_path)]);
+    return 0;
+}
+
+int cmd_issue(string[] args, mut Allocator alloc) {
+    string key_path = flag_value(args, "--key") ?? "";
+    string product = flag_value(args, "--product") ?? "";
+    string out_path = flag_value(args, "--out") ?? "";
+    if (key_path.len == 0 || product.len == 0 || out_path.len == 0) {
+        io.eprintln("issue requires --key, --product, and --out");
+        return 2;
+    }
+
+    string customer = flag_value(args, "--customer") ?? "";
+    string edition = flag_value(args, "--edition") ?? "standard";
+    string kind_str = flag_value(args, "--kind") ?? "Perpetual";
+    if (token.parse_kind(kind_str).is_none()) {
+        io.eprintln("invalid --kind (expected Perpetual, Site, Subscription, Trial, or Floating)");
+        return 2;
+    }
+    string seats_s = flag_value(args, "--seats") ?? "1";
+    u64 seats_u64 = str.parse_u64(seats_s, 10) catch {
+        io.eprintln("invalid --seats");
+        return 2;
+    };
+    string exp_s = flag_value(args, "--expires-days") ?? "0";
+    u64 exp_days = str.parse_u64(exp_s, 10) catch {
+        io.eprintln("invalid --expires-days");
+        return 2;
+    };
+    string fp = flag_value(args, "--fingerprint") ?? "";
+    string ents_csv = flag_value(args, "--entitlements") ?? "";
+
+    mut List<string> ents = list.create<string>(alloc);
+    if (ents_csv.len > 0) {
+        mut var it = str.split(ents_csv, ",");
+        while (true) {
+            Option<string> part = it.next();
+            if (part.is_none()) break;
+            string t = str.trim(part.unwrap());
+            if (t.len > 0) _ = ents.push(t);
+        }
+    }
+
+    string key_text = fs.read_string(key_path, alloc) catch {
+        io.eprintln("failed to read secret key file");
+        return 1;
+    };
+    json.Value kv = json.parse(alloc, key_text) catch {
+        io.eprintln("invalid secret key JSON");
+        return 1;
+    };
+    mut SecretKeyFile skf = SecretKeyFile {};
+    if (json.decode(&kv, &mut skf, alloc).is_err()) {
+        io.eprintln("malformed secret key file");
+        return 1;
+    }
+    mut u8[64] secret = [];
+    usize sec_len = base64.decode(skf.secret_key, &mut secret, base64.Variant.Standard) catch {
+        io.eprintln("invalid base64 secret key");
+        return 1;
+    };
+    if (sec_len != 64) {
+        io.eprintln("secret key must be 64 bytes");
+        return 1;
+    }
+
+    i64 now = time.unix_time().as_secs();
+    mut i64 expires = 0;
+    if (exp_days > 0) expires = now + (exp_days as i64) * 86400;
+
+    mut string lic_id = flag_value(args, "--id") ?? "";
+    if (lic_id.len == 0) {
+        uuid.Uuid u = uuid.v4().unwrap();
+        mut StringBuilder ub = builder.create(alloc);
+        _ = fmt.write(&mut ub, "{}", [fmt.any(&u)]);
+        lic_id = ub.finish();
+    }
+
+    token.License lic = token.License {
+        kind: token.KIND_LICENSE,
+        license_id: lic_id,
+        product: product,
+        customer: customer,
+        edition: edition,
+        license_kind: kind_str,
+        entitlements: ents.items(),
+        seats: seats_u64 as u32,
+        issued: now,
+        expires: expires,
+        updates_until: 0,
+        machine_fingerprint: fp,
+    };
+    string payload = lic.to_json(alloc) catch {
+        io.eprintln("failed to serialize license");
+        return 1;
+    };
+    signed.Envelope env = signed.sign(str.as_bytes(payload), secret, skf.id, alloc) catch {
+        io.eprintln("failed to sign license");
+        return 1;
+    };
+    string env_json = signed.to_json(&env, alloc) catch {
+        io.eprintln("failed to serialize envelope");
+        return 1;
+    };
+    if (fs.write_file_atomic(out_path, str.as_bytes(env_json)).is_err()) {
+        io.eprintln("failed to write output file");
+        return 1;
+    }
+    fmt.println("Issued {} license `{}` for product `{}` -> {}", [fmt.s(kind_str), fmt.s(lic_id), fmt.s(product), fmt.s(out_path)]);
+    return 0;
+}
+
+int cmd_inspect(string[] args, mut Allocator alloc) {
+    if (args.len < 1) {
+        io.eprintln("inspect requires a file path");
+        return 2;
+    }
+    string text = fs.read_string(args[0], alloc) catch {
+        io.eprintln("failed to read file");
+        return 1;
+    };
+    signed.Envelope env = signed.parse(text, alloc) catch (e) {
+        fmt.eprintln("not a valid signed envelope: {}", [fmt.s(signed.error_name(e))]);
+        return 1;
+    };
+    u8[] raw = base64.decode_alloc(alloc, env.payload, base64.Variant.Standard) catch {
+        io.eprintln("invalid base64 payload");
+        return 1;
+    };
+    string payload = str.from_bytes(raw);
+    fmt.println("Signatures: {}", [fmt.u(env.signatures.len as u64)]);
+    for (s in env.signatures) {
+        fmt.println("  key_id: {}", [fmt.s(s.key_id)]);
+    }
+    fmt.println("Payload:\n{}", [fmt.s(payload)]);
+    return 0;
+}
+
+int cmd_verify(string[] args, mut Allocator alloc) {
+    if (args.len < 1) {
+        io.eprintln("verify requires a file path");
+        return 2;
+    }
+    string file_path = args[0];
+    string ring_path = flag_value(args, "--keyring") ?? "";
+    if (ring_path.len == 0) {
+        io.eprintln("verify requires --keyring");
+        return 2;
+    }
+    string product = flag_value(args, "--product") ?? "";
+    string fp = flag_value(args, "--fingerprint") ?? "";
+
+    string ring_text = fs.read_string(ring_path, alloc) catch {
+        io.eprintln("failed to read keyring");
+        return 1;
+    };
+    signed.Keyring ring = signed.parse_keyring(ring_text, alloc) catch (e) {
+        fmt.eprintln("invalid keyring: {}", [fmt.s(signed.error_name(e))]);
+        return 1;
+    };
+    string doc_text = fs.read_string(file_path, alloc) catch {
+        io.eprintln("failed to read license file");
+        return 1;
+    };
+    i64 now = time.unix_time().as_secs();
+
+    var lic_r = token.verify_license(doc_text, &ring, product, now, alloc);
+    if (lic_r.is_ok()) {
+        token.License lic = lic_r.unwrap();
+        if (fp.len > 0 && lic.machine_fingerprint.len > 0 && lic.machine_fingerprint != fp) {
+            io.eprintln("verification failed: WrongMachine");
+            return 1;
+        }
+        fmt.println("OK: License `{}` ({}, {}, {} seats)", [fmt.s(lic.license_id), fmt.s(lic.product), fmt.s(lic.license_kind), fmt.u(lic.seats as u64)]);
+        return 0;
+    }
+    var lease_r = token.verify_lease(doc_text, &ring, product, fp, now, alloc);
+    if (lease_r.is_ok()) {
+        token.Lease lease = lease_r.unwrap();
+        fmt.println("OK: Lease `{}` ({}, {}, valid_until={})", [fmt.s(lease.license_id), fmt.s(lease.product), fmt.s(lease.edition), fmt.i(lease.valid_until)]);
+        return 0;
+    }
+    fmt.eprintln("verification failed: {}", [fmt.s(license.describe(lic_r.unwrap_err()))]);
+    return 1;
+}
+
+int main() {
+    string[] args = os.args();
+    if (args.len < 2) {
+        print_usage();
+        return 2;
+    }
+    mut HeapAllocator heap = HeapAllocator {};
+    mut ArenaAllocator arena = ArenaAllocator { child: &mut heap };
+    defer arena.destroy();
+
+    string cmd = args[1];
+    string[] rest = args[2..args.len];
+    if (cmd == "keygen") return cmd_keygen(rest, &mut arena);
+    if (cmd == "issue") return cmd_issue(rest, &mut arena);
+    if (cmd == "inspect") return cmd_inspect(rest, &mut arena);
+    if (cmd == "verify") return cmd_verify(rest, &mut arena);
+    print_usage();
+    return 2;
+}
