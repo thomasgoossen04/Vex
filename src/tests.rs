@@ -5539,6 +5539,49 @@ fn runtime_libs_are_bundled_next_to_executables() {
 }
 
 #[test]
+fn pre_build_hooks_run_per_os_and_skip_when_outputs_exist() {
+    use crate::vmm::{Manifest, build_project, new_project, resolve_project_with_cache};
+
+    if crate::driver::std_package_dir().is_none() {
+        return;
+    }
+    let ws = scratch("pre-build-hooks");
+    let _ = std::fs::remove_dir_all(&ws);
+    let app = ws.join("app");
+    new_project(&app, false).unwrap();
+
+    let os = std::env::consts::OS;
+    let script_rel = if cfg!(windows) { "scripts/gen.bat" } else { "scripts/gen.sh" };
+    std::fs::create_dir_all(app.join("scripts")).unwrap();
+    if cfg!(windows) {
+        std::fs::write(app.join(script_rel), "@echo off\r\necho ran> generated.txt\r\n").unwrap();
+    } else {
+        std::fs::write(app.join(script_rel), "#!/usr/bin/env bash\necho ran > generated.txt\n").unwrap();
+    }
+
+    let manifest_path = app.join("vmm.toml");
+    let mut text = std::fs::read_to_string(&manifest_path).unwrap();
+    text.push_str(&format!(
+        "\n[[pre_build]]\nname = \"gen\"\nos = [\"{os}\"]\nscript = \"{script_rel}\"\noutputs = [\"generated.txt\"]\n\n\
+         [[pre_build]]\nname = \"other-os\"\nos = \"not-this-os\"\nscript = \"scripts/missing.sh\"\n"
+    ));
+    std::fs::write(&manifest_path, &text).unwrap();
+
+    let m = Manifest::load(&manifest_path).unwrap();
+    assert_eq!(m.pre_build.len(), 2);
+
+    let cache_dir = ws.join("cache");
+    let proj = resolve_project_with_cache(&app, false, &cache_dir).unwrap();
+    build_project(&proj, false, false).unwrap();
+    assert!(app.join("generated.txt").exists());
+
+    // Subsequent build skips hook because `outputs` already exist.
+    std::fs::write(app.join("generated.txt"), b"cached").unwrap();
+    build_project(&proj, false, false).unwrap();
+    assert_eq!(std::fs::read(app.join("generated.txt")).unwrap(), b"cached");
+}
+
+#[test]
 fn ecs_package_tests_pass() {
     use crate::vmm::{build_project, resolve_project_with_cache};
     let dir = crate::driver::bundled_package_dir("ecs").expect("pkgs/ecs should be discovered");

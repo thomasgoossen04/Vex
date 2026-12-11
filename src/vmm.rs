@@ -35,6 +35,9 @@ pub struct Manifest {
     /// `[[runtime_libs]]`: shared libraries the program loads at runtime, copied next to built executables.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub runtime_libs: Vec<RuntimeLib>,
+    /// `[[pre_build]]`: cross-platform scripts/commands executed before compilation.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pre_build: Vec<PreBuildHook>,
     /// `[release]`: release build settings (only the root package's apply).
     #[serde(default, skip_serializing_if = "ReleaseConfig::is_empty")]
     pub release: ReleaseConfig,
@@ -143,6 +146,49 @@ pub struct RuntimeLib {
     /// Fail the build when the library is not found (default: skip it, noted with `--verbose`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub required: bool,
+}
+
+/// Matches either a single OS string (`os = "windows"`) or a list (`os = ["linux", "macos"]`).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(untagged)]
+pub enum OsFilter {
+    One(String),
+    Many(Vec<String>),
+}
+
+impl OsFilter {
+    pub fn matches(&self, host_os: &str) -> bool {
+        match self {
+            OsFilter::One(s) => s.eq_ignore_ascii_case(host_os),
+            OsFilter::Many(v) => v.iter().any(|s| s.eq_ignore_ascii_case(host_os)),
+        }
+    }
+}
+
+/// One `[[pre_build]]` entry: a cross-platform script or command executed before compilation.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PreBuildHook {
+    /// Optional human-readable label printed in build output.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// Host OS filter: `"linux"`, `"macos"`, `"windows"`, or a list like `["linux", "macos"]`; all OSes when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub os: Option<OsFilter>,
+    /// Path to a script relative to the declaring manifest (`.sh`, `.py`, `.ps1`, `.bat`, `.cmd`, or executable).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub script: Option<String>,
+    /// Explicit command argv (alternative to `script`), e.g. `["python3", "scripts/gen.py"]`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub command: Vec<String>,
+    /// Extra arguments appended to `script` or `command`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub args: Vec<String>,
+    /// Optional working directory relative to the declaring manifest (defaults to the manifest directory).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    /// Optional output file paths (relative to the manifest). When non-empty and all exist, the hook is skipped.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub outputs: Vec<String>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -260,6 +306,8 @@ pub struct ResolvedProject {
     pub module_kinds: Vec<(String, PathBuf)>,
     /// `[[runtime_libs]]` of the package, its dependencies and bundled packages: `(lib, manifest dir, package)`.
     pub runtime_libs: Vec<(RuntimeLib, PathBuf, String)>,
+    /// `[[pre_build]]` hooks of the package, its dependencies and bundled packages: `(hook, manifest dir, package)`.
+    pub pre_build: Vec<(PreBuildHook, PathBuf, String)>,
     /// What release builds optimize for: the root manifest's `[release] optimize`, overridden by `--optimize`.
     pub optimize: Optimize,
     /// CLI progress/timing reporter (default: silent no-op).
@@ -610,6 +658,7 @@ fn write_scaffold(dir: &Path, pkg_name: &str, is_lib: bool) -> Result<(), String
         module_kinds: BTreeMap::new(),
         features: BTreeMap::new(),
         runtime_libs: Vec::new(),
+        pre_build: Vec::new(),
         release: ReleaseConfig::default(),
         compute: ComputeConfig::default(),
     };
@@ -819,6 +868,7 @@ impl DepResolver<'_> {
                     features: BTreeMap::new(),
                     compute: ComputeConfig::default(),
                     runtime_libs: Vec::new(),
+                    pre_build: Vec::new(),
                     release: ReleaseConfig::default(),
                 }
             };
@@ -882,6 +932,7 @@ fn resolve_project_inner(project_root: &Path, force_update: bool, cache_base: &P
     let mut feature_defs = manifest.features.clone();
     let mut merged_cpp = MergedCppConfig { std: "c++20".to_string(), ..Default::default() };
     let mut runtime_libs: Vec<(RuntimeLib, PathBuf, String)> = Vec::new();
+    let mut pre_build: Vec<(PreBuildHook, PathBuf, String)> = Vec::new();
 
     for dep_name in &resolver.topo_order {
         let node = &resolver.nodes[dep_name];
@@ -901,6 +952,9 @@ fn resolve_project_inner(project_root: &Path, force_update: bool, cache_base: &P
         package_roots.insert(dep_name.clone(), src_dir);
         for lib in &node.manifest.runtime_libs {
             runtime_libs.push((lib.clone(), node.root.clone(), dep_name.clone()));
+        }
+        for hook in &node.manifest.pre_build {
+            pre_build.push((hook.clone(), node.root.clone(), dep_name.clone()));
         }
         merge_c_config(&mut merged_c, &node.manifest.c, &node.root)?;
         merge_cpp_config(&mut merged_cpp, &node.manifest.cpp, &node.root)?;
@@ -951,6 +1005,9 @@ fn resolve_project_inner(project_root: &Path, force_update: bool, cache_base: &P
             for lib in &pkg_manifest.runtime_libs {
                 runtime_libs.push((lib.clone(), pkg_dir.clone(), pkg_name.clone()));
             }
+            for hook in &pkg_manifest.pre_build {
+                pre_build.push((hook.clone(), pkg_dir.clone(), pkg_name.clone()));
+            }
             for (kname, spec) in &pkg_manifest.module_kinds {
                 if let Some(p) = &spec.path {
                     module_kinds.push((kname.clone(), pkg_dir.join(p)));
@@ -962,6 +1019,9 @@ fn resolve_project_inner(project_root: &Path, force_update: bool, cache_base: &P
     merge_cpp_config(&mut merged_cpp, &manifest.cpp, project_root)?;
     for lib in &manifest.runtime_libs {
         runtime_libs.push((lib.clone(), project_root.to_path_buf(), manifest.package.name.clone()));
+    }
+    for hook in &manifest.pre_build {
+        pre_build.push((hook.clone(), project_root.to_path_buf(), manifest.package.name.clone()));
     }
 
     let mut lock_packages: Vec<LockedPackage> = resolver
@@ -1022,6 +1082,7 @@ fn resolve_project_inner(project_root: &Path, force_update: bool, cache_base: &P
         defines,
         module_kinds,
         runtime_libs,
+        pre_build,
         progress: progress.clone(),
     };
     select_features(&mut proj, &[], false)?;
@@ -1406,12 +1467,121 @@ pub fn build_project(proj: &ResolvedProject, release: bool, test_mode: bool) -> 
     let _lock = BuildLock::acquire(&proj.root)?;
     let tc = project_toolchain(proj)?;
     let proj = &ResolvedProject { toolchain: Some(tc.clone()), ..proj.clone() };
+    run_pre_build_hooks(proj, &tc, release)?;
     if !test_mode && is_library(proj) {
         return build_library(proj, &tc, release);
     }
     let artifact = build_executable(proj, &tc, release, test_mode)?;
     bundle_runtime_libs(proj, &tc, &artifact.exe_file)?;
     Ok(artifact)
+}
+
+/// Runs all applicable `[[pre_build]]` hooks in dependency-then-root order before compilation.
+fn run_pre_build_hooks(proj: &ResolvedProject, tc: &Toolchain, release: bool) -> Result<(), String> {
+    if proj.pre_build.is_empty() {
+        return Ok(());
+    }
+    let host_os = std::env::consts::OS;
+    let (target_arch, target_os) = tc.target_arch_os();
+    let profile = if release { "release" } else { "debug" };
+
+    for (hook, base, pkg) in &proj.pre_build {
+        if let Some(os_filter) = &hook.os
+            && !os_filter.matches(host_os)
+        {
+            continue;
+        }
+        if !hook.outputs.is_empty() && hook.outputs.iter().all(|o| base.join(o).exists()) {
+            continue;
+        }
+
+        let label = hook
+            .name
+            .as_deref()
+            .or(hook.script.as_deref())
+            .or_else(|| hook.command.first().map(String::as_str))
+            .unwrap_or("pre_build");
+
+        let mut cmd = if let Some(script) = &hook.script {
+            let script_path = if Path::new(script).is_absolute() {
+                PathBuf::from(script)
+            } else {
+                base.join(script)
+            };
+            if !script_path.exists() {
+                return Err(format!(
+                    "pre_build script `{}` (package `{pkg}`) not found at `{}`",
+                    script,
+                    script_path.display()
+                ));
+            }
+            let ext = script_path
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let mut c = match ext.as_str() {
+                "sh" => {
+                    let mut c = Command::new("bash");
+                    c.arg(&script_path);
+                    c
+                }
+                "py" => {
+                    let py = if cfg!(windows) { "python" } else { "python3" };
+                    let mut c = Command::new(py);
+                    c.arg(&script_path);
+                    c
+                }
+                "ps1" => {
+                    let ps = if cfg!(windows) { "powershell" } else { "pwsh" };
+                    let mut c = Command::new(ps);
+                    c.args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"]);
+                    c.arg(&script_path);
+                    c
+                }
+                "bat" | "cmd" => {
+                    let mut c = Command::new("cmd");
+                    c.arg("/C").arg(&script_path);
+                    c
+                }
+                _ => Command::new(&script_path),
+            };
+            c.args(&hook.args);
+            c
+        } else if !hook.command.is_empty() {
+            let mut c = Command::new(&hook.command[0]);
+            c.args(&hook.command[1..]);
+            c.args(&hook.args);
+            c
+        } else {
+            return Err(format!(
+                "pre_build hook `{label}` (package `{pkg}`) must set either `script` or `command`"
+            ));
+        };
+
+        let work_dir = match &hook.cwd {
+            Some(d) => base.join(d),
+            None => base.clone(),
+        };
+        cmd.current_dir(&work_dir)
+            .env("VMM_PROJECT_ROOT", &proj.root)
+            .env("VMM_MANIFEST_DIR", base)
+            .env("VMM_PROFILE", profile)
+            .env("VMM_TARGET_OS", target_os)
+            .env("VMM_TARGET_ARCH", target_arch);
+
+        eprintln!("    Pre-build `{label}` (package `{pkg}`)...");
+        let status = cmd
+            .status()
+            .map_err(|e| format!("failed to start pre_build `{label}` (package `{pkg}`): {e}"))?;
+        if !status.success() {
+            return Err(format!(
+                "pre_build `{label}` (package `{pkg}`) failed with exit status {}",
+                status
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Directory named by one `[[runtime_libs]]` `search` entry, or `None` when it uses an unset env var.

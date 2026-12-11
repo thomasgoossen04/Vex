@@ -698,7 +698,20 @@ static inline int vx_tls_flush(vx_tls_conn* conn, void* io_ctx) {
 static inline void vx_tls_close(vx_tls_conn* conn, void* io_ctx) {
     if (conn == nullptr) return;
     conn->io_ctx = io_ctx;
-    (void)br_sslio_close(&conn->io);
+    /* Send our TLS close_notify alert without blocking indefinitely for the peer's close_notify
+       (RFC 5246 §7.2.1 permits closing immediately after sending close_notify; servers like CDNs
+       and HTTP redirects often keep the TCP socket open until read timeout). */
+    br_ssl_engine_close(conn->io.engine);
+    for (int i = 0; i < 8; i++) {
+        unsigned st = br_ssl_engine_current_state(conn->io.engine);
+        if ((st & BR_SSL_SENDREC) == 0) break;
+        size_t len = 0;
+        unsigned char* buf = br_ssl_engine_sendrec_buf(conn->io.engine, &len);
+        if (buf == nullptr || len == 0) break;
+        int wlen = conn->io.low_write(conn->io.write_context, buf, len);
+        if (wlen <= 0) break;
+        br_ssl_engine_sendrec_ack(conn->io.engine, (size_t)wlen);
+    }
     vx_tls_free(conn);
 }
 
