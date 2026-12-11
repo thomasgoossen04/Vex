@@ -572,7 +572,16 @@ pub mut Element* text_input(mut TextField* field) {
         if (prev.is_some()) {
             f32 local_x = c.mouse_pos.x - (prev.unwrap().x + pad_x);
             usize idx = font.hit_text_index(field.buf.view(), font_size, local_x);
-            if (just_pressed) {
+            if (c.click_count >= 2 && field.allow_select) {
+                // Double click selects the word, triple click the whole (single-line) field; dragging keeps it.
+                if (just_pressed) {
+                    mut usize lo = 0;
+                    mut usize hi = field.buf.len();
+                    if (c.click_count == 2) { font.word_bounds(field.buf.view(), idx, &mut lo, &mut hi); }
+                    field.selection_anchor = lo;
+                    field.cursor = hi;
+                }
+            } else if (just_pressed) {
                 field.cursor = idx;
                 if (!c.mouse_mods.shift || !field.allow_select) {
                     field.selection_anchor = idx;

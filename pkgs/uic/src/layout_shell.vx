@@ -43,10 +43,13 @@ pub mut Element* app_shell(
     }
     frame = frame.child(right_col);
 
+    // Same tree shape with or without an overlay: the web backend morphs the DOM by child position, so wrapping
+    // `frame` only while an overlay is open would rebuild the whole page (and tween the overlay from a sibling).
+    mut Element* root = cx.column().full_size().child(frame);
     if (mut Element* ov = overlay) {
-        return cx.column().full_size().children([frame, ov]);
+        root = root.child(ov);
     }
-    return frame;
+    return root;
 }
 
 /// Ratio-configured 2-pane split view (`vertical == false` is left/right, `true` is top/bottom).

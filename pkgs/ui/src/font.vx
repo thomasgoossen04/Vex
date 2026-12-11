@@ -144,6 +144,34 @@ pub usize hit_text_index(string text, f32 font_size, f32 local_x) {
     return text.len;
 }
 
+/// Character class for double-click word selection: 0 = word (ASCII letters, digits, `_` and any non-ASCII
+/// byte), 1 = space or tab, 2 = other punctuation.
+u8 word_class(u8 b) {
+    if ((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b >= 0x80) { return 0; }
+    if (b == ' ' || b == '\t') { return 1; }
+    return 2;
+}
+
+/// Byte range `[*lo, *hi)` a double-click at caret offset `idx` selects in `text`: the word, run of spaces, or
+/// single punctuation character under the pointer. A caret just after a word selects that word. Stops at newlines.
+pub void word_bounds(string text, usize idx, mut usize* lo, mut usize* hi) {
+    *lo = min(idx, text.len);
+    *hi = *lo;
+    if (text.len == 0) { return; }
+    mut usize at = *lo;
+    if (at == text.len || (at > 0 && word_class(text[at - 1]) == 0 && word_class(text[at]) != 0)) { at -= 1; }
+    if (text[at] == '\n') { return; }
+    u8 cls = word_class(text[at]);
+    mut usize a = at;
+    mut usize b = at + 1;
+    if (cls != 2) {
+        while (a > 0 && text[a - 1] != '\n' && word_class(text[a - 1]) == cls) { a -= 1; }
+        while (b < text.len && text[b] != '\n' && word_class(text[b]) == cls) { b += 1; }
+    }
+    *lo = a;
+    *hi = b;
+}
+
 /// Fill an RGBA8 buffer (`ATLAS_WIDTH * ATLAS_HEIGHT * 4` bytes) with the baked Inter atlas.
 pub void build_atlas_rgba8(mut u8[] out) {
     vf.vx_font_atlas* a = ensure_atlas();

@@ -389,7 +389,7 @@ pub string handle_ssr_event(
     layout.compute(root, width, height, frame_cx.theme.default_text());
     dl.clear(width, height, 1.0, frame_cx.theme.background);
     frame_cx.paint_tree(root, dl);
-    return web.build_html_fragment(ctx.allocator, root);
+    return web.build_html_fragment(ctx.allocator, root, &frame_cx.theme);
 }
 
 @if(target.arch != "wasm32") {
@@ -531,7 +531,7 @@ void wasm_on_init(f32 w, f32 h) {
         layout.compute(root, st.width, st.height, st.frame_cx.theme.default_text());
         st.dl.clear(st.width, st.height, 1.0, st.frame_cx.theme.background);
         st.frame_cx.paint_tree(root, &mut st.dl);
-        string frag = web.build_html_fragment(ctx.allocator, root);
+        string frag = web.build_html_fragment(ctx.allocator, root, &st.frame_cx.theme);
         wasm_bridge.vx_wasm_set_result(frag.ptr, frag.len);
         mem.free_slice(ctx.allocator, @slice(frag.ptr as mut u8*, frag.len));
     }

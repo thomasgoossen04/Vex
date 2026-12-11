@@ -13,6 +13,7 @@ import std.mem.Allocator;
 import std.string;
 import std.string.builder;
 import std.string.builder.StringBuilder;
+import std.time;
 import ui.clipboard;
 import ui.color.Color;
 import ui.draw.DrawList;
@@ -136,6 +137,11 @@ pub struct Cx {
     pub ElementId right_clicked_id;
     pub ElementId focused_id;
     pub CursorIcon active_cursor;
+    /// Consecutive left presses at about the same spot (1 = single, 2 = double, 3 = triple click) for the
+    /// current press. Desktop selection uses it: a double click selects a word, a triple click the line.
+    pub u32 click_count;
+    i64 last_click_ns;
+    Point last_click_pos;
 
     // Multi-label text selection state (active when dragging/selecting non-TextField text)
     pub ElementId text_sel_anchor_id;
@@ -492,6 +498,62 @@ Option<usize> nearest_text_entry(Cx* self, f32 x, f32 y) {
     return best;
 }
 
+/// Max gap between presses of a double / triple click, and how far the pointer may move between them.
+i64 MULTI_CLICK_NS = 500000000;
+f32 MULTI_CLICK_SLOP = 4.0;
+
+/// Update `click_count` for a left press at `(x, y)`: it grows (up to 3) while presses follow each other quickly
+/// at about the same spot, and restarts at 1 otherwise.
+void count_click(mut Cx* self, f32 x, f32 y) {
+    i64 now = time.now().ns;
+    f32 dx = x - self.last_click_pos.x;
+    f32 dy = y - self.last_click_pos.y;
+    bool near = dx * dx + dy * dy <= MULTI_CLICK_SLOP * MULTI_CLICK_SLOP;
+    if (self.click_count > 0 && near && now - self.last_click_ns <= MULTI_CLICK_NS) {
+        self.click_count = min(self.click_count + 1, 3 as u32);
+    } else {
+        self.click_count = 1;
+    }
+    self.last_click_ns = now;
+    self.last_click_pos = Point.new(x, y);
+}
+
+/// Select the line under text hit entry `at`: it and the labels that continue it on the same visual row (adjacent
+/// in text order, vertically centered within its rect, at most about one em apart), so a triple click selects a
+/// whole line even when it is split into several labels (e.g. syntax-highlighted code).
+void select_text_row(mut Cx* self, usize at) {
+    HitEntry[] entries = self.hit_entries.items();
+    mut usize first = at;
+    mut usize last = at;
+    mut usize i = at;
+    while (i > 0) {
+        i -= 1;
+        if (!entries[i].is_text) { continue; }
+        if (!continues_row(entries[i], entries[first])) { break; }
+        first = i;
+    }
+    for (j in (at + 1)..entries.len) {
+        if (!entries[j].is_text) { continue; }
+        if (!continues_row(entries[last], entries[j])) { break; }
+        last = j;
+    }
+    ElementId first_id = entries[first].id;
+    ElementId last_id = entries[last].id;
+    usize last_len = entries[last].text_len;
+    self.text_sel_anchor_id = first_id;
+    self.text_sel_anchor_off = 0;
+    self.text_sel_focus_id = last_id;
+    self.text_sel_focus_off = last_len;
+}
+
+/// Whether label `next` continues the line of label `prev`: same visual row, starting right after it.
+bool continues_row(HitEntry prev, HitEntry next) {
+    f32 cy = next.rect.y + next.rect.height * 0.5;
+    if ((cy < prev.rect.y) || (cy > prev.rect.y + prev.rect.height)) { return false; }
+    f32 gap = next.rect.x - prev.rect.right();
+    return gap >= -1.0 && gap <= math.max_f(prev.text_size, next.text_size);
+}
+
 /// Look up the normalized `(lo_ord, lo_off, hi_ord, hi_off)` of the current multi-label selection.
 void resolve_selection_span(Cx* self, mut isize* lo_ord, mut usize* lo_off, mut isize* hi_ord, mut usize* hi_off) {
     *lo_ord = -1;
@@ -568,6 +630,7 @@ pub void process_events(mut Cx* self, UiEvent[] events) {
                 Option<usize> hit = hit_test(self, self.mouse_pos);
                 if (button == MouseButton.Left) {
                     self.mouse_left_down = true;
+                    count_click(self, x, y);
                     if (hit.is_some()) {
                         HitEntry e = self.hit_entries.items()[hit.unwrap()];
                         self.pressed_id = e.id;
@@ -585,6 +648,18 @@ pub void process_events(mut Cx* self, UiEvent[] events) {
                                 self.text_sel_anchor_off = idx;
                             }
                             self.text_dragging = true;
+                            if (self.click_count == 2) {
+                                mut usize lo = 0;
+                                mut usize hi = 0;
+                                font.word_bounds(txt, idx, &mut lo, &mut hi);
+                                self.text_sel_anchor_id = eid;
+                                self.text_sel_anchor_off = lo;
+                                self.text_sel_focus_off = hi;
+                                self.text_dragging = false;
+                            } else if (self.click_count >= 3) {
+                                select_text_row(self, hit.unwrap());
+                                self.text_dragging = false;
+                            }
                             self.focused_id = 0 as ElementId;
                         } else {
                             self.clear_text_selection();

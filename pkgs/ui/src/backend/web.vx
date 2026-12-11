@@ -568,6 +568,7 @@ pub string build_html_document_with_wasm(
     _ = doc.append(";border:1px solid ");
     append_css_color(&mut doc, theme.danger);
     _ = doc.append(";box-shadow:0 6px 24px rgba(0,0,0,.35);animation:vx-in 160ms ease-out;}\n");
+    append_theme_scheme_css(&mut doc, theme);
     _ = doc.append("::selection{background:");
     append_css_color(&mut doc, theme.selection_background);
     _ = doc.append(";}\n");
@@ -643,10 +644,14 @@ pub string build_html_document_with_wasm(
     _ = doc.append("window.__vxTextEdits = new WeakMap(); window.__vxComposing = new WeakSet();\n");
     _ = doc.append("window.__vxMount = (function(){\n");
     _ = doc.append("  let first = true;\n");
+    _ = doc.append("  const abs = n => (n.getAttribute('style') || '').includes('position:absolute');\n");
     _ = doc.append("  function sync(a, b){\n");
     _ = doc.append("    if(a.nodeType !== b.nodeType || a.nodeName !== b.nodeName || a.nodeName === 'CANVAS'){ a.replaceWith(b); return; }\n");
     _ = doc.append("    if(a.nodeType !== 1){ if(a.nodeValue !== b.nodeValue) a.nodeValue = b.nodeValue; return; }\n");
     _ = doc.append("    if(a.nodeName === 'TEXTAREA' && a.dataset.vxId !== b.dataset.vxId){ a.replaceWith(b); return; }\n");
+    // A node that turns absolute (or stops being absolute) is a different element (e.g. an overlay landing where a
+    // divider was): morphing it would tween its geometry from the old element's, so swap it in and fade it instead.
+    _ = doc.append("    if(abs(a) !== abs(b)){ b.classList.add('vx-in'); a.replaceWith(b); return; }\n");
     _ = doc.append("    for(const at of Array.from(a.attributes)){ if(!b.hasAttribute(at.name)) a.removeAttribute(at.name); }\n");
     _ = doc.append("    for(const at of Array.from(b.attributes)){ if(a.getAttribute(at.name) !== at.value) a.setAttribute(at.name, at.value); }\n");
     _ = doc.append("    if(a.nodeName === 'TEXTAREA'){ if(!window.__vxTextEdits.has(a) && !window.__vxComposing.has(a) && a.value !== b.value) a.value = b.value; return; }\n");
@@ -881,8 +886,22 @@ pub string build_html_document(
     return build_html_document_with_wasm(alloc, root, theme, title, interactive_ssr, "", "");
 }
 
-/// Render only the inner `#vx-root` HTML fragment + `<style>` block (returned by `POST /_ui/event` in SSR mode).
-pub string build_html_fragment(mut Allocator alloc, Element* root) {
+/// Append the page's `color-scheme` and scrollbar colors for `theme`.
+///
+/// Chromium paints a light scrollbar track unless the page declares its color scheme, so declare it and match the
+/// desktop backend's scrollbar (a `border_strong` thumb over no track) in every browser. Each fragment repeats this
+/// rule, so switching themes at runtime recolors the scrollbars.
+void append_theme_scheme_css(mut StringBuilder* sb, Theme* theme) {
+    _ = sb.append("html{color-scheme:");
+    if (theme.dark) { _ = sb.append("dark"); } else { _ = sb.append("light"); }
+    _ = sb.append(";scrollbar-color:");
+    append_css_color(sb, theme.border_strong);
+    _ = sb.append(" transparent;}\n");
+}
+
+/// Render only the inner `#vx-root` HTML fragment + `<style>` block (returned by `POST /_ui/event` in SSR mode
+/// and by each WASM frame), including the color-scheme rule for `theme`.
+pub string build_html_fragment(mut Allocator alloc, Element* root, Theme* theme) {
     mut StringBuilder css = builder.create(alloc);
     defer css.destroy();
     mut StringBuilder body = builder.create(alloc);
@@ -891,11 +910,10 @@ pub string build_html_fragment(mut Allocator alloc, Element* root) {
     emit_element_html(root, true, &mut seq, &mut css, &mut body);
 
     mut StringBuilder out = builder.create(alloc);
-    if (css.len() > 0) {
-        _ = out.append("<style>");
-        _ = out.append(css.view());
-        _ = out.append("</style>");
-    }
+    _ = out.append("<style>");
+    append_theme_scheme_css(&mut out, theme);
+    _ = out.append(css.view());
+    _ = out.append("</style>");
     _ = out.append(body.view());
     return out.finish();
 }

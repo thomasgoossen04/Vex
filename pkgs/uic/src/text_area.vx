@@ -325,12 +325,28 @@ pub mut Element* render(mut TextArea* area, f32 height) {
     mut f32 scroll = c.get_state(scroll_id, 0.0);
 
     bool pressed = (c.just_pressed_id as u64) == (area.id as u64);
-    if (el.is_focused && (pressed || el.is_pressed)) {
+    // A double click selects the word, a triple click the line (up to its newlines); dragging after either keeps it.
+    bool multi = c.click_count >= 2;
+    if (el.is_focused && (pressed || (el.is_pressed && !multi))) {
         f32 y = math.max_f(0.0, c.mouse_pos.y - rect.y - pad + scroll);
         usize row = math.min_f(y / line_height, (lines.len() - 1) as f32) as usize;
         area.cursor = hit_column(area.buffer.view(), lines.items()[row], size, c.mouse_pos.x - rect.x - pad);
+        if (pressed && multi) {
+            string text = area.buffer.view();
+            mut usize lo = area.cursor;
+            mut usize hi = area.cursor;
+            if (c.click_count == 2) {
+                font.word_bounds(text, area.cursor, &mut lo, &mut hi);
+            } else {
+                while (lo > 0 && text[lo - 1] != '\n') { lo -= 1; }
+                while (hi < text.len && text[hi] != '\n') { hi += 1; }
+            }
+            area.anchor = lo;
+            area.cursor = hi;
+        } else if (pressed && !c.mouse_mods.shift) {
+            area.anchor = area.cursor;
+        }
         area.wrap_end = at_wrap(lines.items(), row, area.cursor);
-        if (pressed && !c.mouse_mods.shift) { area.anchor = area.cursor; }
         area.preferred_x = none();
     }
     if (el.is_focused) {

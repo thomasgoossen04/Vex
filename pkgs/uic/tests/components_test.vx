@@ -10,6 +10,8 @@ import ui;
 import ui.backend.software.SoftwareSurface;
 import ui.backend.web;
 import ui.color.Color;
+import ui.font;
+import ui.clipboard;
 import ui.controls.TextField;
 import ui.cx.Cx;
 import ui.draw.DrawList;
@@ -402,6 +404,45 @@ test "text area inserts line breaks and deletes complete UTF-8 characters on des
     assert(!area.changed(), "navigation leaves the text unchanged");
 }
 
+/// Run one desktop frame of a lone text area: process `events`, render, lay out and paint (for the hit table).
+void text_area_frame(mut Cx* cx, mut TextArea* notes, mut DrawList* dl, UiEvent[] events) {
+    cx.process_events(events);
+    cx.begin_frame(320.0, 200.0, 1.0, 1.0 / 60.0);
+    with ctx.active_cx = cx;
+    mut Element* area = uic.text_area(notes, 100.0);
+    layout.compute(area, 320.0, 200.0, cx.theme.default_text());
+    dl.clear(320.0, 200.0, 1.0, cx.theme.background);
+    cx.paint_tree(area, dl);
+}
+
+test "text area selects a word on double click and the line on triple click" {
+    clipboard.set_os_enabled(false);
+    clipboard.set_text("");
+    mut Cx cx = Cx.create(ctx.allocator, uic.geist_dark());
+    defer cx.destroy();
+    mut DrawList dl = DrawList.create(ctx.allocator);
+    defer dl.destroy();
+    mut TextArea notes = TextArea.with_text(ctx.allocator, "notes", "one two\nthree four five");
+    defer notes.destroy();
+    mut Arena a = Arena.create(16384);
+    defer a.destroy();
+    text_area_frame(&mut cx, &mut notes, &mut dl, [UiEvent.MouseMove { x: 0.0, y: 0.0 }]);
+
+    f32 size = cx.theme.text_size;
+    f32 x = 10.0 + font.measure_text("three fo", size).width;
+    f32 y = 10.0 + font.measure_text("", size).height * 1.5;
+    UiEvent down = UiEvent.MouseDown { button: MouseButton.Left, x: x, y: y, mods: Modifiers {} };
+    UiEvent up = UiEvent.MouseUp { button: MouseButton.Left, x: x, y: y, mods: Modifiers {} };
+    UiEvent copy = UiEvent.KeyDown { key: Key.C, mods: Modifiers { ctrl: true }, repeat: false };
+    text_area_frame(&mut cx, &mut notes, &mut dl, [down, up]);
+    text_area_frame(&mut cx, &mut notes, &mut dl, [down, up, copy]);
+    string word = clipboard.get_text(&mut a);
+    assert(word == "four", "double click selects the word");
+    text_area_frame(&mut cx, &mut notes, &mut dl, [down, up, copy]);
+    string line = clipboard.get_text(&mut a);
+    assert(line == "three four five", "triple click selects the line without its newline");
+}
+
 test "text area round trips browser edits and escapes HTML" {
     mut Cx cx = Cx.create(ctx.allocator, uic.geist_dark());
     defer cx.destroy();
@@ -417,7 +458,7 @@ test "text area round trips browser edits and escapes HTML" {
     layout.compute(area, 320.0, 200.0, cx.theme.default_text());
     draw.clear(320.0, 200.0, 1.0, cx.theme.background);
     cx.paint_tree(area, &mut draw);
-    string html = web.build_html_fragment(ctx.allocator, area);
+    string html = web.build_html_fragment(ctx.allocator, area, &cx.theme);
     assert(string.contains(html, "<textarea "), "browser-native control");
     assert(string.contains(html, ">\n\n&lt;/textarea&gt;</textarea>"), "escaped content retains leading newline");
 

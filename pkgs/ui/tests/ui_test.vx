@@ -24,6 +24,8 @@ import ui.draw.DrawCmd;
 import ui.draw.DrawList;
 import ui.element.Element;
 import ui.event.*;
+import ui.font;
+import ui.geom.Rect;
 import ui.hot_reload.HotReloader;
 import ui.layout;
 import ui.shader.UiFragment;
@@ -523,6 +525,101 @@ test "dragging across multiple labels selects all spanned lines and uses custom 
         }
     }
     assert_eq(sel_quads, 3);
+}
+
+struct MultiClickView : ui.View {
+    TextField field;
+}
+
+mut Element* render(mut MultiClickView* self, mut Cx* cx) {
+    _ = cx;
+    return ui.column().full_size().padding(10).gap(10).children([
+        ui.row().children([
+            ui.label("alpha beta").id("mc-a").height(30),
+            ui.label(" gamma").id("mc-b").height(30),
+        ]),
+        ui.label("Other line").id("mc-c").height(30),
+        ui.text_input(&mut self.field).width(300),
+    ]);
+}
+
+void on_action(mut MultiClickView* self, Action act, mut Cx* cx) {
+    _ = self;
+    _ = act;
+    _ = cx;
+}
+
+void click_at(mut NullBackend* be, f32 x, f32 y) {
+    be.push_event(UiEvent.MouseDown { button: MouseButton.Left, x: x, y: y, mods: Modifiers {} });
+    be.push_event(UiEvent.MouseUp { button: MouseButton.Left, x: x, y: y, mods: Modifiers {} });
+}
+
+test "word_bounds picks the word, space run or punctuation under the caret" {
+    mut usize lo = 0;
+    mut usize hi = 0;
+    font.word_bounds("let foo_1 = bar;", 5, &mut lo, &mut hi);
+    assert(lo == 4 && hi == 9, "inside a word");
+    font.word_bounds("let foo_1 = bar;", 9, &mut lo, &mut hi);
+    assert(lo == 4 && hi == 9, "caret right after a word selects it");
+    font.word_bounds("let foo_1 = bar;", 10, &mut lo, &mut hi);
+    assert(lo == 10 && hi == 11, "punctuation selects one character");
+    font.word_bounds("a   b", 2, &mut lo, &mut hi);
+    assert(lo == 1 && hi == 4, "space run");
+    font.word_bounds("one\ntwo", 5, &mut lo, &mut hi);
+    assert(lo == 4 && hi == 7, "stops at newlines");
+    font.word_bounds("", 0, &mut lo, &mut hi);
+    assert(lo == 0 && hi == 0, "empty text");
+}
+
+test "double click selects a word and triple click the line in labels and text fields" {
+    clipboard.set_os_enabled(false);
+    clipboard.set_text("");
+
+    mut MultiClickView view = MultiClickView { field: TextField.with_text(ctx.allocator, "mc-tf", "hello big world") };
+    defer view.field.destroy();
+    mut NullBackend be = NullBackend.create(ctx.allocator, 400, 300);
+    defer be.destroy();
+    mut Cx cx = Cx.create(ctx.allocator, Theme.dark());
+    defer cx.destroy();
+    mut DrawList dl = DrawList.create(ctx.allocator);
+    defer dl.destroy();
+    mut Arena a = Arena.create(16384);
+    defer a.destroy();
+    ui.step_frame(&mut view, &mut cx, &mut be, &mut dl).unwrap();
+
+    // Double click inside "alpha" (labels start at x = 10, first row at y = 10..40)
+    click_at(&mut be, 14.0, 20.0);
+    click_at(&mut be, 14.0, 20.0);
+    be.push_event(UiEvent.KeyDown { key: Key.C, mods: Modifiers { ctrl: true }, repeat: false });
+    ui.step_frame(&mut view, &mut cx, &mut be, &mut dl).unwrap();
+    assert_eq(cx.click_count, 2 as u32);
+    string word = clipboard.get_text(&mut a);
+    assert(word == "alpha", "double click selects the word");
+
+    // A third click selects the whole row (both labels) but not the next line
+    click_at(&mut be, 14.0, 20.0);
+    be.push_event(UiEvent.KeyDown { key: Key.C, mods: Modifiers { ctrl: true }, repeat: false });
+    ui.step_frame(&mut view, &mut cx, &mut be, &mut dl).unwrap();
+    string line = clipboard.get_text(&mut a);
+    assert(line == "alpha beta\n gamma", "triple click selects the line");
+
+    // A click elsewhere starts over as a single click
+    click_at(&mut be, 14.0, 60.0);
+    ui.step_frame(&mut view, &mut cx, &mut be, &mut dl).unwrap();
+    assert_eq(cx.click_count, 1 as u32);
+    assert(!cx.has_text_selection(), "single click collapses the selection");
+
+    // Text field: double click selects "big", triple click everything
+    Rect r = cx.rect_of(view.field.id).unwrap();
+    f32 x = r.x + 10.0 + font.measure_text("hello b", cx.theme.text_size).width;
+    f32 y = r.y + r.height * 0.5;
+    click_at(&mut be, x, y);
+    click_at(&mut be, x, y);
+    ui.step_frame(&mut view, &mut cx, &mut be, &mut dl).unwrap();
+    assert(view.field.selection_anchor == 6 && view.field.cursor == 9, "double click selects the word in a text field");
+    click_at(&mut be, x, y);
+    ui.step_frame(&mut view, &mut cx, &mut be, &mut dl).unwrap();
+    assert(view.field.selection_anchor == 0 && view.field.cursor == 15, "triple click selects the whole field");
 }
 
 test "hot reload error overlay renders compiler diagnostics and dismisses cleanly" {
