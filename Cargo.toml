@@ -1,6 +1,6 @@
 [package]
 name = "vex"
-version = "0.2.10"
+version = "0.2.11"
 edition = "2024"
 default-run = "vex"
 description = "Compiler, package manager (vmm) and toolchain manager (vexup) for the Vex systems/game language"
