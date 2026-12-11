@@ -1,6 +1,6 @@
 # Escape summaries (src/analyzer/summary.rs, src/analyzer.rs)
 
-Decided 2026-12-10 (memory-safety plan, layer 2): close the "callee stores a pointer parameter somewhere
+Decided 2026-12-10: close the "callee stores a pointer parameter somewhere
 long-lived" hole without lifetime annotations, by inferring one summary per function and checking call sites
 against it. Read `analyzer-model.md` first.
 
@@ -71,5 +71,17 @@ loop. Before this, the last write in walk order won.
 
 - Depth 1 only: a pointer read through a parameter (`h.p`) is not tracked as that parameter's value, so
   `G = h.p` with `h` pointing at a struct holding a stack pointer is not caught.
-- No `@escapes` / `@noescape` attribute yet: a body change of a `pub` function can change its summary and
-  break callers in other packages.
+- Inference is the default, so an unpinned `pub` function's summary still follows its body.
+- Possible follow-ups: `@noescape` on interface methods, checked against every implementation with the error
+  at the implementation (then pin `fmt`, `log`, `io`, `mem.destroy` / `free_slice`, see std-conventions.md);
+  a cheaper call-graph build (~3 ms of the analyzer's ~10.5 ms on `ui_docs`).
+
+## Pins (`@noescape` / `@escapes`, 2026-12-11)
+
+Function attributes (no parameter-attribute syntax), validated in `binder/reflect.rs` (`check_escape_pin`):
+string arguments name parameters, none means every parameter (`AstPool::pinned_param_names`). The analyzer
+applies them in `Analyzer::apply_pins` right after a body is walked, before the summary is stored: a
+`@noescape` parameter whose inferred `escapes` is set is E0590 at the first hop of its `Why` (in a recursive
+SCC only the final, reported round counts); an `@escapes` parameter gets `escapes = Why::at(attr span,
+"declared `@escapes`")`, so call-site errors point at the attribute. Only `escapes` can be pinned; `flows`
+and `returned` stay inferred.

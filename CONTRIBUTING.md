@@ -13,6 +13,7 @@ cargo build                  # vex, vmm and vexup in target/debug/
 cargo clippy --all-targets   # keep warning-free
 cargo test                   # unit and end-to-end compiler tests
 ./test.sh                    # everything: the above plus the std test suite (zig, clang, static, cross-compiles)
+                             # and the doc tests of std and pkgs/
 ./test.sh --quick            # build, clippy and the compiler tests only
 ```
 

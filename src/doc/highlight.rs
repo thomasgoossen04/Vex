@@ -15,7 +15,7 @@ pub struct Seg {
 }
 
 /// Identifiers that act as keywords without being reserved by the lexer.
-const CONTEXTUAL_KEYWORDS: &[&str] = &["interface", "attribute", "context", "parallel", "scope", "spawn", "reduce", "ctx", "clib", "gc"];
+const CONTEXTUAL_KEYWORDS: &[&str] = &["interface", "attribute", "context", "parallel", "scope", "spawn", "reduce", "ctx", "clib", "gc", "safe"];
 
 /// Built-in type names.
 const PRIMITIVES: &[&str] = &[

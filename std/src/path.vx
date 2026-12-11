@@ -49,6 +49,7 @@ string trim_trailing_seps(string p) {
 }
 
 /// Returns the final component of `p` (after the last separator), or `""` if `p` is empty or root.
+@noescape("p")
 pub string file_name(string p) {
     if (p.len == 0) return "";
     string trimmed = trim_trailing_seps(p);
@@ -65,6 +66,7 @@ pub string file_name(string p) {
 
 /// Returns the file extension of `p` without the leading dot (e.g. `"png"` for `"a/b.png"`), or `""` if none.
 /// Leading dots on dotfiles (e.g. `".gitignore"`) do not count as extensions.
+@noescape("p")
 pub string extension(string p) {
     string name = file_name(p);
     if (name.len <= 1) return "";
@@ -79,6 +81,7 @@ pub string extension(string p) {
 }
 
 /// Returns the file name without its final `.ext` extension (e.g. `"hero"` for `"a/hero.png"`).
+@noescape("p")
 pub string stem(string p) {
     string name = file_name(p);
     if (name.len <= 1) return name;
@@ -93,6 +96,7 @@ pub string stem(string p) {
 }
 
 /// Returns the parent directory of `p`, or `Option.None` if `p` is empty, a single relative component, or a root.
+@noescape("p")
 pub Option<string> parent(string p) {
     if (p.len == 0) return none();
     string trimmed = trim_trailing_seps(p);
@@ -117,6 +121,7 @@ pub Option<string> parent(string p) {
 }
 
 /// Returns `true` if `p` is an absolute path (`/...` on POSIX; drive letter `C:\...` or UNC `\\...` or `/...` on Windows).
+@noescape("p")
 pub bool is_absolute(string p) {
     if (p.len == 0) return false;
     if (is_sep(p[0])) return true;
@@ -138,6 +143,7 @@ pub struct PathIter {
 }
 
 /// Returns an iterator over the components of `p` (skipping redundant separators and empty segments).
+@noescape("p")
 pub PathIter components(string p) {
     return PathIter { path: p, pos: 0 };
 }
@@ -161,6 +167,7 @@ pub Option<string> next(mut PathIter* self) {
 /// If `b` is absolute, `out` receives `b` alone. The result is a view of `out`: keep it in a local and
 /// don't use it after changing `out`.
 @view
+@noescape("a", "b")
 pub Result<string, AllocError> join(mut StringBuilder* out, string a, string b) {
     out.clear();
     if (is_absolute(b) || a.len == 0) {
@@ -182,6 +189,7 @@ pub Result<string, AllocError> join(mut StringBuilder* out, string a, string b) 
 /// Lexically normalizes `p` into `out` (clearing `out` first), resolving `.`, `..`, and duplicate separators
 /// iteratively without touching the filesystem. Returns `out.view()`.
 @view
+@noescape("p")
 pub Result<string, AllocError> normalize(mut StringBuilder* out, string p) {
     out.clear();
     if (p.len == 0) {

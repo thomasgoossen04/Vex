@@ -92,6 +92,7 @@ topic.
 | E0384 | assignment to immutable variable/global |
 | E0515 | returning a pointer to stack memory |
 | E0589 | local used (or freed again) after a `@consumes` call such as `mem.destroy` freed it |
+| E0590 | a `@noescape` parameter is stored somewhere long-lived |
 | E0591 | use of arena-allocated value after `arena.reset()` / `destroy()` |
 | E0594 | mutation through a read-only pointer / immutable string / read-only slice |
 | E0595 | `@borrow` / `@view` result stored, returned, or used after mutating its owner; `match` payload binding used after its union was overwritten |

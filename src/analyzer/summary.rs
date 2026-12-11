@@ -70,6 +70,17 @@ pub struct Summaries {
     impls_by_name: HashMap<String, Vec<FuncId>>,
 }
 
+/// Indexes of the parameters of function decl `d` pinned by attribute `attr` (`noescape` or `escapes`),
+/// with the attribute's span.
+pub fn pinned_params(ast: &AstPool, d: DeclId, attr: &str) -> Option<(Span, Vec<usize>)> {
+    let decl = ast.decl(d);
+    let DeclKind::Func { params, .. } = &decl.kind else { return None };
+    let u = decl.attrs.iter().find(|u| u.path.len() == 1 && u.path[0].name == attr)?;
+    let names = ast.pinned_param_names(u, params.iter().map(|p| p.binding.name.name.as_str()));
+    let idx = params.iter().enumerate().filter(|(_, p)| names.contains(&p.binding.name.name)).map(|(i, _)| i).collect();
+    Some((u.span, idx))
+}
+
 /// Whether two summaries of one function state the same facts.
 pub fn same(a: &[ParamSummary], b: &[ParamSummary]) -> bool {
     a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.same(y))

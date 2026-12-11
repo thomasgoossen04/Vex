@@ -5,8 +5,8 @@
 /// import std.crypto.aead;
 /// import std.string;
 ///
-/// u8[32] key = [1, 2, 3, 4];
-/// u8[12] nonce = [5, 6, 7];
+/// u8[32] key = [];      // use a random key (`crypto.fill_random`)
+/// u8[12] nonce = [];
 /// u8[] msg = string.as_bytes("hello");
 /// mut u8[5] ct = [];
 /// mut u8[16] tag = [];

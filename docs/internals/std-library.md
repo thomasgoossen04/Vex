@@ -66,6 +66,13 @@
 - `std.fs`: `File : io.Reader, io.Writer` (`open`, `close`, `seek`, `tell`, `size`, `flush`), whole-file `read_all`, `read_string`, `write_file`, `append_file`, `metadata`, `exists`, `is_file`, `is_dir`, `make_dir`, `make_dir_all`, `remove_dir`, `remove`, `rename`, `open_dir`, `list_dir`, `cwd`, `set_cwd`, `temp_dir`.
 - `std.os`: `args` (from `vx_argc`/`vx_argv`), `env`, `set_env`, `unset_env`, `exit`, `OS`, `ARCH`, `cpu_count`, `home_dir`.
 - `std.gc`: conservative mark-and-sweep heap (`std/src/vx_gc.h`): `new<T>`, `new_slice<T>`, `alloc_bytes`, `collect`, `set_enabled`, `stats`. Under `VEX_GC` (set by the `gc` module kind) `HeapAllocator` allocates from it and `free` is a no-op.
+- Checked heap (added 2026-12-11): under the opt-in define `VEX_CHECKED_HEAP` (and not `VEX_GC`)
+  `HeapAllocator` uses `std/src/vx_checked_heap.h`: a 16-byte header (magic + size) before each block, `0xCD` fill
+  on alloc, and `free` checks the header (double free / foreign pointer / wrong size panic in Vex), fills `0xDE`
+  and never calls `free`. Stateless C (no globals), so it needs no locking and works in split builds. Opt-in, not
+  tied to `build.debug`, because it never reuses memory. Its first run found that `StringBuilder.finish()`
+  handed out a prefix of a larger buffer that callers then freed with the string's length; `finish` now shrinks
+  the buffer (`realloc_slice`) first.
 - `std.emit`: API for module kind emitters (`KindInfo`, `SubsetPolicy`, `ModuleIR`, `EmitCtx`, `ModuleEmitter`, `run`) and the protocol reader/writer. `std.clib`: `attribute c_name`.
 - `std.thread`: `Thread` (`spawn(alloc, fn(mut void*) -> void, mut void*)`, `join`, `detach`), `yield_now`, `current_id`, `sleep`; threads start with the default ctx.
 - `std.sync`: `Lock`, `CondVar`, `RwLock<T>` (`@view` read/write pointers), `WaitGroup`, bounded MPMC `Channel<T>`

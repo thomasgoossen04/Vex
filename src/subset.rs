@@ -21,6 +21,11 @@ struct Checker<'a> {
     inactive: &'a [Span],
     seen: HashSet<(Span, &'static str)>,
     diags: Vec<Diagnostic>,
+    /// Type expressions declaring a local variable (`local_arenas_only` allows `Arena` there).
+    local_tys: HashSet<crate::ast::TypeExprId>,
+    /// `Arena`-typed expressions `local_arenas_only` allows: a local arena as the receiver of its own
+    /// methods, and a local assigned a fresh `Arena.create(n)`.
+    arena_ok: HashSet<ExprId>,
 }
 
 /// Checks module `m` (of kind `kind`) against `policy`. `inactive` are the `@if`-excluded regions.
@@ -28,7 +33,7 @@ pub fn check(ast: &AstPool, sema: &Sema, m: ModuleId, kind: &str, policy: &Subse
     let module = ast.module(m);
     let kind_span = module.kind.as_ref().map(|k| k.span).unwrap_or_default();
     let Some(file) = module.path.first().map(|i| i.span.file_id) else { return };
-    let mut c = Checker { ast, sema, policy, kind, inactive, seen: HashSet::new(), diags: Vec::new() };
+    let mut c = Checker { ast, sema, policy, kind, inactive, seen: HashSet::new(), diags: Vec::new(), local_tys: HashSet::new(), arena_ok: HashSet::new() };
 
     if policy.single_threaded_program && sema.uses_threads {
         diags.push(
@@ -39,8 +44,9 @@ pub fn check(ast: &AstPool, sema: &Sema, m: ModuleId, kind: &str, policy: &Subse
 
     for &d in &module.decls {
         match &ast.decl(d).kind {
-            DeclKind::CImport { header_span, .. } if !policy.allow_c_import => c.deny(*header_span, "c_import", "`@c_import`"),
-            DeclKind::CppImport { header_span, .. } if !policy.allow_c_import => c.deny(*header_span, "c_import", "`@cpp_import`"),
+            // With `allow_plain_c` the import itself is fine: each use of a C item is checked instead.
+            DeclKind::CImport { header_span, .. } if !policy.allow_c_import && !policy.allow_plain_c => c.deny(*header_span, "c_import", "`@c_import`"),
+            DeclKind::CppImport { header_span, .. } if !policy.allow_c_import && !policy.allow_plain_c => c.deny(*header_span, "c_import", "`@cpp_import`"),
             DeclKind::Context { span, .. } if !policy.allow_ctx || !policy.allow_ctx_writes => c.deny(*span, "ctx_writes", "a `context` block"),
             _ => {}
         }
@@ -86,6 +92,30 @@ impl Checker<'_> {
 
     /// Checks every expression, statement and type in `file` (within `range` when given).
     fn check_region(&mut self, file: FileId, range: Option<(u32, u32)>) {
+        if self.policy.allow_arena && self.policy.local_arenas_only {
+            for (i, e) in self.ast.exprs.iter().enumerate() {
+                if !self.in_region(e.span, file, range) {
+                    continue;
+                }
+                let id = ExprId(i as u32);
+                match &e.kind {
+                    ExprKind::Call { callee, .. } if self.sema.builtin_calls.get(&id).is_some_and(|b| is_arena_method(*b)) => {
+                        if let ExprKind::Field { base, .. } = &self.ast.expr(*callee).kind
+                            && self.is_local_arena(*base)
+                        {
+                            self.arena_ok.insert(*base);
+                        }
+                    }
+                    ExprKind::Assign { op: None, target, value }
+                        if self.is_local_arena(*target) && matches!(self.sema.builtin_calls.get(value), Some(BuiltinCall::ArenaCreate)) =>
+                    {
+                        self.arena_ok.insert(*target);
+                        self.arena_ok.insert(id);
+                    }
+                    _ => {}
+                }
+            }
+        }
         for (i, e) in self.ast.exprs.iter().enumerate() {
             if self.in_region(e.span, file, range) {
                 self.check_expr(ExprId(i as u32));
@@ -94,6 +124,12 @@ impl Checker<'_> {
         for s in &self.ast.stmts {
             if !self.in_region(s.span, file, range) {
                 continue;
+            }
+            if let StmtKind::Var { binding, .. } = &s.kind {
+                self.local_tys.insert(binding.ty);
+                if let crate::ast::TypeExprKind::Mut(inner) = self.ast.types[binding.ty.idx()].kind {
+                    self.local_tys.insert(inner);
+                }
             }
             if matches!(s.kind, StmtKind::ParFor { .. } | StmtKind::Scope(_)) && !self.policy.allow_threads {
                 self.deny(s.span, "threads", "`parallel for` / `scope`");
@@ -105,16 +141,19 @@ impl Checker<'_> {
                 self.deny(s.span, "ctx_writes", "assigning a `ctx` field");
             }
         }
-        let mut tys: Vec<(Span, TypeId)> = self
+        let mut tys: Vec<(Span, TypeId, bool)> = self
             .sema
             .type_expr_ty
             .iter()
-            .map(|(te, t)| (self.ast.types[te.idx()].span, *t))
-            .filter(|(s, _)| self.in_region(*s, file, range))
+            .map(|(te, t)| (self.ast.types[te.idx()].span, *t, self.local_tys.contains(te)))
+            .filter(|(s, _, _)| self.in_region(*s, file, range))
             .collect();
-        tys.sort_by_key(|(s, _)| (s.start, s.end));
-        for (s, t) in tys {
+        tys.sort_by_key(|(s, _, _)| (s.start, s.end));
+        for (s, t, local) in tys {
             self.check_type(t, s);
+            if self.policy.allow_arena && self.policy.local_arenas_only && !local && matches!(self.sema.types.get(t), Type::Arena) {
+                self.deny(s, "arena_nonlocal", "an `Arena` that is not a local variable");
+            }
         }
     }
 
@@ -165,7 +204,11 @@ impl Checker<'_> {
             if self.seen.insert((span, "deny")) {
                 self.diags.push(
                     Diagnostic::error("E0952", format!("`{name}` is not allowed in a `{kind}` module"), span, format!("denied by the `{kind}` module kind"))
-                        .with_help(format!("the `{kind}` module kind denies `{name}`; it can hand out memory that a later call reuses or frees")),
+                        .with_help(if name.starts_with("std.thread.") {
+                            format!("the `{kind}` module kind denies `{name}`: a raw OS thread can outlive the memory handed to it; start threads with `scope` / `spawn` or `parallel for`")
+                        } else {
+                            format!("the `{kind}` module kind denies `{name}`; it can hand out memory that a later call reuses or frees")
+                        }),
                 );
             }
         }
@@ -180,7 +223,8 @@ impl Checker<'_> {
             ExprKind::Cast { expr: inner, .. } if !p.allow_pointer_casts => {
                 let from = self.sema.expr_ty.get(inner.idx()).copied();
                 let is_ptr = |t: Option<TypeId>| t.is_some_and(|t| matches!(self.sema.types.get(t), Type::Ptr { .. } | Type::Null | Type::CUnknown));
-                if is_ptr(from) || is_ptr(ty) {
+                let to_int = ty.is_some_and(|t| matches!(self.sema.types.get(self.sema.underlying(t)), Type::Int(_)));
+                if (is_ptr(from) || is_ptr(ty)) && !(p.allow_pointer_to_int && is_ptr(from) && to_int) {
                     self.deny(span, "pointer_casts", "a pointer cast");
                 }
             }
@@ -195,12 +239,21 @@ impl Checker<'_> {
             _ => {}
         }
         match self.sema.expr_res.get(e.idx()) {
-            Some(Res::CValue(_)) if !p.allow_c_import => self.deny(span, "c_import", "a C value"),
+            Some(Res::CValue(_)) if !p.allow_c_import && !(p.allow_plain_c && ty.is_some_and(|t| self.sema.is_plain_data(t))) => {
+                self.deny(span, if p.allow_plain_c { "plain_c" } else { "c_import" }, "a C value")
+            }
             Some(Res::Ctx(_)) if !p.allow_ctx => self.deny(span, "ctx", "`ctx`"),
+            Some(Res::Ctx(i)) if p.allow_arena && p.local_arenas_only && self.sema.ctx_fields.get(*i as usize).is_some_and(|f| f.module.is_none() && f.name == "temp") => {
+                self.deny(span, "ctx_temp", "`ctx.temp`")
+            }
             Some(Res::Func(f)) => {
                 let f = *f;
-                if self.sema.func(f).module.is_none() && !p.allow_c_import {
-                    self.deny(span, "c_import", "calling C");
+                let info = self.sema.func(f);
+                if info.module.is_none() && !p.allow_c_import {
+                    let plain = !info.variadic && self.sema.is_plain_data(info.ret) && info.params.iter().all(|q| self.sema.is_plain_data(q.ty));
+                    if !(p.allow_plain_c && plain) {
+                        self.deny(span, if p.allow_plain_c { "plain_c" } else { "c_import" }, "calling C");
+                    }
                 }
                 self.check_item(self.func_qualified(f), span);
             }
@@ -212,6 +265,19 @@ impl Checker<'_> {
         }
         if let Some(mc) = self.sema.method_calls.get(&e) {
             self.check_item(self.func_qualified(mc.func), span);
+        }
+        if p.allow_arena && p.local_arenas_only && let Some(t) = ty {
+            let arena_ptr = matches!(self.sema.types.get(t), Type::Ptr { pointee, .. } if *pointee == crate::types::TypePool::ARENA);
+            let create = matches!(self.sema.builtin_calls.get(&e), Some(BuiltinCall::ArenaCreate));
+            // `ctx.temp` (or `&ctx.temp`) is reported as `ctx.temp` instead.
+            let inner = match &expr.kind {
+                ExprKind::AddrOf { operand, .. } => *operand,
+                _ => e,
+            };
+            let is_ctx = matches!(self.sema.expr_res.get(inner.idx()), Some(Res::Ctx(_)));
+            if !is_ctx && (arena_ptr || (matches!(self.sema.types.get(t), Type::Arena) && !create && !self.arena_ok.contains(&e))) {
+                self.deny(span, "arena_nonlocal", "copying an `Arena` or taking its address");
+            }
         }
         if let Some(b) = self.sema.builtin_calls.get(&e) {
             match b {
@@ -244,6 +310,12 @@ impl Checker<'_> {
                 _ => {}
             }
         }
+    }
+
+    /// Whether `e` names a local variable of type `Arena` (not a pointer to one).
+    fn is_local_arena(&self, e: ExprId) -> bool {
+        matches!(self.ast.expr(e).kind, ExprKind::Ident(_))
+            && matches!(self.sema.expr_res.get(e.idx()), Some(Res::Local(l)) if matches!(self.sema.types.get(self.sema.local(*l).ty), Type::Arena))
     }
 
     /// Body span of a function, if it has a Vex body.
@@ -327,12 +399,38 @@ impl Checker<'_> {
     }
 }
 
+/// `alloc`, `alloc_slice`, `reset` and `destroy` on an `Arena`.
+fn is_arena_method(b: BuiltinCall) -> bool {
+    matches!(b, BuiltinCall::ArenaAlloc(_) | BuiltinCall::ArenaAllocSlice(_) | BuiltinCall::ArenaReset | BuiltinCall::ArenaDestroy)
+}
+
 fn help_for(key: &str, kind: &str) -> Option<String> {
+    if kind != "gc" {
+        match key {
+            "raw_slices" => {
+                return Some(format!(
+                    "`{kind}` modules cannot build slices from raw pointers; slice an existing array or slice, or use `mem.bytes_of` / `mem.cast_slice`"
+                ));
+            }
+            "pointer_casts" => {
+                return Some(format!("`{kind}` modules cannot reinterpret pointers; keep values typed, or use `mem.bytes_of` / `mem.cast_slice` for plain data"));
+            }
+            "ctx_writes" => return Some(format!("pass the value as a parameter; `{kind}` modules cannot replace `ctx` fields such as the allocator")),
+            _ => {}
+        }
+    }
     Some(match key {
         "pointer_casts" => format!("`{kind}` modules cannot reinterpret pointers; keep values typed (use an enum or interface for variants)"),
         "raw_slices" => format!("`{kind}` modules cannot build slices from raw pointers; allocate with `gc.new_slice<T>(n)` or slice an existing array/slice"),
         "c_import" => format!("call C from a normal module and expose a safe Vex function to the `{kind}` module"),
         "arena" => "allocate with `gc.new(...)`: arena memory is freed in bulk, which would leave dangling pointers".to_string(),
+        "arena_nonlocal" => format!(
+            "`{kind}` modules use an `Arena` only through a local variable (`mut Arena a = Arena.create(n);`), so the compiler sees every `reset()` and `destroy()`; pass the memory you allocated, not the arena"
+        ),
+        "ctx_temp" => format!("`{kind}` modules cannot see when `ctx.temp` is reset; use a local `Arena` or `ctx.allocator`"),
+        "plain_c" => format!(
+            "`{kind}` modules may call C only when every parameter and the result are plain data (numbers, enums, structs of them); wrap the call in a normal module and expose a safe Vex function"
+        ),
         "pool" => "use `gc.new(...)` and plain pointers instead of a `Pool`".to_string(),
         "ctx" => format!("pass the value as a parameter instead of using `ctx` in a `{kind}` module"),
         "ctx_writes" => format!("pass the value as a parameter; `ctx` is per-thread storage the collector of a `{kind}` module does not scan"),

@@ -266,6 +266,7 @@ struct Parser {
 
 /// Parses the JSON document `text` into a `Value` tree allocated from `alloc` (see the module notes
 /// on memory). Fails with an `Error` naming the problem and its byte offset.
+@noescape("text")
 pub Result<Value, Error> parse(mut Allocator alloc, string text) {
     if (!string.utf8_valid(text)) return err(Error { kind: ErrorKind.InvalidUtf8, offset: 0 });
     mut Parser p = Parser {
@@ -1177,6 +1178,7 @@ void encode_fields(mut Writer* self, Schema* s, u32 first, u32 count, u8[] v) {
 /// assert(u.hp.is_none());
 /// assert_eq(u.path[1], 2.5 as f32);
 /// ```
+@noescape("v")
 pub Status<Error> decode<T>(Value* v, mut T* out, mut Allocator alloc) {
     Schema s = pack.schema_of<T>();
     return decode_value(v, &s, @slice(out as mut u8*, @sizeof(T)), alloc);

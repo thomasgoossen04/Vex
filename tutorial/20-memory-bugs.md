@@ -1,7 +1,5 @@
 # Memory bugs the compiler catches
 
-<!-- DRAFT: written 2026-12-10 with the memory-safety work (layers 0–2 + `@consumes`); review before release. -->
-
 Vex has no garbage collector and no borrow checker, but the compiler still rejects the common ways C
 programs corrupt memory. This lesson walks through each mistake, the error you get, and the usual fix.
 The full rules are in [Safety checks](spec:safety-checks).
@@ -47,6 +45,20 @@ void demo() {
 **Fix:** keep data that must outlive the call in a global, on the heap, or in an arena owned by the caller,
 or change the callee to copy the value. Editor hovers and `vex docs` list what a function does with its
 parameters ("`p` escapes (stored into `LAST`)").
+
+Because this is inferred from the body, editing a `pub` function can break callers in other packages. If
+you publish a library, pin the promise: `@noescape("p")` makes it an error (E0590) for the body to ever
+store `p`, and `@escapes("p")` makes callers treat `p` as stored even before the body does.
+
+```vex compile_fail E0590
+int? mut LAST = null;
+
+@noescape("p")
+pub int peek(int* p) {
+    LAST = p;           // E0590: `peek` promised not to keep `p`
+    return *p;
+}
+```
 
 ## Using arena memory after a reset (E0591, E0598)
 
@@ -163,12 +175,13 @@ or make the field nullable (`int? p`) or an `Option<T>` when "not set yet" is a 
 
 ## Integer surprises are defined, not undefined
 
-These are not compile errors, but they used to be C undefined behaviour and are now fully defined, so
+These are not compile errors. In C they would be undefined behaviour; in Vex they are fully defined, so
 the optimizer can never delete a bounds check because of them:
 
 - integer overflow wraps (`I32_MAX + 1 == I32_MIN`); use `math.checked_add` and friends to detect it;
 - division or remainder by zero, and `MIN / -1`, panic;
-- shift counts are taken modulo the shift width (`u32 << 33` shifts by 1).
+- shift counts are taken modulo the shift width (`u32 << 33` shifts by 1);
+- float → integer casts saturate (`1e30 as int == I32_MAX`, NaN becomes `0`).
 
 ```vex
 import std.core.*;
@@ -180,8 +193,78 @@ assert_eq(big, I32_MIN);
 # }
 ```
 
+## Reinterpreting bytes without raw casts
+
+Reading a file format or uploading vertices tempts you to write `@slice(p as u8*, n)` or `p as mut T*`,
+and then nothing checks the length. `std.mem` has checked versions for `plain` data (numbers, and arrays
+and structs of them):
+
+```vex
+import std.mem;
+
+struct Vertex { f32 x; f32 y; }
+
+# void demo(u8[] file) {
+Vertex[2] vs = [Vertex { x: 1, y: 2 }, Vertex { x: 3, y: 4 }];
+u8[] upload = mem.cast_slice<Vertex, u8>(vs);         // 16 bytes, same memory
+u32[] words = mem.cast_slice<u8, u32>(file[0..8]);    // panics on a bad length or alignment
+mut u32 flags = 0;
+mut u8[] raw = mem.bytes_of_mut(&mut flags);
+raw[0] = 1;
+# }
+```
+
+## Making the rules strict: `safe` modules
+
+The checks above apply everywhere, but ordinary code may still use `@slice`, pointer casts, any C
+function, and arenas the compiler cannot follow. Writing `safe` before `module` turns those off for that
+file (E0952), while keeping manual memory management, pointers and threads:
+
+```vex
+safe module parser;
+
+import std.mem;
+
+u32 magic(u8[] file) {
+    u32[] words = mem.cast_slice<u8, u32>(file[0..4]);
+    return words[0];
+}
+
+int main() {
+    mut Arena a = Arena.create(4096);   // arenas only as locals, used through their own methods
+    defer a.destroy();
+    mut u8[] buf = a.alloc_slice<u8>(4);
+    buf[0] = 1;
+    assert_eq(magic(buf), 1);           // little-endian
+    return 0;
+}
+```
+
+A `safe` module rejects `@slice`, pointer → pointer casts, C functions whose arguments or result are not
+plain data (`math.h`'s `sqrt` is fine, `strlen` is not), `Arena` fields, parameters and `&arena`,
+`ctx.temp`, assigning `ctx` fields, and raw `std.thread` threads (use `scope` / `spawn`). Calls into
+ordinary modules are trusted, so put the unsafe parts there, behind a small safe API. See
+[`safe` modules](spec:module-kinds/safe-modules).
+
+## Catching heap bugs at run time
+
+Frees through struct fields or across functions are beyond the compiler. Run your tests on the checked heap
+to find them:
+
+```sh
+vmm test -D VEX_CHECKED_HEAP
+```
+
+Every `ctx.allocator` and std collection then uses a debugging heap: a double free, freeing memory it did
+not hand out, or freeing with the wrong size panics with the location, and freed memory is filled with
+`0xDE` and never reused, so a stale pointer reads garbage (and a stale pointer *loaded* from freed memory
+crashes when followed) instead of silently reading someone else's data. It never returns memory, so use it
+for debug and test runs only.
+
 ## What is still on you
 
-The compiler trusts C code, functions called from C, and memory you reach through raw casts (`@slice`,
-`p as mut T*`). A use-after-free through a struct field or a copy stored elsewhere is not caught either.
-Keep those parts small and well tested.
+The compiler trusts C code, functions called from C, and ordinary modules that use `@slice` or pointer
+casts (`p as mut T*`). A use-after-free through a struct field or a copy stored elsewhere is only caught at
+run time by the checked heap, and only if a test reaches it. Keep the unsafe parts small, wrap them in
+`safe` modules' APIs, and test them on the checked heap. For long-lived object graphs, prefer `Pool<T>`
+handles or a `gc module`.

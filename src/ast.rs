@@ -539,6 +539,21 @@ impl AstPool {
 // of the body gets a fresh id so the binder can record per-instance types in its side tables.
 impl AstPool {
     /// Calls `f` on every expression inside statement `s` (pre-order; `static_assert` conditions excluded).
+    /// The parameter names a `@noescape` / `@escapes` use names: its string arguments, or every parameter
+    /// (`params`) when it has none.
+    pub fn pinned_param_names<'a>(&self, u: &AttrUse, params: impl Iterator<Item = &'a str>) -> Vec<String> {
+        if u.args.is_empty() {
+            return params.map(str::to_string).collect();
+        }
+        u.args
+            .iter()
+            .filter_map(|(_, e)| match &self.expr(*e).kind {
+                ExprKind::Str(b) => Some(String::from_utf8_lossy(b).into_owned()),
+                _ => None,
+            })
+            .collect()
+    }
+
     pub fn walk_stmt(&self, s: StmtId, f: &mut dyn FnMut(ExprId)) {
         match &self.stmt(s).kind {
             StmtKind::Var { init, .. } => {

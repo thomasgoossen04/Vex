@@ -46,3 +46,24 @@ The stdlib follows NASA/JPL's **Power of 10** rules as closely as practical for 
 8. **No preprocessor tricks:** Vex has no C macros; use typed `@if` only for platform/build guards.
 9. **Restricted pointers:** Prefer slices (`T[]`) and handles (`Handle<T>`) over raw pointers; avoid multi-level pointer indirection; use interfaces instead of raw function pointers where practical.
 10. **Zero warnings & static analysis:** Every stdlib module must compile cleanly with zero Vex warnings and zero C23 warnings (`-Wall -Wextra -pedantic -Werror`), with unit tests covering both normal paths and `should_panic` assertion paths.
+
+## Escape pins (`@noescape` / `@escapes`, decided 2026-12-11)
+
+Inferred escape summaries (escape-summaries.md) follow function bodies, so a std change could turn callers'
+stack arguments into errors. Pin a parameter when callers routinely pass stack or temporary data **and** a later
+body could plausibly start keeping it (caches, interning, write-behind):
+
+- Pinned `@noescape`, data parameters only (never `Allocator` / builder / `self`): `regex.compile`
+  (`pattern`), `json.parse` / `toml.parse` (`text`), `json.decode` / `toml.decode` (`v`), `pack.encode`
+  (`value`), `pack.decode` / `decode_dynamic` / `info` (`data`), the path and data arguments of the free
+  `std.fs` functions, and `std.path` (`p`, `a`, `b`). `@escapes("value")` on `gc.new`.
+- Not pinned: parameters that reach an interface call (`fmt.*` via `io.Writer` / `Formattable`, `log.*` via
+  its sink, `io` writes, `mem.destroy` / `free_slice` via `Allocator.free`). Their summary is the union over
+  every implementation in the program, so a user's storing implementation would report E0590 inside std.
+  Pinning these needs `@noescape` on interface methods, checked per implementation (a possible follow-up).
+- Not pinned: pure leaf algorithms (`bytes`, `string`, `hash`, `sort`, `math`): no plausible change would
+  make them store their input, and the inferred summary is shown in `vex docs` anyway.
+- Pins only cover `escapes`: "stored behind `self`" and "may be returned" stay inferred.
+- `std.thread.spawn` hands `arg` to the OS (a trusted C call, so it is summarized as local). It is not pinned
+  `@escapes` (that would reject the documented spawn-then-`join` pattern); instead the `safe` kind denies
+  `std.thread.*`.

@@ -1,0 +1,15 @@
+// torture: expect_fail
+// torture: expect_error: E0952
+// `memsafety_arena_reset_in_callee` in a `safe` module: an `Arena*` parameter and `&mut arena` are
+// rejected, so every reset stays visible to E0591.
+
+safe module memsafety_safe_arena_reset_in_callee;
+void wipe(mut Arena* a) { a.reset(); }
+int main() {
+    mut Arena arena = Arena.create(1024);
+    defer arena.destroy();
+    mut int* p = arena.alloc<int>();
+    wipe(&mut arena);
+    *p = 3;
+    return 0;
+}

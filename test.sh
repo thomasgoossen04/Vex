@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Runs the full check suite: build, clippy, compiler tests, and the std test suite natively (zig + clang),
-# statically linked, under qemu, and cross-compiled for the other platforms. Run it before sending a change.
+# Runs the full check suite: build, clippy, compiler tests, the doc tests of std and pkgs/, and the std test
+# suite natively (zig + clang), statically linked, under qemu, and cross-compiled for the other platforms.
+# Run it before sending a change.
 #
 #   ./test.sh            run everything (steps whose tools are missing are skipped, not failed)
 #   ./test.sh --quick    only build, clippy and the compiler tests
@@ -19,7 +20,7 @@ for arg in "$@"; do
         --quick) QUICK=1 ;;
         --fail-fast) FAIL_FAST=1 ;;
         -h | --help)
-            sed -n '2,10p' "$0" | sed 's/^# \{0,1\}//'
+            sed -n '2,11p' "$0" | sed 's/^# \{0,1\}//'
             exit 0
             ;;
         *)
@@ -92,6 +93,18 @@ fi
 VMM=../target/debug/vmm
 
 step "std tests (native, zig)" std_cmd "$VMM" test
+step "std doc tests" std_cmd "$VMM" test --doc
+
+# Doc tests (```vex blocks in `///` comments) of every bundled package.
+pkg_doc_tests() {
+    local ok=0 p
+    for p in pkgs/*/; do
+        echo "-- ${p%/}"
+        (cd "$p" && ../../target/debug/vmm test --doc) || ok=1
+    done
+    return $ok
+}
+step "package doc tests" pkg_doc_tests
 step "std tests (math scalar backend)" std_cmd "$VMM" test -D VEX_MATH_BACKEND=scalar math
 if have clang; then
     step "std tests (native, clang)" std_cmd "$VMM" test --cc clang

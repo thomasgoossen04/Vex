@@ -43,6 +43,14 @@ pub struct SubsetPolicy {
     pub allow_interfaces: bool,
     pub single_threaded_program: bool,
     pub check_reachable: bool,
+    /// With `allow_pointer_casts` off, still allow pointer → integer casts (they only read an address).
+    pub allow_pointer_to_int: bool,
+    /// With `allow_c_import` off, still allow `@c_import` and C functions and values whose whole type is
+    /// plain data (`Sema::is_plain_data`; not variadic).
+    pub allow_plain_c: bool,
+    /// With `allow_arena` on, `Arena` only as the type of a local variable, used only through that local,
+    /// and no `ctx.temp`: arenas whose reset the analyzer cannot see are rejected.
+    pub local_arenas_only: bool,
     /// Fully qualified item names (`std.mem.arena_allocator.ArenaAllocator`) or module globs (`std.mem.arena_allocator.*`).
     pub deny: Vec<String>,
 }
@@ -63,6 +71,9 @@ impl Default for SubsetPolicy {
             allow_interfaces: true,
             single_threaded_program: false,
             check_reachable: false,
+            allow_pointer_to_int: false,
+            allow_plain_c: false,
+            local_arenas_only: false,
             deny: Vec::new(),
         }
     }
@@ -580,6 +591,9 @@ pub fn parse_describe(text: &str) -> Result<KindInfo, String> {
                     "allow_interfaces" => &mut p.allow_interfaces,
                     "single_threaded_program" => &mut p.single_threaded_program,
                     "check_reachable" => &mut p.check_reachable,
+                    "allow_pointer_to_int" => &mut p.allow_pointer_to_int,
+                    "allow_plain_c" => &mut p.allow_plain_c,
+                    "local_arenas_only" => &mut p.local_arenas_only,
                     other => return Err(format!("unknown policy flag `{other}`")),
                 };
                 *slot = on;

@@ -85,6 +85,23 @@ VX_UDIV(size_t, usize)
 #undef VX_SDIV
 #undef VX_UDIV
 
+/* float -> integer casts saturate (NaN -> 0) instead of being undefined out of range. */
+#define VX_F2I(T, N, LO, HI) \
+    [[maybe_unused]] static inline T vx_f2i_##N(double x) { \
+        return x != x ? (T)0 : x <= (double)(LO) ? (T)(LO) : x >= (double)(HI) ? (T)(HI) : (T)x; \
+    }
+VX_F2I(int8_t, i8, INT8_MIN, INT8_MAX)
+VX_F2I(int16_t, i16, INT16_MIN, INT16_MAX)
+VX_F2I(int32_t, i32, INT32_MIN, INT32_MAX)
+VX_F2I(int64_t, i64, INT64_MIN, INT64_MAX)
+VX_F2I(ptrdiff_t, isize, PTRDIFF_MIN, PTRDIFF_MAX)
+VX_F2I(uint8_t, u8, 0, UINT8_MAX)
+VX_F2I(uint16_t, u16, 0, UINT16_MAX)
+VX_F2I(uint32_t, u32, 0, UINT32_MAX)
+VX_F2I(uint64_t, u64, 0, UINT64_MAX)
+VX_F2I(size_t, usize, 0, SIZE_MAX)
+#undef VX_F2I
+
 typedef struct vx_arena {
     uint8_t* buf;
     size_t cap;
@@ -2760,6 +2777,14 @@ impl<'a> Emitter<'a> {
                 if self.sema.types.is_ptr(self.sema.ty(*expr)) && !self.sema.types.is_ptr(t) {
                     let via = if matches!(self.sema.types.get(self.sema.underlying(t)), Type::Int(IntKind::Isize)) { "intptr_t" } else { "uintptr_t" };
                     return format!("({})({via}){inner}", self.c_type(t));
+                }
+                // float → integer saturates through `vx_f2i_*` (out-of-range casts are UB in C); constant
+                // initializers keep the plain cast, which the C compiler folds and range-checks.
+                if !self.const_ctx
+                    && matches!(self.sema.types.get(self.sema.underlying(self.sema.ty(*expr))), Type::F32 | Type::F64)
+                    && let Type::Int(k) = self.sema.types.get(self.sema.underlying(t))
+                {
+                    return format!("vx_f2i_{}({})", int_suffix(*k), self.expr(*expr));
                 }
                 format!("({}){inner}", self.c_type(t))
             }

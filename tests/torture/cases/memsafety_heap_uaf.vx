@@ -1,6 +1,6 @@
-// torture: known_unsound
-// Heap use-after-free: pointers from allocator calls have an unrestricted origin,
-// so a use after mem.destroy() is not caught.
+// torture: expect_fail
+// torture: expect_error: E0589
+// Heap use-after-free in straight-line code after mem.destroy() (`@consumes`).
 
 module memsafety_heap_uaf;
 import std.mem;

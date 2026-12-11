@@ -78,6 +78,13 @@ other items (`@lib.Route(...)`, `lib.Route.Entry`).
   the caller's local passed there (and locals copied from it) must not be used again in the same
   block (E0589); a call inside a nested block or a `defer` is not tracked. `mem.destroy` and
   `mem.free_slice` carry it.
+- `@noescape` / `@noescape("p", ...)` and `@escapes` / `@escapes("p", ...)`: pin part of the inferred
+  [escape summary](spec:safety-checks/calls) of a function, for every parameter or the named ones
+  (E0840 for an unknown name or a parameter pinned both ways, E0061 for non-string arguments).
+  `@noescape` promises the parameter is never stored anywhere long-lived; a body that stores it is
+  E0590, reported where it happens. `@escapes` makes callers treat the parameter as stored even when the
+  body does not store it yet. Pin the parameters of a `pub` function so a change to its body cannot
+  silently turn calls in other packages into errors.
 - `@auto_pad`: attached to a `struct` (else E0840); emits C23 `alignas(8)` on `Vec2` fields,
   `alignas(16)` on `Vec3`/`Vec4`/`Mat3`/`Mat4` fields, and aligns the struct itself to 16 bytes so
   its layout and size match GPU `std140`/`std430` rules without manual `_pad` fields.

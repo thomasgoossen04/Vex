@@ -1,8 +1,8 @@
 # Module kinds
 
 A word before `module` selects a **module kind**. A kind decides which subset of Vex the module may use
-and what the compiler produces for it. The standard library provides three kinds — `clib`, `gc` and
-`compute` — and projects can define their own.
+and what the compiler produces for it. The standard library provides four kinds — `clib`, `safe`, `gc`
+and `compute` — and projects can define their own.
 
 ```vex ignore
 clib module mylib;        // `<kind> module a.b;` instead of `module a.b;`
@@ -44,6 +44,47 @@ pub f64 distance(Point a, Point b, Metric m) {
 - A `vmm` library package (`src/lib.vx` and no `src/main.vx`) builds into `target/<profile>/lib<name>.a`
   next to the headers of its `clib` modules, so C programs link it:
   `cc main.c -Itarget/debug target/debug/libgeom.a -lm`.
+
+## `safe` modules
+
+```vex ignore
+safe module parser;
+
+import std.mem;
+
+struct Header { u32 magic; u32 count; }
+
+u32 count_of(u8[] file) {
+    Header[] h = mem.cast_slice<u8, Header>(file[0..8]);   // checked length and alignment
+    return h[0].count;
+}
+```
+
+The `safe` kind keeps manual memory management and threads, and rejects (E0952) the features through
+which code in the module could forge a pointer, read past an object, or keep memory whose release the
+compiler cannot see:
+
+- `@slice` and pointer → pointer casts. Pointer → integer casts stay allowed (they only read an address).
+  `std.mem` has checked replacements: `mem.bytes_of(&x)` / `mem.bytes_of_mut(&mut x)` view a value as
+  bytes, and `mem.cast_slice<T, U>(xs)` / `cast_slice_mut` reinterpret a slice of
+  [`plain`](spec:generics/the-plain-bound) values, panicking on a length or alignment mismatch.
+- C functions and values unless their whole type is plain data: numbers, `bool`, enums, and arrays and
+  structs of them (C structs included), not variadic. `@c_import` itself is allowed, so
+  `rl.DrawCircle(x, y, r, color)` works while `cstr.strlen(s)` does not. Wrap other C calls in a normal
+  module.
+- An `Arena` other than a local variable used through its own methods: no `Arena` fields, parameters,
+  globals or return types, no copying a local arena or taking its address, and no `ctx.temp`. The
+  analyzer sees every `reset()` and `destroy()` of such an arena (E0591, E0598).
+- Assigning `ctx` fields and `context` blocks (a callee could otherwise run with a replaced allocator),
+  `std.mem.arena_allocator.*` / `std.mem.fixed_buffer_allocator.*`, and `std.thread.*`: a raw OS thread
+  can outlive the stack memory handed to it. Start threads with `scope` / `spawn` or `parallel for`,
+  which the compiler checks.
+
+Everything else, including the analyzer's [safety checks](spec:safety-checks), applies as in any module.
+Calls into normal modules are trusted, as with `gc`. What stays possible: heap use-after-free through
+pointers stored in fields or copied across calls (only straight-line frees are tracked, E0589), bugs
+in trusted code, and stack overflow. Use a `gc` module, or `Pool` handles, where heap lifetimes are
+hard to follow.
 
 ## `gc` modules
 
@@ -150,10 +191,14 @@ void emit(mut MyKind* self, ModuleIR* m, mut EmitCtx* ec);
   enforces its policy) or `ReplaceC` (no C for the module's functions; using one from C-emitted code is
   E0954).
 - `policy`, starting from `emit.permissive()`: the flags `allow_pointers`, `allow_pointer_casts`,
-  `allow_raw_slices` (`@slice`), `allow_c_import`, `allow_recursion`, `allow_arena`, `allow_pool`,
+  `allow_raw_slices` (`@slice`), `allow_c_import`, `allow_recursion`, `allow_arena`,
   `allow_ctx`, `allow_ctx_writes`, `allow_threads`, `allow_tagged_unions`, `allow_interfaces`,
   `single_threaded_program` (E0955 when the program uses threads anywhere) and `check_reachable` (also
-  check every function the module calls in other modules), plus `deny`: fully qualified items
+  check every function the module calls in other modules); three flags, off in `permissive()`, carve
+  exceptions out of a restriction: `allow_pointer_to_int` (pointer → integer casts despite
+  `allow_pointer_casts = false`), `allow_plain_c` (`@c_import` and plain-data C functions and values
+  despite `allow_c_import = false`) and `local_arenas_only` (with `allow_arena`, only local `Arena`
+  variables and no `ctx.temp`); plus `deny`: fully qualified items
   (`std.mem.arena_allocator.ArenaAllocator`) or module globs (`std.mem.arena_allocator.*`) the module may
   not use. Every expression, statement, type and declaration written in the module's file is checked
   (instances of the module's own generics included); violations are E0952.

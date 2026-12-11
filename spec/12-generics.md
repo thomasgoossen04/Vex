@@ -94,8 +94,31 @@ bool contains<T: eq>(T[] xs, T needle) {
 
 The rules are strict: both operands must be the same type parameter (`a + b` with `a: T, b: int` is
 E0369), there are no bitwise operators, and the only literals that adapt to `T` are `0` and `1`
-(anything else is E0308). Structs never satisfy operator bounds. The names `eq`, `ord` and `num` are
-reserved: no interface may use them.
+(anything else is E0308). Structs never satisfy operator bounds. The names `eq`, `ord`, `num` and
+`plain` are reserved: no interface may use them.
+
+### The `plain` bound
+
+`T: plain` accepts only types whose values are plain bytes: integers, floats, `char`, SIMD vectors,
+`distinct` types of those, and arrays and (non-empty) structs whose fields are all `plain`. Every byte
+pattern is a valid value of such a type and it holds no pointer, so code may view it as bytes or
+reinterpret it (`std.mem.cast_slice<T: plain, U: plain>`). `bool`, enums, pointers, slices and strings
+are not `plain`. A parameter with an `ord` or `num` bound is `plain` too. `plain` allows no operators
+and combines with other bounds (`<T: plain + eq>`).
+
+```vex
+import std.mem;
+
+struct Rgb { u8 r; u8 g; u8 b; }
+
+usize byte_len<T: plain>(T[] xs) {
+    return mem.cast_slice<T, u8>(xs).len;
+}
+
+void demo(Rgb[] pixels) {
+    _ = byte_len(pixels);
+}
+```
 
 A type argument that does not satisfy a bound is E0830. A struct satisfies interface `I` by declaring
 `: I`; the interface type `I` itself also satisfies `I`; a type parameter satisfies the bounds it

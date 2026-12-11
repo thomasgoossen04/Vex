@@ -735,14 +735,12 @@ pub void bind_rt_pipeline(mut CommandList* self, Pipeline* pipe) {
 
 /// Pushes a `@gpu.push` struct by pointer directly to the currently bound pipeline.
 pub void push_constants<T>(mut CommandList* self, T* data) {
-    u8[] raw = @slice(data as u8*, @sizeof(T));
-    self.backend.cmd_push_constants(self.id, raw);
+    self.backend.cmd_push_constants(self.id, mem.bytes_of(data));
 }
 
 /// Pushes a `@gpu.push` struct by value directly to the currently bound pipeline.
 pub void push_data<T>(mut CommandList* self, T value) {
-    u8[] raw = @slice(&value as u8*, @sizeof(T));
-    self.backend.cmd_push_constants(self.id, raw);
+    self.backend.cmd_push_constants(self.id, mem.bytes_of(&value));
 }
 
 pub void bind_vertex_buffer(mut CommandList* self, BufferHandle buf) {

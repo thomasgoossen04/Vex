@@ -1,8 +1,8 @@
-# Custom module kinds (`clib module x;`, `gc module x;`, `compute module x;`) — spec/20-module-kinds.md
+# Custom module kinds (`clib module x;`, `safe module x;`, `gc module x;`, `compute module x;`) — spec/20-module-kinds.md
 
 Files: `src/module_kinds.rs` (registry, emitter build cache, protocol, `attach_kind`, `apply`), `src/module_ir.rs`
 (ModuleIR v4 text), `src/subset.rs` (policy checker), `std/src/emit.vx` (Vex-side API), `std/emitters/<kind>/main.vx`
-(std kinds: `clib`, `gc`, `compute`), `std/src/clib.vx` (`@c_name` prelude), `std/src/gc.vx` + `std/src/vx_gc.h`
+(std kinds: `clib`, `safe`, `gc`, `compute`), `std/src/clib.vx` (`@c_name` prelude), `std/src/gc.vx` + `std/src/vx_gc.h`
 (GC runtime), `std/src/compute.vx` + `std/src/vx_compute.h` (OpenCL + CUDA dynamic compute runtime).
 
 ## Flow
@@ -40,6 +40,28 @@ A reference to another module's immutable global is lowered as its initializer; 
 `struct`/`enum`/`func` (with `body` stmt index)/`global` (with `init` expr index) records each followed by attributes)
 and answers `vexout 4` with `diag error|warning <file> <start> <end> <s>`, `file <s> <s>`, `link <s> <s>`, `c <s>`,
 `end`. Keep `std/src/emit.vx` and the Rust side in sync (`PROTOCOL_VERSION`).
+
+## `safe` kind (added 2026-12-11)
+- `EmitMode.COnly`, no prelude, no defines: the emitter only answers `describe`; everything is in `subset.rs`.
+- Policy: `allow_pointer_casts`, `allow_raw_slices`, `allow_c_import`, `allow_ctx_writes` off; the exception flags
+  `allow_pointer_to_int`, `allow_plain_c` and `local_arenas_only` on; `deny` the arena / fixed-buffer allocators
+  and `std.thread.*` (`thread.spawn(alloc, f, &local)` + `detach()` passes summaries as local, since the C call is
+  trusted). Language threads (`scope`/`spawn`, `parallel for`) stay allowed (no GC to protect).
+- Exception flags are off in `permissive()` and in Rust's `SubsetPolicy::default()`, so older kinds keep their
+  meaning (gc still rejects `p as usize`) and no protocol bump was needed (an unknown flag is still an error).
+- `allow_plain_c`: `@c_import` decls pass; each `Res::Func` without a module / `Res::CValue` must be plain data by
+  `Sema::is_plain_data` (C records via `CHeader::is_plain_data`, which walks the record's field spellings: any
+  `*`, `(`, `union` or unknown name fails). Variadic C functions are rejected.
+- `local_arenas_only`: `Arena` type expressions only as a `Var` binding type (`Mut` wrapper included); an
+  `Arena`-typed expression only as the receiver of `alloc`/`alloc_slice`/`reset`/`destroy` on a local, as
+  `Arena.create(..)`, or as the target of `local = Arena.create(..)` (prepass fills `Checker::arena_ok`);
+  `Arena*` expressions (`&a`) and `ctx.temp` (`Res::Ctx` of the built-in `temp`) are rejected. That keeps every
+  reset/destroy visible to the analyzer's arena origins.
+- `std.mem.bytes_of` / `bytes_of_mut` / `cast_slice` / `cast_slice_mut` are the checked replacements; `cast_slice`
+  uses the `plain` generic bound (`TypeParamInfo::plain`, `Binder::is_plain`), which is separate from the
+  `eq < ord < num` operator-bound order.
+- Considered, not done: a quarantine-and-sweep heap that would make heap use-after-free safe without a GC
+  (it could absorb the `gc` kind), and making `safe` the default kind.
 
 ## `compute` kind (OpenCL & CUDA)
 - `EmitMode.ReplaceC`, `prelude: "std.compute"`. Disallows `@c_import`, pointer casts, `@slice`, recursion, `Arena`,

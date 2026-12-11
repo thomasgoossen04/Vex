@@ -18,6 +18,13 @@
 /// In a program with a `gc module` (build define `VEX_GC`, set by the `gc` module kind) the heap is
 /// garbage collected instead: `alloc` / `realloc` return zeroed blocks from `std.gc`, and `free` does
 /// nothing (blocks are reclaimed when unreachable), so a stale pointer can never see reused memory.
+///
+/// With the build define `VEX_CHECKED_HEAP` (`vex build -D VEX_CHECKED_HEAP`, `vmm test -D
+/// VEX_CHECKED_HEAP`) it is a debugging heap: new blocks are filled with `0xCD`, `free` panics on a
+/// double free, a pointer this heap did not hand out or a wrong size, fills the block with `0xDE` and
+/// never reuses it. A stale pointer then reads poison (a pointer loaded from freed memory faults when
+/// followed) instead of someone else's data. Freed memory is never returned, so use it for debug and
+/// test runs only.
 module std.mem.heap_allocator;
 
 import std.core.*;
@@ -28,6 +35,7 @@ import std.mem.*;
 @c_import("string.h") as cstring;
 @if (target.os == "windows") @c_import("malloc.h") as winmalloc;
 @if (define("VEX_GC")) import std.gc;
+@if (define("VEX_CHECKED_HEAP") && !define("VEX_GC")) @c_import("vx_checked_heap.h") as checked;
 
 /// Allocator backed by the C heap. It has no state: create one with `HeapAllocator {}` wherever it
 /// is needed; every instance allocates from the same process heap.
@@ -68,6 +76,48 @@ usize malloc_align() {
 
     /// Does nothing: the collector reclaims blocks once they are unreachable.
     pub void free(mut HeapAllocator* self, mut u8[] buf, usize align) {}
+} @else @if (define("VEX_CHECKED_HEAP")) {
+    /// Allocates `size` bytes aligned to `align`, filled with `0xCD`, from the checked debugging heap.
+    pub Result<mut u8[], AllocError> alloc(mut HeapAllocator* self, usize size, usize align) {
+        if (size == 0 || !is_power_of_two(align)) return err(AllocError.InvalidLayout);
+        if (mut void* p = checked.vx_checked_heap_alloc(size, align)) return ok(@slice(p as mut u8*, size));
+        return err(AllocError.OutOfMemory);
+    }
+
+    /// Moves `old_buf` into a new block of `new_size` bytes and poisons the old one. On error `old_buf`
+    /// is still valid.
+    pub Result<mut u8[], AllocError> realloc(
+        mut HeapAllocator* self,
+        mut u8[] old_buf,
+        usize new_size,
+        usize align
+    ) {
+        if (new_size == 0 || !is_power_of_two(align)) return err(AllocError.InvalidLayout);
+        var fresh = self.alloc(new_size, align);
+        match (fresh) {
+            Result.Ok { value } => {
+                if (old_buf.len > 0) {
+                    _ = cstring.memcpy(value.ptr, old_buf.ptr, min(old_buf.len, new_size));
+                    self.free(old_buf, align);
+                }
+                return ok(value);
+            };
+            Result.Err { error } => return err(error);
+        }
+    }
+
+    /// Poisons `buf` with `0xDE` and retires it for good.
+    ///
+    /// # Panics
+    ///
+    /// Panics when `buf` was freed before, did not come from this heap, or is not the whole block.
+    pub void free(mut HeapAllocator* self, mut u8[] buf, usize align) {
+        if (buf.len == 0) return;
+        int status = checked.vx_checked_heap_free(buf.ptr, buf.len);
+        if (status == 1) panic("HeapAllocator.free: double free");
+        if (status == 2) panic("HeapAllocator.free: memory not allocated by HeapAllocator");
+        if (status == 3) panic("HeapAllocator.free: size differs from the allocation");
+    }
 } @else {
     /// Allocates `size` bytes aligned to `align` from the C heap. See `Allocator` for the contract.
     pub Result<mut u8[], AllocError> alloc(mut HeapAllocator* self, usize size, usize align) {

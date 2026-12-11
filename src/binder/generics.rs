@@ -14,7 +14,7 @@ impl Binder<'_> {
                 self.err(Diagnostic::error("E0403", format!("the type parameter `{}` is declared twice", g.name.name), g.name.span, "already used"));
             }
             idxs.push(self.sema.type_params.len() as u32);
-            self.sema.type_params.push(TypeParamInfo { name: g.name.name.clone(), owner: d, bounds: Vec::new(), ops: OpBound::None });
+            self.sema.type_params.push(TypeParamInfo { name: g.name.name.clone(), owner: d, bounds: Vec::new(), ops: OpBound::None, plain: false });
         }
         self.sema.generic_params.insert(d, idxs);
     }
@@ -29,6 +29,10 @@ impl Binder<'_> {
                 {
                     let info = &mut self.sema.type_params[idx as usize];
                     info.ops = info.ops.max(ob);
+                    continue;
+                }
+                if path.len() == 1 && path[0].name == "plain" {
+                    self.sema.type_params[idx as usize].plain = true;
                     continue;
                 }
                 if let Some(i) = self.resolve_iface_path(path) {
@@ -413,9 +417,40 @@ impl Binder<'_> {
         result
     }
 
+    /// Whether every byte pattern of the right size is a valid value of `t` and the value holds no pointer
+    /// (the `plain` bound): integers, floats, `char`, SIMD vectors, distinct types of those, and arrays and
+    /// structs of plain types.
+    pub(super) fn is_plain(&self, t: TypeId) -> bool {
+        self.plain_depth(t, 0)
+    }
+
+    fn plain_depth(&self, t: TypeId, depth: u32) -> bool {
+        if depth > 32 {
+            return false;
+        }
+        match self.sema.types.get(t) {
+            Type::Int(_) | Type::F32 | Type::F64 | Type::CChar | Type::Simd { .. } | Type::Error => true,
+            Type::Distinct(_) => self.plain_depth(self.sema.underlying(t), depth + 1),
+            Type::Array { elem, .. } => self.plain_depth(*elem, depth + 1),
+            Type::Struct(d) => self.sema.structs.get(d).is_some_and(|s| !s.fields.is_empty() && s.fields.iter().all(|f| self.plain_depth(f.ty, depth + 1))),
+            Type::Param(p) => {
+                let info = &self.sema.type_params[*p as usize];
+                info.plain || info.ops >= OpBound::Ord
+            }
+            _ => false,
+        }
+    }
+
     pub(super) fn check_bound(&mut self, t: TypeId, p: u32, span: Span) -> bool {
         let info = self.sema.type_params[p as usize].clone();
         let mut ok = true;
+        if info.plain && !self.is_plain(t) {
+            ok = false;
+            self.err(
+                Diagnostic::error("E0830", format!("type `{}` does not satisfy the bound `plain`", self.tn(t)), span, format!("required by the bound `{}: plain`", info.name))
+                    .with_note("`plain` is satisfied by integers, floats, `char`, SIMD vectors, and arrays and structs whose fields are all `plain`"),
+            );
+        }
         if info.ops != OpBound::None && self.ops_of(t) < info.ops {
             ok = false;
             let what = match info.ops {

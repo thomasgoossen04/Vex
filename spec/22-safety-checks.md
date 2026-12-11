@@ -9,7 +9,7 @@ code keeps a few cheap run-time checks. None of this needs annotations.
 |-------|---------|-------|
 | Mutability | assigning immutable bindings or globals, writing through read-only pointers, slices or strings, `&mut` of immutable places, `mut self` calls on immutable receivers | E0384, E0594, E0596 |
 | Null safety | dereferencing, field access, indexing or calling through a nullable pointer without unwrapping | E0801 |
-| Pointer lifetimes | pointers that outlive the memory they point to (below) | E0515, E0597, E0598, E0591, E0595 |
+| Pointer lifetimes | pointers that outlive the memory they point to (below) | E0515, E0597, E0598, E0591, E0595, E0590 |
 | Freed memory | using or freeing a local again after `mem.destroy` / `free_slice` in the same block | E0589 |
 | Initialization | immutable locals and globals without an initializer; `mut` locals, `mut` globals and omitted struct-literal fields whose zero value would be a null non-null pointer, interface or function pointer | E0381 |
 | Control flow | non-`void` functions that can end without `return`; unreachable statements | E0318, W0001 |
@@ -124,15 +124,40 @@ void demo() {
 - Summaries go one level deep: storing a pointer read through a parameter (`G = h.p`) is not tracked
   as storing the parameter.
 - A summary changes when the function body changes, which can turn a call in another package into an
-  error.
+  error. `@noescape` and `@escapes` ([Attributes](spec:attributes/built-in-attributes)) pin it:
+
+```vex compile_fail E0590
+int? mut LAST = null;
+
+@noescape("p")
+pub int peek(int* p) {
+    LAST = p;           // E0590: `p` is declared `@noescape`
+    return *p;
+}
+```
+
+## What the checks do not cover
+
+Inside ordinary modules, `@slice`, pointer casts and C calls are trusted, heap memory freed through a
+pointer stored in a field or passed across calls is not tracked, and arenas outside a local variable
+(`ctx.temp`, an `Arena*` parameter) can be reset behind a pointer's back. A
+[`safe` module](spec:module-kinds/safe-modules) rejects all of these except the heap case; a
+[`gc` module](spec:module-kinds/gc-modules) closes that too, at the cost of a garbage-collected heap
+and no threads.
 
 ## Run time
 
 - Array, slice and string indexing and slicing are bounds-checked in every build; a failed check panics
   with the source location.
 - Integer division and remainder by zero, and `MIN / -1`, panic in every build. Integer overflow wraps
-  and shift counts are taken modulo the shift width ([Expressions](spec:expressions)), so arithmetic has no
-  undefined results the optimizer could exploit.
+  and shift counts are taken modulo the shift width ([Expressions](spec:expressions)), and float → integer
+  casts saturate ([Casts](spec:types/casts)), so arithmetic has no undefined results the optimizer could exploit.
 - `assert` and `assert_eq` stay active in release builds; `debug_assert` runs in debug and test builds
   ([Testing](spec:testing/assertions)).
 - `Mutex.unlock()` panics when the mutex is not held; `std.collections.pool` handles detect stale access.
+- Building with `-D VEX_CHECKED_HEAP` turns the default heap (`HeapAllocator`, so `ctx.allocator` and
+  the std collections) into a checking heap for debug and test runs: freeing a block twice, freeing
+  memory it did not hand out or freeing with the wrong size panics, and freed memory is filled with
+  `0xDE` and never reused, so a stale pointer reads poison instead of another object's data. New
+  blocks are filled with `0xCD`. Memory is never returned to the system, so leave it off in release
+  builds and on memory-constrained targets.

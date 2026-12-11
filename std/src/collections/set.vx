@@ -122,8 +122,7 @@ u64 hash_item<T>(Set<T>* self, T item) {
         if (self.seed != 0) h = hash.combine(self.seed, h);
         return h;
     }
-    u8[] raw = @slice(&item as u8*, @sizeof(T));
-    return hash.wyhash(raw, self.seed);
+    return hash.wyhash(mem.bytes_of(&item), self.seed);
 }
 
 bool items_equal<T>(Set<T>* self, T a, T b) {

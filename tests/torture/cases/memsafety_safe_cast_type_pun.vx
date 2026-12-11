@@ -1,0 +1,12 @@
+// torture: expect_fail
+// torture: expect_error: E0952
+// `memsafety_cast_type_pun` in a `safe` module: the pointer cast is rejected.
+
+safe module memsafety_safe_cast_type_pun;
+struct Big { i64 a; i64 b; i64 c; i64 d; }
+int main() {
+    mut u8 tiny = 0;
+    mut Big* b = &mut tiny as mut Big*;
+    b.d = 42;
+    return 0;
+}

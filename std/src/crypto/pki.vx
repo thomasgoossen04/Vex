@@ -3,6 +3,7 @@
 ///
 /// ```vex
 /// import std.crypto.pki;
+/// import std.string;
 ///
 /// test "garbage signatures are rejected" {
 ///     u8[32] n = [];

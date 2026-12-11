@@ -1037,6 +1037,8 @@ fn complete_at(sema: &Sema, module_id: Option<ModuleId>, sf: &SourceFile, offset
         ("borrow", "borrow", "@borrow", "Marks a method as returning a pointer or slice borrowed from its receiver (cannot be stored, returned, or used after mutating the receiver; E0595)."),
         ("view", "view", "@view", "Marks a method as returning a buffer view borrowed from its receiver (may be kept in a local in the owner's block, invalidated by mutations; E0595)."),
         ("consumes", "consumes", "@consumes(\"param\")", "Marks a function as freeing a parameter (the first one, or the one named): the caller's local passed there must not be used afterwards in the same block (E0589)."),
+        ("noescape", "noescape", "@noescape(\"param\", ...)", "Pins that the named parameters (or all) are never stored anywhere long-lived; a body that stores one is E0590, so callers may keep passing stack or arena memory."),
+        ("escapes", "escapes", "@escapes(\"param\", ...)", "Pins that the named parameters (or all) may be stored somewhere long-lived, whatever the body does today; callers must pass memory that outlives them (E0597)."),
         ("auto_pad", "auto_pad", "@auto_pad", "Aligns a struct and its `Vec2`/`Vec3`/`Vec4`/`Mat3`/`Mat4` fields to GPU `std140`/`std430` layout rules."),
     ];
     let builtins: &[(&str, &str, &str, &str)] = &[

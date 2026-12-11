@@ -15,10 +15,12 @@
 /// ```
 module web.fetch;
 
+import std.bytes;
 import std.core.*;
 import std.fmt;
 import std.http;
 import std.io;
+import std.mem;
 import std.mem.Allocator;
 import std.net;
 import std.string as str;
@@ -198,8 +200,13 @@ pub Result<jwks.JwksCache, FetchError> jwks_cached(
         tx.commit() catch return err(FetchError.Storage);
         return ok(jwks.parse_jwks(alloc, body, now_sec, ttl_sec, min_refresh_sec) catch return err(FetchError.BadBody));
     }
+    // `c.body` lives in the transaction's arena, freed by `tx.destroy()` on return, and the parsed keys
+    // are views of the text: parse a copy owned by `alloc`.
     CachedDoc c = cur.unwrap();
-    return ok(jwks.parse_jwks(alloc, c.body, c.fetched_at as i64, ttl_sec, min_refresh_sec)
+    if (c.body.len == 0) return err(FetchError.BadBody);
+    mut u8[] body = mem.alloc_slice<u8>(alloc, c.body.len) catch return err(FetchError.Storage);
+    _ = bytes.copy(body, str.as_bytes(c.body));
+    return ok(jwks.parse_jwks(alloc, str.from_bytes(body), c.fetched_at as i64, ttl_sec, min_refresh_sec)
         catch return err(FetchError.BadBody));
 }
 

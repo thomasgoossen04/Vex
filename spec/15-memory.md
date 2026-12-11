@@ -27,7 +27,10 @@ defer mem.destroy(ctx.allocator, one);
 # }
 ```
 
-`std.mem` also has `ArenaAllocator` and `FixedBufferAllocator`; see the std documentation.
+`std.mem` also has `ArenaAllocator` and `FixedBufferAllocator`; see the std documentation. To look at
+memory as bytes without `@slice` and pointer casts, use `mem.bytes_of(&x)` / `mem.bytes_of_mut(&mut x)`
+and `mem.cast_slice<T, U>(xs)` / `cast_slice_mut`, which reinterpret [`plain`](spec:generics/the-plain-bound)
+data and check length and alignment.
 
 Views into a collection's buffer (`items()`, `items_mut()`, `entries()`, `keys()`,
 `StringBuilder.view()`) are [`@view`](spec:attributes/built-in-attributes): they may be kept in a local

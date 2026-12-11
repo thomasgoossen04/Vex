@@ -150,11 +150,22 @@ pub Result<string, AllocError> to_owned(StringBuilder* self) {
 }
 
 /// Transfers ownership of the builder's buffer to the caller as a `string`, leaving `self` empty.
-/// Note: if you need to free the backing buffer later with `mem.free_slice`, prefer `to_owned()` + `destroy()`
-/// because `free_slice` requires the full allocated slice length.
+/// The buffer is first shrunk to the contents, so the string's bytes are exactly its allocation: release
+/// it with `mem.free_slice(alloc, @slice(s.ptr as mut u8*, s.len))` (an empty string owns nothing).
+///
+/// # Panics
+///
+/// Panics if the allocator fails to shrink the buffer.
 pub string finish(mut StringBuilder* self) {
-    mut string s = "";
-    if (self.len > 0) s = string.from_bytes(self.buf[0..self.len]);
+    if (self.len == 0) {
+        self.destroy();
+        return "";
+    }
+    mut u8[] owned = self.buf;
+    if (self.len < self.buf.len) {
+        owned = mem.realloc_slice<u8>(self.alloc, self.buf, self.len).expect("StringBuilder.finish: shrinking the buffer failed");
+    }
+    string s = string.from_bytes(owned);
     self.buf = @slice(self.buf.ptr, 0);
     self.len = 0;
     return s;

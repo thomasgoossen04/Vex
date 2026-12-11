@@ -157,8 +157,7 @@ u64 hash_key<K, V>(Map<K, V>* self, K key) {
         if (self.seed != 0) h = hash.combine(self.seed, h);
         return h;
     }
-    u8[] raw = @slice(&key as u8*, @sizeof(K));
-    return hash.wyhash(raw, self.seed);
+    return hash.wyhash(mem.bytes_of(&key), self.seed);
 }
 
 bool keys_equal<K, V>(Map<K, V>* self, K a, K b) {

@@ -217,6 +217,9 @@ fn analyze_decl(
         }
     }
     a.stmt(*body);
+    if func.is_some() {
+        a.apply_pins(decl);
+    }
     a.summary
 }
 
@@ -1573,6 +1576,34 @@ impl Analyzer<'_> {
                 self.note_escape(d, why);
             }
             _ => {}
+        }
+    }
+
+    /// `@noescape` parameters must not escape (E0590, showing the chain); `@escapes` parameters are treated
+    /// as escaping by callers whatever the body does.
+    fn apply_pins(&mut self, decl: DeclId) {
+        let name = |a: &Self, i: usize| a.sema.local(a.params[i]).name.clone();
+        if let Some((span, idx)) = summary::pinned_params(self.ast, decl, "noescape") {
+            for i in idx {
+                let Some(why) = self.summary.get(i).and_then(|p| p.escapes.clone()) else { continue };
+                let n = name(self, i);
+                let mut d = Diagnostic::error("E0590", format!("parameter `{n}` is declared `@noescape` but escapes"), why.hops[0].0, why.hops[0].1.clone())
+                    .with_label(span, "declared here")
+                    .with_help("keep the parameter local, or drop it from `@noescape` (callers then may not pass stack or arena memory)");
+                for (s, l) in why.hops.iter().skip(1) {
+                    d = d.with_label(*s, l.clone());
+                }
+                self.diags.push(d);
+            }
+        }
+        if let Some((span, idx)) = summary::pinned_params(self.ast, decl, "escapes") {
+            for i in idx {
+                if let Some(p) = self.summary.get_mut(i)
+                    && p.escapes.is_none()
+                {
+                    p.escapes = Some(Why::at(span, "declared `@escapes`"));
+                }
+            }
         }
     }
 

@@ -779,6 +779,7 @@ pub struct Info {
 
 /// Encodes `value` with its schema into `out` (appended). Readers with a different version of `T` can
 /// still decode it.
+@noescape("value")
 pub Status<Error> encode<T>(mut Buffer* out, T* value) {
     Schema s = schema_of<T>();
     return encode_value(out, &s, @slice(value as u8*, @sizeof(T)), true);
@@ -956,6 +957,7 @@ Status<Error> put_str(mut Enc* self, string text) {
 // ----- Binary decoding -----
 
 /// Reads the header of binary pack data.
+@noescape("data")
 pub Result<Info, Error> info(u8[] data) {
     if (data.len < HEADER_LEN) return err(Error { kind: ErrorKind.UnexpectedEof, offset: data.len });
     if (string.from_bytes(data[0..4]) != "VXPK") return err(Error { kind: ErrorKind.BadMagic });
@@ -980,6 +982,7 @@ pub Result<Info, Error> info(u8[] data) {
 
 /// Decodes binary data into `out`. Strings and slices are allocated from `alloc` or view `data`.
 /// Fields missing from the data, and `@Skip` fields, keep their current value.
+@noescape("data")
 pub Status<Error> decode<T>(u8[] data, mut T* out, mut Allocator alloc) {
     Schema s = schema_of<T>();
     return decode_value(data, &s, @slice(out as mut u8*, @sizeof(T)), alloc);
@@ -1024,6 +1027,7 @@ pub struct Dynamic {
 /// Decodes data written with a schema without knowing its type: the value is laid out as described by
 /// the embedded schema. Needs data from a machine with the same byte order and pointer size
 /// (`Incompatible` otherwise). Everything is allocated from `alloc` (use an arena).
+@noescape("data")
 pub Result<Dynamic, Error> decode_dynamic(u8[] data, mut Allocator alloc) {
     Info i = try info(data);
     if (!i.has_schema) return err(Error { kind: ErrorKind.Incompatible });

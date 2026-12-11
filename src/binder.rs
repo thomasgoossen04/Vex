@@ -134,6 +134,8 @@ pub struct TypeParamInfo {
     pub bounds: Vec<DeclId>,
     /// Strongest built-in operator bound (`eq` < `ord` < `num`).
     pub ops: OpBound,
+    /// Declares the built-in `plain` bound: values are plain bytes (numbers, arrays and structs of them).
+    pub plain: bool,
 }
 
 /// Built-in operator bounds on type parameters: `eq` (== !=), `ord` (+ < <= > >=), `num` (+ arithmetic).
@@ -772,6 +774,27 @@ impl Sema {
         None
     }
 
+    /// Whether values of `t` are plain data that cannot carry a pointer: numbers, `bool`, simple enums,
+    /// distinct types, and arrays and structs (Vex or C) of plain data. Used to trust C functions whose
+    /// whole signature is plain data (the `safe` module kind).
+    pub fn is_plain_data(&self, t: TypeId) -> bool {
+        self.plain_depth(t, 0)
+    }
+
+    fn plain_depth(&self, t: TypeId, depth: u32) -> bool {
+        if depth > 32 {
+            return false;
+        }
+        match self.types.get(t) {
+            Type::Void | Type::Bool | Type::Int(_) | Type::F32 | Type::F64 | Type::CChar | Type::Distinct(_) | Type::CppEnum { .. } | Type::Simd { .. } => true,
+            Type::Array { elem, .. } => self.plain_depth(*elem, depth + 1),
+            Type::Struct(d) => self.structs.get(d).is_some_and(|s| s.fields.iter().all(|f| self.plain_depth(f.ty, depth + 1))),
+            Type::Enum(d) => self.enums.get(d).is_some_and(|e| !e.is_tagged),
+            Type::CNamed(name) => self.headers.iter().any(|h| (h.records.contains_key(name) || h.typedefs.contains_key(name)) && h.is_plain_data(name)),
+            _ => false,
+        }
+    }
+
     pub fn c_record_known(&self, c_type: &str) -> bool {
         self.headers.iter().any(|h| h.records.contains_key(c_type))
     }
@@ -1034,7 +1057,7 @@ impl<'a> Binder<'a> {
                         Item::Struct(d)
                     }
                     DeclKind::Interface { name, .. } => {
-                        if OpBound::from_name(&name.name).is_some() {
+                        if OpBound::from_name(&name.name).is_some() || name.name == "plain" {
                             self.err(Diagnostic::error("E0428", format!("`{}` is reserved for the built-in operator bound", name.name), name.span, "reserved name"));
                         }
                         self.sema.ifaces.insert(

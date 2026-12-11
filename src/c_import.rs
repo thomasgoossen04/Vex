@@ -230,6 +230,40 @@ fn prim(base: &str, long_32: bool) -> Option<Type> {
 }
 
 impl CHeader {
+    /// Whether the C type spelled `q` is plain data: numbers, enums, and arrays or records (structs) of
+    /// plain data, so no pointer can be read out of or smuggled into it. Unions, pointers, function types
+    /// and unknown records are not.
+    pub fn is_plain_data(&self, q: &str) -> bool {
+        self.plain_depth(q, 0)
+    }
+
+    fn plain_depth(&self, q: &str, depth: u32) -> bool {
+        let q = q.trim();
+        if depth > 16 || q.is_empty() || q.contains('*') || q.contains('(') {
+            return false;
+        }
+        if let Some(open) = q.find('[') {
+            return self.plain_depth(&q[..open], depth + 1);
+        }
+        let base: String = q
+            .split_whitespace()
+            .filter(|w| !matches!(*w, "const" | "volatile" | "restrict" | "__restrict" | "_Nullable" | "_Nonnull"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        if base.starts_with("union ") {
+            return false;
+        }
+        if let Some(fields) = self.records.get(&base) {
+            return fields.iter().all(|(_, fq)| self.plain_depth(fq, depth + 1));
+        }
+        if let Some(under) = self.typedefs.get(&base) {
+            return self.plain_depth(under, depth + 1);
+        }
+        let mut pool = TypePool::default();
+        let t = self.resolve(&base, &mut pool);
+        matches!(pool.get(t), Type::Void | Type::Bool | Type::Int(_) | Type::F32 | Type::F64 | Type::CChar)
+    }
+
     /// Maps a C type spelling (qualType) to a Vex type; C pointers become nullable, typedefs of primitives collapse.
     pub fn resolve(&self, q: &str, pool: &mut TypePool) -> TypeId {
         self.resolve_depth(q, pool, 0)

@@ -146,6 +146,10 @@ impl Binder<'_> {
                 self.check_consumes(d, &decl, u);
                 continue;
             }
+            if u.path.len() == 1 && matches!(u.path[0].name.as_str(), "noescape" | "escapes") {
+                self.check_escape_pin(&decl, u);
+                continue;
+            }
             if u.path.len() == 1 && matches!(u.path[0].name.as_str(), "borrow" | "view") {
                 let attr = u.path[0].name.as_str();
                 if !u.args.is_empty() {
@@ -232,7 +236,7 @@ impl Binder<'_> {
                 }
                 continue;
             }
-            if u.path.len() == 1 && matches!(u.path[0].name.as_str(), "borrow" | "view" | "consumes") {
+            if u.path.len() == 1 && matches!(u.path[0].name.as_str(), "borrow" | "view" | "consumes" | "noescape" | "escapes") {
                 self.err(Diagnostic::error("E0840", format!("`@{}` can only be attached to functions", u.path[0].name), u.span, "applies to functions only"));
                 continue;
             }
@@ -274,6 +278,35 @@ impl Binder<'_> {
         let Some(ty) = self.sema.decl_func.get(&d).and_then(|&f| self.sema.func(f).params.get(idx)).map(|p| p.ty) else { return };
         if !matches!(self.sema.types.get(ty), Type::Ptr { .. } | Type::Slice { .. } | Type::Iface { .. } | Type::Param(_) | Type::Error) {
             self.err(Diagnostic::error("E0840", format!("`@consumes` parameter `{}` must be a pointer, slice or interface", p.binding.name.name), u.span, "nothing to free"));
+        }
+    }
+
+    /// `@noescape` / `@escapes` with optional string arguments naming parameters (none: every parameter); a
+    /// parameter may not be pinned both ways.
+    fn check_escape_pin(&mut self, decl: &Decl, u: &AttrUse) {
+        let attr = u.path[0].name.as_str();
+        let DeclKind::Func { params, .. } = &decl.kind else {
+            self.err(Diagnostic::error("E0840", format!("`@{attr}` can only be attached to functions"), u.span, "applies to functions only"));
+            return;
+        };
+        for (n, e) in &u.args {
+            let ExprKind::Str(name) = &self.ast.expr(*e).kind else {
+                self.err(Diagnostic::error("E0061", format!("`@{attr}` takes parameter names as strings"), u.span, format!("expected `@{attr}` or `@{attr}(\"name\", ...)`")));
+                return;
+            };
+            if n.is_some() || !params.iter().any(|p| p.binding.name.name.as_bytes() == name.as_slice()) {
+                self.err(Diagnostic::error("E0840", format!("`@{attr}` names no parameter of this function"), self.ast.expr(*e).span, "no such parameter"));
+            }
+        }
+        let other = if attr == "noescape" { "escapes" } else { "noescape" };
+        let pinned = |v: &AttrUse| self.ast.pinned_param_names(v, params.iter().map(|p| p.binding.name.name.as_str()));
+        if let Some(o) = decl.attrs.iter().find(|v| v.path.len() == 1 && v.path[0].name == other)
+            && attr == "noescape"
+        {
+            let mine = pinned(u);
+            if let Some(both) = pinned(o).into_iter().find(|n| mine.contains(n)) {
+                self.err(Diagnostic::error("E0840", format!("parameter `{both}` is both `@noescape` and `@escapes`"), u.span, "conflicting attributes").with_label(o.span, "also pinned here"));
+            }
         }
     }
 

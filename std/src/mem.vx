@@ -173,3 +173,84 @@ pub void free_slice<T>(mut Allocator a, mut T[] buf) {
     if (buf.len == 0) return;
     a.free(@slice(buf.ptr as mut u8*, buf.len * @sizeof(T)), @alignof(T));
 }
+
+// ----- byte views -----
+
+/// The bytes of `*value`, as a read-only view of the same memory (no copy). Padding bytes between
+/// fields read as whatever they hold; the view lives as long as `value` does.
+///
+/// ```vex
+/// import std.mem;
+///
+/// u32 word = 0x01020304;
+/// u8[] bytes = mem.bytes_of(&word);
+/// assert_eq(bytes.len, 4);
+/// ```
+pub u8[] bytes_of<T>(T* value) {
+    return @slice(value as u8*, @sizeof(T));
+}
+
+/// The bytes of `*value`, writable. `T` must be `plain` (numbers, and arrays and structs of them), so
+/// any bytes written leave a valid `T`.
+///
+/// ```vex
+/// import std.mem;
+///
+/// mut u16 n = 0;
+/// mut u8[] bytes = mem.bytes_of_mut(&mut n);
+/// bytes[0] = 0xff;
+/// bytes[1] = 0xff;
+/// assert_eq(n, 0xffff);
+/// ```
+pub mut u8[] bytes_of_mut<T: plain>(mut T* value) {
+    return @slice(value as mut u8*, @sizeof(T));
+}
+
+/// Reinterprets a slice of `plain` values as a slice of another `plain` type, over the same memory
+/// (no copy): `u8[]` read from a file as `f32[]`, or a `Vertex[]` as bytes to upload.
+///
+/// # Panics
+///
+/// Panics if the byte length of `xs` is not a multiple of `@sizeof(U)`, or if `xs` is not aligned to
+/// `@alignof(U)`.
+///
+/// ```vex
+/// import std.mem;
+///
+/// u32[2] words = [1, 2];
+/// u8[] bytes = mem.cast_slice<u32, u8>(words);
+/// assert_eq(bytes.len, 8);
+/// u16[] halves = mem.cast_slice<u8, u16>(bytes);
+/// assert_eq(halves.len, 4);
+/// ```
+pub U[] cast_slice<T: plain, U: plain>(T[] xs) {
+    usize n = cast_len(xs.len * @sizeof(T), xs.ptr as usize, @sizeof(U), @alignof(U));
+    return @slice(xs.ptr as U*, n);
+}
+
+/// Like `cast_slice`, for a writable slice.
+///
+/// # Panics
+///
+/// Panics if the byte length of `xs` is not a multiple of `@sizeof(U)`, or if `xs` is not aligned to
+/// `@alignof(U)`.
+///
+/// ```vex
+/// import std.mem;
+///
+/// mut u32[2] words = [0, 0];
+/// mut u8[] bytes = mem.cast_slice_mut<u32, u8>(&mut words);
+/// bytes[0] = 7;
+/// assert_eq(words[0] & 0xff, 7);
+/// ```
+pub mut U[] cast_slice_mut<T: plain, U: plain>(mut T[] xs) {
+    usize n = cast_len(xs.len * @sizeof(T), xs.ptr as usize, @sizeof(U), @alignof(U));
+    return @slice(xs.ptr as mut U*, n);
+}
+
+/// Element count of a `bytes`-byte buffer at `addr` viewed as elements of `size` bytes aligned to `align`.
+usize cast_len(usize bytes, usize addr, usize size, usize align) {
+    if (bytes % size != 0) panic("cast_slice: byte length is not a multiple of the target size");
+    if (addr % align != 0) panic("cast_slice: slice is not aligned for the target type");
+    return bytes / size;
+}

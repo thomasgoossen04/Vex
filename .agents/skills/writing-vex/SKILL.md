@@ -75,7 +75,7 @@ int main() { return 0; }                        // entry: `int main()` in the en
 - Shifts have the left operand's type: `i64 big = 1 << 40;` is a 64-bit shift (the count's type never matters).
   The count is taken modulo the width (`u32 << 33` shifts by 1; types narrower than 32 bits shift as 32-bit, so `u8 >> 8` is 0).
 - Integer overflow wraps (two's complement, every build; use `math.checked_add` etc. to detect it). Integer
-  `/` and `%` by zero panic, as does `MIN / -1`; never C undefined behaviour.
+  `/` and `%` by zero panic, as does `MIN / -1`; float → integer `as` saturates (NaN → 0); never C undefined behaviour.
 - Implicit conversions only: same-sign widening, unsigned→wider signed, `f32→f64`, `mut T*→T*`,
   `T*→T?`, `null→T?`, `T[N]→T[]`, `mut T[]→T[]`, `T*→void*`. Literals adapt to the expected type.
   EVERYTHING else needs `as`: `n as int` (usize→int), `x as f64`, `i as usize`.
@@ -298,7 +298,8 @@ f32 area(Circle* self) { return 3.14 * self.r * self.r; }
 void scale(mut Circle* self, f32 k) { self.r *= k; }
 Shape sh = &c;  mut Shape ms = &mut c;  Shape? none = null;
 
-T max<T: ord>(T a, T b) { if (a > b) { return a; } return b; }  // bounds: eq | ord | num | interfaces (+)
+T max<T: ord>(T a, T b) { if (a > b) { return a; } return b; }  // bounds: eq | ord | num | plain | interfaces (+)
+// `plain`: ints, floats, char, SIMD, arrays/non-empty structs of those (no bool/enum/pointer); for byte reinterpretation
 struct Stack<T> { T[8] items; usize len; }
 void push<T>(mut Stack<T>* self, T v) { self.items[self.len] = v; self.len += 1; }
 Option<int> x = none();                          // type args inferred from the expected type too (with `import std.core.*;`)
@@ -318,6 +319,12 @@ fn(int, int) -> int op = add;                    // only named non-generic funct
 - Built-in `@consumes` / `@consumes("param")` on a function marks it as freeing that parameter (first by default);
   `mem.destroy` and `mem.free_slice` have it: using (or freeing) the local again later in the same block is
   E0589. Free with `defer` after the last use.
+- Built-in `@noescape` / `@noescape("p", ...)` pins that parameters (all, or the named ones) are never
+  stored long-lived (body that stores one: E0590); `@escapes("p", ...)` makes callers treat them as
+  stored (E0597 for stack args) even if the body does not yet. Use them on `pub` APIs so body edits
+  cannot break callers. std pins the data params of `fs`, `path`, `json`/`toml` parse+decode, `pack`
+  encode/decode and `regex.compile` (`@noescape`) and `gc.new` (`@escapes`); not params that reach an
+  interface call (an implementation's store would surface as E0590 inside the pinned function).
 - Built-in `@auto_pad` on a `struct` aligns `Vec2` to 8 bytes, `Vec3`/`Vec4`/`Mat3`/`Mat4` and the struct itself to 16 bytes (`alignas`), matching GPU `std140`/`std430` without manual `_pad` fields.
 - `attribute Cmd for fn(int) -> int { string name; }` + `@Cmd("x") int g(int a) {..}` +
   `for (e in @collect(Cmd)) { e.attr.name; e.func(1); }`; `@fields(S)` lists struct fields. See spec/14-attributes.md.
@@ -343,9 +350,9 @@ static_assert(SIZE % 16 == 0, "aligned");
 - `assert`/`assert_eq` stay on in release; `debug_assert` is stripped in release; `panic("msg")`
   aborts and counts as a return. Assertion conditions must be side-effect free (E0870).
 
-## Module kinds: `clib`, `gc` and `compute` modules
+## Module kinds: `clib`, `safe`, `gc` and `compute` modules
 
-A word before `module` picks a module kind (`clib module mylib;`, `gc module app;`, `compute module gpu_k;`);
+A word before `module` picks a module kind (`clib module mylib;`, `safe module app;`, `gc module app;`, `compute module gpu_k;`);
 unknown kinds are E0950. Kinds restrict what the module may use (E0952) and may emit extra files. spec/20-module-kinds.md.
 
 ```vex
@@ -363,6 +370,29 @@ pub f64 distance(Point a, Point b, Metric m) { .. }  // C name: geom_distance
   slices (take `T*` + `usize`), no fixed arrays by value, no tagged unions, interfaces or fn pointers.
 - Release/test builds of a program drop functions unreachable from `main` (tree shaking). A Vex function that
   C code calls by name (not via a passed fn pointer) must live in a `clib module`, which is always kept.
+
+```vex
+safe module parser;                              // manual memory + threads, but no forged pointers
+
+import std.mem;
+@c_import("math.h") as cm;                       // allowed; only plain-data C calls are (cm.sqrt yes, strlen no)
+
+u32 first_word(u8[] data) {
+    u32[] words = mem.cast_slice<u8, u32>(data[0..4]);   // instead of @slice / pointer casts; panics on bad len/align
+    return words[0];
+}
+void scratch() {
+    mut Arena a = Arena.create(4096);            // arenas only as locals, used via a.alloc/reset/destroy
+    defer a.destroy();
+    mut int* p = a.alloc<int>();
+}
+```
+- Forbidden in `safe` modules (E0952): `@slice`, pointer -> pointer casts (`p as usize` is fine), C
+  functions/values whose types are not all plain data (numbers, bool, enums, structs of them; not variadic),
+  `Arena` fields/params/globals/returns, copying a local arena or `&arena`, `ctx.temp`, assigning `ctx`
+  fields / `context` blocks, `ArenaAllocator`, `FixedBufferAllocator`, `std.thread.*` (use `scope`/`spawn`). Threads, pointers and heap
+  allocation are allowed; calls into normal modules are trusted. Byte views: `mem.bytes_of(&x)`,
+  `mem.bytes_of_mut(&mut x)` (T: plain), `mem.cast_slice<T, U>(xs)` / `cast_slice_mut` (both plain).
 
 ```vex
 gc module app;                                   // `std.gc` is imported implicitly as `gc`
@@ -432,8 +462,12 @@ write `return Status.Ok;` / `return Status.Err { error: e };`; `.is_ok() .is_err
   REQUIRED (pass `ctx.allocator` for the default heap): `mem.alloc_slice<u8>(ctx.allocator, n).expect("oom")`.
 - `std.mem` has NO byte-copy/fill/compare helpers; use `std.bytes` (`bytes.copy`, `bytes.fill`, `bytes.equal`, `bytes.compare`, `bytes.index_of`, `bytes.index_of_slice`) instead. Compare strings with `==`.
 - Alignment: `is_aligned`, `align_down`, `align_up`, `checked_align_up`.
+- Byte views (no copy, keep the origin of the argument): `bytes_of<T>(T*) -> u8[]`,
+  `bytes_of_mut<T: plain>(mut T*) -> mut u8[]`, `cast_slice<T: plain, U: plain>(T[]) -> U[]`,
+  `cast_slice_mut` (panic if the byte length is not a multiple of `@sizeof(U)` or the start is misaligned).
 - Allocator implementations (each in its own submodule):
-  - `std.mem.heap_allocator.HeapAllocator` (`HeapAllocator {}`)
+  - `std.mem.heap_allocator.HeapAllocator` (`HeapAllocator {}`); `-D VEX_CHECKED_HEAP` (e.g. `vmm test -D VEX_CHECKED_HEAP`)
+    makes it a debugging heap: double free / wrong-size free panic, freed memory poisoned with 0xDE and never reused
   - `std.mem.fixed_buffer_allocator.FixedBufferAllocator` (`FixedBufferAllocator { buffer: &mut storage }`)
   - `std.mem.arena_allocator.ArenaAllocator` (`ArenaAllocator { child: &mut heap }` + `defer a.destroy();`)
 
@@ -455,7 +489,7 @@ write `return Status.Ok;` / `return Status.Err { error: e };`; `.is_ok() .is_err
 - UTF-8: `utf8_valid`, `utf8_len`, `utf8_chars(s) -> Utf8Iter` (`it.next() -> Option<u32>`), `encode_utf8(cp, &mut buf)`.
 - `std.string.builder.StringBuilder` (implements `io.Writer`): `builder.create(alloc)`, `with_capacity(alloc, cap)`,
   `destroy()`, `append(s)`, `append_byte(b)`, `append_bytes(bs)`, `append_codepoint(cp)`, `clear()`,
-  `view() -> string`, `to_owned() -> Result<string, AllocError>`, `finish() -> mut u8[]`.
+  `view() -> string`, `to_owned() -> Result<string, AllocError>`, `finish() -> string` (shrunk to an exact allocation: free with `mem.free_slice(alloc, @slice(s.ptr as mut u8*, s.len))`).
 
 ### `std.io`
 - `IoError` (`NotFound`, `PermissionDenied`, `AlreadyExists`, `IsDirectory`, `NotDirectory`, `NotEmpty`, `InvalidInput`, `UnexpectedEof`, `NoSpace`, `PathTooLong`, `Interrupted`, `Unsupported`, network: `ConnectionRefused`, `ConnectionReset`, `ConnectionAborted`, `NotConnected`, `AddrInUse`, `AddrNotAvailable`, `BrokenPipe`, `WouldBlock`, `TimedOut`, `HostUnreachable`; `Other`), `error_name(e)`, `from_errno(err)`, `last_os_error()`.
@@ -837,6 +871,7 @@ c.status().unwrap();
 | E0843 | generic function cannot be used as a function pointer value; write a concrete wrapper (`sort.less_i32`) |
 | E0844 / E0845 | `@sizeof(void)` / `@slice` of a `void*` or non-pointer: cast to a typed pointer first |
 | E0589 | local used or freed again after `mem.destroy`/`free_slice` in the same block: move the free after the last use (`defer`) |
+| E0590 | a `@noescape` parameter is stored in a global/heap/ctx (directly or via a callee): copy the data, or drop the pin |
 | E0745 | `&` of a temporary (or `&s[i]` on a `string`), or a method on a temporary whose result could point into it: store in a local first |
 | E0870 | side effect (`&mut`, mutating call) inside `assert`: compute into a local first |
 | E0880 | `try`/`catch`/`??` operand is not `Option`/`Result`/`Status` (or `catch (e)` on an `Option`, `??` on a `Status`) |
@@ -850,8 +885,8 @@ c.status().unwrap();
 | E0909 / E0901 | ambiguous / unknown `ctx.name`: write `ctx.module.name`, or declare it in `pub context { }` |
 | E0911 | detached spawn borrows a local: wrap it in `scope { }` |
 | E0912 | lock pointer stored or used after `unlock()`: keep it local, `defer m.unlock()` |
-| E0950 | unknown module kind: use `clib`/`gc`/`compute` or map it under `[module_kinds]` |
-| E0952 | feature not allowed in this module kind (e.g. pointer cast in a `gc` module): restructure, or move that code to a normal module |
+| E0950 | unknown module kind: use `clib`/`safe`/`gc`/`compute` or map it under `[module_kinds]` |
+| E0952 | feature not allowed in this module kind (e.g. pointer cast in a `gc`/`safe` module): use `mem.cast_slice`/`bytes_of`, a local `Arena`, or move that code to a normal module |
 | E0953 | `clib` export not C-compatible: pass slices as `T*` + `usize`, make structs/enums `pub` (all fields `pub` for by-value use) |
 | E0461 | C++ header import failed: check header path, `-I` / `[cpp] include_dirs`, and `[cpp] std` |
 | E0955 | `gc` program uses threads: remove `parallel for`/`spawn`/`Mutex` |

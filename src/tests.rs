@@ -451,6 +451,19 @@ test "wrapping, masked shifts and checked division" {
     assert_eq(y, 1);
 }
 
+test "float to integer casts saturate" {
+    f64 big = 1e30;
+    f64 nan = 0.0 / 0.0;
+    f32 neg = -5.5;
+    assert_eq(big as int, 2147483647);
+    assert_eq(-big as i64, -9223372036854775807 - 1);
+    assert_eq(nan as int, 0);
+    assert_eq(neg as u8, 0);
+    assert_eq(neg as i8, -5);
+    assert_eq(big as u64, 18446744073709551615);
+    assert_eq(255.9 as u8, 255);
+}
+
 test "division by zero" should_panic("integer division by zero") {
     _ = div(1, 0);
 }
@@ -471,7 +484,7 @@ test "division overflow" should_panic("integer division overflow") {
     let (ok, err) = clang_strict(c, "int-defined");
     assert!(ok, "clang rejected the generated C:\n{err}");
     let stdout = build_and_run(&out, "int-defined-run");
-    assert!(stdout.contains("4 passed; 0 failed"), "{stdout}");
+    assert!(stdout.contains("5 passed; 0 failed"), "{stdout}");
     // Literal divisors that can neither be zero nor -1 need no check.
     let c = c_of("module m; int f(int a) { return a / 4 + a % 3; } int main() { return f(5); }");
     assert!(c.contains("a / 4 + a % 3"), "{c}");
@@ -609,6 +622,38 @@ fn escape_summaries_check_call_sites() {
     assert_eq!(sums.get("m:id"), Some(&vec!["`p` may be returned".to_string()]), "{sums:?}");
     assert_eq!(sums.get("m:Keeper.take"), Some(&vec!["`p` escapes (stored into `G`)".to_string()]), "{sums:?}");
     assert!(!sums.contains_key("m:Dropper.take"), "{sums:?}");
+}
+
+#[test]
+fn noescape_and_escapes_pin_summaries() {
+    let decls = "module m;
+        int? mut G = null;
+        int G2 = 5;
+        void keep(int* p) { G = p; }
+        @noescape(\"q\") void half(int* p, int* q) { G = p; }
+        @escapes(\"p\") void later(int* p) {}
+        @noescape void peek(int* p, int* q) { _ = *p + *q; }
+        ";
+    let cases = [
+        // A pinned parameter that escapes, directly or through a callee.
+        ("@noescape void f(int* p) { G = p; }", vec!["E0590"]),
+        ("@noescape(\"p\") void f(int* p) { keep(p); }", vec!["E0590"]),
+        ("void f() { int x = 1; half(&x, &x); }", vec!["E0597"]),
+        ("void f() { int y = 2; half(&G2, &y); }", vec![]),
+        // `@escapes` binds callers even though the body stores nothing.
+        ("void f() { int x = 1; later(&x); }", vec!["E0597"]),
+        ("void f() { int x = 1; int y = 2; peek(&x, &y); }", vec![]),
+        // Invalid uses.
+        ("@noescape(\"nope\") void g(int* p) {}", vec!["E0840"]),
+        ("@noescape(1) void g(int* p) {}", vec!["E0061"]),
+        ("@noescape(\"p\") @escapes(\"p\") void g(int* p) {}", vec!["E0840"]),
+    ];
+    for (body, want) in cases {
+        assert_eq!(codes(&format!("{decls} {body}")), want, "{body}");
+    }
+    let out = compile_str("m.vx", &format!("{decls} void f() {{ int x = 1; later(&x); }}"));
+    let d = out.diags.list.iter().find(|d| d.code == "E0597").expect("E0597");
+    assert!(d.secondary.iter().any(|(_, l)| l == "declared `@escapes`"), "{:?}", d.secondary);
 }
 
 #[test]
@@ -4136,6 +4181,164 @@ int main() {
     let threads = compile_with_std("t.vx", "gc module t;\nint work(int x) { return x; }\nint main() { scope { var j = spawn work(1); _ = j.wait(); } return 0; }\n");
     let c = codes_of(&threads);
     assert!(c.contains(&"E0955") && c.contains(&"E0952"), "{}", threads.render_diagnostics(false));
+}
+
+#[test]
+fn safe_module_rejects_forged_pointers_and_untracked_arenas() {
+    let src = r#"safe module app;
+@c_import("string.h") as cstr;
+@c_import("math.h") as cm;
+import std.mem.fixed_buffer_allocator;
+struct Holder { Arena a; }
+void use_arena(mut Arena* a) {}
+int main() {
+    int x = 5;
+    int* p = &x;
+    usize addr = p as usize;
+    u64* q = p as u64*;
+    int[] s = @slice(p, 100);
+    usize n = cstr.strlen("hi");
+    f64 r = cm.sqrt(2.0);
+    mut Arena a = Arena.create(64);
+    defer a.destroy();
+    int* ok = a.alloc<int>();
+    a.reset();
+    a = Arena.create(32);
+    Arena copy = a;
+    use_arena(&mut a);
+    int* t = ctx.temp.alloc<int>();
+    ctx.allocator = ctx.allocator;
+    mut u8[16] buf = [];
+    var fb = fixed_buffer_allocator.FixedBufferAllocator { buffer: &mut buf };
+    return 0;
+}
+"#;
+    let out = compile_with_std("app.vx", src);
+    let errs: Vec<(usize, String)> = out
+        .diags
+        .list
+        .iter()
+        .filter(|d| d.code == "E0952")
+        .map(|d| (src[..d.primary.start as usize].lines().count(), d.message.clone()))
+        .collect();
+    let on = |line: usize, s: &str| errs.iter().any(|(l, m)| *l == line && m.contains(s));
+    assert!(on(5, "an `Arena` that is not a local variable"), "{errs:#?}");
+    assert!(on(6, "an `Arena` that is not a local variable"), "{errs:#?}");
+    assert!(on(11, "a pointer cast"), "{errs:#?}");
+    assert!(on(12, "`@slice`"), "{errs:#?}");
+    assert!(on(13, "calling C"), "{errs:#?}");
+    assert!(on(20, "copying an `Arena`"), "{errs:#?}");
+    assert!(on(21, "copying an `Arena`"), "{errs:#?}");
+    assert!(on(22, "`ctx.temp`") && errs.iter().filter(|(l, _)| *l == 22).count() == 1, "{errs:#?}");
+    assert!(on(23, "assigning a `ctx` field"), "{errs:#?}");
+    assert!(on(25, "fixed_buffer_allocator"), "{errs:#?}");
+    let thr = compile_with_std(
+        "t.vx",
+        "safe module t;\nimport std.thread;\nvoid run(mut void* p) {}\nvoid f() { mut int c = 0; mut thread.Thread t = thread.spawn(ctx.allocator, run, &mut c).unwrap(); t.detach(); }\nint main() { scope { spawn f(); } return 0; }\n",
+    );
+    let msgs: Vec<&str> = thr.diags.list.iter().filter(|d| d.code == "E0952").map(|d| d.message.as_str()).collect();
+    assert!(msgs.iter().any(|m| m.contains("`std.thread.spawn`")), "{msgs:?}");
+    assert!(!msgs.iter().any(|m| m.contains("`spawn`") && !m.contains("std.thread")), "language threads stay allowed: {msgs:?}");
+    // Allowed: pointer -> integer, plain-data C calls, a local arena through its own methods.
+    for line in [2, 3, 10, 14, 15, 16, 17, 18, 19, 24] {
+        assert!(!errs.iter().any(|(l, _)| *l == line), "line {line} should be allowed: {errs:#?}");
+    }
+    assert!(out.c_code.is_none());
+}
+
+#[test]
+fn safe_module_runs_with_byte_views() {
+    let src = r#"safe module app;
+import std.mem;
+import std.fmt;
+@c_import("math.h") as cm;
+
+struct Vertex { f32 x; f32 y; }
+
+int main() {
+    mut Arena a = Arena.create(256);
+    defer a.destroy();
+    mut Vertex* v = a.alloc<Vertex>();
+    v.y = 4.0;
+    Vertex[2] vs = [Vertex { x: 1, y: 2 }, *v];
+    u8[] raw = mem.cast_slice<Vertex, u8>(vs);
+    f32[] fs = mem.cast_slice<u8, f32>(raw);
+    mut u32 word = 0;
+    mut u8[] wb = mem.bytes_of_mut(&mut word);
+    wb[0] = 7;
+    fmt.println("{} {} {} {}", [fmt.u(raw.len as u64), fmt.f(fs[3] as f64), fmt.u(word as u64), fmt.f(cm.sqrt(16.0))]);
+    return 0;
+}
+
+test "cast_slice checks the length" should_panic("cast_slice") {
+    u8[3] odd = [1, 2, 3];
+    _ = mem.cast_slice<u8, u16>(odd);
+}
+"#;
+    let out = compile_with_std("app.vx", src);
+    let c = out.c_code.clone().unwrap_or_else(|| panic!("{}", out.render_diagnostics(false)));
+    let (ok, err) = clang_strict_with_includes(&c, "safe_c", &out.package_roots);
+    assert!(ok, "{err}");
+    assert_eq!(build_and_run(&out, "safe_run"), "16 4 7 4\n");
+    let bad = compile_with_std("b.vx", "module b;\nimport std.mem;\nstruct P { int* p; }\nvoid f(P[] ps) { u8[] b = mem.cast_slice<P, u8>(ps); }\nint main() { return 0; }\n");
+    assert_eq!(codes_of(&bad), vec!["E0830"], "{}", bad.render_diagnostics(false));
+}
+
+#[test]
+fn checked_heap_poisons_and_catches_bad_frees() {
+    let src = r#"module m;
+import std.mem;
+import std.mem.heap_allocator.HeapAllocator;
+
+struct Node { u64 value; Node? next; }
+
+void release(mut Node* n) { mem.destroy(ctx.allocator, n); }
+
+test "fresh blocks are filled and data survives realloc" {
+    mut u8[] xs = mem.alloc_slice<u8>(ctx.allocator, 4).expect("oom");
+    assert_eq(xs[0], 0xcd);
+    xs[0] = 1;
+    xs = mem.realloc_slice(ctx.allocator, xs, 64).expect("oom");
+    assert_eq(xs[0], 1);
+    mut u8[] big = mem.alloc_slice<u8>(ctx.allocator, 8).expect("oom");
+    mem.free_slice(ctx.allocator, big);
+    mem.free_slice(ctx.allocator, xs);
+    mut HeapAllocator heap = HeapAllocator {};
+    mut u8[] aligned = heap.alloc(100, 64).expect("oom");
+    assert_eq((aligned.ptr as usize) % 64, 0);
+    heap.free(aligned, 64);
+}
+
+test "a freed block is poisoned" {
+    mut Node* n = mem.create<Node>(ctx.allocator).expect("oom");
+    n.value = 7;
+    Node* stale = n;
+    release(n);
+    assert_eq(stale.value, 0xdededededededede);
+}
+
+test "double free" should_panic("double free") {
+    mut Node* n = mem.create<Node>(ctx.allocator).expect("oom");
+    release(n);
+    release(n);
+}
+
+test "wrong size" should_panic("size differs") {
+    mut HeapAllocator heap = HeapAllocator {};
+    mut u8[] xs = heap.alloc(16, 1).expect("oom");
+    heap.free(@slice(xs.ptr, 8), 1);
+}
+"#;
+    let owned = src.to_string();
+    let read = move |p: &Path| if p == Path::new("m.vx") { Some(owned.clone()) } else { std::fs::read_to_string(p).ok() };
+    let cfg = crate::driver::CompileConfig { test_mode: true, defines: vec![("VEX_CHECKED_HEAP".into(), "1".into())], ..Default::default() };
+    let out = crate::driver::compile_project(Path::new("m.vx"), &read, &cfg);
+    let c = out.c_code.clone().unwrap_or_else(|| panic!("{}", out.render_diagnostics(false)));
+    assert!(c.contains("vx_checked_heap_alloc"), "the define should select the checked heap");
+    let (ok, err) = clang_strict_with_includes(&c, "checked_heap_c", &out.package_roots);
+    assert!(ok, "{err}");
+    let stdout = build_and_run(&out, "checked_heap_run");
+    assert!(stdout.contains("4 passed; 0 failed"), "{stdout}");
 }
 
 #[test]

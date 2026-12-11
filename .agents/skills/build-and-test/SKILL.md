@@ -7,7 +7,7 @@ description: How to build, test and run the Vex compiler in this repo (cargo bui
 
 Requires Rust (edition 2024) and `clang` with C23 support on PATH (tests shell out to clang). `zig` (0.17.x) is optional for the tests but is the default toolchain of `vex`/`vmm`; when found, tests also check the generated C with `zig cc -Werror` and run the cross-compile tests (they skip without zig).
 
-- `./test.sh` runs the full check suite (build, clippy, `cargo test`, std tests with zig/clang/musl/qemu, std cross-compiles; `--quick` = build + clippy + compiler tests, `--fail-fast`). Steps whose tools are missing are skipped.
+- `./test.sh` runs the full check suite (build, clippy, `cargo test`, std tests with zig/clang/musl/qemu, doc tests of std and every `pkgs/*` (`vmm test --doc`), std cross-compiles; `--quick` = build + clippy + compiler tests, `--fail-fast`). Steps whose tools are missing are skipped.
 - `cargo build` / `cargo clippy --all-targets` (keep both warning-free).
 - `cargo test` — unit + end-to-end tests in `src/tests.rs`: compile programs in memory with `driver::compile_str`, assert diagnostic codes, check generated C with `clang -std=c23 -Wall -Wextra -pedantic -Werror -fsyntax-only` (+ zig cc), build+run programs comparing stdout, cross-compile hello for linux-static / windows. Toolchain unit tests live in `src/toolchain.rs`.
 - `cargo run -- build examples/hello.vx` → `./hello` and `./hello.c` in the cwd (both git-ignored).

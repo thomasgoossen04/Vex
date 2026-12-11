@@ -879,6 +879,7 @@ Result<Value, Error> freeze_nodes(Parser* p) {
 
 /// Parses a TOML v1.0 document from `text`, allocating the resulting `Value` tree from `alloc`.
 /// Pass an `ArenaAllocator` so the entire tree can be released in one call.
+@noescape("text")
 pub Result<Value, Error> parse(mut Allocator alloc, string text) {
     if (!string.utf8_valid(text)) return err(Error { kind: ErrorKind.InvalidUtf8, offset: 0 });
 
@@ -1017,6 +1018,7 @@ pub Result<Value, Error> parse(mut Allocator alloc, string text) {
 /// assert(c.gamma.is_none());
 /// assert_eq(c.mods[1], "b");
 /// ```
+@noescape("v")
 pub Status<Error> decode<T>(Value* v, mut T* out, mut Allocator alloc) {
     Schema s = pack.schema_of<T>();
     return decode_value(v, &s, @slice(out as mut u8*, @sizeof(T)), alloc);

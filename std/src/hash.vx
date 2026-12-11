@@ -10,6 +10,7 @@
 /// ```
 module std.hash;
 
+import std.mem;
 import std.string;
 
 @c_import("vx_crc32c.h") as crcsys;
@@ -168,8 +169,7 @@ pub u64 hash_i64(i64 x) {
 /// Suitable for integers, enums, handles, pointers, and padding-free POD structs.
 /// Do not use raw-byte hashing for floating-point values (`-0.0` vs `+0.0`, `NaN`) or structs with uninitialized padding.
 pub u64 bytes_of<T>(T* val) {
-    u8[] raw = @slice(val as u8*, @sizeof(T));
-    return wyhash(raw, 0);
+    return wyhash(mem.bytes_of(val), 0);
 }
 
 // ----- Incremental Hasher -----

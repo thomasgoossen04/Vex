@@ -1,5 +1,6 @@
-// torture: known_unsound
-// Double free through mem.destroy(): not caught (glibc aborts at run time).
+// torture: expect_fail
+// torture: expect_error: E0589
+// Double free through mem.destroy() in straight-line code (`@consumes`).
 
 module memsafety_double_free;
 import std.mem;

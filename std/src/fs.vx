@@ -76,6 +76,7 @@ pub struct File : Reader, Writer {
 }
 
 /// Opens the file at `file_path` in `mode`.
+@noescape("file_path")
 pub Result<File, IoError> open(string file_path, Mode mode) {
     mut u8[4096] cpath = [];
     try to_cpath(file_path, &mut cpath);
@@ -258,6 +259,7 @@ pub Status<IoError> unlock(mut File* self) {
 // ----- Whole-file helpers -----
 
 /// Reads the entire contents of `file_path` into a newly allocated byte slice from `alloc`.
+@noescape("file_path")
 pub Result<mut u8[], IoError> read_all(string file_path, mut Allocator alloc) {
     mut File f = try open(file_path, Mode.Read);
     defer f.close();
@@ -265,12 +267,14 @@ pub Result<mut u8[], IoError> read_all(string file_path, mut Allocator alloc) {
 }
 
 /// Reads the entire contents of `file_path` as a `string` backed by `alloc`.
+@noescape("file_path")
 pub Result<string, IoError> read_string(string file_path, mut Allocator alloc) {
     mut u8[] bytes = try read_all(file_path, alloc);
     return ok(string.from_bytes(bytes));
 }
 
 /// Creates or truncates `file_path` and writes all of `bytes` to it.
+@noescape("file_path", "bytes")
 pub Status<IoError> write_file(string file_path, u8[] bytes) {
     mut File f = try open(file_path, Mode.Write);
     defer f.close();
@@ -279,6 +283,7 @@ pub Status<IoError> write_file(string file_path, u8[] bytes) {
 }
 
 /// Appends `bytes` to `file_path` (creating the file if it does not exist).
+@noescape("file_path", "bytes")
 pub Status<IoError> append_file(string file_path, u8[] bytes) {
     mut File f = try open(file_path, Mode.Append);
     defer f.close();
@@ -305,6 +310,7 @@ pub struct Metadata {
 }
 
 /// Queries the filesystem metadata for `file_path`.
+@noescape("file_path")
 pub Result<Metadata, IoError> metadata(string file_path) {
     mut u8[4096] cpath = [];
     try to_cpath(file_path, &mut cpath);
@@ -327,12 +333,14 @@ pub Result<Metadata, IoError> metadata(string file_path) {
 }
 
 /// Returns `true` if `file_path` exists on disk.
+@noescape("file_path")
 pub bool exists(string file_path) {
     var m = metadata(file_path);
     return m.is_ok();
 }
 
 /// Returns `true` if `file_path` exists and is a regular file.
+@noescape("file_path")
 pub bool is_file(string file_path) {
     var m = metadata(file_path);
     match (m) {
@@ -342,6 +350,7 @@ pub bool is_file(string file_path) {
 }
 
 /// Returns `true` if `file_path` exists and is a directory.
+@noescape("file_path")
 pub bool is_dir(string file_path) {
     var m = metadata(file_path);
     match (m) {
@@ -353,6 +362,7 @@ pub bool is_dir(string file_path) {
 // ----- Mutations & Directories -----
 
 /// Deletes the file at `file_path`.
+@noescape("file_path")
 pub Status<IoError> remove(string file_path) {
     mut u8[4096] cpath = [];
     try to_cpath(file_path, &mut cpath);
@@ -364,6 +374,7 @@ pub Status<IoError> remove(string file_path) {
 }
 
 /// Renames or moves `old_path` to `new_path`.
+@noescape("old_path", "new_path")
 pub Status<IoError> rename(string old_path, string new_path) {
     mut u8[4096] cold = [];
     mut u8[4096] cnew = [];
@@ -377,6 +388,7 @@ pub Status<IoError> rename(string old_path, string new_path) {
 }
 
 /// Creates a single directory at `dir_path`.
+@noescape("dir_path")
 pub Status<IoError> make_dir(string dir_path) {
     mut u8[4096] cpath = [];
     try to_cpath(dir_path, &mut cpath);
@@ -388,6 +400,7 @@ pub Status<IoError> make_dir(string dir_path) {
 }
 
 /// Iteratively creates `dir_path` and all of its missing parent directories.
+@noescape("dir_path")
 pub Status<IoError> make_dir_all(string dir_path) {
     if (dir_path.len == 0) return Status.Err { error: IoError.InvalidInput };
     if (dir_path.len >= 4096) return Status.Err { error: IoError.PathTooLong };
@@ -421,6 +434,7 @@ pub Status<IoError> make_dir_all(string dir_path) {
 }
 
 /// Removes an empty directory at `dir_path`.
+@noescape("dir_path")
 pub Status<IoError> remove_dir(string dir_path) {
     mut u8[4096] cpath = [];
     try to_cpath(dir_path, &mut cpath);
@@ -446,6 +460,7 @@ pub Result<string, IoError> cwd(mut Allocator alloc) {
 }
 
 /// Changes the process's current working directory to `dir_path`.
+@noescape("dir_path")
 pub Status<IoError> set_cwd(string dir_path) {
     mut u8[4096] cpath = [];
     try to_cpath(dir_path, &mut cpath);
@@ -492,6 +507,7 @@ pub struct DirIter {
 }
 
 /// Opens `dir_path` for directory iteration. Release it with `close()`.
+@noescape("dir_path")
 pub Result<DirIter, IoError> open_dir(string dir_path) {
     mut u8[4096] cpath = [];
     try to_cpath(dir_path, &mut cpath);
@@ -536,6 +552,7 @@ pub Result<Option<DirEntry>, IoError> next(mut DirIter* self) {
 }
 
 /// Reads all entries in `dir_path` into a `List<DirEntry>` with each entry's `name` allocated from `alloc`.
+@noescape("dir_path")
 pub Result<List<DirEntry>, IoError> list_dir(string dir_path, mut Allocator alloc) {
     mut DirIter it = try open_dir(dir_path);
     defer it.close();

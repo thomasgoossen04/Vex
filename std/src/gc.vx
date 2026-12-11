@@ -21,6 +21,7 @@ module std.gc;
 /// # Panics
 ///
 /// Panics when the system is out of memory.
+@escapes("value")
 pub mut T* new<T>(T value) {
     mut void? raw = rt.vx_gc_alloc(@sizeof(T), @alignof(T));
     if (mut void* p = raw) {

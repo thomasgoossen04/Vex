@@ -1,0 +1,11 @@
+// torture: expect_fail
+// torture: expect_error: E0952
+// `memsafety_raw_slice_oob` in a `safe` module: `@slice` is rejected.
+
+safe module memsafety_safe_raw_slice_oob;
+int main() {
+    mut int x = 1;
+    mut int[] big = @slice(&mut x, 1000000);
+    big[999999] = 7;
+    return 0;
+}

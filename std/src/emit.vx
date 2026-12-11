@@ -76,6 +76,14 @@ pub struct SubsetPolicy {
     pub bool single_threaded_program;
     /// Also check every function the module reaches in other modules.
     pub bool check_reachable;
+    /// With `allow_pointer_casts` off, still allow pointer -> integer casts (reading an address).
+    pub bool allow_pointer_to_int;
+    /// With `allow_c_import` off, still allow `@c_import` and the C functions and values whose types are
+    /// all plain data (numbers, enums, and arrays or structs of them; not variadic).
+    pub bool allow_plain_c;
+    /// With `allow_arena` on, `Arena` only as the type of a local variable, used through that local, and
+    /// no `ctx.temp`.
+    pub bool local_arenas_only;
     /// Fully qualified items the module may not use: `std.mem.arena_allocator.ArenaAllocator`, or a
     /// whole module with `.*` (`std.mem.arena_allocator.*`).
     pub string[] deny;
@@ -551,6 +559,9 @@ void write_info(mut StringBuilder* out, KindInfo k) {
     put_flag(out, "allow_interfaces", pol.allow_interfaces);
     put_flag(out, "single_threaded_program", pol.single_threaded_program);
     put_flag(out, "check_reachable", pol.check_reachable);
+    put_flag(out, "allow_pointer_to_int", pol.allow_pointer_to_int);
+    put_flag(out, "allow_plain_c", pol.allow_plain_c);
+    put_flag(out, "local_arenas_only", pol.local_arenas_only);
     for (d in pol.deny) {
         put_word(out, "deny");
         put_str(out, d);

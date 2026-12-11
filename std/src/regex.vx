@@ -681,6 +681,7 @@ Inst if_opt_split(bool greedy, usize body_pc) {
 }
 
 /// Compiles `pattern` into a linear-time `Regex`. Call `destroy()` when done.
+@noescape("pattern")
 pub Result<Regex, RegexError> compile(mut Allocator alloc, string pattern) {
     mut Compiler comp = Compiler {
         alloc: alloc,

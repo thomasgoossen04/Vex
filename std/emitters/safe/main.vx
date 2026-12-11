@@ -1,0 +1,39 @@
+/// The `safe` module kind ([safe modules](spec:module-kinds/safe-modules)): normal C, plus a subset
+/// policy that keeps code written in the module from forging, overrunning or (through arenas)
+/// dangling pointers, on top of the analyzer's checks. Unlike `gc` it keeps manual memory management
+/// and threads: it rejects `@slice`, pointer -> pointer casts (pointer -> integer stays allowed), C
+/// functions and values that are not plain data, assigning `ctx` fields and `context` blocks, arenas
+/// other than local `Arena` variables (and `ctx.temp`), the allocators that hand out memory from
+/// a buffer someone else resets, and raw OS threads (`std.thread`).
+module safe_emitter;
+
+import std.emit as em;
+import std.emit.*;
+
+struct Safe : ModuleEmitter {}
+
+// `std.thread.spawn` hands its argument to an OS thread the analyzer cannot follow (a detached thread can
+// outlive a stack argument); `scope` / `spawn` is the checked way to start threads.
+string[3] DENY = ["std.mem.arena_allocator.*", "std.mem.fixed_buffer_allocator.*", "std.thread.*"];
+
+KindInfo info(Safe* self) {
+    mut SubsetPolicy p = em.permissive();
+    p.allow_pointer_casts = false;
+    p.allow_pointer_to_int = true;
+    p.allow_raw_slices = false;
+    p.allow_c_import = false;
+    p.allow_plain_c = true;
+    p.local_arenas_only = true;
+    p.allow_ctx_writes = false;
+    p.deny = DENY;
+    return KindInfo { mode: EmitMode.COnly, policy: p };
+}
+
+void check(mut Safe* self, ModuleIR* m, mut EmitCtx* ec) {}
+
+void emit(mut Safe* self, ModuleIR* m, mut EmitCtx* ec) {}
+
+int main() {
+    mut Safe k = Safe {};
+    return em.run(&mut k);
+}

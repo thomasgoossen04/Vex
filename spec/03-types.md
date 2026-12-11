@@ -85,7 +85,7 @@ Everything else is a type mismatch (E0308) and needs an explicit cast.
 
 | From | To |
 |------|----|
-| any number | any number (truncating or rounding like C) |
+| any number | any number (integers truncate or wrap like C; floats round toward zero, saturating at the integer type's range, NaN → `0`) |
 | `bool` | any integer (`0` / `1`) |
 | integer | simple enum, and back |
 | pointer | another pointer type |
