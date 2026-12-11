@@ -581,6 +581,11 @@ impl Toolchain {
             for d in &job.lib_dirs {
                 link.arg("-L").arg(crate::driver::clean_path(d.clone()));
             }
+            if !job.libs.is_empty() {
+                if let Some(rpath) = self.origin_rpath_flag() {
+                    link.arg(rpath);
+                }
+            }
             for l in &job.libs {
                 link.arg(format!("-l{l}"));
             }
@@ -607,6 +612,11 @@ impl Toolchain {
         cmd.arg("-MMD").arg("-MF").arg(dep_file(job.c_file)).arg(job.c_file).arg("-o").arg(job.exe);
         for d in &job.lib_dirs {
             cmd.arg("-L").arg(crate::driver::clean_path(d.clone()));
+        }
+        if !job.libs.is_empty() {
+            if let Some(rpath) = self.origin_rpath_flag() {
+                cmd.arg(rpath);
+            }
         }
         for l in &job.libs {
             cmd.arg(format!("-l{l}"));
@@ -711,6 +721,16 @@ impl Toolchain {
 
     fn needs_pthread_flag(&self) -> bool {
         target_parts(self.target.as_deref()).1 == "linux"
+    }
+
+    /// Relative runtime library search path so executables find `[[runtime_libs]]` copied next to them
+    /// (e.g. `libai_bridge.so`, `libMoltenVK.dylib`) even when moved to another machine or directory.
+    fn origin_rpath_flag(&self) -> Option<&'static str> {
+        match target_parts(self.target.as_deref()).1.as_str() {
+            "linux" => Some("-Wl,-rpath,$ORIGIN"),
+            "macos" => Some("-Wl,-rpath,@executable_path"),
+            _ => None,
+        }
     }
 
     /// System libraries every link gets: `libm` on Linux with clang/gcc (zig links it implicitly) and
@@ -943,6 +963,11 @@ impl Toolchain {
             cmd.args(&objects).arg("-o").arg(job.exe);
             for d in &job.lib_dirs {
                 cmd.arg("-L").arg(crate::driver::clean_path(d.clone()));
+            }
+            if !job.libs.is_empty() {
+                if let Some(rpath) = self.origin_rpath_flag() {
+                    cmd.arg(rpath);
+                }
             }
             for l in &job.libs {
                 cmd.arg(format!("-l{l}"));

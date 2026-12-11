@@ -508,8 +508,8 @@ void count_click(mut Cx* self, f32 x, f32 y) {
     i64 now = time.now().ns;
     f32 dx = x - self.last_click_pos.x;
     f32 dy = y - self.last_click_pos.y;
-    bool near = dx * dx + dy * dy <= MULTI_CLICK_SLOP * MULTI_CLICK_SLOP;
-    if (self.click_count > 0 && near && now - self.last_click_ns <= MULTI_CLICK_NS) {
+    bool is_near = dx * dx + dy * dy <= MULTI_CLICK_SLOP * MULTI_CLICK_SLOP;
+    if (self.click_count > 0 && is_near && now - self.last_click_ns <= MULTI_CLICK_NS) {
         self.click_count = min(self.click_count + 1, 3 as u32);
     } else {
         self.click_count = 1;

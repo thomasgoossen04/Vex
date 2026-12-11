@@ -60,7 +60,17 @@ static inline int32_t vx_sw_present(vx_sw_presenter* p, const uint8_t* rgba, uin
     bmi.bmiHeader.biPlanes = 1;
     bmi.bmiHeader.biBitCount = 32;
     bmi.bmiHeader.biCompression = BI_RGB;
-    StretchDIBits(hdc, 0, 0, (int)w, (int)h, 0, 0, (int)w, (int)h, p->bgra, &bmi, DIB_RGB_COLORS, SRCCOPY);
+    typedef int (WINAPI *vx_stretch_dibits_fn)(
+        HDC, int, int, int, int, int, int, int, int,
+        const VOID*, const BITMAPINFO*, UINT, DWORD);
+    static vx_stretch_dibits_fn p_stretch = NULL;
+    if (!p_stretch) {
+        HMODULE gdi = LoadLibraryA("gdi32.dll");
+        if (gdi) p_stretch = (vx_stretch_dibits_fn)(void*)GetProcAddress(gdi, "StretchDIBits");
+    }
+    if (p_stretch) {
+        p_stretch(hdc, 0, 0, (int)w, (int)h, 0, 0, (int)w, (int)h, p->bgra, &bmi, DIB_RGB_COLORS, SRCCOPY);
+    }
     ReleaseDC((HWND)p->hwnd, hdc);
     return 1;
 }
