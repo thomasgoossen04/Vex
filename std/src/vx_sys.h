@@ -43,7 +43,9 @@
 #include <unistd.h>
 #include <fcntl.h>
 #include <sys/file.h>
+#if !defined(__wasm__)
 #include <pwd.h>
+#endif
 #endif
 #if defined(__linux__)
 #include <sys/random.h>
@@ -802,6 +804,10 @@ static inline int64_t vx_hostname(char* buf, size_t cap) {
     }
     errno = GetLastError() == ERROR_MORE_DATA ? ERANGE : EIO;
     return -1;
+#elif defined(__wasm__)
+    (void)buf;
+    errno = ENOSYS;
+    return -1;
 #else
     if (gethostname(buf, cap - 1) != 0) return -1;
     buf[cap - 1] = 0;
@@ -830,6 +836,10 @@ static inline int64_t vx_user_name(char* buf, size_t cap) {
         FreeLibrary(adv);
     }
     errno = ENOENT;
+    return -1;
+#elif defined(__wasm__)
+    (void)buf;
+    errno = ENOSYS;
     return -1;
 #else
     struct passwd pw;
