@@ -6016,7 +6016,7 @@ fn guide_examples_compile_and_run() {
                 let src = if has_module { code } else { format!("module example;\n{code}") };
                 let entry = PathBuf::from("guide_example.vx");
                 let cfg = crate::driver::CompileConfig {
-                    vex_packages: vec![guide.slug.to_string()],
+                    vex_packages: guide.packages.iter().map(|s| s.to_string()).collect(),
                     ..Default::default()
                 };
                 let read = |p: &Path| if p == entry.as_path() { Some(src.clone()) } else { std::fs::read_to_string(p).ok() };

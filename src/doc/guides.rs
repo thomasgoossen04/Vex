@@ -19,10 +19,12 @@ impl GuideLesson {
     }
 }
 
-/// A guided tutorial for one package (e.g. `gpu`).
+/// A guided tutorial for one package or stack (e.g. `gpu`, `web`, `mail-client`).
 pub struct Guide {
-    /// Package / URL slug (`gpu`).
+    /// URL slug (`gpu`, `web`, `mail-client`).
     pub slug: &'static str,
+    /// Bundled Vex packages enabled when compiling snippets in this guide.
+    pub packages: &'static [&'static str],
     /// Human-readable guide title (`GPU & 3D Graphics`).
     pub title: &'static str,
     /// Short one-line summary for the home page.
@@ -45,6 +47,7 @@ macro_rules! guide_lessons {
 pub const GUIDES: &[Guide] = &[
     Guide {
         slug: "gpu",
+        packages: &["gpu"],
         title: "GPU & 3D Graphics",
         summary: "Learn 3D graphics, shaders, compute, and hardware raytracing from scratch with the gpu package.",
         lessons: guide_lessons!("gpu", [
@@ -64,6 +67,7 @@ pub const GUIDES: &[Guide] = &[
     },
     Guide {
         slug: "web",
+        packages: &["web"],
         title: "Fullstack Web (WishBox)",
         summary: "Build a complete fullstack wishlist & gift-coordination web app from scratch with auth, admin accounts, and SSR.",
         lessons: guide_lessons!("web", [
@@ -78,6 +82,26 @@ pub const GUIDES: &[Guide] = &[
             ("running-and-observing", "09-running-and-observing.md"),
             ("clustering-and-deploying-with-vexd", "10-clustering-and-deploying-with-vexd.md"),
             ("realtime-and-scaling-out", "11-realtime-and-scaling-out.md"),
+        ]),
+    },
+    Guide {
+        slug: "mail-client",
+        packages: &["app", "mail"],
+        title: "Desktop & Web Mail Client (Postbox)",
+        summary: "Build a native desktop and webmail client from scratch: email protocols, MIME, three-pane uic UI, offline cache, recovery, shell integration, licensing, self-updating, and shipping.",
+        lessons: guide_lessons!("mail-client", [
+            ("how-email-actually-works", "01-how-email-actually-works.md"),
+            ("parsing-addresses-and-mime", "02-parsing-addresses-and-mime.md"),
+            ("reading-mail-with-imap-and-jmap", "03-reading-mail-with-imap-and-jmap.md"),
+            ("composing-and-sending-with-smtp", "04-composing-and-sending-with-smtp.md"),
+            ("building-the-mail-ui-with-uic", "05-building-the-mail-ui-with-uic.md"),
+            ("running-as-desktop-and-web-app", "06-running-as-desktop-and-web-app.md"),
+            ("paths-settings-and-offline-cache", "07-paths-settings-and-offline-cache.md"),
+            ("draft-recovery-crash-reports-and-logging", "08-draft-recovery-crash-reports-and-logging.md"),
+            ("single-instance-and-os-shell-integration", "09-single-instance-and-os-shell-integration.md"),
+            ("licensing-trials-and-entitlements", "10-licensing-trials-and-entitlements.md"),
+            ("self-updating-safely", "11-self-updating-safely.md"),
+            ("wiring-it-together-and-shipping", "12-wiring-it-together-and-shipping.md"),
         ]),
     },
 ];
