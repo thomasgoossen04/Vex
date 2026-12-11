@@ -38,6 +38,8 @@ import ui.shader.UiShaderParams;
 
 /// Maximum number of vertices uploaded per frame in the 2D batch buffer.
 usize MAX_UI_VERTS = 65536;
+/// Maximum number of vector icon strokes uploaded per frame.
+usize MAX_ICON_STROKES = 4096;
 
 /// Maximum cached custom `ui_shader` GPU pipelines.
 usize MAX_SHADER_PIPES = 16;
@@ -76,11 +78,13 @@ pub struct DesktopGpuBackend : Backend {
     gpu.Pipeline pipe;
     gpu.Buffer<shaders.UiVertex> vbuf;
     gpu.Buffer<shaders.UiShaderVertex> shader_vbuf;
+    gpu.Buffer<shaders.GpuIconStroke> stroke_buf;
     gpu.Texture atlas;
     u64 atlas_gen;
     gpu.Sampler samp;
     ShaderPipeSlot[16] shader_pipes;
     List<shaders.UiVertex> verts;
+    List<shaders.GpuIconStroke> icon_strokes;
     List<shaders.UiShaderVertex> shader_verts;
     List<ShaderDrawItem> shader_draws;
     List<DrawBatch> batches;
@@ -170,6 +174,13 @@ pub Result<DesktopGpuBackend, BackendError> DesktopGpuBackend.open(
     ) catch return err(BackendError.GpuFailed);
     errdefer shader_vbuf.destroy();
 
+    mut gpu.Buffer<shaders.GpuIconStroke> stroke_buf = dev.create_buffer<shaders.GpuIconStroke>(
+        MAX_ICON_STROKES,
+        gb.USAGE_STORAGE,
+        gb.MemoryLocation.CpuToGpu
+    ) catch return err(BackendError.GpuFailed);
+    errdefer stroke_buf.destroy();
+
     mut gpu.Pipeline pipe = dev.create_raster_pipeline(gb.RasterPipelineDesc {
         vertex: gpu.shader("ui.backend.shaders", "vs_ui"),
         fragment: gpu.shader("ui.backend.shaders", "fs_ui"),
@@ -190,10 +201,12 @@ pub Result<DesktopGpuBackend, BackendError> DesktopGpuBackend.open(
         pipe: pipe,
         vbuf: vbuf,
         shader_vbuf: shader_vbuf,
+        stroke_buf: stroke_buf,
         atlas: atlas,
         atlas_gen: font.generation(),
         samp: samp,
         verts: list.create<shaders.UiVertex>(alloc),
+        icon_strokes: list.create<shaders.GpuIconStroke>(alloc),
         shader_verts: list.create<shaders.UiShaderVertex>(alloc),
         shader_draws: list.create<ShaderDrawItem>(alloc),
         batches: list.create<DrawBatch>(alloc),
@@ -630,61 +643,60 @@ void queue_shader_cmd(
     });
 }
 
-void push_icon_verts(mut List<shaders.UiVertex>* verts, IconCmd ic, f32 scale) {
+void push_icon_verts(
+    mut List<shaders.UiVertex>* verts,
+    mut List<shaders.GpuIconStroke>* stroke_out,
+    IconCmd ic,
+    f32 scale,
+) {
     if (ic.count == 0 || ic.color.a <= 0.0 || ic.bounds.width <= 0.0 || ic.bounds.height <= 0.0) { return; }
-    f32 ox = ic.bounds.x * scale;
-    f32 oy = ic.bounds.y * scale;
-    f32 sx = (ic.bounds.width * scale) / 24.0;
-    f32 sy = (ic.bounds.height * scale) / 24.0;
-    f32 half_sw = math.max_f(0.55, ic.stroke_width * 0.5 * math.min_f(sx, sy));
+    f32 ox = math.floor(ic.bounds.x * scale + 0.5);
+    f32 oy = math.floor(ic.bounds.y * scale + 0.5);
+    f32 w_px = ic.bounds.width * scale;
+    f32 h_px = ic.bounds.height * scale;
+    f32 sx = w_px / 24.0;
+    f32 sy = h_px / 24.0;
+    f32 half_sw = math.max_f(0.65, ic.stroke_width * 0.5 * math.min_f(sx, sy));
     f32 pad = half_sw + 1.5;
     Vec4 col = vec4(ic.color.r, ic.color.g, ic.color.b, ic.color.a);
 
     IconStroke[] strokes = ic.stroke_items();
-    for (st in strokes) {
-        mut f32 x0 = 0.0;
-        mut f32 y0 = 0.0;
-        mut f32 x1 = 0.0;
-        mut f32 y1 = 0.0;
-        mut Vec4 geom = vec4(0.0, 0.0, 0.0, 0.0);
-        mut f32 mode = -3.0;
-        if (st.kind == 0) {
-            f32 ax = ox + st.a * sx;
-            f32 ay = oy + st.b * sy;
-            f32 bx = ox + st.c * sx;
-            f32 by = oy + st.d * sy;
-            x0 = math.min_f(ax, bx) - pad;
-            y0 = math.min_f(ay, by) - pad;
-            x1 = math.max_f(ax, bx) + pad;
-            y1 = math.max_f(ay, by) + pad;
-            geom = vec4(ax, ay, bx, by);
-            mode = -3.0;
-        } else {
-            f32 cx_p = ox + st.a * sx;
-            f32 cy_p = oy + st.b * sy;
-            f32 rp = st.c * math.min_f(sx, sy);
-            x0 = cx_p - rp - pad;
-            y0 = cy_p - rp - pad;
-            x1 = cx_p + rp + pad;
-            y1 = cy_p + rp + pad;
-            geom = vec4(cx_p, cy_p, rp, 0.0);
-            mode = -4.0;
-            if (st.kind == 2) { mode = -5.0; }
-        }
-        Vec4 prm = vec4(half_sw, 0.0, 0.0, mode);
-        shaders.UiVertex v0 = shaders.UiVertex { pos: vec2(x0, y0), uv: vec2(x0, y0), color: col, border_color: geom, params: prm };
-        shaders.UiVertex v1 = shaders.UiVertex { pos: vec2(x1, y0), uv: vec2(x1, y0), color: col, border_color: geom, params: prm };
-        shaders.UiVertex v2 = shaders.UiVertex { pos: vec2(x1, y1), uv: vec2(x1, y1), color: col, border_color: geom, params: prm };
-        shaders.UiVertex v3 = shaders.UiVertex { pos: vec2(x0, y1), uv: vec2(x0, y1), color: col, border_color: geom, params: prm };
-        if (verts.len() + 6 <= MAX_UI_VERTS) {
-            _ = verts.push(v0);
-            _ = verts.push(v1);
-            _ = verts.push(v2);
-            _ = verts.push(v0);
-            _ = verts.push(v2);
-            _ = verts.push(v3);
-        }
+    if (stroke_out.len() + strokes.len > MAX_ICON_STROKES || verts.len() + 6 > MAX_UI_VERTS) {
+        return;
     }
+
+    u32 first_stroke = stroke_out.len() as u32;
+    for (st in strokes) {
+        mut Vec4 ab = vec4(0.0, 0.0, 0.0, 0.0);
+        if (st.kind == 0) {
+            ab = vec4(ox + st.a * sx, oy + st.b * sy, ox + st.c * sx, oy + st.d * sy);
+        } else {
+            f32 rp = st.c * math.min_f(sx, sy);
+            ab = vec4(ox + st.a * sx, oy + st.b * sy, rp, 0.0);
+        }
+        _ = stroke_out.push(shaders.GpuIconStroke {
+            ab: ab,
+            meta: vec4(st.kind as f32, 0.0, 0.0, 0.0),
+        });
+    }
+
+    f32 x0 = ox - pad;
+    f32 y0 = oy - pad;
+    f32 x1 = ox + w_px + pad;
+    f32 y1 = oy + h_px + pad;
+    Vec4 zero_v = vec4(0.0, 0.0, 0.0, 0.0);
+    Vec4 prm = vec4(half_sw, first_stroke as f32, strokes.len as f32, -3.0);
+
+    shaders.UiVertex v0 = shaders.UiVertex { pos: vec2(x0, y0), uv: vec2(x0, y0), color: col, border_color: zero_v, params: prm };
+    shaders.UiVertex v1 = shaders.UiVertex { pos: vec2(x1, y0), uv: vec2(x1, y0), color: col, border_color: zero_v, params: prm };
+    shaders.UiVertex v2 = shaders.UiVertex { pos: vec2(x1, y1), uv: vec2(x1, y1), color: col, border_color: zero_v, params: prm };
+    shaders.UiVertex v3 = shaders.UiVertex { pos: vec2(x0, y1), uv: vec2(x0, y1), color: col, border_color: zero_v, params: prm };
+    _ = verts.push(v0);
+    _ = verts.push(v1);
+    _ = verts.push(v2);
+    _ = verts.push(v0);
+    _ = verts.push(v2);
+    _ = verts.push(v3);
 }
 
 pub Status<BackendError> present(mut DesktopGpuBackend* self, DrawList* list) {
@@ -716,6 +728,7 @@ pub Status<BackendError> present(mut DesktopGpuBackend* self, DrawList* list) {
     }
 
     self.verts.clear();
+    self.icon_strokes.clear();
     self.shader_verts.clear();
     self.shader_draws.clear();
     self.batches.clear();
@@ -740,7 +753,7 @@ pub Status<BackendError> present(mut DesktopGpuBackend* self, DrawList* list) {
                 queue_shader_cmd(self, shader, scale, cur_clip, &mut batch_start);
             },
             DrawCmd.Icon { icon } => {
-                push_icon_verts(&mut self.verts, icon, scale);
+                push_icon_verts(&mut self.verts, &mut self.icon_strokes, icon, scale);
             },
             DrawCmd.PushClip { clip } => {
                 u32 cur_len = self.verts.len() as u32;
@@ -798,6 +811,9 @@ pub Status<BackendError> present(mut DesktopGpuBackend* self, DrawList* list) {
     if (self.shader_verts.len() > 0) {
         self.shader_vbuf.write(self.shader_verts.items()) catch return Status.Err { error: BackendError.PresentFailed };
     }
+    if (self.icon_strokes.len() > 0) {
+        self.stroke_buf.write(self.icon_strokes.items()) catch return Status.Err { error: BackendError.PresentFailed };
+    }
 
     gpu.Frame frame = self.surface.acquire_frame() catch return Status.Err { error: BackendError.PresentFailed };
     mut gpu.CommandList cmd = self.dev.begin_commands();
@@ -814,6 +830,8 @@ pub Status<BackendError> present(mut DesktopGpuBackend* self, DrawList* list) {
         viewport: vec2(fbw as f32, fbh as f32),
         atlas: self.atlas.handle(),
         samp: self.samp.handle(),
+        strokes: self.stroke_buf.handle(),
+        _pad: 0,
     };
 
     DrawBatch[] bs = self.batches.items();
@@ -856,6 +874,7 @@ pub void destroy(mut DesktopGpuBackend* self) {
         self.shader_pipes[i].pipe = none();
     }
     self.pipe.destroy();
+    self.stroke_buf.destroy();
     self.shader_vbuf.destroy();
     self.vbuf.destroy();
     self.samp.destroy();
@@ -864,6 +883,7 @@ pub void destroy(mut DesktopGpuBackend* self) {
     self.dev.destroy();
     self.win.close();
     self.verts.destroy();
+    self.icon_strokes.destroy();
     self.shader_verts.destroy();
     self.shader_draws.destroy();
     self.batches.destroy();

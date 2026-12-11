@@ -357,6 +357,23 @@ pub mut Element* app_shell(
     return shell_mod.app_shell(sidebar, topbar_el, content, bottom_bar, overlay);
 }
 
+/// Compact square toggle button (`PanelLeftClose` / `PanelLeftOpen`) that flips `*collapsed` on click.
+pub mut Element* sidebar_toggle(string id_name, mut bool* collapsed) {
+    return shell_mod.sidebar_toggle(id_name, collapsed);
+}
+
+/// Animated collapsible sidebar container for `app_shell`.
+pub mut Element* collapsible_sidebar(
+    string id_name,
+    mut bool* collapsed,
+    f32 expanded_width,
+    f32 collapsed_width,
+    mut Element* expanded_content,
+    mut Element? collapsed_content
+) {
+    return shell_mod.collapsible_sidebar(id_name, collapsed, expanded_width, collapsed_width, expanded_content, collapsed_content);
+}
+
 /// Ratio-configured 2-pane horizontal or vertical split view.
 pub mut Element* split_pane(f32 ratio, bool vertical, mut Element* first, mut Element* second) {
     return shell_mod.split_pane(ratio, vertical, first, second);

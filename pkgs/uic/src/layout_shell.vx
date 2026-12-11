@@ -3,12 +3,19 @@
 module uic.layout_shell;
 
 import std.math;
+import ui.color.Color;
 import ui.cx;
 import ui.cx.Cx;
 import ui.element.Element;
+import ui.event.CursorIcon;
+import ui.event.ElementId;
+import ui.cx.Motion;
 import ui.style.Align;
 import ui.style.Justify;
+import ui.style.Visual;
 import ui.theme.Theme;
+import uic.icons as icons_mod;
+import uic.icons.LucideIcon;
 
 /// Full-viewport Linear / IDE application shell combining an optional sidebar, optional topbar,
 /// main content area, optional bottom status bar, and optional modal/drawer/palette overlay.
@@ -159,4 +166,80 @@ pub mut Element* master_detail(f32 list_width, mut Element* list_panel, mut Elem
             cx.div().width(1.0).full_height().background(t.border),
             cx.column().grow(1.0).padding(16.0).gap(10.0).child(detail_panel),
         ]);
+}
+
+/// Compact square toggle button (`PanelLeftClose` / `PanelLeftOpen`) that flips `*collapsed` on click.
+pub mut Element* sidebar_toggle(string id_name, mut bool* collapsed) {
+    mut Cx* c = cx.current();
+    Theme* t = c.theme();
+    ElementId eid = ElementId.from_str(id_name);
+
+    mut LucideIcon ic = LucideIcon.PanelLeftClose;
+    if (*collapsed) { ic = LucideIcon.PanelLeftOpen; }
+
+    mut Element* btn = cx.row()
+        .element_id(eid)
+        .size(28.0, 28.0)
+        .shrink(0.0)
+        .align(Align.Center)
+        .justify(Justify.Center)
+        .background(Color.transparent())
+        .hover(Visual.new().with_background(t.control_hover))
+        .rounded(6.0)
+        .cursor(CursorIcon.Pointer)
+        .selectable(false)
+        .focusable()
+        .child(icons_mod.lucide_styled(ic, 15.0, t.text_muted, 1.85));
+
+    c.apply_interaction(btn);
+    if (btn.clicked()) {
+        *collapsed = !(*collapsed);
+        c.request_redraw();
+    }
+    return btn;
+}
+
+/// Animated collapsible sidebar container for `app_shell`.
+///
+/// Smoothly animates between `expanded_width` and `collapsed_width` using `Motion.ease(0.16)`.
+/// When `*collapsed` is true, renders `collapsed_content` (e.g. a compact icon rail) if provided,
+/// or collapses cleanly to `collapsed_width` (pass `0.0` and `null` to hide completely).
+pub mut Element* collapsible_sidebar(
+    string id_name,
+    mut bool* collapsed,
+    f32 expanded_width,
+    f32 collapsed_width,
+    mut Element* expanded_content,
+    mut Element? collapsed_content
+) {
+    mut Cx* c = cx.current();
+    Theme* t = c.theme();
+
+    mut f32 target_w = expanded_width;
+    if (*collapsed) {
+        target_w = collapsed_width;
+    }
+    if (target_w < 0.0) { target_w = 0.0; }
+
+    f32 w = c.animate(id_name, target_w, Motion.ease(0.16));
+    mut f32 clamped_w = w;
+    if (clamped_w < 0.0) { clamped_w = 0.0; }
+
+    mut Element* shell = cx.column()
+        .width(clamped_w)
+        .min_width(clamped_w)
+        .shrink(0.0)
+        .full_height()
+        .background(t.panel)
+        .clip();
+
+    if (*collapsed) {
+        if (mut Element* rail = collapsed_content) {
+            shell = shell.child(rail);
+        }
+    } else {
+        shell = shell.child(expanded_content);
+    }
+
+    return shell;
 }
