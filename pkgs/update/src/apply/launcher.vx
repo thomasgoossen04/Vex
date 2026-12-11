@@ -1,0 +1,354 @@
+/// Installing a desktop program side by side with its older versions, started through a small launcher
+/// that goes back to the previous version when a new one does not come up. Everything lives in one
+/// directory the user owns, so installing and updating need no administrator rights.
+///
+/// ```text
+/// <root>/
+///   editor            the launcher (`pkgs/update/tools/vxlauncher`), what shortcuts point to
+///   install.json      which version is current, and which ones to fall back to
+///   app-1.4.0/        one directory per kept version
+///   app-1.5.0/
+/// ```
+///
+/// An update is [activate]d: its directory is moved in and `install.json` is replaced atomically. The new
+/// version then has to prove itself by calling [report_started] once it is up. If it keeps exiting with an
+/// error before that, the launcher returns to the previous version and never offers the bad one again.
+///
+/// In the program:
+///
+/// ```vex no_run
+/// import std.mem.arena_allocator.ArenaAllocator;
+/// import update.apply.launcher;
+/// import update.client;
+///
+/// mut ArenaAllocator arena = ArenaAllocator { child: ctx.allocator };
+/// defer arena.destroy();
+/// // ... open the window, load settings ...
+/// launcher.report_started(&mut arena).unwrap();
+///
+/// mut client.Client c = client.create(client.Config { product: "editor", version: "1.4.0" }, ctx.allocator);
+/// match (c.check(&mut arena).unwrap()) {
+///     client.Check.Available { release } => {
+///         client.Staged staged = c.stage(&release, null, &mut arena).unwrap();
+///         launcher.apply(&staged, &mut arena).unwrap();     // used from the next start
+///     }
+///     client.Check.UpToDate => {}
+/// }
+/// ```
+module update.apply.launcher;
+
+import std.core.*;
+import std.fs;
+import std.io.IoError;
+import std.json;
+import std.mem;
+import std.mem.Allocator;
+import std.os;
+import std.process;
+import std.string;
+import std.string.builder;
+import update.Error;
+import update.client;
+import update.files;
+import update.state;
+import update.version as semver;
+
+/// Set by the launcher in the program's environment: the installation directory.
+pub string ROOT_VARIABLE = "VEX_LAUNCHER_ROOT";
+/// Set by the launcher in the program's environment: the version being run.
+pub string VERSION_VARIABLE = "VEX_LAUNCHER_VERSION";
+
+/// An installation, as recorded in `<root>/install.json`.
+pub struct Install {
+    pub string product;
+    /// The program's path inside a version directory, such as `"bin/editor"`.
+    pub string exe;
+    /// The updater's data directory (`update.client.Config.data_dir`), where bad versions are recorded.
+    /// Empty: they are not recorded.
+    pub string data_dir;
+    /// How many older versions to keep; 0 means 1.
+    pub u32 keep;
+    /// How many times an unproven version may fail to start before it is abandoned; 0 means 3.
+    pub u32 max_attempts;
+    /// The version the launcher starts.
+    pub string current;
+    /// Older versions that worked, newest first.
+    pub string[] previous;
+    /// `current` has not yet reported that it started.
+    pub bool pending;
+    /// Starts of the pending version that have not succeeded.
+    pub u32 attempts;
+}
+
+/// The number of failed starts after which a pending version is abandoned.
+pub u32 attempt_limit(Install* self) {
+    if (self.max_attempts == 0) return 3;
+    return self.max_attempts;
+}
+
+/// Reads the installation at `root`; `Error.NotInstalled` if there is none.
+pub Result<Install, Error> load(string root, mut Allocator alloc) {
+    string file = try files.join(root, "install.json", alloc);
+    string text = fs.read_string(file, alloc) catch (e) {
+        if (e == IoError.NotFound) return err(Error.NotInstalled);
+        return err(Error.Io { error: e });
+    }
+    json.Value v = json.parse(alloc, text) catch return err(Error.NotInstalled);
+    mut Install install = Install {};
+    json.decode(&v, &mut install, alloc) catch return err(Error.NotInstalled);
+    if (semver.parse(install.current).is_none() || install.exe.len == 0) return err(Error.NotInstalled);
+    return ok(install);
+}
+
+/// The directory of `version` under `root`.
+pub Result<string, Error> version_dir(string root, string version, mut Allocator alloc) {
+    // The version becomes a directory name, so it must be exactly a version.
+    if (semver.parse(version).is_none()) return err(Error.BadManifest);
+    string name = try files.concat("app-", version, alloc);
+    return files.join(root, name, alloc);
+}
+
+/// Installs `version` from the directory `source` into `root` (copying it). `settings` provides
+/// `product`, `exe`, `data_dir`, `keep` and `max_attempts`. Installing over an existing installation
+/// replaces it and forgets its history.
+pub Status<Error> install(string root, Install settings, string version, string source, mut Allocator alloc) {
+    string program = files.join(source, settings.exe, alloc) catch (e) return Status.Err { error: e };
+    if (settings.exe.len == 0 || !fs.is_file(program)) return Status.Err { error: Error.MissingFile };
+    string dest = version_dir(root, version, alloc) catch (e) return Status.Err { error: e };
+    fs.make_dir_all(root) catch (e) return Status.Err { error: Error.Io { error: e } };
+    mut fs.File lock = lock_root(root, alloc) catch (e) return Status.Err { error: e };
+    defer lock.close();
+    try files.remove_tree(dest, alloc);
+    try files.copy_tree(source, dest, alloc);
+    mut Install next = settings;
+    next.current = version;
+    next.pending = false;
+    next.attempts = 0;
+    mut string[] none_before;
+    next.previous = none_before;
+    return save(root, &next, alloc);
+}
+
+/// Makes the release unpacked in `source` the current version, moving the directory into the
+/// installation. It takes effect at the next start through the launcher.
+pub Status<Error> activate(string root, string version, string source, mut Allocator alloc) {
+    mut fs.File lock = lock_root(root, alloc) catch (e) return Status.Err { error: e };
+    defer lock.close();
+    mut Install it = load(root, alloc) catch (e) return Status.Err { error: e };
+    if (it.current == version) return Status.Ok;
+    mut string program = files.join(source, it.exe, alloc) catch (e) return Status.Err { error: e };
+    if (!fs.is_file(program)) return Status.Err { error: Error.MissingFile };
+    string dest = version_dir(root, version, alloc) catch (e) return Status.Err { error: e };
+    try files.remove_tree(dest, alloc);
+    try files.move_tree(source, dest, alloc);
+    program = files.join(dest, it.exe, alloc) catch (e) return Status.Err { error: e };
+    fs.set_executable(program, true) catch (e) return Status.Err { error: Error.Io { error: e } };
+
+    // A version that never proved itself is no fallback: drop it and keep what is behind it.
+    string replaced = it.current;
+    bool unproven = it.pending;
+    mut string[] kept = mem.alloc_slice<string>(alloc, it.previous.len + 1) catch return Status.Err { error: Error.OutOfMemory };
+    mut usize n = 0;
+    if (!unproven) {
+        kept[n] = replaced;
+        n += 1;
+    }
+    for (v in it.previous) {
+        if (v != version && v != replaced) {
+            kept[n] = v;
+            n += 1;
+        }
+    }
+    it.previous = kept[0..n];
+    it.current = version;
+    it.pending = true;
+    it.attempts = 0;
+    try save(root, &it, alloc);
+    if (unproven) {
+        string old = version_dir(root, replaced, alloc) catch (e) return Status.Err { error: e };
+        _ = files.remove_tree(old, alloc);
+    }
+    return Status.Ok;
+}
+
+/// Records that `version` started properly: it becomes the one to fall back to, and versions beyond
+/// `keep` are deleted. Does nothing if `version` is not the pending one.
+pub Status<Error> confirm(string root, string version, mut Allocator alloc) {
+    mut fs.File lock = lock_root(root, alloc) catch (e) return Status.Err { error: e };
+    defer lock.close();
+    mut Install it = load(root, alloc) catch (e) return Status.Err { error: e };
+    if (!it.pending || it.current != version) return Status.Ok;
+    it.pending = false;
+    it.attempts = 0;
+    mut usize keep = it.keep as usize;
+    if (keep == 0) keep = 1;
+    if (it.previous.len > keep) {
+        for (i in keep..it.previous.len) {
+            string old = version_dir(root, it.previous[i], alloc) catch (e) return Status.Err { error: e };
+            // Fails while that version still runs (Windows); it is only disk space.
+            _ = files.remove_tree(old, alloc);
+        }
+        it.previous = it.previous[0..keep];
+    }
+    return save(root, &it, alloc);
+}
+
+/// Goes back to the newest previous version and records the current one as bad, so the updater does not
+/// offer it again. Returns the version now current; `Error.Unhealthy` when there is nothing to go back to.
+pub Result<string, Error> rollback(string root, mut Allocator alloc) {
+    mut fs.File lock = try lock_root(root, alloc);
+    defer lock.close();
+    mut Install it = try load(root, alloc);
+    if (it.previous.len == 0) return err(Error.Unhealthy);
+    string bad = it.current;
+    it.current = it.previous[0];
+    it.previous = it.previous[1..it.previous.len];
+    it.pending = false;
+    it.attempts = 0;
+    try save(root, &it, alloc);
+    if (it.data_dir.len > 0) {
+        mut Bad entry = Bad { version: bad };
+        _ = try state.change(it.data_dir, &mut entry, block_version, alloc);
+    }
+    string dir = try version_dir(root, bad, alloc);
+    _ = files.remove_tree(dir, alloc);
+    return ok(it.current);
+}
+
+/// [activate] for a staged release, in the installation this program was launched from.
+/// `Error.NotInstalled` if it was not started by a launcher.
+pub Status<Error> apply(client.Staged* staged, mut Allocator alloc) {
+    string root = os.env(ROOT_VARIABLE) ?? "";
+    if (root.len == 0) return Status.Err { error: Error.NotInstalled };
+    return activate(root, staged.version, staged.dir, alloc);
+}
+
+/// Tells the launcher this version works. Call it once the program is up: window open, settings and
+/// data loaded. Does nothing in a program not started by a launcher.
+pub Status<Error> report_started(mut Allocator alloc) {
+    string root = os.env(ROOT_VARIABLE) ?? "";
+    string version = os.env(VERSION_VARIABLE) ?? "";
+    if (root.len == 0 || version.len == 0) return Status.Ok;
+    return confirm(root, version, alloc);
+}
+
+/// What the launcher does: starts the current version with `args`, waits for it, and returns its exit
+/// code. A pending version that has failed [attempt_limit] times is rolled back, and the previous one is
+/// started instead. Exiting successfully never counts as a failure.
+pub Result<int, Error> run(string root, string[] args, mut Allocator alloc) {
+    while (true) {
+        Install it = try begin_start(root, alloc);
+        if (it.pending && it.attempts > it.attempt_limit() && it.previous.len > 0) {
+            _ = try rollback(root, alloc);
+            continue;
+        }
+        string dir = try version_dir(root, it.current, alloc);
+        string program = try files.join(dir, it.exe, alloc);
+        mut process.Command cmd = process.command(alloc, program);
+        defer cmd.destroy();
+        cmd.args(args) catch return err(Error.OutOfMemory);
+        cmd.env(ROOT_VARIABLE, root) catch return err(Error.OutOfMemory);
+        cmd.env(VERSION_VARIABLE, it.current) catch return err(Error.OutOfMemory);
+
+        mut int code = 126;
+        Result<process.Child, IoError> spawned = cmd.spawn();
+        if (spawned.is_ok()) {
+            mut process.Child child = spawned.unwrap();
+            defer child.destroy();
+            process.ExitStatus status = child.wait() catch (e) return err(Error.Io { error: e });
+            code = status.code;
+            if (!status.exited) code = 128 + status.signal;
+        }
+
+        Install after = try load(root, alloc);
+        if (!after.pending || after.current != it.current) return ok(code);
+        if (code == 0) {
+            try forgive(root, it.current, alloc);
+            return ok(code);
+        }
+        // Out of attempts: fall back now rather than leaving the user with a broken program.
+        if (after.attempts >= after.attempt_limit() && after.previous.len > 0) {
+            _ = try rollback(root, alloc);
+            continue;
+        }
+        return ok(code);
+    }
+    return err(Error.Unhealthy);
+}
+
+/// Removes every version and the launcher's records from `root`, and `root` itself if nothing else is
+/// in it. The updater's data directory and the user's files are kept.
+pub Status<Error> uninstall(string root, mut Allocator alloc) {
+    Install it = load(root, alloc) catch (e) return Status.Err { error: e };
+    var entries = fs.list_dir(root, alloc) catch (e) return Status.Err { error: Error.Io { error: e } };
+    mut var found = entries;
+    for (entry in found.items()) {
+        if (!string.starts_with(entry.name, "app-")) continue;
+        string dir = files.join(root, entry.name, alloc) catch (e) return Status.Err { error: e };
+        try files.remove_tree(dir, alloc);
+    }
+    string[3] own = ["install.json", "install.lock", it.product];
+    for (name in own) {
+        if (name.len == 0) continue;
+        string file = files.join(root, name, alloc) catch (e) return Status.Err { error: e };
+        // A running launcher cannot delete itself on Windows; it is left behind.
+        _ = fs.remove(file);
+    }
+    _ = fs.remove_dir(root);
+    return Status.Ok;
+}
+
+struct Bad {
+    string version;
+}
+
+Status<Error> block_version(mut state.State* s, mut void* arg, mut Allocator alloc) {
+    Bad* bad = arg as Bad*;
+    return s.block(bad.version, alloc);
+}
+
+Result<fs.File, Error> lock_root(string root, mut Allocator alloc) {
+    string file = try files.join(root, "install.lock", alloc);
+    mut fs.File f = fs.open(file, fs.Mode.Append) catch (e) {
+        if (e == IoError.NotFound) return err(Error.NotInstalled);
+        return err(Error.Io { error: e });
+    }
+    f.lock_exclusive() catch (e) {
+        f.close();
+        return err(Error.Io { error: e });
+    }
+    return ok(f);
+}
+
+Status<Error> save(string root, Install* it, mut Allocator alloc) {
+    string file = files.join(root, "install.json", alloc) catch (e) return Status.Err { error: e };
+    mut builder.StringBuilder out = builder.create(alloc);
+    mut json.Writer w = json.writer(&mut out, 2);
+    w.encode(it);
+    w.status() catch return Status.Err { error: Error.OutOfMemory };
+    fs.write_file_atomic(file, string.as_bytes(out.finish())) catch (e) return Status.Err { error: Error.Io { error: e } };
+    return Status.Ok;
+}
+
+/// Counts a start of a pending version before it happens, so that one which hangs or takes the machine
+/// down with it still counts.
+Result<Install, Error> begin_start(string root, mut Allocator alloc) {
+    mut fs.File lock = try lock_root(root, alloc);
+    defer lock.close();
+    mut Install it = try load(root, alloc);
+    if (it.pending) {
+        it.attempts += 1;
+        try save(root, &it, alloc);
+    }
+    return ok(it);
+}
+
+/// Takes back the count of a start that ended well.
+Status<Error> forgive(string root, string version, mut Allocator alloc) {
+    mut fs.File lock = lock_root(root, alloc) catch (e) return Status.Err { error: e };
+    defer lock.close();
+    mut Install it = load(root, alloc) catch (e) return Status.Err { error: e };
+    if (!it.pending || it.current != version || it.attempts == 0) return Status.Ok;
+    it.attempts -= 1;
+    return save(root, &it, alloc);
+}

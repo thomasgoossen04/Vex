@@ -160,7 +160,7 @@ fn every_example_is_a_vmm_project_that_builds() {
         .map(|e| e.file_name().to_string_lossy().into_owned())
         .collect();
     names.sort();
-    assert_eq!(names, ["basics", "billion_rows", "clib", "ecs", "fractal", "gc", "gpu", "hello", "parallel", "raytracing", "savegame", "showcase", "systems", "todo", "triangle", "ui_demo", "ui_docs", "web_hello"]);
+    assert_eq!(names, ["basics", "billion_rows", "clib", "ecs", "fractal", "gc", "gpu", "hello", "parallel", "raytracing", "savegame", "self_updating_cli", "showcase", "systems", "todo", "triangle", "ui_demo", "ui_docs", "web_hello"]);
     for name in &names {
         let proj = resolve_project_with_cache(&examples.join(name), false, &cache_dir).unwrap();
         let art = build_project(&proj, false, false).unwrap_or_else(|e| panic!("{name}: {e}"));
@@ -4789,7 +4789,7 @@ fn doc_html_page_has_items_links_spec_and_search() {
         "id=\"i:geo.Point\"",
         "id=\"i:geo.Point.len2\"",
         "href=\"#i:geo.Point\"",          // `[Point]` in a doc comment and `Point*` in a signature
-        "@if(target.os != &quot;windows&quot;)",
+        "id=\"i:geo.SEP\"",
         "<template data-file=\"src/geo.vx\">",
         "id=\"tutorial:getting-started\"",
         "class=\"lesson-nav\"",
@@ -4801,6 +4801,88 @@ fn doc_html_page_has_items_links_spec_and_search() {
     }
     assert!(!html.contains("<script src") && !html.contains("<link rel=\"stylesheet\""), "the page must not load external files");
     assert!(!html.contains("id=\"i:geo.Point.hidden\""), "private fields must not be documented");
+    // Exhaustive `@if` variants for `SEP` collapse to a single entry without redundant `@if` badges.
+    let sep_start = html.find("id=\"i:geo.SEP\"").unwrap();
+    let sep_end = html[sep_start..].find("</article>").unwrap() + sep_start;
+    let sep_html = &html[sep_start..sep_end];
+    assert_eq!(sep_html.matches("<div class=\"item-head\">").count(), 1, "expected one deduplicated head for SEP:\n{sep_html}");
+    assert!(!sep_html.contains("class=\"cfg\""), "exhaustive @if variants should not emit a cfg badge:\n{sep_html}");
+    assert!(!html.contains("<span class=\"tree-label\">packages</span>"), "standalone package should not wrap in packages");
+}
+
+/// Sidebar groups non-`std` roots under a collapsible `packages` entry, and `@if` deduplication
+/// collapses identical multi-platform implementations while keeping genuinely platform-specific badges.
+#[test]
+fn doc_html_sidebar_packages_and_if_dedup() {
+    let std_src = r#"module std.os;
+@if(target.os == "linux") {
+    /// OS name.
+    pub string OS = "linux";
+} @else @if(target.os == "windows") {
+    /// OS name.
+    pub string OS = "windows";
+} @else {
+    /// OS name.
+    pub string OS = "other";
+}
+@if(target.os == "linux") {
+    /// Linux-only helper.
+    pub void epoll_wait() {}
+}
+@if(target.os == "linux") {
+    pub void unix_only() {}
+}
+@if(target.os == "macos") {
+    pub void unix_only() {}
+}
+"#;
+    let pkg_src = r#"module gpu.device;
+@if(target.arch != "wasm32") {
+    /// Native backend.
+    pub void submit() {}
+}
+@if(target.arch == "wasm32") {
+    /// Web backend.
+    pub void submit() {}
+}
+"#;
+    let files = vec![(PathBuf::from("src/os.vx"), "src/os.vx".into()), (PathBuf::from("pkgs/gpu/src/device.vx"), "pkgs/gpu/src/device.vx".into())];
+    let read = |p: &Path| {
+        if p.ends_with("os.vx") { Some(std_src.to_string()) } else { Some(pkg_src.to_string()) }
+    };
+    let set = crate::doc::DocSet::load(&files, &read, crate::doc::DocOptions { title: "std".into(), version: None, private: false, links: Vec::new() });
+    let html = crate::doc::html::render(&set);
+
+    // Sidebar has `std` and collapsible `packages` containing `gpu`.
+    assert!(html.contains("<span class=\"tree-label\">packages</span>"), "sidebar should group packages");
+    assert!(html.contains("<span class=\"tree-label\">gpu</span>"), "packages group should contain gpu");
+
+    let section = |id: &str| {
+        let s = html.find(&format!("id=\"{id}\"")).unwrap();
+        let e = html[s..].find("</article>").unwrap() + s;
+        &html[s..e]
+    };
+
+    // Exhaustive `@if/@else` global collapses to 1 head without `@if` badge.
+    let os = section("i:std.os.OS");
+    assert_eq!(os.matches("<div class=\"item-head\">").count(), 1, "{os}");
+    assert!(!os.contains("class=\"cfg\""), "{os}");
+
+    // Single-platform item keeps its `@if` badge.
+    let epoll = section("i:std.os.epoll_wait");
+    assert_eq!(epoll.matches("<div class=\"item-head\">").count(), 1, "{epoll}");
+    assert!(epoll.contains("@if(target.os == &quot;linux&quot;)"), "{epoll}");
+
+    // Non-exhaustive multi-platform item collapses to 1 head with combined `@if(a || b)`.
+    let unix = section("i:std.os.unix_only");
+    assert_eq!(unix.matches("<div class=\"item-head\">").count(), 1, "{unix}");
+    assert!(unix.contains("@if(target.os == &quot;linux&quot; || target.os == &quot;macos&quot;)"), "{unix}");
+
+    // Complementary `@if` branches with different doc comments collapse to 1 head + labeled variant docs.
+    let submit = section("i:gpu.device.submit");
+    assert_eq!(submit.matches("<div class=\"item-head\">").count(), 1, "{submit}");
+    assert!(submit.contains("class=\"doc variant-doc\""), "{submit}");
+    assert!(submit.contains("Native backend.") && submit.contains("Web backend."), "{submit}");
 }
 
 /// Snippets split into imports, declarations and test statements.
@@ -5474,6 +5556,278 @@ fn mail_package_tests_pass() {
     let art = build_project(&proj, false, true).unwrap_or_else(|e| panic!("mail tests: {e}"));
     let run = Command::new(&art.exe_file).output().unwrap();
     assert!(run.status.success(), "mail tests: {}", String::from_utf8_lossy(&run.stdout));
+}
+
+#[test]
+fn signed_package_tests_pass() {
+    use crate::vmm::{build_project, resolve_project_with_cache};
+    let dir = crate::driver::bundled_package_dir("signed").expect("pkgs/signed should be discovered");
+    let proj = resolve_project_with_cache(&dir, false, &scratch("signed-pkg-cache")).unwrap();
+    let art = build_project(&proj, false, true).unwrap_or_else(|e| panic!("signed tests: {e}"));
+    let run = Command::new(&art.exe_file).output().unwrap();
+    assert!(run.status.success(), "signed tests: {}", String::from_utf8_lossy(&run.stdout));
+}
+
+#[test]
+fn update_package_tests_pass() {
+    use crate::vmm::{build_project, resolve_project_with_cache};
+    let dir = crate::driver::bundled_package_dir("update").expect("pkgs/update should be discovered");
+    let proj = resolve_project_with_cache(&dir, false, &scratch("update-pkg-cache")).unwrap();
+    let art = build_project(&proj, false, true).unwrap_or_else(|e| panic!("update tests: {e}"));
+    let run = Command::new(&art.exe_file).output().unwrap();
+    assert!(run.status.success(), "update tests: {}", String::from_utf8_lossy(&run.stdout));
+}
+
+/// Copies a vmm project (its manifest and `src/`) into `to`, so a test can edit and build it without
+/// touching the repository.
+#[cfg(unix)]
+fn copy_project(from: &Path, to: &Path) {
+    fn copy_dir(from: &Path, to: &Path) {
+        std::fs::create_dir_all(to).unwrap();
+        for entry in std::fs::read_dir(from).unwrap().map(|e| e.unwrap()) {
+            let dest = to.join(entry.file_name());
+            if entry.path().is_dir() {
+                copy_dir(&entry.path(), &dest);
+            } else {
+                std::fs::copy(entry.path(), dest).unwrap();
+            }
+        }
+    }
+    copy_dir(&from.join("src"), &to.join("src"));
+    std::fs::copy(from.join("vmm.toml"), to.join("vmm.toml")).unwrap();
+}
+
+#[cfg(unix)]
+fn build_vmm_exe(dir: &Path) -> PathBuf {
+    use crate::vmm::{build_project, resolve_project_with_cache};
+    let proj = resolve_project_with_cache(dir, false, &dir.join("cache")).unwrap();
+    build_project(&proj, false, false).unwrap_or_else(|e| panic!("{}: {e}", dir.display())).exe_file
+}
+
+/// Serves the files of `dir` over HTTP on a loopback port for the rest of the test process.
+#[cfg(unix)]
+fn serve_static_files(dir: PathBuf) -> u16 {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for mut conn in listener.incoming().flatten() {
+            let mut request = Vec::new();
+            let mut buf = [0u8; 4096];
+            while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+                match conn.read(&mut buf) {
+                    Ok(n) if n > 0 => request.extend_from_slice(&buf[..n]),
+                    _ => break,
+                }
+            }
+            let text = String::from_utf8_lossy(&request);
+            let name = text.split_whitespace().nth(1).unwrap_or("/").trim_start_matches('/');
+            let (status, body) = match std::fs::read(dir.join(name)) {
+                Ok(body) => ("200 OK", body),
+                Err(_) => ("404 Not Found", Vec::new()),
+            };
+            let head = format!("HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+            let _ = conn.write_all(head.as_bytes()).and_then(|()| conn.write_all(&body));
+        }
+    });
+    port
+}
+
+/// Runs `cmd` and returns its stdout, failing the test if it does not succeed.
+#[cfg(unix)]
+fn run_ok(cmd: &mut Command) -> String {
+    let out = cmd.output().unwrap();
+    assert!(out.status.success(), "{cmd:?}: {}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+#[cfg(unix)]
+fn build_vxrelease(work: &Path) -> PathBuf {
+    let tool = Path::new(env!("CARGO_MANIFEST_DIR")).join("pkgs/update/tools/vxrelease");
+    copy_project(&tool, &work.join("vxrelease"));
+    build_vmm_exe(&work.join("vxrelease"))
+}
+
+/// Packs `binary` as release 2.0.0 of `product` and signs a stable manifest for this machine into `feed`.
+#[cfg(unix)]
+fn publish_release(vxrelease: &Path, key: &Path, feed: &Path, product: &str, binary: &Path, port: u16) {
+    std::fs::create_dir_all(feed.join("pack")).unwrap();
+    let named = feed.join("pack").join(product);
+    std::fs::copy(binary, &named).unwrap();
+    let archive = format!("{product}-2.0.0.tar.gz");
+    run_ok(Command::new(vxrelease).arg("pack").arg(&named).arg("--out").arg(feed.join(&archive)));
+    let os = if cfg!(target_os = "macos") { "macos" } else { "linux" };
+    let arch = std::env::consts::ARCH;
+    let description = format!(
+        "product = \"{product}\"\nversion = \"2.0.0\"\n[[asset]]\nos = \"{os}\"\narch = \"{arch}\"\nfile = \"{archive}\"\nurl = \"http://127.0.0.1:{port}/{archive}\"\n"
+    );
+    std::fs::write(feed.join("release.toml"), description).unwrap();
+    run_ok(Command::new(vxrelease).arg("sign").arg(feed.join("release.toml")).arg("--key").arg(key).arg("--out").arg(feed.join("stable.json")));
+}
+
+/// The whole loop of `examples/self_updating_cli`: sign and serve 2.0.0, and let 1.0.0 replace itself.
+#[cfg(unix)]
+#[test]
+fn self_updating_cli_replaces_itself_from_a_signed_feed() {
+    let work = scratch("self-update-loop");
+    let _ = std::fs::remove_dir_all(&work);
+    let vxrelease = build_vxrelease(&work);
+    let project = work.join("greet");
+    copy_project(&Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/self_updating_cli"), &project);
+    std::fs::remove_file(project.join("src/keys.json")).unwrap();
+    let key = work.join("vendor.key");
+    run_ok(Command::new(&vxrelease).args(["keygen", "--id", "test", "--key"]).arg(&key).arg("--keyring").arg(project.join("src/keys.json")));
+
+    std::fs::create_dir_all(work.join("install")).unwrap();
+    let greet = work.join("install/greet");
+    std::fs::copy(build_vmm_exe(&project), &greet).unwrap();
+    std::fs::write(project.join("src/version.txt"), "2.0.0\n").unwrap();
+    let v2 = build_vmm_exe(&project);
+    let feed = work.join("feed");
+    std::fs::create_dir_all(&feed).unwrap();
+    let port = serve_static_files(feed.clone());
+    publish_release(&vxrelease, &key, &feed, "greet", &v2, port);
+
+    let tool = |args: &[&str]| {
+        let mut cmd = Command::new(&greet);
+        cmd.args(args)
+            .env("GREET_FEED", format!("http://127.0.0.1:{port}/{{channel}}.json"))
+            .env("GREET_DATA", work.join("data"))
+            .env("GREET_UPDATE", "manual");
+        cmd
+    };
+    assert_eq!(run_ok(&mut tool(&["--version"])), "1.0.0\n");
+
+    // A tampered download is refused and the program stays as it was.
+    let archive = feed.join("greet-2.0.0.tar.gz");
+    let good = std::fs::read(&archive).unwrap();
+    let mut bad = good.clone();
+    let middle = bad.len() / 2;
+    bad[middle] ^= 1;
+    std::fs::write(&archive, bad).unwrap();
+    let refused = tool(&["self-update"]).output().unwrap();
+    assert!(!refused.status.success());
+    assert_eq!(run_ok(&mut tool(&["--version"])), "1.0.0\n");
+
+    std::fs::write(&archive, good).unwrap();
+    let checked = run_ok(&mut tool(&["self-update", "--check"]));
+    assert!(checked.contains("2.0.0 is available"), "{checked}");
+    assert_eq!(run_ok(&mut tool(&["--version"])), "1.0.0\n");
+    let updated = run_ok(&mut tool(&["self-update"]));
+    assert!(updated.contains("Updated to 2.0.0"), "{updated}");
+    assert_eq!(run_ok(&mut tool(&["--version"])), "2.0.0\n");
+    let again = run_ok(&mut tool(&["self-update"]));
+    assert!(again.contains("up to date"), "{again}");
+}
+
+/// `update.apply.handoff` over loopback: a broken release leaves the old server serving; a good one
+/// takes over the same port and the old process exits.
+#[cfg(target_os = "linux")]
+#[test]
+fn handoff_replaces_a_running_server() {
+    use std::io::{BufRead, Read, Write};
+    let work = scratch("handoff");
+    let _ = std::fs::remove_dir_all(&work);
+    let project = work.join("server-src");
+    copy_project(&Path::new(env!("CARGO_MANIFEST_DIR")).join("pkgs/update/fixtures/handoff_server"), &project);
+    let build_into = |version: &str, dir: PathBuf| {
+        std::fs::write(project.join("src/version.txt"), version).unwrap();
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::copy(build_vmm_exe(&project), dir.join("server")).unwrap();
+    };
+    build_into("1", work.join("run"));
+    build_into("2", work.join("good/staged"));
+    build_into("broken", work.join("bad/staged"));
+    let v2 = std::fs::read(work.join("good/staged/server")).unwrap();
+
+    let mut server = Command::new(work.join("run/server")).stdout(std::process::Stdio::piped()).spawn().unwrap();
+    let mut line = String::new();
+    std::io::BufReader::new(server.stdout.take().unwrap()).read_line(&mut line).unwrap();
+    let port: u16 = line.trim().parse().unwrap();
+    // Reads to the end of the connection: the new process must not keep the old one's connections open.
+    let ask = |request: String| {
+        let mut conn = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        conn.set_read_timeout(Some(std::time::Duration::from_secs(60))).unwrap();
+        conn.write_all(request.as_bytes()).unwrap();
+        let mut reply = String::new();
+        conn.read_to_string(&mut reply).unwrap();
+        reply
+    };
+
+    assert_eq!(ask("version".into()), "1");
+    assert_eq!(ask(format!("upgrade {}", work.join("bad").display())), "Unhealthy");
+    assert_eq!(ask("version".into()), "1");
+    let state = std::fs::read_to_string(work.join("bad/data/update-state.json")).unwrap();
+    assert!(state.contains("\"2.0.0\""), "the failed version is recorded: {state}");
+
+    assert_eq!(ask(format!("upgrade {}", work.join("good").display())), "ok");
+    assert!(server.wait().unwrap().success(), "the old server exits");
+    assert_eq!(ask("version".into()), "2");
+    assert_eq!(std::fs::read(work.join("run/server")).unwrap(), v2, "the installed program was replaced");
+    let mut conn = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+    conn.write_all(b"quit").unwrap();
+}
+
+/// `vexd --update-feed`: the supervisor pulls a signed release and rolls it out behind its proxy.
+#[cfg(target_os = "linux")]
+#[test]
+fn vexd_deploys_from_an_update_feed() {
+    use std::io::{Read, Write};
+    let repo = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let work = scratch("vexd-feed");
+    let _ = std::fs::remove_dir_all(&work);
+    let vxrelease = build_vxrelease(&work);
+    copy_project(&repo.join("pkgs/web/vexd"), &work.join("vexd-src"));
+    let vexd = build_vmm_exe(&work.join("vexd-src"));
+    copy_project(&repo.join("pkgs/update/fixtures/vexd_release"), &work.join("release-src"));
+    let release = build_vmm_exe(&work.join("release-src"));
+
+    let key = work.join("vendor.key");
+    let ring = work.join("keys.json");
+    run_ok(Command::new(&vxrelease).args(["keygen", "--id", "test", "--key"]).arg(&key).arg("--keyring").arg(&ring));
+    let feed = work.join("feed");
+    std::fs::create_dir_all(&feed).unwrap();
+    let port = serve_static_files(feed.clone());
+    publish_release(&vxrelease, &key, &feed, "svc", &release, port);
+
+    let free_port = || std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let public = free_port();
+    let log = std::fs::File::create(work.join("vexd.log")).unwrap();
+    let mut daemon = Command::new(&vexd)
+        .args(["--workers", "1", "--no-admin", "--no-sandbox", "--update-product", "svc", "--update-interval", "1"])
+        .args(["--listen", &format!("127.0.0.1:{public}")])
+        .args(["--worker-base-port", &free_port().clamp(1024, 64000).to_string()])
+        .arg("--data-dir")
+        .arg(work.join("data"))
+        .arg("--update-keys")
+        .arg(&ring)
+        .args(["--update-feed", &format!("http://127.0.0.1:{port}/{{channel}}.json")])
+        .env_remove("CI")
+        .stdout(log.try_clone().unwrap())
+        .stderr(log)
+        .spawn()
+        .unwrap();
+
+    let request = || -> Option<String> {
+        let mut conn = std::net::TcpStream::connect(("127.0.0.1", public)).ok()?;
+        conn.set_read_timeout(Some(std::time::Duration::from_secs(2))).ok()?;
+        conn.write_all(b"GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n").ok()?;
+        let mut reply = Vec::new();
+        let _ = conn.read_to_end(&mut reply);
+        Some(String::from_utf8_lossy(&reply).into_owned())
+    };
+    let began = std::time::Instant::now();
+    let mut served = false;
+    while !served && began.elapsed().as_secs() < 60 {
+        served = request().is_some_and(|r| r.contains("from the feed 2.0"));
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    // SIGTERM, so the supervisor stops its workers.
+    let _ = Command::new("kill").arg(daemon.id().to_string()).status();
+    let exit = daemon.wait().unwrap();
+    let output = std::fs::read_to_string(work.join("vexd.log")).unwrap();
+    assert!(served, "the release from the feed never served:\n{output}");
+    assert!(exit.success(), "vexd did not shut down cleanly:\n{output}");
 }
 
 #[test]

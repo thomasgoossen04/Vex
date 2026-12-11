@@ -1,0 +1,167 @@
+/// Semantic versions ([semver.org](https://semver.org)): parsing and ordering.
+///
+/// ```vex
+/// import update.version;
+///
+/// assert(version.is_newer("1.10.0", "1.9.3"));
+/// assert(version.is_newer("2.0.0", "2.0.0-rc.1"));
+/// assert(version.parse("1.2").is_none());
+/// ```
+module update.version;
+
+import std.core.*;
+import std.string;
+
+/// A parsed version. Build metadata (`+...`) is not kept: it does not affect ordering.
+pub struct Version {
+    pub u64 major;
+    pub u64 minor;
+    pub u64 patch;
+    /// The pre-release part without its `-` (`"rc.1"`), empty for a release. A view of the parsed text.
+    pub string pre;
+}
+
+/// Parses `MAJOR.MINOR.PATCH`, optionally followed by `-pre.release` and `+build`.
+///
+/// Only ASCII letters, digits, `-` and `.` are accepted in the suffixes, so a parsed version is safe to
+/// use in a file name.
+pub Option<Version> parse(string text) {
+    mut string rest = text;
+    Option<usize> plus = string.find_byte(rest, '+');
+    if (plus.is_some()) {
+        if (!valid_ids(string.slice(rest, plus.unwrap() + 1, rest.len))) return none();
+        rest = string.slice(rest, 0, plus.unwrap());
+    }
+    mut string pre = "";
+    Option<usize> dash = string.find_byte(rest, '-');
+    if (dash.is_some()) {
+        pre = string.slice(rest, dash.unwrap() + 1, rest.len);
+        if (!valid_ids(pre)) return none();
+        rest = string.slice(rest, 0, dash.unwrap());
+    }
+    mut u64[3] parts = [];
+    mut usize n = 0;
+    mut string.SplitIter it = string.split(rest, ".");
+    while (true) {
+        Option<string> next = it.next();
+        if (next.is_none()) break;
+        string p = next.unwrap();
+        if (n == 3 || !is_number(p)) return none();
+        parts[n] = string.parse_u64(p, 10) catch return none();
+        n += 1;
+    }
+    if (n != 3) return none();
+    return some(Version { major: parts[0], minor: parts[1], patch: parts[2], pre: pre });
+}
+
+/// Orders two versions by semantic version precedence: negative when `a` is older than `b`, zero when
+/// they rank the same, positive when `a` is newer.
+pub int compare(Version a, Version b) {
+    if (a.major != b.major) return order(a.major, b.major);
+    if (a.minor != b.minor) return order(a.minor, b.minor);
+    if (a.patch != b.patch) return order(a.patch, b.patch);
+    if (a.pre == b.pre) return 0;
+    // A release ranks above any of its pre-releases.
+    if (a.pre.len == 0) return 1;
+    if (b.pre.len == 0) return -1;
+    mut string.SplitIter ia = string.split(a.pre, ".");
+    mut string.SplitIter ib = string.split(b.pre, ".");
+    while (true) {
+        Option<string> x = ia.next();
+        Option<string> y = ib.next();
+        if (x.is_none() && y.is_none()) break;
+        if (x.is_none()) return -1;
+        if (y.is_none()) return 1;
+        int c = compare_id(x.unwrap(), y.unwrap());
+        if (c != 0) return c;
+    }
+    return 0;
+}
+
+/// `true` when `a` parses, `b` parses, and `a` is newer than `b`.
+pub bool is_newer(string a, string b) {
+    Version va = parse(a) catch return false;
+    Version vb = parse(b) catch return false;
+    return compare(va, vb) > 0;
+}
+
+int order(u64 a, u64 b) {
+    if (a < b) return -1;
+    if (a > b) return 1;
+    return 0;
+}
+
+/// Numeric identifiers compare as numbers (of any length) and rank below alphanumeric ones.
+int compare_id(string a, string b) {
+    bool na = is_number(a);
+    bool nb = is_number(b);
+    if (na && nb) {
+        string x = without_leading_zeros(a);
+        string y = without_leading_zeros(b);
+        if (x.len != y.len) return order(x.len as u64, y.len as u64);
+        return compare_text(x, y);
+    }
+    if (na) return -1;
+    if (nb) return 1;
+    return compare_text(a, b);
+}
+
+int compare_text(string a, string b) {
+    usize n = min(a.len, b.len);
+    for (i in 0..n) {
+        if (a[i] != b[i]) return order(a[i] as u64, b[i] as u64);
+    }
+    return order(a.len as u64, b.len as u64);
+}
+
+string without_leading_zeros(string s) {
+    mut usize i = 0;
+    while (i + 1 < s.len && s[i] == '0') i += 1;
+    return string.slice(s, i, s.len);
+}
+
+bool is_number(string s) {
+    if (s.len == 0) return false;
+    for (c in s) {
+        if (c < '0' || c > '9') return false;
+    }
+    return true;
+}
+
+/// Non-empty `.`-separated identifiers of ASCII letters, digits and `-`.
+bool valid_ids(string s) {
+    mut usize run = 0;
+    for (c in s) {
+        if (c == '.') {
+            if (run == 0) return false;
+            run = 0;
+        } else if ((c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '-') {
+            run += 1;
+        } else {
+            return false;
+        }
+    }
+    return run > 0;
+}
+
+test "versions order by semver precedence" {
+    // The example chain from the semver specification.
+    string[8] chain = ["1.0.0-alpha", "1.0.0-alpha.1", "1.0.0-alpha.beta", "1.0.0-beta", "1.0.0-beta.2",
+        "1.0.0-beta.11", "1.0.0-rc.1", "1.0.0"];
+    for (i in 1..chain.len) {
+        assert(is_newer(chain[i], chain[i - 1]));
+        assert(!is_newer(chain[i - 1], chain[i]));
+    }
+    assert(is_newer("0.10.0", "0.9.9"));
+    assert(is_newer("10.0.0", "9.99.99"));
+    assert_eq(compare(parse("1.2.3+a").unwrap(), parse("1.2.3+b").unwrap()), 0);
+}
+
+test "malformed versions do not parse" {
+    string[12] bad = ["", "1", "1.2", "1.2.3.4", "v1.2.3", "1.2.x", "1..3", "1.2.3-", "1.2.3-a..b",
+        "1.2.3+", "1.2.3-../..", "1.2.3 "];
+    for (text in bad) {
+        bool parsed = parse(text).is_some();
+        assert(!parsed, text);
+    }
+}

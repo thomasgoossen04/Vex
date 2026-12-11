@@ -1,0 +1,248 @@
+/// Updating a server without closing its port: the new version is started, takes over the listening
+/// socket, and the old one stops accepting, finishes its open requests and exits. No connection is
+/// refused along the way. If the new version does not report ready in time, it is stopped, the old one
+/// carries on, and the release is not tried again.
+///
+/// For a server managed by something else (systemd with packages, a container, Kubernetes), do not use
+/// this: the manager tracks the process it started, and replacing the program is its job. Run the
+/// updater in `Notify` mode there.
+///
+/// ```vex no_run
+/// import std.core.*;
+/// import std.mem.arena_allocator.ArenaAllocator;
+/// import std.net;
+/// import update.apply.handoff;
+/// import update.client;
+///
+/// mut ArenaAllocator arena = ArenaAllocator { child: ctx.allocator };
+/// defer arena.destroy();
+///
+/// // First thing: take over the socket of the version we replace, or open our own.
+/// Option<net.TcpListener> inherited = handoff.inherited().unwrap();
+/// mut net.TcpListener listener = inherited ?? net.listen(net.socket_addr(net.any_v4(), 8080)).unwrap();
+/// handoff.ready().unwrap();      // once able to serve
+///
+/// // ... serve; now and then:
+/// mut client.Client c = client.create(client.Config { product: "server", version: "1.0.0" }, ctx.allocator);
+/// match (c.check(&mut arena).unwrap()) {
+///     client.Check.Available { release } => {
+///         client.Staged staged = c.stage(&release, null, &mut arena).unwrap();
+///         handoff.Options options = handoff.Options {};
+///         if (handoff.upgrade(&mut c, &staged, &listener, &options, &mut arena).is_ok()) {
+///             listener.close();      // the new version serves now: finish open requests and exit
+///         }
+///     }
+///     client.Check.UpToDate => {}
+/// }
+/// ```
+module update.apply.handoff;
+
+import std.core.*;
+@if(target.os != "windows") import std.fmt;
+import std.fs;
+@if(target.os == "windows") import std.io;
+import std.io.IoError;
+import std.mem.Allocator;
+import std.net;
+import std.os;
+import std.path;
+import std.process;
+import std.string;
+import std.time;
+import std.time.Duration;
+import std.uuid;
+import update.Error;
+import update.apply.inplace;
+import update.client;
+import update.files;
+
+@c_import("apply/vx_handoff.h") as sys;
+
+string SOCKET_VARIABLE = "VEX_HANDOFF_SOCKET";
+string READY_VARIABLE = "VEX_HANDOFF_READY";
+string EXE_VARIABLE = "VEX_HANDOFF_EXE";
+
+/// How to replace the running server. The zero value suits a release archive that has the program at
+/// its top under the installed file name.
+pub struct Options {
+    /// Where the program is inside the release archive; empty means the file name of `exe`.
+    pub string binary;
+    /// The installed program; empty means the one running.
+    pub string exe;
+    /// Arguments for the new process, without the program name; empty means this process's own.
+    pub string[] args;
+    /// How long the new version may take to call `ready` (zero: 30 s).
+    pub Duration ready_timeout;
+}
+
+mut u8[4096] ready_path = [];
+mut usize ready_len = 0;
+mut u8[4096] installed_path = [];
+mut usize installed_len = 0;
+
+/// The listening socket handed over by the version being replaced, or `none` for a normal start.
+///
+/// Call it first thing in `main`: on Unix it also closes whatever else was inherited from the old
+/// process, which would close files opened before.
+pub Result<Option<net.TcpListener>, Error> inherited() {
+    string socket = os.env(SOCKET_VARIABLE) ?? "";
+    if (socket.len == 0) return ok(none<net.TcpListener>());
+    remember(os.env(READY_VARIABLE) ?? "", &mut ready_path, &mut ready_len);
+    remember(os.env(EXE_VARIABLE) ?? "", &mut installed_path, &mut installed_len);
+    mut i64 handle = -1;
+    @if(target.os == "windows") {
+        handle = sys.vx_handoff_import();
+    } @else {
+        handle = string.parse_i64(socket, 10) catch return err(Error.BadConfig);
+        if (handle < 3 || !sys.vx_handoff_is_listener(handle)) return err(Error.BadConfig);
+        sys.vx_handoff_close_others(handle);
+    }
+    if (handle < 0) return err(Error.Io { error: IoError.InvalidInput });
+    // Processes this one starts must not think they are replacing it.
+    _ = os.unset_env(SOCKET_VARIABLE);
+    _ = os.unset_env(READY_VARIABLE);
+    _ = os.unset_env(EXE_VARIABLE);
+    return ok(some(net.TcpListener.from_raw_handle(handle)));
+}
+
+/// Tells the version being replaced that this one is able to serve, so it can stop. Does nothing after
+/// a normal start.
+pub Status<Error> ready() {
+    if (ready_len == 0) return Status.Ok;
+    string file = string.from_bytes(ready_path[0..ready_len]);
+    fs.write_file(file, string.as_bytes("ready")) catch (e) return Status.Err { error: Error.Io { error: e } };
+    ready_len = 0;
+    return Status.Ok;
+}
+
+/// Starts `program`, hands it `listener`, and waits until it calls `ready`. `installed_as` is the path
+/// it will have once in place, which it uses for its own next update.
+///
+/// On success both processes hold the socket: stop accepting here. `Error.Unhealthy` when the new process
+/// exits or stays silent for `timeout`; it is stopped, and this one can carry on as before.
+pub Result<process.Child, Error> start(
+    net.TcpListener* listener,
+    string program,
+    string[] args,
+    string installed_as,
+    Duration timeout,
+    mut Allocator alloc
+) {
+    uuid.Uuid id = uuid.v4() catch (e) return err(Error.Io { error: e });
+    mut u8[36] id_text = [];
+    string name = try files.concat("vex-handoff-", id.to_string(&mut id_text), alloc);
+    string signal_file = try files.join(fs.temp_dir(), name, alloc);
+
+    mut process.Command cmd = process.command(alloc, program);
+    defer cmd.destroy();
+    cmd.args(args) catch return err(Error.OutOfMemory);
+    cmd.env(READY_VARIABLE, signal_file) catch return err(Error.OutOfMemory);
+    cmd.env(EXE_VARIABLE, installed_as) catch return err(Error.OutOfMemory);
+    @if(target.os == "windows") {
+        cmd.env(SOCKET_VARIABLE, "stdin") catch return err(Error.OutOfMemory);
+        cmd.stdin_mode(process.Stdio.Pipe);
+    } @else {
+        string number = fmt.format(alloc, "{}", [fmt.i(listener.raw_handle())]) catch return err(Error.OutOfMemory);
+        cmd.env(SOCKET_VARIABLE, number) catch return err(Error.OutOfMemory);
+    }
+    mut process.Child child = cmd.spawn() catch return err(Error.Unhealthy);
+    @if(target.os == "windows") {
+        Status<Error> sent = send_socket(&mut child, listener);
+        if (sent.is_err()) {
+            abandon(&mut child);
+            return err(sent.unwrap_err());
+        }
+    }
+
+    time.Instant began = time.now();
+    mut Duration limit = timeout;
+    if (limit.as_ns() <= 0) limit = time.from_secs(30);
+    while (began.elapsed().as_ns() < limit.as_ns()) {
+        if (fs.exists(signal_file)) {
+            _ = fs.remove(signal_file);
+            return ok(child);
+        }
+        Result<Option<process.ExitStatus>, IoError> status = child.try_wait();
+        if (status.is_err() || status.unwrap().is_some()) break;
+        time.sleep(time.from_ms(10));
+    }
+    abandon(&mut child);
+    _ = fs.remove(signal_file);
+    return err(Error.Unhealthy);
+}
+
+/// Replaces this server with a staged release: starts the new program with [start], and once it is
+/// ready moves it into the old one's place so later restarts use it. On success, stop accepting, finish
+/// the open requests and exit.
+///
+/// If the new version does not become ready, it is recorded as failed (`client.mark_failed`) and the
+/// installed program is not touched.
+pub Status<Error> upgrade(
+    mut client.Client* c,
+    client.Staged* staged,
+    net.TcpListener* listener,
+    Options* options,
+    mut Allocator alloc
+) {
+    mut string exe = options.exe;
+    if (exe.len == 0 && installed_len > 0) exe = string.from_bytes(installed_path[0..installed_len]);
+    if (exe.len == 0) exe = os.current_exe(alloc) catch (e) return Status.Err { error: Error.Io { error: e } };
+    mut string inside = options.binary;
+    if (inside.len == 0) inside = path.file_name(exe);
+    string new_file = files.join(staged.dir, inside, alloc) catch (e) return Status.Err { error: e };
+    if (!fs.is_file(new_file)) return Status.Err { error: Error.MissingFile };
+    try inplace.check_target(exe, alloc);
+
+    // Run it from next to the installed program, so that moving it into place is a rename.
+    mut string suffix = ".new";
+    @if(target.os == "windows") {
+        suffix = ".new.exe";
+    }
+    string next = files.concat(exe, suffix, alloc) catch (e) return Status.Err { error: e };
+    try files.copy_file(new_file, next, alloc);
+    fs.set_executable(next, true) catch (e) return Status.Err { error: Error.Io { error: e } };
+
+    string[] mut args = options.args;
+    if (args.len == 0) {
+        string[] own = os.args();
+        if (own.len > 1) args = own[1..own.len];
+    }
+    Result<process.Child, Error> started = start(listener, next, args, exe, options.ready_timeout, alloc);
+    if (started.is_err()) {
+        _ = fs.remove(next);
+        _ = c.mark_failed(staged.version);
+        return Status.Err { error: started.unwrap_err() };
+    }
+    mut process.Child child = started.unwrap();
+    child.destroy();       // releases our handle; the process keeps running
+    // The new version already serves: failing to move it leaves the old file for the next restart.
+    try inplace.move_over(next, exe, alloc);
+    _ = files.remove_tree(staged.dir, alloc);
+    return Status.Ok;
+}
+
+@if(target.os == "windows")
+Status<Error> send_socket(mut process.Child* child, net.TcpListener* listener) {
+    mut u8[1024] info = [];
+    usize size = sys.vx_handoff_info_size();
+    assert(size <= info.len, "socket description fits");
+    if (!sys.vx_handoff_export(listener.raw_handle(), child.pid(), &mut info[0])) {
+        return Status.Err { error: Error.Io { error: IoError.Other } };
+    }
+    mut process.PipeWriter pipe = child.take_stdin() catch return Status.Err { error: Error.Unhealthy };
+    defer pipe.close();
+    io.write_all(&mut pipe, info[0..size]) catch (e) return Status.Err { error: Error.Io { error: e } };
+    return Status.Ok;
+}
+
+void abandon(mut process.Child* child) {
+    _ = child.kill();
+    _ = child.wait();
+    child.destroy();
+}
+
+void remember(string value, mut u8[] buffer, mut usize* len) {
+    if (value.len > buffer.len) return;
+    for (i, b in value) { buffer[i] = b; }
+    *len = value.len;
+}

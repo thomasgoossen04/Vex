@@ -37,5 +37,7 @@ in [`spec/`](../../spec/); these notes cover implementation choices that are not
 - [`uic.icons`](ui-icons.md)
 - [ECS package](ecs.md)
 - [Mail package](mail.md)
+- [Signed documents package](signed.md): envelope and keyring formats, trust model
+- [Update package](update.md): manifest format, trust model, state files
 - GPU package: [shader emitters](gpu-shader-emitters.md), [clip space](gpu-clip-space.md),
   [renderer features](gpu-renderer-features.md), [Metal backend](gpu-metal-backend.md), [window](gpu-window.md)

@@ -1,0 +1,547 @@
+module client_test;
+
+import std.archive.tar;
+import std.archive.zip;
+import std.compress;
+import std.core.*;
+import std.crypto.ed25519;
+import std.crypto.sha256;
+import std.encoding.base64;
+import std.encoding.base64.Variant;
+import std.encoding.hex;
+import std.fmt;
+import std.fs;
+import std.http;
+import std.io;
+import std.io.IoError;
+import std.mem;
+import std.mem.arena_allocator.ArenaAllocator;
+import std.mem.heap_allocator.HeapAllocator;
+import std.net;
+import std.os;
+import std.string;
+import std.string.builder;
+import std.testing;
+import std.time;
+import signed;
+import update;
+import update.client;
+import update.manifest;
+import update.policy;
+import update.state;
+
+// ----- a loopback release server -----
+
+/// Serves `/feed` and `/archive` until `/quit`.
+struct Server {
+    net.TcpListener l;
+    u8[] feed;
+    u8[] archive;
+    /// Cut the connection after this many bytes of the next archive request (0: don't).
+    usize drop_after;
+    /// Start offset of the last archive request that had a `Range` header.
+    u64 resumed_from;
+    u32 archive_requests;
+}
+
+Status<IoError> send_response(mut io.Writer w, string head, u8[] body) {
+    try io.write_str(w, head);
+    try io.write_all(w, body);
+    return w.flush();
+}
+
+void handle(mut Server* srv, mut io.Writer w, http.Request* req, mut ArenaAllocator* arena) {
+    if (req.target == "/feed") {
+        string head = fmt.format(arena, "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n",
+            [fmt.u(srv.feed.len as u64)]).unwrap();
+        _ = send_response(w, head, srv.feed);
+    } else if (req.target == "/archive") {
+        srv.archive_requests += 1;
+        mut usize start = 0;
+        string range = req.headers.get("Range") ?? "";
+        if (string.starts_with(range, "bytes=")) {
+            string number = string.strip_suffix(string.slice(range, 6, range.len), "-") ?? "";
+            start = string.parse_u64(number, 10).unwrap() as usize;
+            srv.resumed_from = start as u64;
+        }
+        usize total = srv.archive.len;
+        u8[] rest = srv.archive[start..total];
+        mut string head = "";
+        if (start == 0) {
+            head = fmt.format(arena, "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n",
+                [fmt.u(total as u64)]).unwrap();
+        } else {
+            head = fmt.format(arena,
+                "HTTP/1.1 206 Partial Content\r\nConnection: close\r\nContent-Length: {}\r\nContent-Range: bytes {}-{}/{}\r\n\r\n",
+                [fmt.u(rest.len as u64), fmt.u(start as u64), fmt.u((total - 1) as u64), fmt.u(total as u64)]).unwrap();
+        }
+        if (srv.drop_after > 0) {
+            usize n = srv.drop_after;
+            srv.drop_after = 0;
+            _ = send_response(w, head, rest[0..n]);
+        } else {
+            _ = send_response(w, head, rest);
+        }
+    } else {
+        _ = send_response(w, "HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 0\r\n\r\n", string.as_bytes(""));
+    }
+}
+
+void serve(mut Server* srv) {
+    while (true) {
+        mut net.TcpStream s = srv.l.accept() catch return;
+        defer s.close();
+        mut HeapAllocator heap = HeapAllocator {};
+        mut ArenaAllocator arena = ArenaAllocator { child: &mut heap };
+        defer arena.destroy();
+        mut http.Request req = http.read_request(&mut arena, &mut s, http.default_limits()) catch return;
+        if (req.target == "/quit") return;
+        handle(srv, &mut s, &req, &mut arena);
+    }
+}
+
+void stop(string base, mut ArenaAllocator* arena) {
+    u16 port = net.parse_socket_addr(string.strip_prefix(base, "http://").unwrap()).unwrap().port;
+    mut net.TcpStream s = net.connect(net.socket_addr(net.localhost_v4(), port)).unwrap();
+    io.write_str(&mut s, "GET /quit HTTP/1.1\r\nHost: x\r\n\r\n").unwrap();
+    s.close();
+}
+
+// ----- the vendor's side -----
+
+ed25519.KeyPair vendor() {
+    mut u8[32] seed = [];
+    for (i in 0..32) { seed[i] = 7; }
+    return ed25519.from_seed(seed);
+}
+
+signed.Keyring keyring(mut ArenaAllocator* arena) {
+    ed25519.KeyPair kp = vendor();
+    string public_key = base64.encode_alloc(arena, kp.public[0..32], Variant.Standard).unwrap();
+    mut signed.Key[] keys = mem.alloc_slice<signed.Key>(arena, 1).unwrap();
+    keys[0] = signed.Key { id: "k", public_key: public_key };
+    return signed.Keyring { keys: keys };
+}
+
+string sign_text(string payload, mut ArenaAllocator* arena) {
+    signed.Envelope env = signed.sign(string.as_bytes(payload), vendor().secret, "k", arena).unwrap();
+    return signed.to_json(&env, arena).unwrap();
+}
+
+u8[] publish(manifest.Manifest* m, mut ArenaAllocator* arena) {
+    return string.as_bytes(sign_text(m.to_json(arena).unwrap(), arena));
+}
+
+u8[] tar_gz(string name, string contents, mut ArenaAllocator* arena) {
+    mut builder.StringBuilder out = builder.create(arena);
+    mut tar.Writer w = tar.writer(&mut out);
+    w.add_file(name, string.as_bytes(contents), 0x1ED, 0).unwrap();
+    w.finish().unwrap();
+    return compress.gzip_compress(arena, string.as_bytes(out.finish())).unwrap();
+}
+
+u8[] zipped(string name, string contents, mut ArenaAllocator* arena) {
+    mut builder.StringBuilder out = builder.create(arena);
+    mut zip.Writer w = zip.writer(arena, &mut out);
+    defer w.destroy();
+    w.add_file(name, string.as_bytes(contents), zip.FileOptions { method: zip.Method.Deflate, mode: 0x1ED }).unwrap();
+    w.finish().unwrap();
+    return string.as_bytes(out.finish());
+}
+
+string digest(u8[] data, mut ArenaAllocator* arena) {
+    sha256.Digest d = sha256.hash(data);
+    return hex.encode_alloc(arena, d.bytes[0..32]).unwrap();
+}
+
+// ----- an installation -----
+
+struct World {
+    mut ArenaAllocator* arena;
+    Server server;
+    testing.TempDir dir;
+    string base;
+    manifest.Manifest release;
+}
+
+/// Version 2.0.0 of `app` published for this machine, as a tar.gz holding `bin/app`.
+World setup(mut ArenaAllocator* arena) {
+    net.TcpListener l = net.listen(net.socket_addr(net.localhost_v4(), 0)).unwrap();
+    u16 port = l.local_addr().unwrap().port;
+    string base = fmt.format(arena, "http://127.0.0.1:{}", [fmt.u(port as u64)]).unwrap();
+    u8[] archive = tar_gz("bin/app", "the new program", arena);
+    mut manifest.Asset[] assets = mem.alloc_slice<manifest.Asset>(arena, 1).unwrap();
+    assets[0] = manifest.Asset {
+        os: os.OS,
+        arch: os.ARCH,
+        url: fmt.format(arena, "{}/archive", [fmt.s(base)]).unwrap(),
+        sha256: digest(archive, arena),
+        size: archive.len as u64,
+        format: "tar.gz",
+    };
+    manifest.Manifest m = manifest.Manifest {
+        kind: manifest.KIND,
+        product: "app",
+        channel: "stable",
+        version: "2.0.0",
+        not_after: time.unix_time().as_secs() + 3600,
+        notes_url: "https://example.com/2.0.0",
+        assets: assets,
+    };
+    World w = World {
+        arena: arena,
+        server: Server { l: l, archive: archive },
+        dir: testing.temp_dir(arena, "update").unwrap(),
+        base: base,
+        release: m,
+    };
+    return w;
+}
+
+void teardown(mut World* w) {
+    w.server.l.close();
+    w.dir.cleanup();
+}
+
+client.Config config(World* w, string installed) {
+    return client.Config {
+        product: "app",
+        version: installed,
+        feed_url: fmt.format(w.arena, "{}/feed", [fmt.s(w.base)]).unwrap(),
+        keys: keyring(w.arena),
+        data_dir: w.dir.path(),
+    };
+}
+
+void set_feed(mut World* w) {
+    w.server.feed = publish(&w.release, w.arena);
+}
+
+/// Runs one check and describes the answer: "up to date", "available <version>", or the error's name.
+string check_outcome(mut World* w, client.Config cfg) {
+    mut HeapAllocator heap = HeapAllocator {};
+    mut client.Client c = client.create(cfg, &mut heap);
+    mut client.Check result = client.Check.UpToDate;
+    mut string failure = "";
+    scope {
+        spawn serve(&mut w.server);
+        Result<client.Check, update.Error> r = c.check(w.arena);
+        if (r.is_ok()) result = r.unwrap(); else failure = update.error_name(r.unwrap_err());
+        stop(w.base, w.arena);
+    }
+    if (failure.len > 0) return failure;
+    match (result) {
+        client.Check.Available { release } => {
+            if (release.critical) return fmt.format(w.arena, "critical {}", [fmt.s(release.version)]).unwrap();
+            return fmt.format(w.arena, "available {}", [fmt.s(release.version)]).unwrap();
+        }
+        client.Check.UpToDate => return "up to date",
+    }
+}
+
+client.Release offered(World* w) {
+    return client.Release { version: w.release.version, asset: w.release.assets[0] };
+}
+
+/// Stages the published release and returns "ok" or the error's name.
+string stage_outcome(mut World* w, client.Release release) {
+    mut HeapAllocator heap = HeapAllocator {};
+    mut client.Client c = client.create(config(w, "1.0.0"), &mut heap);
+    mut string outcome = "ok";
+    scope {
+        spawn serve(&mut w.server);
+        Result<client.Staged, update.Error> r = c.stage(&release, null, w.arena);
+        if (r.is_err()) outcome = update.error_name(r.unwrap_err());
+        stop(w.base, w.arena);
+    }
+    return outcome;
+}
+
+string staged_file(World* w, string rel) {
+    string p = fmt.format(w.arena, "{}/staging/{}/{}", [fmt.s(w.dir.path()), fmt.s(w.release.version), fmt.s(rel)]).unwrap();
+    return fs.read_string(p, w.arena) catch return "<missing>";
+}
+
+void expect_check(mut World* w, client.Config cfg, string want) {
+    string got = check_outcome(w, cfg);
+    assert_eq(got, want);
+}
+
+void expect_stage(mut World* w, client.Release release, string want) {
+    string got = stage_outcome(w, release);
+    assert_eq(got, want);
+}
+
+// ----- tests -----
+
+test "a new release is found, downloaded and staged" {
+    mut HeapAllocator heap = HeapAllocator {};
+    mut ArenaAllocator arena = ArenaAllocator { child: &mut heap };
+    defer arena.destroy();
+    mut World w = setup(&mut arena);
+    defer teardown(&mut w);
+    set_feed(&mut w);
+
+    mut client.Client c = client.create(config(&w, "1.0.0"), &mut heap);
+    bool due_before = c.is_due(&mut arena).unwrap();
+    assert(due_before);
+    scope {
+        spawn serve(&mut w.server);
+        client.Check found = c.check(&mut arena).unwrap();
+        match (found) {
+            client.Check.Available { release } => {
+                assert_eq(release.version, "2.0.0");
+                assert_eq(release.notes_url, "https://example.com/2.0.0");
+                assert(!release.critical);
+                client.Staged s = c.stage(&release, null, &mut arena).unwrap();
+                assert_eq(s.version, "2.0.0");
+            }
+            client.Check.UpToDate => { panic("expected an update"); }
+        }
+        stop(w.base, &mut arena);
+    }
+    assert_eq(staged_file(&w, "bin/app"), "the new program");
+
+    bool due_after = c.is_due(&mut arena).unwrap();
+    assert(!due_after);
+    Option<client.Staged> pending = c.staged(&mut arena).unwrap();
+    assert_eq(pending.unwrap().version, "2.0.0");
+    state.State s = state.load(w.dir.path(), &mut arena).unwrap();
+    assert_eq(s.highest_seen("stable"), "2.0.0");
+    assert(s.install_id.len == 36);
+
+    // Once 2.0.0 is the installed version there is nothing pending.
+    mut client.Client updated = client.create(config(&w, "2.0.0"), &mut heap);
+    Option<client.Staged> none_pending = updated.staged(&mut arena).unwrap();
+    assert(none_pending.is_none());
+    expect_check(&mut w, config(&w, "2.0.0"), "up to date");
+}
+
+test "a zip release is staged" {
+    mut HeapAllocator heap = HeapAllocator {};
+    mut ArenaAllocator arena = ArenaAllocator { child: &mut heap };
+    defer arena.destroy();
+    mut World w = setup(&mut arena);
+    defer teardown(&mut w);
+    u8[] archive = zipped("bin/app", "zipped program", &mut arena);
+    w.server.archive = archive;
+    mut client.Release r = offered(&w);
+    r.asset.format = "zip";
+    r.asset.sha256 = digest(archive, &mut arena);
+    r.asset.size = archive.len as u64;
+    expect_stage(&mut w, r, "ok");
+    assert_eq(staged_file(&w, "bin/app"), "zipped program");
+}
+
+test "an interrupted download is continued" {
+    mut HeapAllocator heap = HeapAllocator {};
+    mut ArenaAllocator arena = ArenaAllocator { child: &mut heap };
+    defer arena.destroy();
+    mut World w = setup(&mut arena);
+    defer teardown(&mut w);
+    w.server.drop_after = 20;
+    client.Release r = offered(&w);
+    string first = stage_outcome(&mut w, r);
+    assert_eq(first, "Fetch");
+    string second = stage_outcome(&mut w, r);
+    assert_eq(second, "ok");
+    assert_eq(w.server.resumed_from, 20 as u64);
+    assert_eq(staged_file(&w, "bin/app"), "the new program");
+}
+
+test "a download with the wrong contents or size is rejected and removed" {
+    mut HeapAllocator heap = HeapAllocator {};
+    mut ArenaAllocator arena = ArenaAllocator { child: &mut heap };
+    defer arena.destroy();
+    mut World w = setup(&mut arena);
+    defer teardown(&mut w);
+    u8[] good = w.server.archive;
+    mut u8[] bad = mem.alloc_slice<u8>(&mut arena, good.len).unwrap();
+    for (i, b in good) { bad[i] = b; }
+    bad[good.len / 2] ^= 1;
+    w.server.archive = bad;
+    client.Release r = offered(&w);
+    expect_stage(&mut w, r, "HashMismatch");
+    assert_eq(staged_file(&w, "bin/app"), "<missing>");
+
+    mut client.Release small = r;
+    small.asset.size = 10;
+    expect_stage(&mut w, small, "SizeMismatch");
+
+    // Nothing bad is left over: the right file downloads from the start.
+    w.server.archive = good;
+    w.server.resumed_from = 0;
+    expect_stage(&mut w, r, "ok");
+    assert_eq(w.server.resumed_from, 0 as u64);
+}
+
+test "an archive that escapes its directory is refused" {
+    mut HeapAllocator heap = HeapAllocator {};
+    mut ArenaAllocator arena = ArenaAllocator { child: &mut heap };
+    defer arena.destroy();
+    mut World w = setup(&mut arena);
+    defer teardown(&mut w);
+    // The tar writer refuses unsafe names, so write a harmless one and patch the header and checksum.
+    u8[] plain = compress.gzip_decompress(&mut arena, tar_gz("aa/evil", "x", &mut arena)).unwrap();
+    mut u8[] evil = mem.alloc_slice<u8>(&mut arena, plain.len).unwrap();
+    for (i, b in plain) { evil[i] = b; }
+    evil[0] = '.';
+    evil[1] = '.';
+    mut u32 sum = 0;
+    for (i in 0..512 as usize) {
+        if (i >= 148 && i < 156) sum += 32; else sum += evil[i] as u32;
+    }
+    for (i in 0..6 as usize) { evil[148 + i] = ('0' + ((sum >> ((15 - 3 * i) as u32)) & 7)) as u8; }
+    evil[154] = 0;
+    evil[155] = ' ';
+    u8[] archive = compress.gzip_compress(&mut arena, evil).unwrap();
+    w.server.archive = archive;
+    mut client.Release r = offered(&w);
+    r.asset.sha256 = digest(archive, &mut arena);
+    r.asset.size = archive.len as u64;
+    expect_stage(&mut w, r, "Archive");
+}
+
+test "only one download runs at a time" {
+    mut HeapAllocator heap = HeapAllocator {};
+    mut ArenaAllocator arena = ArenaAllocator { child: &mut heap };
+    defer arena.destroy();
+    mut World w = setup(&mut arena);
+    defer teardown(&mut w);
+    string lock_path = fmt.format(&mut arena, "{}/download.lock", [fmt.s(w.dir.path())]).unwrap();
+    mut fs.File lock = fs.open(lock_path, fs.Mode.Append).unwrap();
+    lock.lock_exclusive().unwrap();
+    expect_stage(&mut w, offered(&w), "Busy");
+    lock.close();
+    expect_stage(&mut w, offered(&w), "ok");
+}
+
+test "manifests that must not be accepted" {
+    mut HeapAllocator heap = HeapAllocator {};
+    mut ArenaAllocator arena = ArenaAllocator { child: &mut heap };
+    defer arena.destroy();
+    mut World w = setup(&mut arena);
+    defer teardown(&mut w);
+    manifest.Manifest good = w.release;
+
+    w.release.not_after = time.unix_time().as_secs() - 1;
+    set_feed(&mut w);
+    expect_check(&mut w, config(&w, "1.0.0"), "Expired");
+
+    w.release = good;
+    w.release.product = "other";
+    set_feed(&mut w);
+    expect_check(&mut w, config(&w, "1.0.0"), "WrongProduct");
+
+    w.release = good;
+    w.release.channel = "beta";
+    set_feed(&mut w);
+    expect_check(&mut w, config(&w, "1.0.0"), "WrongChannel");
+
+    w.release = good;
+    set_feed(&mut w);
+    expect_check(&mut w, config(&w, "3.0.0"), "Downgrade");
+
+    // A validly signed document of another kind.
+    w.server.feed = string.as_bytes(sign_text("{\"kind\":\"vex.license\",\"product\":\"app\"}", &mut arena));
+    expect_check(&mut w, config(&w, "1.0.0"), "BadManifest");
+
+    // Signed by a key the program does not trust.
+    string json_text = good.to_json(&mut arena).unwrap();
+    mut u8[32] seed = [];
+    signed.Envelope env = signed.sign(string.as_bytes(json_text), ed25519.from_seed(seed).secret, "k", &mut arena).unwrap();
+    w.server.feed = string.as_bytes(signed.to_json(&env, &mut arena).unwrap());
+    expect_check(&mut w, config(&w, "1.0.0"), "Signature");
+
+    w.server.feed = string.as_bytes("<html>maintenance</html>");
+    expect_check(&mut w, config(&w, "1.0.0"), "Signature");
+}
+
+test "an older manifest than one seen before is a rollback" {
+    mut HeapAllocator heap = HeapAllocator {};
+    mut ArenaAllocator arena = ArenaAllocator { child: &mut heap };
+    defer arena.destroy();
+    mut World w = setup(&mut arena);
+    defer teardown(&mut w);
+    set_feed(&mut w);
+    expect_check(&mut w, config(&w, "1.0.0"), "available 2.0.0");
+    // Newer than what is installed, but older than what the feed offered before.
+    w.release.version = "1.5.0";
+    set_feed(&mut w);
+    expect_check(&mut w, config(&w, "1.0.0"), "Downgrade");
+}
+
+test "pins, revocations, failures and rollouts hold a release back" {
+    mut HeapAllocator heap = HeapAllocator {};
+    mut ArenaAllocator arena = ArenaAllocator { child: &mut heap };
+    defer arena.destroy();
+    mut World w = setup(&mut arena);
+    defer teardown(&mut w);
+    set_feed(&mut w);
+    string[] good_revoked = w.release.revoked;
+
+    mut client.Config pinned = config(&w, "1.0.0");
+    pinned.policy.pin = "1.5.0";
+    expect_check(&mut w, pinned, "up to date");
+    pinned.policy.pin = "2.0.0";
+    expect_check(&mut w, pinned, "available 2.0.0");
+
+    w.release.rollout = some(0 as u32);
+    set_feed(&mut w);
+    expect_check(&mut w, config(&w, "1.0.0"), "up to date");
+    // A critical update does not wait for the rollout.
+    w.release.min_supported = "1.2.0";
+    set_feed(&mut w);
+    expect_check(&mut w, config(&w, "1.0.0"), "critical 2.0.0");
+    expect_check(&mut w, config(&w, "1.3.0"), "up to date");
+    string[1] bad_install = ["1.3.0"];
+    w.release.revoked = &bad_install;
+    set_feed(&mut w);
+    expect_check(&mut w, config(&w, "1.3.0"), "critical 2.0.0");
+
+    string[1] bad_release = ["2.0.0"];
+    w.release.revoked = &bad_release;
+    w.release.rollout = none<u32>();
+    set_feed(&mut w);
+    expect_check(&mut w, config(&w, "1.3.0"), "up to date");
+
+    w.release.revoked = good_revoked;
+    set_feed(&mut w);
+    expect_check(&mut w, config(&w, "1.3.0"), "available 2.0.0");
+    mut client.Client c = client.create(config(&w, "1.3.0"), &mut heap);
+    c.mark_failed("2.0.0").unwrap();
+    expect_check(&mut w, config(&w, "1.3.0"), "up to date");
+}
+
+test "no asset for this system" {
+    mut HeapAllocator heap = HeapAllocator {};
+    mut ArenaAllocator arena = ArenaAllocator { child: &mut heap };
+    defer arena.destroy();
+    mut World w = setup(&mut arena);
+    defer teardown(&mut w);
+    set_feed(&mut w);
+    mut client.Config cfg = config(&w, "1.0.0");
+    cfg.os = "plan9";
+    expect_check(&mut w, cfg, "NoAsset");
+}
+
+test "off mode never checks" {
+    mut HeapAllocator heap = HeapAllocator {};
+    mut ArenaAllocator arena = ArenaAllocator { child: &mut heap };
+    defer arena.destroy();
+    testing.TempDir dir = testing.temp_dir(&mut arena, "update-off").unwrap();
+    mut testing.TempDir d = dir;
+    defer d.cleanup();
+    mut client.Client c = client.create(client.Config {
+        product: "app",
+        version: "1.0.0",
+        feed_url: "http://127.0.0.1:1/feed",
+        keys: keyring(&mut arena),
+        data_dir: d.path(),
+        policy: policy.Policy { mode: policy.Mode.Off },
+    }, &mut heap);
+    bool due = c.is_due(&mut arena).unwrap();
+    assert(!due);
+    Result<client.Check, update.Error> r = c.check(&mut arena);
+    assert_eq(update.error_name(r.unwrap_err()), "Disabled");
+}

@@ -22,6 +22,9 @@
   CONDITION_VARIABLE) and threads (`vx_thread` block: entry, arg, `started` flag, handle). Storage is allocated by the
   Vex side from an `Allocator` (`vx_*_size()` bytes as `u64` words for 8-byte alignment) and must not move after
   `vx_*_init`. `vx_thread_detach` waits for the `started` flag so the block can be freed right away.
+- Sockets are inheritable by child processes on Unix (the default; `update.apply.handoff` relies on it) but not
+  on Windows: `vx_net_socket` / `vx_net_accept` clear `HANDLE_FLAG_INHERIT`, otherwise every child would hold open
+  connections the parent closed. `TcpListener.raw_handle` / `from_raw_handle` exist to pass a listener on.
 - `std/src/vx_net.h` (`std.net`): BSD sockets as `int64_t` handles; addresses passed flat (family 4/6, 16 bytes, port,
   scope). Includes `vx_sys.h` FIRST (so `_CRT_RAND_S` precedes every system header), then `winsock2.h`. Winsock errors
   are translated to errno; `WSAStartup` runs lazily in `vx_net_init`. Listeners use `SO_REUSEADDR` on POSIX but

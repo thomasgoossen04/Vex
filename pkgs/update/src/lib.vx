@@ -1,0 +1,174 @@
+/// Self-updating for programs: a signed release feed, checked, downloaded and unpacked safely.
+///
+/// A vendor publishes plain static files: one manifest per channel, signed with the
+/// `signed` package, and the release archives it points to. No update server is needed: the
+/// `vxrelease` tool (`pkgs/update/tools/vxrelease`) makes the keys, archives and manifests.
+/// `examples/self_updating_cli` shows the whole loop.
+///
+/// | Module | What it does |
+/// |--------|--------------|
+/// | `update` | the shared `Error` |
+/// | `update.client` | check for a release, download it, unpack it into a staging directory |
+/// | `update.apply.inplace` | command-line tools: replace the program, `self-update` command, daily notice |
+/// | `update.apply.launcher` | desktop apps: versions side by side, automatic rollback when one does not start |
+/// | `update.apply.handoff` | standalone servers: the new version takes over the listening socket |
+/// | `update.policy` | whether and when to update: mode, channel, pinning, CI detection, staged rollout |
+/// | `update.manifest` | the release description the vendor signs |
+/// | `update.verify` | the checks a manifest and a download must pass |
+/// | `update.state` | what is remembered between runs |
+/// | `update.version` | semantic version parsing and ordering |
+///
+/// ```vex no_run
+/// import std.mem.arena_allocator.ArenaAllocator;
+/// import std.mem.heap_allocator.HeapAllocator;
+/// import signed;
+/// import update.client;
+/// import update.policy;
+///
+/// mut HeapAllocator heap = HeapAllocator {};
+/// mut ArenaAllocator arena = ArenaAllocator { child: &mut heap };
+/// defer arena.destroy();
+///
+/// // The vendor's public keys, compiled into the program.
+/// signed.Key[1] keys = [signed.Key { id: "2026", public_key: "11qYAYKxCrfVS/7TyWQHOg7hcvPapiMlrwIaaPcHURo=" }];
+///
+/// mut client.Client c = client.create(client.Config {
+///     product: "editor",
+///     version: "1.4.0",
+///     feed_url: "https://example.com/updates/{channel}.json",
+///     keys: signed.Keyring { keys: &keys },
+///     data_dir: "/home/me/.local/share/editor",
+///     policy: policy.resolve(policy.Policy {}, "editor", "", &mut arena).unwrap(),
+/// }, &mut heap);
+///
+/// match (c.check(&mut arena).unwrap()) {
+///     client.Check.Available { release } => {
+///         client.Staged s = c.stage(&release, null, &mut arena).unwrap();
+///         // `s.dir` holds the unpacked release: apply it with one of the `update.apply` modules.
+///     }
+///     client.Check.UpToDate => {}
+/// }
+/// ```
+///
+/// ## What is protected against
+///
+/// - **Forged releases**: the manifest must be signed by a key compiled into the program, and the archive
+///   must have the size and SHA-256 the manifest names. The download server need not be trusted.
+/// - **Freeze attacks** (serving an old manifest for ever): every manifest expires (`not_after`).
+/// - **Rollback attacks** (serving an old release with a known hole): a version lower than the installed
+///   one, or than the highest one seen on the channel, is refused.
+/// - **Confused documents**: a manifest names its kind, product and channel, so another document signed
+///   with the same key is not accepted in its place.
+///
+/// The system clock is trusted: someone who can set it back can also replay an expired manifest, though
+/// still not one older than what this installation has already seen.
+module update;
+
+import std.archive;
+import std.archive.ArchiveError;
+import std.http.client as http_client;
+import std.io;
+import std.io.IoError;
+import signed;
+
+/// Why an update operation failed.
+pub enum Error {
+    /// The policy's mode is `Off`.
+    Disabled,
+    /// Fetching the manifest or the download failed (including a cancelled download).
+    Fetch { http_client.ClientError error },
+    /// The manifest's signature was not accepted.
+    Signature { signed.Error error },
+    /// The signed document is not a usable update manifest.
+    BadManifest,
+    /// The manifest is for another product.
+    WrongProduct,
+    /// The manifest is for another channel.
+    WrongChannel,
+    /// The manifest is past its `not_after`.
+    Expired,
+    /// The manifest offers a version older than the installed one, or than one seen before.
+    Downgrade,
+    /// The release has no download for this operating system and CPU.
+    NoAsset,
+    /// The download does not have the size the manifest names.
+    SizeMismatch,
+    /// The download does not have the SHA-256 the manifest names.
+    HashMismatch,
+    /// The release archive could not be unpacked.
+    Archive { ArchiveError error },
+    /// Reading or writing the data directory failed.
+    Io { IoError error },
+    /// The configuration is unusable: a bad config file or environment variable, or an installed
+    /// version that is not a semantic version.
+    BadConfig,
+    /// Another process (or thread) is downloading an update into the same data directory.
+    Busy,
+    /// A package manager installed this program, so it must not replace itself.
+    Managed,
+    /// The program's directory cannot be written to.
+    NotWritable,
+    /// The release does not contain the program where it was expected.
+    MissingFile,
+    /// The new version did not start properly.
+    Unhealthy,
+    /// There is no installation at the given directory.
+    NotInstalled,
+    /// An allocation failed.
+    OutOfMemory,
+}
+
+/// Returns the variant name of `e` (`"Expired"`, `"HashMismatch"`, ...), for logs and tests.
+pub string error_name(Error e) {
+    match (e) {
+        Error.Disabled => return "Disabled",
+        Error.Fetch => return "Fetch",
+        Error.Signature => return "Signature",
+        Error.BadManifest => return "BadManifest",
+        Error.WrongProduct => return "WrongProduct",
+        Error.WrongChannel => return "WrongChannel",
+        Error.Expired => return "Expired",
+        Error.Downgrade => return "Downgrade",
+        Error.NoAsset => return "NoAsset",
+        Error.SizeMismatch => return "SizeMismatch",
+        Error.HashMismatch => return "HashMismatch",
+        Error.Archive => return "Archive",
+        Error.Io => return "Io",
+        Error.BadConfig => return "BadConfig",
+        Error.Busy => return "Busy",
+        Error.Managed => return "Managed",
+        Error.NotWritable => return "NotWritable",
+        Error.MissingFile => return "MissingFile",
+        Error.Unhealthy => return "Unhealthy",
+        Error.NotInstalled => return "NotInstalled",
+        Error.OutOfMemory => return "OutOfMemory",
+    }
+}
+
+/// A short description of `e` for the person running the program; for failures with an underlying cause,
+/// the name of that cause.
+pub string describe(Error e) {
+    match (e) {
+        Error.Disabled => return "updates are turned off",
+        Error.Fetch { error } => return http_client.error_name(error),
+        Error.Signature { error } => return signed.error_name(error),
+        Error.BadManifest => return "the update manifest is not valid",
+        Error.WrongProduct => return "the update manifest is for another product",
+        Error.WrongChannel => return "the update manifest is for another channel",
+        Error.Expired => return "the update manifest has expired",
+        Error.Downgrade => return "the update feed offers an older version",
+        Error.NoAsset => return "this release has no download for this system",
+        Error.SizeMismatch => return "the download has the wrong size",
+        Error.HashMismatch => return "the download is corrupt or was tampered with",
+        Error.Archive { error } => return archive.error_name(error),
+        Error.Io { error } => return io.error_name(error),
+        Error.BadConfig => return "the update configuration is not valid",
+        Error.Busy => return "an update is already being downloaded",
+        Error.Managed => return "this program is managed by a package manager",
+        Error.NotWritable => return "no permission to write where the program is installed",
+        Error.MissingFile => return "the release does not contain the expected program",
+        Error.Unhealthy => return "the new version did not start",
+        Error.NotInstalled => return "the program is not installed here",
+        Error.OutOfMemory => return "out of memory",
+    }
+}

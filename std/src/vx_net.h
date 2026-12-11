@@ -119,11 +119,22 @@ static inline bool vx_net_read_addr(const struct sockaddr_storage* ss, int32_t* 
 }
 
 // kind: 1 = TCP stream, 2 = UDP datagram.
+#if defined(_WIN32)
+// Winsock sockets are inheritable by default, so every child process would hold a copy of each open
+// connection and keep it open after we close it.
+static inline void vx_net_no_inherit(vx_sock_t s) {
+    SetHandleInformation((HANDLE)s, HANDLE_FLAG_INHERIT, 0);
+}
+#endif
+
 static inline int vx_net_socket(int family, int kind, int64_t* out) {
     if (!vx_net_init()) return -1;
     int af = family == 4 ? AF_INET : AF_INET6;
     vx_sock_t s = socket(af, kind == 1 ? SOCK_STREAM : SOCK_DGRAM, kind == 1 ? IPPROTO_TCP : IPPROTO_UDP);
     if (s == VX_BAD_SOCK) { vx_net_set_errno(); return -1; }
+#if defined(_WIN32)
+    vx_net_no_inherit(s);
+#endif
 #if defined(SO_NOSIGPIPE)
     int one = 1;
     setsockopt(s, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
@@ -216,6 +227,9 @@ static inline int vx_net_accept(int64_t h, int64_t* out) {
     for (int tries = 0; tries < 1024; tries++) {
         vx_sock_t s = accept(vx_net_sock(h), nullptr, nullptr);
         if (s != VX_BAD_SOCK) {
+#if defined(_WIN32)
+            vx_net_no_inherit(s);
+#endif
 #if defined(SO_NOSIGPIPE)
             int one = 1;
             setsockopt(s, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));

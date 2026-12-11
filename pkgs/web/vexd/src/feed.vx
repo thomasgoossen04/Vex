@@ -1,0 +1,142 @@
+/// Pulling releases from a signed update feed (the `update` package) instead of waiting for a push to
+/// the admin API. A release found there goes into the same artifact store and is rolled out by writing
+/// the same control file, so the rolling swap, canaries and rollback work as for a pushed one.
+///
+/// The release archive must hold the service binary at its top, named like the feed's product.
+module feed;
+
+import std.core.*;
+import std.crypto.sha256;
+import std.encoding.hex;
+import std.fmt;
+import std.fs;
+import std.io;
+import std.mem.arena_allocator.ArenaAllocator;
+import std.process;
+import std.signal;
+import std.string as str;
+import std.time;
+import signed;
+import update;
+import update.Error;
+import update.client;
+import update.files;
+import update.policy;
+import web.supervisor;
+
+/// What to pull and how to deploy it.
+pub struct Feed {
+    pub string url;
+    /// Keyring file with the vendor's public keys.
+    pub string keys_path;
+    pub string product;
+    pub string channel;
+    /// 1-99 deploys new releases as a canary with that share of traffic.
+    pub u32 canary_pct;
+    pub u32 interval_secs;
+    pub string data_dir;
+    /// This `vexd`, used to sandbox migrations.
+    pub string vexd;
+    pub bool sandbox;
+}
+
+/// Asks the feed once, and deploys a release newer than the last one deployed from it. Returns that
+/// release's version, or `none`.
+pub Result<Option<string>, Error> pull(Feed* f, mut ArenaAllocator* a) {
+    string ring_text = fs.read_string(f.keys_path, a) catch (e) return err(Error.Io { error: e });
+    signed.Keyring keys = signed.parse_keyring(ring_text, a) catch (e) return err(Error.Signature { error: e });
+    string dir = try files.join(f.data_dir, "feed", a);
+    string record = try files.join(dir, "deployed", a);
+    mut string deployed = "0.0.0";
+    Result<string, io.IoError> remembered = fs.read_string(record, a);
+    if (remembered.is_ok()) deployed = str.trim(remembered.unwrap());
+
+    mut client.Client c = client.create(client.Config {
+        product: f.product,
+        version: deployed,
+        feed_url: f.url,
+        keys: keys,
+        data_dir: dir,
+        policy: policy.Policy { mode: policy.Mode.Auto, channel: f.channel },
+    }, ctx.allocator);
+    client.Check found = try c.check(a);
+    match (found) {
+        client.Check.UpToDate => return ok(none<string>()),
+        client.Check.Available { release } => {
+            client.Staged staged = try c.stage(&release, null, a);
+            string binary = try files.join(staged.dir, f.product, a);
+            if (!fs.is_file(binary)) return err(Error.MissingFile);
+            u8[] bytes = fs.read_all(binary, a) catch (e) return err(Error.Io { error: e });
+            sha256.Digest digest = sha256.hash(bytes);
+            string sha = hex.encode_alloc(a, digest.bytes[0..32]) catch return err(Error.OutOfMemory);
+
+            string artifacts = try files.join(f.data_dir, "artifacts", a);
+            fs.make_dir_all(artifacts) catch (e) return err(Error.Io { error: e });
+            string artifact = try files.join(artifacts, sha, a);
+            fs.write_file_atomic(artifact, bytes) catch (e) return err(Error.Io { error: e });
+            fs.set_executable(artifact, true) catch (e) return err(Error.Io { error: e });
+            _ = files.remove_tree(staged.dir, a);
+
+            if (!migrate(f, artifact, release.version, a)) {
+                _ = c.mark_failed(release.version);
+                return err(Error.Unhealthy);
+            }
+            supervisor.Control order = supervisor.Control {
+                seq: time.unix_time().as_ms() as u64,
+                op: "deploy",
+                service: f.product,
+                version: release.version,
+                sha256: sha,
+                canary_pct: f.canary_pct,
+                replicas: 1,
+            };
+            supervisor.write_control(a, supervisor.control_path(a, f.data_dir), &order)
+                catch return err(Error.Io { error: io.IoError.Other });
+            fs.write_file_atomic(record, str.as_bytes(release.version)) catch (e) return err(Error.Io { error: e });
+            return ok(some(release.version));
+        }
+    }
+}
+
+/// Runs `<release> --migrate`, as a pushed release does before it is deployed.
+bool migrate(Feed* f, string artifact, string version, mut ArenaAllocator* a) {
+    string release_dir = fmt.format(a, "{}/releases/{}", [fmt.s(f.data_dir), fmt.s(version)]) catch return false;
+    fs.make_dir_all(release_dir) catch return false;
+    mut string program = artifact;
+    if (f.sandbox) program = f.vexd;
+    mut process.Command cmd = process.command(a, program);
+    defer cmd.destroy();
+    if (f.sandbox) {
+        _ = cmd.arg("--sandbox-exec");
+        _ = cmd.arg("--sandbox-rw");
+        _ = cmd.arg(release_dir);
+        _ = cmd.arg("--");
+        _ = cmd.arg(artifact);
+    }
+    _ = cmd.arg("--migrate");
+    _ = cmd.arg("--data-dir");
+    _ = cmd.arg(release_dir);
+    process.ExitStatus status = cmd.status() catch return false;
+    return status.success();
+}
+
+/// A thread entry (`arg` is a `mut Feed*`): pulls now and then every `interval_secs` until the
+/// process is asked to shut down.
+pub void watch(mut void* arg) {
+    Feed* f = arg as Feed*;
+    while (!signal.any_shutdown()) {
+        mut ArenaAllocator a = ArenaAllocator { child: ctx.allocator };
+        defer a.destroy();
+        Result<Option<string>, Error> r = pull(f, &mut a);
+        if (r.is_err()) {
+            fmt.eprintln("vexd: update feed: {}", [fmt.s(update.describe(r.unwrap_err()))]);
+        } else if (r.unwrap().is_some()) {
+            fmt.println("vexd: deploying {} {} from the update feed", [fmt.s(f.product), fmt.s(r.unwrap().unwrap())]);
+            _ = io.flush_stdout();
+        }
+        time.Instant waited = time.now();
+        while (!signal.any_shutdown() && waited.elapsed().as_secs() < f.interval_secs as i64) {
+            time.sleep(time.from_ms(100));
+        }
+    }
+}

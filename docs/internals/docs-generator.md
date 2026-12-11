@@ -1,6 +1,6 @@
 # Documentation generator (`vex doc`, `vmm doc`) and doc tests
 
-- `src/doc/mod.rs` `DocSet::load`: **parse only** (lexer + parser, no binder), so every `@if` branch is documented (items with the same name/kind become one `DocItem` with several `decls`; `guard_text` shows the condition). Methods (`self`-first fns) attach to a type of the same module. Name resolution for links (`DocSet::resolve`) follows imports/globs from the AST; only anchors that exist are linked. Anchors: `m:<module>`, `i:<module>.<Item>[.<member>]`, `src:<file>:<line>`, `spec:<chapter>[/<section>]`.
+- `src/doc/mod.rs` `DocSet::load`: **parse only** (lexer + parser, no binder), so every `@if` branch is documented (items with the same name/kind become one `DocItem` with several `decls`; `guard_text`/`short_guard_text`/`guards_exhaustive` inspect the conditions). `html.rs` collapses identical signatures across `@if` variants (including globals that differ only in their platform initializer) into one entry, omits the `@if` badge when the branches are exhaustive, and labels distinct per-variant doc comments with their concise guard. Methods (`self`-first fns) attach to a type of the same module. Name resolution for links (`DocSet::resolve`) follows imports/globs from the AST; only anchors that exist are linked. Anchors: `m:<module>`, `i:<module>.<Item>[.<member>]`, `src:<file>:<line>`, `spec:<chapter>[/<section>]`.
 - Signatures are rendered from **source spans** (types, params, attribute uses, initializers), then highlighted/linked token by token (`highlight.rs`, uses the real lexer; comments are the gaps between tokens). Only capitalized or qualified names are linked in code, to avoid linking locals.
 - `html.rs` writes ONE self-contained page: Pico CSS 2.1.1, Inter + JetBrains Mono woff2 (base64; OFL licences in `src/doc/assets/`), `docs.css`, `docs.js` (hash routing, search, outline, theme toggle via `data-theme` + localStorage). Source files live in `<template data-file>`.
 - When the router shows a page with Mermaid blocks, `docs.js` loads Mermaid from jsDelivr and renders that page's diagrams. The escaped source remains readable if the library is unavailable or a diagram fails to render.
@@ -10,7 +10,7 @@
 
 ## Site build and related links
 `scripts/build-docs.sh` builds the GitHub Pages site: `index.html` (`vex docs --std`, which also documents every `pkgs/*`
-package, so `ui`/`uic`/`gpu`/`ecs` modules are in the one index), one page per package, and `ui-docs.html` (the
+package, grouped under a collapsible `packages` entry alongside `std` in the sidebar), one page per package, and `ui-docs.html` (the
 single-file WebAssembly build of `examples/ui_docs`). Pages outside the generated one are reachable through
 `DocOptions::links` (`vex docs --link TITLE=HREF[=SUMMARY]`): a "Related" block in the sidebar and on the home page.
 Anchors usable from outside (README, other sites): `#m:<module>`, `#tutorial:<slug>`, `#guide:<pkg>/<slug>`, `#spec:<slug>`.

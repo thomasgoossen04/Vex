@@ -1,0 +1,149 @@
+module policy_test;
+
+import std.core.*;
+import std.fmt;
+import std.mem.arena_allocator.ArenaAllocator;
+import std.mem.heap_allocator.HeapAllocator;
+import std.os;
+import std.string;
+import std.testing;
+import update;
+import update.policy;
+import update.policy.Mode;
+import update.state;
+
+test "config file keys apply, other tables are ignored" {
+    mut HeapAllocator heap = HeapAllocator {};
+    mut ArenaAllocator arena = ArenaAllocator { child: &mut heap };
+    defer arena.destroy();
+    mut policy.Policy p = policy.Policy {};
+    assert_eq(p.channel_name(), "stable");
+    string text = "title = \"x\"\n[ui]\nmode = 3\n[update]\nmode = \"auto\"\nchannel = \"beta\"\npin = \"1.2.3\"\ncheck_interval_hours = 6\n";
+    policy.apply_config(&mut p, text, &mut arena).unwrap();
+    assert(p.mode == Mode.Auto);
+    assert_eq(p.channel_name(), "beta");
+    assert_eq(p.pin, "1.2.3");
+    assert_eq(p.check_interval_hours, 6 as u32);
+}
+
+test "bad config files are BadConfig" {
+    mut HeapAllocator heap = HeapAllocator {};
+    mut ArenaAllocator arena = ArenaAllocator { child: &mut heap };
+    defer arena.destroy();
+    string[4] bad = ["[update", "[update]\nmode = \"sometimes\"\n", "[update]\nchannel = 1\n",
+        "[update]\ncheck_interval_hours = -1\n"];
+    for (text in bad) {
+        mut policy.Policy p = policy.Policy {};
+        Status<update.Error> r = policy.apply_config(&mut p, text, &mut arena);
+        assert_eq(update.error_name(r.unwrap_err()), "BadConfig");
+    }
+}
+
+test "environment variables override, and beat CI detection" {
+    mut HeapAllocator heap = HeapAllocator {};
+    mut ArenaAllocator arena = ArenaAllocator { child: &mut heap };
+    defer arena.destroy();
+    mut testing.TempDir dir = testing.temp_dir(&mut arena, "policy").unwrap();
+    defer dir.cleanup();
+    dir.write_file("app.toml", string.as_bytes("[update]\nmode = \"auto\"\nchannel = \"beta\"\n")).unwrap();
+    string config = dir.join(&mut arena, "app.toml").unwrap();
+
+    os.set_env("CI", "true").unwrap();
+    policy.Policy in_ci = policy.resolve(policy.Policy {}, "vex-test.app", config, &mut arena).unwrap();
+    assert(in_ci.mode == Mode.Off);
+    assert_eq(in_ci.off_because, "ci");
+    assert_eq(in_ci.channel_name(), "beta");
+
+    os.set_env("VEX_TEST_APP_UPDATE", "notify").unwrap();
+    os.set_env("VEX_TEST_APP_UPDATE_CHANNEL", "nightly").unwrap();
+    policy.Policy forced = policy.resolve(policy.Policy {}, "vex-test.app", config, &mut arena).unwrap();
+    assert(forced.mode == Mode.Notify);
+    assert_eq(forced.off_because, "");
+    assert_eq(forced.channel_name(), "nightly");
+
+    os.set_env("VEX_TEST_APP_UPDATE", "never").unwrap();
+    Result<policy.Policy, update.Error> bad = policy.resolve(policy.Policy {}, "vex-test.app", "", &mut arena);
+    assert_eq(update.error_name(bad.unwrap_err()), "BadConfig");
+
+    os.unset_env("VEX_TEST_APP_UPDATE").unwrap();
+    os.unset_env("VEX_TEST_APP_UPDATE_CHANNEL").unwrap();
+    os.unset_env("CI").unwrap();
+}
+
+test "checks are due after the interval, never in manual or off mode" {
+    policy.Policy daily = policy.Policy {};
+    i64 now = 1_800_000_000;
+    assert(daily.is_due(0, now));
+    assert(!daily.is_due(now - 3600, now));
+    assert(daily.is_due(now - 86400, now));
+    // The clock was set back.
+    assert(daily.is_due(now + 100, now));
+    policy.Policy manual = policy.Policy { mode: Mode.Manual };
+    policy.Policy off = policy.Policy { mode: Mode.Off };
+    assert(!manual.is_due(0, now));
+    assert(!off.is_due(0, now));
+}
+
+test "package managers are recognised by path" {
+    string[7] managed = ["/usr/bin/x", "/bin/x", "/nix/store/abc-x/bin/x", "/usr/local/Cellar/x/1/bin/x",
+        "/snap/x/1/x", "C:\\Users\\me\\scoop\\apps\\x\\x.exe", "C:\\Program Files\\WindowsApps\\x\\x.exe"];
+    for (p in managed) {
+        bool found = policy.package_manager(p).is_some();
+        assert(found, p);
+    }
+    string[4] own = ["/usr/local/bin/x", "/home/me/bin/x", "/opt/x/x", "C:\\Users\\me\\AppData\\Local\\x\\x.exe"];
+    for (p in own) {
+        bool found = policy.package_manager(p).is_some();
+        assert(!found, p);
+    }
+}
+
+test "rollout buckets are stable and spread out" {
+    assert_eq(policy.rollout_bucket("id-1", "2.0.0"), policy.rollout_bucket("id-1", "2.0.0"));
+    mut u32 below_half = 0;
+    mut u8[2] id = [];
+    for (i in 0..200) {
+        id[0] = ('A' + i / 16) as u8;
+        id[1] = ('a' + i % 16) as u8;
+        u32 b = policy.rollout_bucket(string.from_bytes(id[0..2]), "2.0.0");
+        assert(b < 100);
+        if (b < 50) below_half += 1;
+    }
+    assert(below_half > 60 && below_half < 140);
+}
+
+test "state keeps the highest version per channel and a bounded blocklist" {
+    mut HeapAllocator heap = HeapAllocator {};
+    mut ArenaAllocator arena = ArenaAllocator { child: &mut heap };
+    defer arena.destroy();
+    mut state.State s = state.State {};
+    s.record_seen("stable", "1.0.0", &mut arena).unwrap();
+    s.record_seen("beta", "2.0.0-rc.1", &mut arena).unwrap();
+    s.record_seen("stable", "1.2.0", &mut arena).unwrap();
+    s.record_seen("stable", "1.1.0", &mut arena).unwrap();
+    assert_eq(s.highest_seen("stable"), "1.2.0");
+    assert_eq(s.highest_seen("beta"), "2.0.0-rc.1");
+    assert_eq(s.highest_seen("nightly"), "");
+
+    s.staged_version = "9.0.0";
+    s.block("9.0.0", &mut arena).unwrap();
+    assert_eq(s.staged_version, "");
+    for (i in 0..40) {
+        string v = fmt.format(&mut arena, "1.0.{}", [fmt.i(i as i64)]).unwrap();
+        s.block(v, &mut arena).unwrap();
+    }
+    assert_eq(s.failed.len, state.MAX_FAILED);
+    assert(s.is_blocked("1.0.39"));
+    assert(!s.is_blocked("9.0.0"));
+}
+
+test "a damaged state file reads as fresh" {
+    mut HeapAllocator heap = HeapAllocator {};
+    mut ArenaAllocator arena = ArenaAllocator { child: &mut heap };
+    defer arena.destroy();
+    mut testing.TempDir dir = testing.temp_dir(&mut arena, "damaged").unwrap();
+    defer dir.cleanup();
+    dir.write_file("update-state.json", string.as_bytes("{\"last_check\": ")).unwrap();
+    state.State s = state.load(dir.path(), &mut arena).unwrap();
+    assert_eq(s.last_check, 0 as i64);
+}

@@ -1,0 +1,174 @@
+/// What the updater remembers between runs, in `<data_dir>/update-state.json`.
+///
+/// [change] is the way to modify it: it holds a lock file, so a background check and a second copy of the
+/// program do not overwrite each other's changes, and writes the file atomically.
+///
+/// ```vex
+/// import std.mem.arena_allocator.ArenaAllocator;
+/// import std.mem.heap_allocator.HeapAllocator;
+/// import std.testing;
+/// import update.state;
+///
+/// mut HeapAllocator heap = HeapAllocator {};
+/// mut ArenaAllocator arena = ArenaAllocator { child: &mut heap };
+/// defer arena.destroy();
+/// mut testing.TempDir dir = testing.temp_dir(&mut arena, "state").unwrap();
+/// defer dir.cleanup();
+///
+/// mut state.State s = state.load(dir.path(), &mut arena).unwrap();
+/// s.block("1.5.0", &mut arena).unwrap();
+/// state.save(&s, dir.path(), &mut arena).unwrap();
+/// mut state.State again = state.load(dir.path(), &mut arena).unwrap();
+/// assert(again.is_blocked("1.5.0"));
+/// ```
+module update.state;
+
+import std.core.*;
+import std.fs;
+import std.io.IoError;
+import std.json;
+import std.mem;
+import std.mem.Allocator;
+import std.path;
+import std.string;
+import std.string.builder;
+import std.uuid;
+import update.Error;
+import update.version as semver;
+
+/// The most versions kept on the blocklist; the oldest entry is dropped first.
+pub usize MAX_FAILED = 32;
+
+/// The highest version a channel's manifest has offered.
+pub struct Seen {
+    pub string channel;
+    pub string version;
+}
+
+/// The remembered state. The zero value is that of a fresh installation.
+pub struct State {
+    /// Unix seconds of the last check, successful or not; 0 if never.
+    pub i64 last_check;
+    /// Random id of this installation, used only to pick rollout groups. It is never sent anywhere.
+    pub string install_id;
+    /// Per channel, for rollback protection.
+    pub Seen[] seen;
+    /// Version unpacked and waiting to be applied; empty if none.
+    pub string staged_version;
+    /// Directory holding the staged version.
+    pub string staged_dir;
+    /// Versions that failed to start and must not be offered again.
+    pub string[] failed;
+}
+
+/// Reads the state from `data_dir`. A missing file gives a fresh state, and so does a damaged one:
+/// whoever can damage it could delete it too, and a broken file must not stop updates for ever.
+pub Result<State, Error> load(string data_dir, mut Allocator alloc) {
+    string file = try join(data_dir, "update-state.json", alloc);
+    string text = fs.read_string(file, alloc) catch (e) {
+        if (e == IoError.NotFound) return ok(State {});
+        return err(Error.Io { error: e });
+    }
+    json.Value v = json.parse(alloc, text) catch return ok(State {});
+    mut State s = State {};
+    json.decode(&v, &mut s, alloc) catch return ok(State {});
+    return ok(s);
+}
+
+/// Writes the state into `data_dir`, creating the directory.
+pub Status<Error> save(State* s, string data_dir, mut Allocator alloc) {
+    fs.make_dir_all(data_dir) catch (e) return Status.Err { error: Error.Io { error: e } };
+    string file = join(data_dir, "update-state.json", alloc) catch (e) return Status.Err { error: e };
+    mut builder.StringBuilder out = builder.create(alloc);
+    mut json.Writer w = json.writer(&mut out, 2);
+    w.encode(s);
+    w.status() catch return Status.Err { error: Error.OutOfMemory };
+    fs.write_file_atomic(file, string.as_bytes(out.finish())) catch (e) return Status.Err { error: Error.Io { error: e } };
+    return Status.Ok;
+}
+
+/// Loads the state, lets `edit` modify it and saves it, all under the state's lock. `arg` is passed on
+/// to `edit`, which allocates new strings and slices from the allocator it is given. Returns the saved
+/// state, which lives in `alloc`.
+pub Result<State, Error> change(
+    string data_dir,
+    mut void* arg,
+    fn(mut State*, mut void*, mut Allocator) -> Status<Error> edit,
+    mut Allocator alloc
+) {
+    fs.make_dir_all(data_dir) catch (e) return err(Error.Io { error: e });
+    string lock_path = try join(data_dir, "state.lock", alloc);
+    mut fs.File lock = fs.open(lock_path, fs.Mode.Append) catch (e) return err(Error.Io { error: e });
+    defer lock.close();
+    lock.lock_exclusive() catch (e) return err(Error.Io { error: e });
+    mut State s = try load(data_dir, alloc);
+    try edit(&mut s, arg, alloc);
+    try save(&s, data_dir, alloc);
+    return ok(s);
+}
+
+/// The highest version seen on `channel`, empty if none.
+pub string highest_seen(State* self, string channel) {
+    for (e in self.seen) {
+        if (e.channel == channel) return e.version;
+    }
+    return "";
+}
+
+/// Records that `channel` offered `offered`; a version lower than the recorded one changes nothing.
+pub Status<Error> record_seen(mut State* self, string channel, string offered, mut Allocator alloc) {
+    mut usize at = self.seen.len;
+    for (i, e in self.seen) {
+        if (e.channel == channel) at = i;
+    }
+    if (at < self.seen.len) {
+        string old = self.seen[at].version;
+        if (semver.parse(old).is_some() && !semver.is_newer(offered, old)) return Status.Ok;
+    }
+    usize n = max(self.seen.len, at + 1);
+    mut Seen[] next = mem.alloc_slice<Seen>(alloc, n) catch return Status.Err { error: Error.OutOfMemory };
+    for (i, e in self.seen) { next[i] = e; }
+    next[at] = Seen { channel: channel, version: offered };
+    self.seen = next;
+    return Status.Ok;
+}
+
+/// Whether `v` is on the blocklist.
+pub bool is_blocked(State* self, string v) {
+    for (f in self.failed) {
+        if (f == v) return true;
+    }
+    return false;
+}
+
+/// Adds `v` to the blocklist, and forgets it as the staged version.
+pub Status<Error> block(mut State* self, string v, mut Allocator alloc) {
+    if (self.staged_version == v) {
+        self.staged_version = "";
+        self.staged_dir = "";
+    }
+    if (self.is_blocked(v)) return Status.Ok;
+    mut usize skip = 0;
+    if (self.failed.len >= MAX_FAILED) skip = self.failed.len - MAX_FAILED + 1;
+    usize kept = self.failed.len - skip;
+    mut string[] next = mem.alloc_slice<string>(alloc, kept + 1) catch return Status.Err { error: Error.OutOfMemory };
+    for (i in 0..kept) { next[i] = self.failed[skip + i]; }
+    next[kept] = v;
+    self.failed = next;
+    return Status.Ok;
+}
+
+/// Gives the installation a random id if it has none.
+pub Status<Error> ensure_install_id(mut State* self, mut Allocator alloc) {
+    if (self.install_id.len > 0) return Status.Ok;
+    uuid.Uuid id = uuid.v4() catch (e) return Status.Err { error: Error.Io { error: e } };
+    mut u8[] text = mem.alloc_slice<u8>(alloc, uuid.STR_LEN) catch return Status.Err { error: Error.OutOfMemory };
+    self.install_id = id.to_string(text);
+    return Status.Ok;
+}
+
+Result<string, Error> join(string dir, string name, mut Allocator alloc) {
+    mut builder.StringBuilder sb = builder.create(alloc);
+    _ = path.join(&mut sb, dir, name) catch return err(Error.OutOfMemory);
+    return ok(sb.finish());
+}

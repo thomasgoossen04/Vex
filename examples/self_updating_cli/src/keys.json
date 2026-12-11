@@ -1,0 +1,10 @@
+{
+  "keys": [
+    {
+      "id": "demo",
+      "public_key": "oq1comGMk0C0IscZUepIw5CtXIw8l2uV59tAQwBAUSs=",
+      "not_after": 0
+    }
+  ],
+  "threshold": 0
+}

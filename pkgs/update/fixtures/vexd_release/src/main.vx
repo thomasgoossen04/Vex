@@ -1,0 +1,35 @@
+/// A minimal service `vexd` can deploy, for the test of its update feed
+/// (`vexd_deploys_from_an_update_feed` in the compiler's tests): it answers every request on
+/// `--listen <addr>`, and `--migrate` succeeds at once.
+module main;
+
+import std.core.*;
+import std.io;
+import std.net;
+import std.os;
+import std.time;
+
+int main() {
+    string[] args = os.args();
+    mut string listen = "";
+    for (i, a in args) {
+        if (a == "--migrate") return 0;
+        if (a == "--listen" && i + 1 < args.len) listen = args[i + 1];
+    }
+    mut net.TcpListener l = net.listen(net.parse_socket_addr(listen).unwrap()).unwrap();
+    while (true) {
+        mut net.TcpStream conn = l.accept() catch continue;
+        defer conn.close();
+        _ = conn.set_read_timeout(some_timeout());
+        mut u8[2048] buf = [];
+        usize n = conn.read(&mut buf) catch continue;
+        if (n == 0) continue;
+        _ = io.write_str(&mut conn,
+            "HTTP/1.1 200 OK\r\nContent-Length: 17\r\nConnection: close\r\n\r\nfrom the feed 2.0");
+    }
+    return 0;
+}
+
+Option<time.Duration> some_timeout() {
+    return some(time.from_secs(2));
+}

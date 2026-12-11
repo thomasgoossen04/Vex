@@ -1,0 +1,5 @@
+[package]
+name = "update"
+version = "0.1.0"
+entry = "src/lib.vx"
+vex_packages = ["signed"]

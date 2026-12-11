@@ -1,0 +1,368 @@
+/// Signed JSON documents, checked offline against public keys compiled into the program.
+///
+/// A vendor signs a document (an update manifest, a license) with an Ed25519 secret key; the shipped
+/// program holds only the matching public keys and refuses anything they did not sign. No server,
+/// certificate chain or network is needed to check it.
+///
+/// An [Envelope] carries the exact payload bytes as base64, next to the signatures over those bytes, so
+/// there is no JSON canonicalisation to get wrong:
+///
+/// ```json
+/// {"payload":"eyJwcm9kdWN0IjoiZWRpdG9yIn0=","signatures":[{"key_id":"2026","sig":"<base64>"}]}
+/// ```
+///
+/// ```vex
+/// import std.crypto.ed25519;
+/// import std.encoding.base64;
+/// import std.encoding.base64.Variant;
+/// import std.mem.arena_allocator.ArenaAllocator;
+/// import std.mem.heap_allocator.HeapAllocator;
+/// import std.string;
+///
+/// struct Release { string product; int build; }
+///
+/// mut HeapAllocator heap = HeapAllocator {};
+/// mut ArenaAllocator arena = ArenaAllocator { child: &mut heap };
+/// defer arena.destroy();
+///
+/// // The vendor's side: sign the document. The secret key never ships.
+/// mut var kp = ed25519.generate().unwrap();
+/// defer kp.wipe();
+/// u8[] doc = string.as_bytes("{\"product\":\"editor\",\"build\":7}");
+/// signed.Envelope made = signed.sign(doc, kp.secret, "2026", &mut arena).unwrap();
+/// string wire = signed.to_json(&made, &mut arena).unwrap();
+///
+/// // The program's side: trusted keys are compiled in.
+/// string public_key = base64.encode_alloc(&mut arena, kp.public[0..32], Variant.Standard).unwrap();
+/// signed.Key[1] keys = [signed.Key { id: "2026", public_key: public_key }];
+/// signed.Keyring ring = signed.Keyring { keys: &keys };
+///
+/// signed.Envelope got = signed.parse(wire, &mut arena).unwrap();
+/// Release r = signed.decode<Release>(&got, &ring, &mut arena).unwrap();
+/// assert_eq(r.product, "editor");
+/// assert_eq(r.build, 7);
+/// ```
+///
+/// ## Keys and rotation
+///
+/// Keep the keyring in a file and compile it in:
+///
+/// ```vex ignore
+/// signed.Keyring ring = signed.parse_keyring(@embed("keys.json"), &mut arena).unwrap();
+/// ```
+///
+/// To replace a key, first ship a release whose keyring holds both the old and the new key while you
+/// still sign with the old one; once that release is out, sign with the new key. Signing with both for a
+/// while (see [add_signature]) covers programs that have either. A `not_after` on the old key retires it.
+///
+/// With `threshold` above 1, that many *different* keys must have signed, so one stolen key is not enough.
+///
+/// ## What a signature does not say
+///
+/// It says the vendor wrote these bytes, not that they are current or meant for this use. Put a kind
+/// or product name and an expiry in the payload and check them, or use separate keys for separate kinds
+/// of document: otherwise a validly signed license could be offered where a manifest is expected.
+///
+/// Functions that return data allocate it, and their scratch memory, from the allocator you pass: use an
+/// arena (`std.mem.arena_allocator.ArenaAllocator`) and free everything at once.
+module signed;
+
+import std.core.*;
+import std.crypto.ed25519;
+import std.encoding.base64;
+import std.encoding.base64.Variant;
+import std.encoding.EncodingError;
+import std.json;
+import std.mem;
+import std.mem.Allocator;
+import std.string as str;
+import std.string.builder;
+import std.time;
+
+/// The most signatures an envelope may carry; more is `Error.Malformed`.
+pub usize MAX_SIGNATURES = 16;
+
+/// Why an envelope or keyring was refused.
+pub enum Error {
+    /// The text is not JSON of the expected shape, a base64 field does not decode, or a signature has
+    /// the wrong length.
+    Malformed,
+    /// The keyring is unusable: no keys, an empty or repeated id, a public key that is not 32 bytes of
+    /// base64, a repeated public key, or a threshold above the number of keys.
+    BadKeyring,
+    /// No signature names a key in the keyring.
+    UnknownKey,
+    /// A signature by a trusted key does not match the payload: it or the payload was changed.
+    BadSignature,
+    /// The signing key is past its `not_after`.
+    ExpiredKey,
+    /// Some signatures are good, but fewer keys signed than the keyring's threshold.
+    TooFewSignatures,
+    /// The signature is good but the payload is not JSON matching the requested type.
+    BadPayload,
+    /// An allocation failed.
+    OutOfMemory,
+}
+
+/// Returns a short, stable name for `e` (`"BadSignature"`, ...), for logs and tests.
+pub string error_name(Error e) {
+    match (e) {
+        Error.Malformed => return "Malformed",
+        Error.BadKeyring => return "BadKeyring",
+        Error.UnknownKey => return "UnknownKey",
+        Error.BadSignature => return "BadSignature",
+        Error.ExpiredKey => return "ExpiredKey",
+        Error.TooFewSignatures => return "TooFewSignatures",
+        Error.BadPayload => return "BadPayload",
+        Error.OutOfMemory => return "OutOfMemory",
+    }
+}
+
+/// One signature over an envelope's payload.
+pub struct Signature {
+    /// Which key signed; matched against [Key] ids.
+    pub string key_id;
+    /// The 64-byte Ed25519 signature of the payload bytes, in base64.
+    pub string sig;
+}
+
+/// A payload and the signatures over it. The zero value is not a valid envelope.
+///
+/// Nothing in an envelope can be trusted before [verify] or [decode] accepted it.
+pub struct Envelope {
+    /// The signed bytes, in base64.
+    pub string payload;
+    /// Signatures over the decoded payload bytes.
+    pub Signature[] signatures;
+}
+
+/// A trusted public key.
+pub struct Key {
+    /// Name that signatures refer to, unique in its keyring.
+    pub string id;
+    /// The 32-byte Ed25519 public key, in base64.
+    pub string public_key;
+    /// Last Unix time in seconds at which the key is accepted; 0 means it never expires.
+    ///
+    /// It is compared with the clock at verification time, so after it passes, documents the key signed
+    /// earlier are refused too.
+    pub i64 not_after;
+}
+
+/// The keys a program trusts.
+pub struct Keyring {
+    /// Trusted keys.
+    pub Key[] keys;
+    /// How many different keys must have signed a document; 0 means 1.
+    pub u32 threshold;
+}
+
+/// Parses the JSON form of an envelope. The result views `text`, so keep it alive.
+///
+/// This checks the shape only, not the signatures.
+pub Result<Envelope, Error> parse(string text, mut Allocator alloc) {
+    json.Value v = json.parse(alloc, text) catch (e) return err(from_json(e.kind, Error.Malformed));
+    mut Envelope env = Envelope {};
+    json.decode(&v, &mut env, alloc) catch (e) return err(from_json(e.kind, Error.Malformed));
+    if (env.payload.len == 0 || env.signatures.len == 0 || env.signatures.len > MAX_SIGNATURES) {
+        return err(Error.Malformed);
+    }
+    return ok(env);
+}
+
+/// Parses a keyring file and checks that its keys are usable. The result views `text`.
+///
+/// ```vex
+/// import std.mem.arena_allocator.ArenaAllocator;
+/// import std.mem.heap_allocator.HeapAllocator;
+///
+/// mut HeapAllocator heap = HeapAllocator {};
+/// mut ArenaAllocator arena = ArenaAllocator { child: &mut heap };
+/// defer arena.destroy();
+///
+/// string file = "{\"threshold\":1,\"keys\":[{\"id\":\"2026\",\"public_key\":\"11qYAYKxCrfVS/7TyWQHOg7hcvPapiMlrwIaaPcHURo=\",\"not_after\":0}]}";
+/// signed.Keyring ring = signed.parse_keyring(file, &mut arena).unwrap();
+/// assert_eq(ring.keys[0].id, "2026");
+/// ```
+pub Result<Keyring, Error> parse_keyring(string text, mut Allocator alloc) {
+    json.Value v = json.parse(alloc, text) catch (e) return err(from_json(e.kind, Error.BadKeyring));
+    mut Keyring ring = Keyring {};
+    json.decode(&v, &mut ring, alloc) catch (e) return err(from_json(e.kind, Error.BadKeyring));
+    try check_keyring(&ring);
+    return ok(ring);
+}
+
+/// Checks the rules listed under `Error.BadKeyring`. [verify] does this itself; call it to catch a
+/// mistake in a keyring written as literals early, for example in a test.
+pub Status<Error> check_keyring(Keyring* ring) {
+    if (ring.keys.len == 0 || ring.threshold as usize > ring.keys.len) {
+        return Status.Err { error: Error.BadKeyring };
+    }
+    for (i, k in ring.keys) {
+        u8[32] public = decode_public_key(k.public_key) catch return Status.Err { error: Error.BadKeyring };
+        if (k.id.len == 0) return Status.Err { error: Error.BadKeyring };
+        for (j in 0..i) {
+            Key* other = &ring.keys[j];
+            if (other.id == k.id) return Status.Err { error: Error.BadKeyring };
+            // The same key under two ids would count twice towards the threshold.
+            u8[32] earlier = decode_public_key(other.public_key) catch return Status.Err { error: Error.BadKeyring };
+            if (same_key(public, earlier)) return Status.Err { error: Error.BadKeyring };
+        }
+    }
+    return Status.Ok;
+}
+
+/// Signs `payload` (normally a JSON document) with an Ed25519 secret key, naming it `key_id`.
+///
+/// This is for the vendor's tools. A shipped program must never contain a secret key.
+pub Result<Envelope, Error> sign(u8[] payload, u8[64] secret_key, string key_id, mut Allocator alloc) {
+    if (payload.len == 0 || key_id.len == 0) return err(Error.Malformed);
+    string encoded = base64.encode_alloc(alloc, payload, Variant.Standard) catch return err(Error.OutOfMemory);
+    mut Signature[] sigs = mem.alloc_slice<Signature>(alloc, 1) catch return err(Error.OutOfMemory);
+    sigs[0] = try make_signature(payload, secret_key, key_id, alloc);
+    return ok(Envelope { payload: encoded, signatures: sigs });
+}
+
+/// Returns a copy of `env` with one more signature over the same payload, for a threshold above 1 or
+/// while rotating keys. A signature already under `key_id` is replaced.
+///
+/// The existing signatures are kept as they are, not checked.
+pub Result<Envelope, Error> add_signature(Envelope* env, u8[64] secret_key, string key_id, mut Allocator alloc) {
+    if (key_id.len == 0) return err(Error.Malformed);
+    u8[] payload = try decode_payload(env, alloc);
+    mut usize kept = 0;
+    for (s in env.signatures) {
+        if (s.key_id != key_id) kept += 1;
+    }
+    if (kept >= MAX_SIGNATURES) return err(Error.Malformed);
+    mut Signature[] sigs = mem.alloc_slice<Signature>(alloc, kept + 1) catch return err(Error.OutOfMemory);
+    mut usize n = 0;
+    for (s in env.signatures) {
+        if (s.key_id != key_id) {
+            sigs[n] = s;
+            n += 1;
+        }
+    }
+    sigs[n] = try make_signature(payload, secret_key, key_id, alloc);
+    return ok(Envelope { payload: env.payload, signatures: sigs });
+}
+
+/// Writes `env` as compact JSON, the form [parse] reads.
+pub Result<string, Error> to_json(Envelope* env, mut Allocator alloc) {
+    mut builder.StringBuilder out = builder.create(alloc);
+    mut json.Writer w = json.writer(&mut out, 0);
+    w.encode(env);
+    w.status() catch return err(Error.OutOfMemory);
+    return ok(out.finish());
+}
+
+/// Checks `env` against `ring` at the current time and returns the payload bytes, allocated from
+/// `alloc`. Succeeds only if at least `ring.threshold` different unexpired keys of the ring signed
+/// exactly these bytes. Signatures by unknown keys are ignored.
+pub Result<u8[], Error> verify(Envelope* env, Keyring* ring, mut Allocator alloc) {
+    return verify_at(env, ring, time.unix_time().as_secs(), alloc);
+}
+
+/// [verify] with the current time given as Unix seconds, for tests or a clock the caller trusts more
+/// than the system's.
+pub Result<u8[], Error> verify_at(Envelope* env, Keyring* ring, i64 now, mut Allocator alloc) {
+    try check_keyring(ring);
+    if (env.signatures.len > MAX_SIGNATURES) return err(Error.Malformed);
+    u8[] payload = try decode_payload(env, alloc);
+
+    usize needed = max(ring.threshold as usize, 1);
+    mut usize good = 0;
+    mut bool forged = false;
+    mut bool expired = false;
+    // Walk the keys, not the signatures: a repeated signature cannot count twice.
+    for (k in ring.keys) {
+        mut bool signed_by_key = false;
+        for (s in env.signatures) {
+            if (signed_by_key || s.key_id != k.id) continue;
+            if (k.not_after != 0 && now > k.not_after) {
+                expired = true;
+                continue;
+            }
+            u8[32] public = decode_public_key(k.public_key) catch return err(Error.BadKeyring);
+            u8[64] sig = try decode_signature(s.sig);
+            if (ed25519.verify(public, payload, sig)) {
+                signed_by_key = true;
+                good += 1;
+            } else {
+                forged = true;
+            }
+        }
+    }
+    if (good >= needed) return ok(payload);
+    if (forged) return err(Error.BadSignature);
+    if (expired) return err(Error.ExpiredKey);
+    if (good == 0) return err(Error.UnknownKey);
+    return err(Error.TooFewSignatures);
+}
+
+/// [verify], then decodes the JSON payload into a `T` (any type `json.decode` can fill: structs,
+/// slices, enums, `Option`, `@pack.Was` renames). Members missing from the payload are left zero and
+/// unknown ones are ignored, so a newer document still decodes. Strings and slices in the result live
+/// in `alloc`.
+pub Result<T, Error> decode<T>(Envelope* env, Keyring* ring, mut Allocator alloc) {
+    return decode_at<T>(env, ring, time.unix_time().as_secs(), alloc);
+}
+
+/// [decode] with the current time given as Unix seconds (see [verify_at]).
+pub Result<T, Error> decode_at<T>(Envelope* env, Keyring* ring, i64 now, mut Allocator alloc) {
+    u8[] payload = try verify_at(env, ring, now, alloc);
+    json.Value v = json.parse(alloc, as_text(payload)) catch (e) return err(from_json(e.kind, Error.BadPayload));
+    mut T out;
+    json.decode(&v, &mut out, alloc) catch (e) return err(from_json(e.kind, Error.BadPayload));
+    return ok(out);
+}
+
+/// Maps a JSON failure to `other`, keeping allocation failures apart.
+Error from_json(json.ErrorKind k, Error other) {
+    if (k == json.ErrorKind.OutOfMemory) return Error.OutOfMemory;
+    return other;
+}
+
+string as_text(u8[] bytes) {
+    return str.from_bytes(bytes);
+}
+
+Result<u8[], Error> decode_payload(Envelope* env, mut Allocator alloc) {
+    u8[] bytes = base64.decode_alloc(alloc, env.payload, Variant.Standard) catch (e) {
+        if (e == EncodingError.OutOfMemory) return err(Error.OutOfMemory);
+        return err(Error.Malformed);
+    }
+    if (bytes.len == 0) return err(Error.Malformed);
+    return ok(bytes);
+}
+
+Result<Signature, Error> make_signature(u8[] payload, u8[64] secret_key, string key_id, mut Allocator alloc) {
+    u8[64] sig = ed25519.sign(secret_key, payload);
+    string text = base64.encode_alloc(alloc, sig[0..64], Variant.Standard) catch return err(Error.OutOfMemory);
+    return ok(Signature { key_id: key_id, sig: text });
+}
+
+Result<u8[64], Error> decode_signature(string text) {
+    mut u8[66] raw = [];
+    usize n = base64.decode(text, &mut raw, Variant.Standard) catch return err(Error.Malformed);
+    if (n != 64) return err(Error.Malformed);
+    mut u8[64] sig = [];
+    for (i in 0..64) { sig[i] = raw[i]; }
+    return ok(sig);
+}
+
+Result<u8[32], Error> decode_public_key(string text) {
+    mut u8[33] raw = [];
+    usize n = base64.decode(text, &mut raw, Variant.Standard) catch return err(Error.BadKeyring);
+    if (n != 32) return err(Error.BadKeyring);
+    mut u8[32] key = [];
+    for (i in 0..32) { key[i] = raw[i]; }
+    return ok(key);
+}
+
+bool same_key(u8[32] a, u8[32] b) {
+    for (i in 0..32) {
+        if (a[i] != b[i]) return false;
+    }
+    return true;
+}

@@ -1,0 +1,439 @@
+/// `vxrelease`: publishes releases for the `update` package. The result is plain static files (signed
+/// manifests and archives) for any web server, object store or GitHub release.
+///
+/// ```text
+/// vxrelease keygen --id 2026 --key vendor.key --keyring keys.json
+/// vxrelease pack dist/tool --out tool-1.2.0-linux-x86_64.tar.gz
+/// vxrelease sign release.toml --key vendor.key --out stable.json
+/// vxrelease verify stable.json --keyring keys.json --files dist
+/// vxrelease promote beta.json --key vendor.key --channel stable --rollout 10 --out stable.json
+/// vxrelease revoke stable.json 1.1.0 --key vendor.key
+/// ```
+///
+/// A release description:
+///
+/// ```toml
+/// product = "tool"
+/// channel = "stable"
+/// version = "1.2.0"
+/// expires_days = 90          # re-sign before then
+/// rollout = 100              # optional, percent
+/// min_supported = "1.0.0"    # optional
+/// notes_url = "https://example.com/notes"   # optional
+/// revoked = ["1.1.0"]        # optional
+///
+/// [[asset]]
+/// os = "linux"
+/// arch = "x86_64"
+/// file = "tool-1.2.0-linux-x86_64.tar.gz"   # relative to this file; gives the size and hash
+/// url = "https://example.com/dl/tool-1.2.0-linux-x86_64.tar.gz"
+/// ```
+module main;
+
+import std.archive.tar;
+import std.archive.zip;
+import std.cli;
+import std.compress;
+import std.core.*;
+import std.crypto.ed25519;
+import std.crypto.sha256;
+import std.encoding.base64;
+import std.encoding.base64.Variant;
+import std.encoding.hex;
+import std.fmt;
+import std.fs;
+import std.io;
+import std.json;
+import std.mem;
+import std.mem.arena_allocator.ArenaAllocator;
+import std.os;
+import std.path;
+import std.string;
+import std.string.builder;
+import std.time;
+import std.toml;
+import signed;
+import update;
+import update.Error;
+import update.files;
+import update.manifest;
+import update.verify;
+import update.version as semver;
+
+/// The secret key file: `{"key_id": "...", "secret_key": "<base64>"}`.
+struct KeyFile {
+    string key_id;
+    string secret_key;
+}
+
+struct SecretKey {
+    string id;
+    u8[64] secret;
+}
+
+struct AssetDescription {
+    string os;
+    string arch;
+    string file;
+    string url;
+}
+
+struct Description {
+    string product;
+    string channel;
+    string version;
+    u32 expires_days;
+    Option<u32> rollout;
+    string min_supported;
+    string notes_url;
+    string[] revoked;
+    AssetDescription[] asset;
+}
+
+int main() {
+    mut ArenaAllocator arena = ArenaAllocator { child: ctx.allocator };
+    defer arena.destroy();
+    mut cli.Parser p = cli.create(&mut arena, "vxrelease", "Publish releases for self-updating programs");
+    defer p.destroy();
+    p.subcommand("keygen", "Make a signing key: --id ID --key FILE --keyring FILE").unwrap();
+    p.subcommand("pack", "Archive a program or directory: PATH --out FILE.tar.gz|.zip").unwrap();
+    p.subcommand("sign", "Sign a release description: RELEASE.toml --key FILE --out FILE").unwrap();
+    p.subcommand("verify", "Check a signed manifest: MANIFEST --keyring FILE [--files DIR]").unwrap();
+    p.subcommand("promote", "Re-sign with another channel or rollout: MANIFEST --key FILE").unwrap();
+    p.subcommand("revoke", "Mark a version as one not to run: MANIFEST VERSION --key FILE").unwrap();
+    p.option(0, "id", "ID", "", "Name of the new key").unwrap();
+    p.option('k', "key", "FILE", "", "Secret key file").unwrap();
+    p.option(0, "keyring", "FILE", "", "Public keyring file").unwrap();
+    p.option('o', "out", "FILE", "", "Output file").unwrap();
+    p.option(0, "files", "DIR", "", "Directory with the archives, to check them too").unwrap();
+    p.option(0, "channel", "NAME", "", "New channel").unwrap();
+    p.option(0, "rollout", "PERCENT", "", "New rollout percentage").unwrap();
+    p.option(0, "expires-days", "DAYS", "", "Days until the manifest expires").unwrap();
+
+    string[] args = os.args();
+    mut cli.Matches m = p.parse(args[min(args.len, 1 as usize)..args.len]) catch {
+        return fail("bad arguments (try --help)");
+    }
+    defer m.destroy();
+    string command = m.subcommand() ?? "";
+    if (m.help_requested() || command.len == 0) {
+        mut io.CFile out = io.stdout();
+        _ = p.write_help(&mut out);
+        if (command.len == 0 && !m.help_requested()) return 2;
+        return 0;
+    }
+    if (command == "keygen") return keygen(&m, &mut arena);
+    if (command == "pack") return pack(&m, &mut arena);
+    if (command == "sign") return sign(&m, &mut arena);
+    if (command == "verify") return check(&m, &mut arena);
+    if (command == "promote") return promote(&m, &mut arena);
+    return revoke(&m, &mut arena);
+}
+
+// ----- keygen -----
+
+int keygen(cli.Matches* m, mut ArenaAllocator* arena) {
+    string id = m.get("id") ?? "";
+    string key_path = m.get("key") ?? "";
+    string ring_path = m.get("keyring") ?? "";
+    if (id.len == 0 || key_path.len == 0 || ring_path.len == 0) return fail("keygen needs --id, --key and --keyring");
+    if (fs.exists(key_path)) return fail("the key file already exists; refusing to overwrite a secret key");
+
+    mut ed25519.KeyPair kp = ed25519.generate() catch return fail("no randomness available");
+    defer kp.wipe();
+    string secret = base64.encode_alloc(arena, kp.secret[0..64], Variant.Standard) catch return fail("out of memory");
+    string public_key = base64.encode_alloc(arena, kp.public[0..32], Variant.Standard) catch return fail("out of memory");
+
+    // An existing keyring gains the new key, which is how keys are rotated.
+    mut signed.Key[] before;
+    mut u32 threshold = 0;
+    if (fs.exists(ring_path)) {
+        signed.Keyring old = read_keyring(ring_path, arena) catch return fail("the existing keyring is not valid");
+        mut signed.Key[] copy = mem.alloc_slice<signed.Key>(arena, old.keys.len) catch return fail("out of memory");
+        for (i, k in old.keys) {
+            if (k.id == id) return fail("the keyring already has a key with this id");
+            copy[i] = k;
+        }
+        before = copy;
+        threshold = old.threshold;
+    }
+    mut signed.Key[] keys = mem.alloc_slice<signed.Key>(arena, before.len + 1) catch return fail("out of memory");
+    for (i, k in before) { keys[i] = k; }
+    keys[before.len] = signed.Key { id: id, public_key: public_key };
+    signed.Keyring ring = signed.Keyring { keys: keys, threshold: threshold };
+
+    KeyFile file = KeyFile { key_id: id, secret_key: secret };
+    string key_text = to_json(&file, arena);
+    // Restrict the file before the secret is in it.
+    fs.write_file(key_path, string.as_bytes("")) catch return fail("cannot write the key file");
+    fs.set_permissions(key_path, 0x180) catch return fail("cannot protect the key file");
+    fs.write_file(key_path, string.as_bytes(key_text)) catch return fail("cannot write the key file");
+    string ring_text = to_json(&ring, arena);
+    fs.write_file(ring_path, string.as_bytes(ring_text)) catch return fail("cannot write the keyring");
+
+    fmt.println("Secret key: {} (keep it private and backed up)", [fmt.s(key_path)]);
+    fmt.println("Keyring:    {} (compile it into your program with @embed)", [fmt.s(ring_path)]);
+    return 0;
+}
+
+// ----- pack -----
+
+int pack(cli.Matches* m, mut ArenaAllocator* arena) {
+    string source = m.positional(0) ?? "";
+    string out = m.get("out") ?? "";
+    if (source.len == 0 || out.len == 0) return fail("pack needs a file or directory, and --out");
+    bool as_zip = string.ends_with(out, ".zip");
+    if (!as_zip && !string.ends_with(out, ".tar.gz")) return fail("--out must end in .tar.gz or .zip");
+    if (!fs.exists(source)) return fail("nothing to pack there");
+
+    mut builder.StringBuilder bytes = builder.create(arena);
+    bool is_dir = fs.is_dir(source);
+    mut string name = path.file_name(source);
+    mut u8[] contents;
+    mut u32 mode = 0x1ED;
+    if (!is_dir) contents = fs.read_all(source, arena) catch return fail("cannot read the file");
+
+    if (as_zip) {
+        mut zip.Writer w = zip.writer(arena, &mut bytes);
+        defer w.destroy();
+        if (is_dir) {
+            w.add_tree(source, "") catch return fail("cannot pack the directory");
+        } else {
+            w.add_file(name, contents, zip.FileOptions { method: zip.Method.Deflate, mode: mode })
+                catch return fail("cannot pack the file");
+        }
+        w.finish() catch return fail("cannot write the archive");
+    } else {
+        mut tar.Writer w = tar.writer(&mut bytes);
+        if (is_dir) {
+            w.add_tree(arena, source, "") catch return fail("cannot pack the directory");
+        } else {
+            w.add_file(name, contents, mode, 0) catch return fail("cannot pack the file");
+        }
+        w.finish() catch return fail("cannot write the archive");
+    }
+    u8[] mut archive = string.as_bytes(bytes.view());
+    if (!as_zip) archive = compress.gzip_compress(arena, archive) catch return fail("compression failed");
+    fs.write_file(out, archive) catch return fail("cannot write the output file");
+    string hash = digest_hex(archive, arena);
+    fmt.println("{}\n  size   {}\n  sha256 {}", [fmt.s(out), fmt.u(archive.len as u64), fmt.s(hash)]);
+    return 0;
+}
+
+// ----- sign -----
+
+int sign(cli.Matches* m, mut ArenaAllocator* arena) {
+    string source = m.positional(0) ?? "";
+    string out = m.get("out") ?? "";
+    if (source.len == 0 || out.len == 0) return fail("sign needs a release description, --key and --out");
+    SecretKey key = read_key(m, arena) catch return fail("cannot read the secret key (--key)");
+    string text = fs.read_string(source, arena) catch return fail("cannot read the release description");
+    toml.Value doc = toml.parse(arena, text) catch return fail("the release description is not valid TOML");
+    mut Description d = Description {};
+    toml.decode(&doc, &mut d, arena) catch return fail("the release description has a field of the wrong type");
+    if (d.asset.len == 0) return fail("the release description has no [[asset]]");
+    mut u32 days = d.expires_days;
+    Option<u64> days_option = m.get_u64("expires-days") catch return fail("--expires-days takes a number");
+    if (days_option.is_some()) days = days_option.unwrap() as u32;
+    if (days == 0) days = 90;
+
+    string base = path.parent(source) ?? "";
+    mut manifest.Asset[] assets = mem.alloc_slice<manifest.Asset>(arena, d.asset.len) catch return fail("out of memory");
+    for (i, a in d.asset) {
+        if (a.file.len == 0) return fail("every [[asset]] needs a file");
+        mut string file = a.file;
+        if (base.len > 0 && !path.is_absolute(file)) file = files.join(base, a.file, arena) catch return fail("out of memory");
+        u8[] bytes = fs.read_all(file, arena) catch {
+            fmt.eprintln("vxrelease: cannot read {}", [fmt.s(file)]);
+            return 1;
+        }
+        mut string format = "tar.gz";
+        if (string.ends_with(file, ".zip")) format = "zip";
+        else if (!string.ends_with(file, ".tar.gz")) return fail("asset files must be .tar.gz or .zip");
+        assets[i] = manifest.Asset {
+            os: a.os,
+            arch: a.arch,
+            url: a.url,
+            sha256: digest_hex(bytes, arena),
+            size: bytes.len as u64,
+            format: format,
+        };
+    }
+    mut string channel = d.channel;
+    if (channel.len == 0) channel = "stable";
+    manifest.Manifest release = manifest.Manifest {
+        kind: manifest.KIND,
+        product: d.product,
+        channel: channel,
+        version: d.version,
+        not_after: time.unix_time().as_secs() + (days as i64) * 86400,
+        min_supported: d.min_supported,
+        rollout: d.rollout,
+        notes_url: d.notes_url,
+        revoked: d.revoked,
+        assets: assets,
+    };
+    return publish(&release, &key, out, arena);
+}
+
+// ----- verify -----
+
+int check(cli.Matches* m, mut ArenaAllocator* arena) {
+    string source = m.positional(0) ?? "";
+    string ring_path = m.get("keyring") ?? "";
+    if (source.len == 0 || ring_path.len == 0) return fail("verify needs a manifest and --keyring");
+    signed.Keyring ring = read_keyring(ring_path, arena) catch return fail("the keyring is not valid");
+    manifest.Manifest release = read_manifest(source, &ring, arena) catch (e) return fail(update.describe(e));
+    if (time.unix_time().as_secs() > release.not_after) return fail("the manifest has expired");
+    i64 left = (release.not_after - time.unix_time().as_secs()) / 86400;
+    fmt.println("{} {} on channel {}: signature ok, expires in {} days, rollout {}%",
+        [fmt.s(release.product), fmt.s(release.version), fmt.s(release.channel), fmt.i(left),
+         fmt.u(release.rollout_percent() as u64)]);
+    for (v in release.revoked) { fmt.println("  revoked {}", [fmt.s(v)]); }
+
+    string dir = m.get("files") ?? "";
+    mut int result = 0;
+    for (a in release.assets) {
+        fmt.println("  {}/{}: {}", [fmt.s(a.os), fmt.s(a.arch), fmt.s(a.url)]);
+        if (dir.len == 0) continue;
+        mut string name = a.url;
+        Option<usize> slash = string.rfind_byte(a.url, '/');
+        if (slash.is_some()) name = string.slice(a.url, slash.unwrap() + 1, a.url.len);
+        string file = files.join(dir, name, arena) catch return fail("out of memory");
+        Status<Error> ok_file = verify.file(file, &a);
+        if (ok_file.is_err()) {
+            fmt.eprintln("vxrelease: {}: {}", [fmt.s(file), fmt.s(update.describe(ok_file.unwrap_err()))]);
+            result = 1;
+        }
+    }
+    return result;
+}
+
+// ----- promote / revoke -----
+
+int promote(cli.Matches* m, mut ArenaAllocator* arena) {
+    string source = m.positional(0) ?? "";
+    if (source.len == 0) return fail("promote needs a manifest and --key");
+    SecretKey key = read_key(m, arena) catch return fail("cannot read the secret key (--key)");
+    mut manifest.Manifest release = read_own_manifest(source, &key, arena) catch (e) return fail(update.describe(e));
+    string channel = m.get("channel") ?? "";
+    if (channel.len > 0) release.channel = channel;
+    Option<u64> rollout = m.get_u64("rollout") catch return fail("--rollout takes a number");
+    if (rollout.is_some()) {
+        if (rollout.unwrap() > 100) return fail("--rollout is a percentage");
+        release.rollout = some(rollout.unwrap() as u32);
+    }
+    if (!renew(m, &mut release)) return 1;
+    return publish(&release, &key, m.get("out") ?? source, arena);
+}
+
+int revoke(cli.Matches* m, mut ArenaAllocator* arena) {
+    string source = m.positional(0) ?? "";
+    string bad = m.positional(1) ?? "";
+    if (source.len == 0 || semver.parse(bad).is_none()) return fail("revoke needs a manifest, a version and --key");
+    SecretKey key = read_key(m, arena) catch return fail("cannot read the secret key (--key)");
+    mut manifest.Manifest release = read_own_manifest(source, &key, arena) catch (e) return fail(update.describe(e));
+    if (!release.is_revoked(bad)) {
+        mut string[] list = mem.alloc_slice<string>(arena, release.revoked.len + 1) catch return fail("out of memory");
+        for (i, v in release.revoked) { list[i] = v; }
+        list[release.revoked.len] = bad;
+        release.revoked = list;
+    }
+    if (bad == release.version) {
+        fmt.eprintln("vxrelease: note: {} is the version this manifest offers; publish a newer one to move people off it",
+            [fmt.s(bad)]);
+    }
+    if (!renew(m, &mut release)) return 1;
+    return publish(&release, &key, m.get("out") ?? source, arena);
+}
+
+/// Applies `--expires-days`. A manifest that has already expired needs it.
+bool renew(cli.Matches* m, mut manifest.Manifest* release) {
+    Option<u64> days = m.get_u64("expires-days") catch {
+        _ = fail("--expires-days takes a number");
+        return false;
+    }
+    i64 now = time.unix_time().as_secs();
+    if (days.is_some()) {
+        release.not_after = now + (days.unwrap() as i64) * 86400;
+    } else if (now > release.not_after) {
+        _ = fail("the manifest has expired; give it a new life with --expires-days");
+        return false;
+    }
+    return true;
+}
+
+// ----- shared -----
+
+int publish(manifest.Manifest* release, SecretKey* key, string out, mut ArenaAllocator* arena) {
+    if (release.check().is_err()) {
+        return fail("not a valid release: check product, version, expiry, rollout and each asset's os, arch and url");
+    }
+    string payload = release.to_json(arena) catch return fail("out of memory");
+    signed.Envelope env = signed.sign(string.as_bytes(payload), key.secret, key.id, arena)
+        catch return fail("signing failed");
+    string text = signed.to_json(&env, arena) catch return fail("out of memory");
+    fs.write_file_atomic(out, string.as_bytes(text)) catch return fail("cannot write the manifest");
+    fmt.println("Signed {} {} ({}) -> {}",
+        [fmt.s(release.product), fmt.s(release.version), fmt.s(release.channel), fmt.s(out)]);
+    return 0;
+}
+
+Option<SecretKey> read_key(cli.Matches* m, mut ArenaAllocator* arena) {
+    string file = m.get("key") ?? "";
+    if (file.len == 0) return none();
+    string text = fs.read_string(file, arena) catch return none();
+    json.Value v = json.parse(arena, text) catch return none();
+    mut KeyFile raw = KeyFile {};
+    json.decode(&v, &mut raw, arena) catch return none();
+    mut u8[66] bytes = [];
+    usize n = base64.decode(raw.secret_key, &mut bytes, Variant.Standard) catch return none();
+    if (n != 64 || raw.key_id.len == 0) return none();
+    mut SecretKey key = SecretKey { id: raw.key_id };
+    for (i in 0..64) { key.secret[i] = bytes[i]; }
+    return some(key);
+}
+
+Option<signed.Keyring> read_keyring(string file, mut ArenaAllocator* arena) {
+    string text = fs.read_string(file, arena) catch return none();
+    signed.Keyring ring = signed.parse_keyring(text, arena) catch return none();
+    return some(ring);
+}
+
+/// Reads a signed manifest and checks its signature and shape, but not whether it has expired.
+Result<manifest.Manifest, Error> read_manifest(string file, signed.Keyring* ring, mut ArenaAllocator* arena) {
+    string text = fs.read_string(file, arena) catch (e) return err(Error.Io { error: e });
+    signed.Envelope env = signed.parse(text, arena) catch (e) return err(Error.Signature { error: e });
+    manifest.Manifest release = signed.decode<manifest.Manifest>(&env, ring, arena)
+        catch (e) return err(Error.Signature { error: e });
+    try release.check();
+    return ok(release);
+}
+
+/// [read_manifest] against the signing key itself: only a manifest this key signed is re-signed.
+Result<manifest.Manifest, Error> read_own_manifest(string file, SecretKey* key, mut ArenaAllocator* arena) {
+    // The second half of an expanded Ed25519 secret key is the public key.
+    string public_key = base64.encode_alloc(arena, key.secret[32..64], Variant.Standard)
+        catch return err(Error.OutOfMemory);
+    mut signed.Key[] keys = mem.alloc_slice<signed.Key>(arena, 1) catch return err(Error.OutOfMemory);
+    keys[0] = signed.Key { id: key.id, public_key: public_key };
+    signed.Keyring ring = signed.Keyring { keys: keys };
+    return read_manifest(file, &ring, arena);
+}
+
+string to_json<T>(T* value, mut ArenaAllocator* arena) {
+    mut builder.StringBuilder out = builder.create(arena);
+    mut json.Writer w = json.writer(&mut out, 2);
+    w.encode(value);
+    return out.finish();
+}
+
+string digest_hex(u8[] data, mut ArenaAllocator* arena) {
+    sha256.Digest d = sha256.hash(data);
+    return hex.encode_alloc(arena, d.bytes[0..32]) catch return "";
+}
+
+int fail(string why) {
+    fmt.eprintln("vxrelease: {}", [fmt.s(why)]);
+    return 1;
+}

@@ -419,6 +419,51 @@ impl DocSet {
         (!parts.is_empty()).then(|| parts.join(" && "))
     }
 
+    /// Concise `@if` / `@else` label for a declaration within an `@if` chain (`None` when unconditional).
+    /// Returns `"else"` for a top-level `@else` branch and just the branch condition for `@else @if(cond)`.
+    pub fn short_guard_text(&self, d: DeclId) -> Option<String> {
+        let g = self.ast.decl_guard.get(&d)?;
+        let terms = &self.ast.cfg_guards[*g as usize].terms;
+        if terms.is_empty() {
+            return None;
+        }
+        if terms.iter().all(|&(_, expected)| !expected) {
+            return Some("else".to_string());
+        }
+        if let Some(&(last_e, true)) = terms.last()
+            && terms[..terms.len() - 1].iter().all(|&(_, expected)| !expected)
+        {
+            return Some(collapse_ws(self.text(self.ast.expr(last_e).span)));
+        }
+        self.guard_text(d)
+    }
+
+    /// Whether `decls` covers every target/build configuration (contains an unguarded declaration,
+    /// a top-level `@else` branch, or a complementary pair such as `x == y` and `x != y`).
+    pub fn guards_exhaustive(&self, decls: &[DeclId]) -> bool {
+        let mut single_pos: Vec<String> = Vec::new();
+        for &d in decls {
+            let Some(&g) = self.ast.decl_guard.get(&d) else {
+                return true;
+            };
+            let terms = &self.ast.cfg_guards[g as usize].terms;
+            if terms.is_empty() || terms.iter().all(|&(_, expected)| !expected) {
+                return true;
+            }
+            if terms.len() == 1 && terms[0].1 {
+                single_pos.push(collapse_ws(self.text(self.ast.expr(terms[0].0).span)));
+            }
+        }
+        for i in 0..single_pos.len() {
+            for j in (i + 1)..single_pos.len() {
+                if guards_complementary(&single_pos[i], &single_pos[j]) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     /// The module guard (`@if(cond);` after the `module` line) as source text.
     pub fn module_guard_text(&self, m: ModuleId) -> Option<String> {
         self.ast.module(m).guard.map(|e| collapse_ws(self.text(self.ast.expr(e).span)))
@@ -437,6 +482,33 @@ impl DocSet {
 /// Collapses runs of whitespace (including newlines) into single spaces.
 pub fn collapse_ws(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Whether two single-term `@if` conditions are syntactic complements (`a == b` vs `a != b`, or `x` vs `!x`).
+fn guards_complementary(a: &str, b: &str) -> bool {
+    fn strip_neg(s: &str) -> Option<&str> {
+        let rest = s.strip_prefix('!')?.trim();
+        Some(rest.strip_prefix('(').and_then(|r| r.strip_suffix(')')).map(str::trim).unwrap_or(rest))
+    }
+    fn split_cmp(s: &str) -> Option<(&str, bool, &str)> {
+        if let Some((l, r)) = s.split_once("==") {
+            Some((l.trim(), true, r.trim()))
+        } else if let Some((l, r)) = s.split_once("!=") {
+            Some((l.trim(), false, r.trim()))
+        } else {
+            None
+        }
+    }
+    if strip_neg(a) == Some(b) || strip_neg(b) == Some(a) {
+        return true;
+    }
+    if a.contains("&&") || a.contains("||") || b.contains("&&") || b.contains("||") {
+        return false;
+    }
+    let (Some((al, aeq, ar)), Some((bl, beq, br))) = (split_cmp(a), split_cmp(b)) else {
+        return false;
+    };
+    aeq != beq && ((al == bl && ar == br) || (al == br && ar == bl))
 }
 
 /// Opens `path` in the user's browser: `$BROWSER` (a `:`-separated list of commands; `%s` is replaced by

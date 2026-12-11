@@ -1,0 +1,96 @@
+/// `greet`: a command-line tool that updates itself. `./demo.sh` shows the whole loop: build 1.0.0,
+/// publish 2.0.0 to a local web server, and let 1.0.0 replace itself with it.
+///
+///     greet [name]               says hello (and once a day, mentions a newer version)
+///     greet --version
+///     greet self-update          installs the newest release
+///     greet self-update --check  only says whether there is one
+module main;
+
+import std.cli;
+import std.core.*;
+import std.fmt;
+import std.io;
+import std.mem.arena_allocator.ArenaAllocator;
+import std.os;
+import std.string;
+import signed;
+import update.apply.inplace;
+import update.client;
+import update.files;
+import update.policy;
+
+/// The version of this build; a release script writes the file.
+string VERSION = @embed("version.txt");
+
+/// The vendor's public keys, built in: only releases they signed are installed. Replace this file with
+/// the keyring `vxrelease keygen` writes for you.
+string KEYS = @embed("keys.json");
+
+int main() {
+    mut ArenaAllocator arena = ArenaAllocator { child: ctx.allocator };
+    defer arena.destroy();
+    string version = string.trim(VERSION);
+
+    mut cli.Parser parser = cli.create(&mut arena, "greet", "Says hello, and keeps itself up to date");
+    defer parser.destroy();
+    parser.flag('V', "version", "Print the version").unwrap();
+    inplace.add_command(&mut parser).unwrap();
+    parser.positional("name", false, "Who to greet").unwrap();
+    string[] args = os.args();
+    mut cli.Matches m = parser.parse(args[min(args.len, 1 as usize)..args.len]) catch {
+        io.eprintln("greet: bad arguments (try --help)");
+        return 2;
+    }
+    defer m.destroy();
+    if (m.help_requested()) {
+        mut io.CFile out = io.stdout();
+        _ = parser.write_help(&mut out);
+        return 0;
+    }
+    if (m.has("version")) {
+        io.println(version);
+        return 0;
+    }
+
+    // A real tool has its release URL here. The demo sets it from the environment.
+    string feed = os.env("GREET_FEED") ?? "";
+    string home = os.home_dir() ?? ".";
+    string data_dir = os.env("GREET_DATA") ?? files.join(home, ".local/share/greet", &mut arena).unwrap();
+    string config = files.join(data_dir, "config.toml", &mut arena).unwrap();
+
+    signed.Keyring keys = signed.parse_keyring(KEYS, &mut arena).expect("keys.json is not a keyring");
+    // Users can turn updates off or switch channel in config.toml or with GREET_UPDATE.
+    policy.Policy settings = policy.resolve(policy.Policy {}, "greet", config, &mut arena) catch {
+        io.eprintln("greet: the update settings are not valid");
+        return 2;
+    }
+    mut client.Client updater = client.create(client.Config {
+        product: "greet",
+        version: version,
+        feed_url: feed,
+        keys: keys,
+        data_dir: data_dir,
+        policy: settings,
+    }, ctx.allocator);
+    inplace.Tool tool = inplace.Tool { name: "greet", binary: "greet" };
+
+    if ((m.subcommand() ?? "") == "self-update") {
+        if (feed.len == 0) {
+            io.eprintln("greet: set GREET_FEED to the URL of a release manifest (see demo.sh)");
+            return 2;
+        }
+        return inplace.self_update(&mut updater, &tool, m.has("check"), &mut arena);
+    }
+
+    fmt.println("Hello, {}! This is greet {}.", [fmt.s(m.positional(0) ?? "world"), fmt.s(version)]);
+    if (feed.len > 0) inplace.on_start(&mut updater, &tool, &mut arena);
+    return 0;
+}
+
+test "the built-in keyring is usable" {
+    mut ArenaAllocator arena = ArenaAllocator { child: ctx.allocator };
+    defer arena.destroy();
+    signed.Keyring keys = signed.parse_keyring(KEYS, &mut arena).unwrap();
+    assert(keys.keys.len > 0);
+}

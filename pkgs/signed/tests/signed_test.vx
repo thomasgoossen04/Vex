@@ -1,0 +1,341 @@
+module signed_test;
+
+import std.core.*;
+import std.crypto.ed25519;
+import std.encoding.base64;
+import std.encoding.base64.Variant;
+import std.fmt;
+import std.mem;
+import std.mem.arena_allocator.ArenaAllocator;
+import std.mem.heap_allocator.HeapAllocator;
+import std.pack.Was;
+import std.string;
+import signed;
+import signed.Envelope;
+import signed.Key;
+import signed.Keyring;
+import signed.Signature;
+
+string DOC = "{\"product\":\"editor\",\"build\":7}";
+i64 NOW = 1_800_000_000;
+
+struct Release {
+    @Was("product") string name;
+    int build;
+    Option<int> rollout;
+}
+
+/// A key pair derived from one repeated byte, so tests are deterministic.
+ed25519.KeyPair pair(u8 n) {
+    mut u8[32] seed = [];
+    for (i in 0..32) { seed[i] = n; }
+    return ed25519.from_seed(seed);
+}
+
+Key trusted(string id, u8 n, mut ArenaAllocator* arena) {
+    ed25519.KeyPair kp = pair(n);
+    string text = base64.encode_alloc(arena, kp.public[0..32], Variant.Standard).unwrap();
+    return Key { id: id, public_key: text };
+}
+
+Envelope signed_by(string id, u8 n, mut ArenaAllocator* arena) {
+    return signed.sign(string.as_bytes(DOC), pair(n).secret, id, arena).unwrap();
+}
+
+/// The error `verify_at` gives, or "ok".
+string outcome(Envelope* env, Keyring* ring) {
+    mut HeapAllocator heap = HeapAllocator {};
+    mut ArenaAllocator arena = ArenaAllocator { child: &mut heap };
+    defer arena.destroy();
+    u8[] payload = signed.verify_at(env, ring, NOW, &mut arena) catch (e) return signed.error_name(e);
+    assert_eq(string.from_bytes(payload), DOC);
+    return "ok";
+}
+
+/// The error `parse` gives, or "ok".
+string parse_outcome(string text) {
+    mut HeapAllocator heap = HeapAllocator {};
+    mut ArenaAllocator arena = ArenaAllocator { child: &mut heap };
+    defer arena.destroy();
+    _ = signed.parse(text, &mut arena) catch (e) return signed.error_name(e);
+    return "ok";
+}
+
+/// A copy of the base64 `text` with its first character changed.
+string tamper(string text, mut ArenaAllocator* arena) {
+    mut u8[] copy = mem.alloc_slice<u8>(arena, text.len).unwrap();
+    for (i in 0..text.len) { copy[i] = text[i]; }
+    if (copy[0] == 'A') copy[0] = 'B'; else copy[0] = 'A';
+    return string.from_bytes(copy);
+}
+
+test "a signed document verifies, also after a JSON round trip" {
+    mut HeapAllocator heap = HeapAllocator {};
+    mut ArenaAllocator arena = ArenaAllocator { child: &mut heap };
+    defer arena.destroy();
+    Key[1] keys = [trusted("a", 1, &mut arena)];
+    Keyring ring = Keyring { keys: &keys };
+    Envelope env = signed_by("a", 1, &mut arena);
+    assert_eq(outcome(&env, &ring), "ok");
+
+    string wire = signed.to_json(&env, &mut arena).unwrap();
+    Envelope back = signed.parse(wire, &mut arena).unwrap();
+    assert_eq(outcome(&back, &ring), "ok");
+    // The wall-clock variant accepts it too.
+    _ = signed.verify(&back, &ring, &mut arena).unwrap();
+}
+
+test "decode fills a typed value" {
+    mut HeapAllocator heap = HeapAllocator {};
+    mut ArenaAllocator arena = ArenaAllocator { child: &mut heap };
+    defer arena.destroy();
+    Key[1] keys = [trusted("a", 1, &mut arena)];
+    Keyring ring = Keyring { keys: &keys };
+    Envelope env = signed_by("a", 1, &mut arena);
+    Release r = signed.decode<Release>(&env, &ring, &mut arena).unwrap();
+    assert_eq(r.name, "editor");
+    assert_eq(r.build, 7);
+    assert(r.rollout.is_none());
+}
+
+test "a signed payload of the wrong shape is BadPayload" {
+    mut HeapAllocator heap = HeapAllocator {};
+    mut ArenaAllocator arena = ArenaAllocator { child: &mut heap };
+    defer arena.destroy();
+    Key[1] keys = [trusted("a", 1, &mut arena)];
+    Keyring ring = Keyring { keys: &keys };
+    string[3] bad = ["not json", "[1, 2]", "{\"build\":\"seven\"}"];
+    for (text in bad) {
+        Envelope env = signed.sign(string.as_bytes(text), pair(1).secret, "a", &mut arena).unwrap();
+        var r = signed.decode_at<Release>(&env, &ring, NOW, &mut arena);
+        assert_eq(signed.error_name(r.unwrap_err()), "BadPayload");
+    }
+}
+
+test "a changed payload or signature is BadSignature" {
+    mut HeapAllocator heap = HeapAllocator {};
+    mut ArenaAllocator arena = ArenaAllocator { child: &mut heap };
+    defer arena.destroy();
+    Key[1] keys = [trusted("a", 1, &mut arena)];
+    Keyring ring = Keyring { keys: &keys };
+    Envelope env = signed_by("a", 1, &mut arena);
+
+    mut Envelope changed = env;
+    changed.payload = tamper(env.payload, &mut arena);
+    assert_eq(outcome(&changed, &ring), "BadSignature");
+
+    Signature[1] sigs = [Signature { key_id: "a", sig: tamper(env.signatures[0].sig, &mut arena) }];
+    Envelope forged = Envelope { payload: env.payload, signatures: &sigs };
+    assert_eq(outcome(&forged, &ring), "BadSignature");
+
+    // Signed by someone else under a trusted id.
+    Envelope impostor = signed_by("a", 9, &mut arena);
+    assert_eq(outcome(&impostor, &ring), "BadSignature");
+}
+
+test "a changed or unknown key id is UnknownKey" {
+    mut HeapAllocator heap = HeapAllocator {};
+    mut ArenaAllocator arena = ArenaAllocator { child: &mut heap };
+    defer arena.destroy();
+    Key[1] keys = [trusted("a", 1, &mut arena)];
+    Keyring ring = Keyring { keys: &keys };
+
+    Envelope env = signed_by("a", 1, &mut arena);
+    Signature[1] sigs = [Signature { key_id: "z", sig: env.signatures[0].sig }];
+    Envelope renamed = Envelope { payload: env.payload, signatures: &sigs };
+    assert_eq(outcome(&renamed, &ring), "UnknownKey");
+
+    Envelope stranger = signed_by("z", 9, &mut arena);
+    assert_eq(outcome(&stranger, &ring), "UnknownKey");
+
+    Envelope unsigned = Envelope { payload: env.payload };
+    assert_eq(outcome(&unsigned, &ring), "UnknownKey");
+}
+
+test "a key is accepted up to its not_after" {
+    mut HeapAllocator heap = HeapAllocator {};
+    mut ArenaAllocator arena = ArenaAllocator { child: &mut heap };
+    defer arena.destroy();
+    mut Key[1] keys = [trusted("a", 1, &mut arena)];
+    Envelope env = signed_by("a", 1, &mut arena);
+
+    keys[0].not_after = NOW;
+    Keyring last_second = Keyring { keys: &keys };
+    assert_eq(outcome(&env, &last_second), "ok");
+
+    keys[0].not_after = NOW - 1;
+    Keyring past = Keyring { keys: &keys };
+    assert_eq(outcome(&env, &past), "ExpiredKey");
+}
+
+test "rotation: either key of a ring is enough, and dual signing serves old and new rings" {
+    mut HeapAllocator heap = HeapAllocator {};
+    mut ArenaAllocator arena = ArenaAllocator { child: &mut heap };
+    defer arena.destroy();
+    Key[1] old_keys = [trusted("old", 1, &mut arena)];
+    Key[1] new_keys = [trusted("new", 2, &mut arena)];
+    Key[2] both_keys = [old_keys[0], new_keys[0]];
+    Keyring old_ring = Keyring { keys: &old_keys };
+    Keyring new_ring = Keyring { keys: &new_keys };
+    Keyring both = Keyring { keys: &both_keys };
+
+    Envelope old_only = signed_by("old", 1, &mut arena);
+    assert_eq(outcome(&old_only, &both), "ok");
+    assert_eq(outcome(&old_only, &new_ring), "UnknownKey");
+
+    Envelope dual = signed.add_signature(&old_only, pair(2).secret, "new", &mut arena).unwrap();
+    assert_eq(dual.signatures.len, 2 as usize);
+    assert_eq(outcome(&dual, &old_ring), "ok");
+    assert_eq(outcome(&dual, &new_ring), "ok");
+}
+
+test "a threshold of 2 needs two different keys" {
+    mut HeapAllocator heap = HeapAllocator {};
+    mut ArenaAllocator arena = ArenaAllocator { child: &mut heap };
+    defer arena.destroy();
+    Key[3] keys = [trusted("a", 1, &mut arena), trusted("b", 2, &mut arena), trusted("c", 3, &mut arena)];
+    Keyring ring = Keyring { keys: &keys, threshold: 2 };
+
+    Envelope one = signed_by("a", 1, &mut arena);
+    assert_eq(outcome(&one, &ring), "TooFewSignatures");
+
+    Envelope two = signed.add_signature(&one, pair(3).secret, "c", &mut arena).unwrap();
+    assert_eq(outcome(&two, &ring), "ok");
+
+    // The same signature twice counts once.
+    Signature[2] twice = [one.signatures[0], one.signatures[0]];
+    Envelope repeated = Envelope { payload: one.payload, signatures: &twice };
+    assert_eq(outcome(&repeated, &ring), "TooFewSignatures");
+
+    // One good and one forged signature.
+    Envelope half = signed.add_signature(&one, pair(9).secret, "b", &mut arena).unwrap();
+    assert_eq(outcome(&half, &ring), "BadSignature");
+
+    // A third, forged signature does not undo two good ones.
+    Envelope extra = signed.add_signature(&two, pair(9).secret, "b", &mut arena).unwrap();
+    assert_eq(outcome(&extra, &ring), "ok");
+}
+
+test "add_signature replaces a signature under the same id" {
+    mut HeapAllocator heap = HeapAllocator {};
+    mut ArenaAllocator arena = ArenaAllocator { child: &mut heap };
+    defer arena.destroy();
+    Key[1] keys = [trusted("a", 1, &mut arena)];
+    Keyring ring = Keyring { keys: &keys };
+    Envelope wrong = signed_by("a", 9, &mut arena);
+    Envelope fixed = signed.add_signature(&wrong, pair(1).secret, "a", &mut arena).unwrap();
+    assert_eq(fixed.signatures.len, 1 as usize);
+    assert_eq(outcome(&fixed, &ring), "ok");
+}
+
+test "malformed base64 and signature lengths are Malformed" {
+    mut HeapAllocator heap = HeapAllocator {};
+    mut ArenaAllocator arena = ArenaAllocator { child: &mut heap };
+    defer arena.destroy();
+    Key[1] keys = [trusted("a", 1, &mut arena)];
+    Keyring ring = Keyring { keys: &keys };
+    Envelope env = signed_by("a", 1, &mut arena);
+
+    string[3] payloads = ["", "!!!!", "A"];
+    for (p in payloads) {
+        Envelope bad = Envelope { payload: p, signatures: env.signatures };
+        assert_eq(outcome(&bad, &ring), "Malformed");
+    }
+
+    string[4] sigs = ["", "!!!!", "AAAA", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"];
+    for (s in sigs) {
+        Signature[1] one = [Signature { key_id: "a", sig: s }];
+        Envelope bad = Envelope { payload: env.payload, signatures: &one };
+        assert_eq(outcome(&bad, &ring), "Malformed");
+    }
+}
+
+test "malformed envelope JSON is Malformed" {
+    mut HeapAllocator heap = HeapAllocator {};
+    mut ArenaAllocator arena = ArenaAllocator { child: &mut heap };
+    defer arena.destroy();
+    string[7] bad = [
+        "",
+        "{",
+        "[]",
+        "{}",
+        "{\"payload\":\"AAAA\"}",
+        "{\"payload\":7,\"signatures\":[]}",
+        "{\"payload\":\"AAAA\",\"signatures\":{}}",
+    ];
+    for (text in bad) {
+        assert_eq(parse_outcome(text), "Malformed");
+    }
+}
+
+test "more than MAX_SIGNATURES is refused" {
+    mut HeapAllocator heap = HeapAllocator {};
+    mut ArenaAllocator arena = ArenaAllocator { child: &mut heap };
+    defer arena.destroy();
+    Key[1] keys = [trusted("a", 1, &mut arena)];
+    Keyring ring = Keyring { keys: &keys };
+    Envelope env = signed_by("a", 1, &mut arena);
+    mut Signature[17] many = [];
+    for (i in 0..many.len) { many[i] = env.signatures[0]; }
+    Envelope flood = Envelope { payload: env.payload, signatures: &many };
+    assert_eq(outcome(&flood, &ring), "Malformed");
+    string wire = signed.to_json(&flood, &mut arena).unwrap();
+    assert_eq(parse_outcome(wire), "Malformed");
+}
+
+test "unusable keyrings are BadKeyring" {
+    mut HeapAllocator heap = HeapAllocator {};
+    mut ArenaAllocator arena = ArenaAllocator { child: &mut heap };
+    defer arena.destroy();
+    Key a = trusted("a", 1, &mut arena);
+    Envelope env = signed_by("a", 1, &mut arena);
+
+    Keyring empty = Keyring {};
+    assert_eq(outcome(&env, &empty), "BadKeyring");
+
+    Key[1] one = [a];
+    Keyring impossible = Keyring { keys: &one, threshold: 2 };
+    assert_eq(outcome(&env, &impossible), "BadKeyring");
+
+    Key[2] same_id = [a, trusted("a", 2, &mut arena)];
+    Keyring twice = Keyring { keys: &same_id };
+    assert_eq(outcome(&env, &twice), "BadKeyring");
+
+    // One key under two names would reach a threshold of 2 alone.
+    Key[2] alias = [a, trusted("b", 1, &mut arena)];
+    Keyring aliased = Keyring { keys: &alias, threshold: 2 };
+    assert_eq(outcome(&env, &aliased), "BadKeyring");
+
+    Key[3] broken = [Key { id: "", public_key: a.public_key }, Key { id: "a", public_key: "AAAA" }, Key { id: "a" }];
+    for (k in broken) {
+        Key[1] only = [k];
+        Keyring ring = Keyring { keys: &only };
+        assert(signed.check_keyring(&ring).is_err());
+    }
+}
+
+test "a keyring file parses" {
+    mut HeapAllocator heap = HeapAllocator {};
+    mut ArenaAllocator arena = ArenaAllocator { child: &mut heap };
+    defer arena.destroy();
+    Key a = trusted("a", 1, &mut arena);
+    Key b = trusted("b", 2, &mut arena);
+    string file = fmt.format(&mut arena,
+        "{{\"threshold\":2,\"keys\":[{{\"id\":\"a\",\"public_key\":\"{}\"}},{{\"id\":\"b\",\"public_key\":\"{}\",\"not_after\":4000000000}}]}}",
+        [fmt.s(a.public_key), fmt.s(b.public_key)]).unwrap();
+    Keyring ring = signed.parse_keyring(file, &mut arena).unwrap();
+    assert_eq(ring.threshold, 2 as u32);
+    assert_eq(ring.keys.len, 2 as usize);
+    assert_eq(ring.keys[0].not_after, 0 as i64);
+    assert_eq(ring.keys[1].not_after, 4_000_000_000 as i64);
+
+    Envelope one = signed_by("a", 1, &mut arena);
+    Envelope two = signed.add_signature(&one, pair(2).secret, "b", &mut arena).unwrap();
+    assert_eq(outcome(&two, &ring), "ok");
+
+    string[4] bad = ["", "{}", "{\"keys\":[]}", "{\"keys\":[{\"id\":\"a\"}]}"];
+    for (text in bad) {
+        var r = signed.parse_keyring(text, &mut arena);
+        assert_eq(signed.error_name(r.unwrap_err()), "BadKeyring");
+    }
+}

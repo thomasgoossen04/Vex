@@ -1,0 +1,99 @@
+/// The checks a manifest and a download must pass. `update.client` runs them; use this module to build
+/// a different update flow (a manifest read from a USB stick, a release tool checking its own output).
+///
+/// ```vex
+/// import std.string;
+/// import update.manifest;
+/// import update.verify;
+///
+/// // The SHA-256 of "hello".
+/// manifest.Asset a = manifest.Asset {
+///     size: 5,
+///     sha256: "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824",
+/// };
+/// assert(verify.data(string.as_bytes("hello"), &a).is_ok());
+/// assert(verify.data(string.as_bytes("jello"), &a).is_err());
+/// ```
+module update.verify;
+
+import std.core.*;
+import std.crypto.sha256;
+import std.encoding.hex;
+import std.fs;
+import std.mem.Allocator;
+import signed;
+import update.Error;
+import update.manifest;
+import update.version as semver;
+
+/// What an installation requires of a manifest.
+pub struct Expect {
+    pub string product;
+    pub string channel;
+    /// The version that is installed.
+    pub string installed;
+    /// The highest version seen on this channel before; empty if none.
+    pub string highest_seen;
+    /// The current time in Unix seconds.
+    pub i64 now;
+}
+
+/// Checks a signed manifest as fetched from the feed (the JSON of a `signed.Envelope`) and returns it.
+///
+/// In order: the signature, the manifest's shape, product, channel, expiry, and that it offers neither
+/// a version older than the installed one nor older than `highest_seen`. The result lives in `alloc`.
+pub Result<manifest.Manifest, Error> feed(string text, signed.Keyring* keys, Expect* expect, mut Allocator alloc) {
+    signed.Envelope env = signed.parse(text, alloc) catch (e) return err(from_signed(e));
+    manifest.Manifest m = signed.decode_at<manifest.Manifest>(&env, keys, expect.now, alloc) catch (e) return err(from_signed(e));
+    try m.check();
+    if (m.product != expect.product) return err(Error.WrongProduct);
+    if (m.channel != expect.channel) return err(Error.WrongChannel);
+    if (expect.now > m.not_after) return err(Error.Expired);
+    semver.Version offered = semver.parse(m.version) catch return err(Error.BadManifest);
+    semver.Version installed = semver.parse(expect.installed) catch return err(Error.BadConfig);
+    if (semver.compare(offered, installed) < 0) return err(Error.Downgrade);
+    // An unreadable record is ignored rather than blocking every future update.
+    Option<semver.Version> seen = semver.parse(expect.highest_seen);
+    if (seen.is_some() && semver.compare(offered, seen.unwrap()) < 0) return err(Error.Downgrade);
+    return ok(m);
+}
+
+/// Checks that `bytes` has the size and SHA-256 that `asset` names.
+pub Status<Error> data(u8[] bytes, manifest.Asset* asset) {
+    if (bytes.len as u64 != asset.size) return Status.Err { error: Error.SizeMismatch };
+    sha256.Digest d = sha256.hash(bytes);
+    return compare_digest(d, asset.sha256);
+}
+
+/// [data] for a file, read in pieces.
+pub Status<Error> file(string path, manifest.Asset* asset) {
+    mut fs.File f = fs.open(path, fs.Mode.Read) catch (e) return Status.Err { error: Error.Io { error: e } };
+    defer f.close();
+    mut sha256.Sha256 h = sha256.create();
+    mut u64 total = 0;
+    mut u8[65536] buf = [];
+    while (true) {
+        usize n = f.read(&mut buf) catch (e) return Status.Err { error: Error.Io { error: e } };
+        if (n == 0) break;
+        total += n as u64;
+        if (total > asset.size) break;
+        h.update(buf[0..n]);
+    }
+    if (total != asset.size) return Status.Err { error: Error.SizeMismatch };
+    return compare_digest(h.finish(), asset.sha256);
+}
+
+Status<Error> compare_digest(sha256.Digest d, string expected) {
+    mut u8[32] want = [];
+    Status<Error> mismatch = Status.Err { error: Error.HashMismatch };
+    if (expected.len != 64) return mismatch;
+    usize n = hex.decode(expected, &mut want) catch return mismatch;
+    if (n != 32 || !d.eq(sha256.Digest { bytes: want })) return mismatch;
+    return Status.Ok;
+}
+
+Error from_signed(signed.Error e) {
+    if (e == signed.Error.OutOfMemory) return Error.OutOfMemory;
+    if (e == signed.Error.BadPayload) return Error.BadManifest;
+    return Error.Signature { error: e };
+}

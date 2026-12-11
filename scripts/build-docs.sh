@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # Builds the HTML documentation site into target/pages/ (published to GitHub Pages by the release workflow):
 #
-#   index.html    `vex docs --std`: standard library and the first-party packages (gpu, ecs, ui, uic, mail), tutorial,
+#   index.html    `vex docs --std`: standard library and the first-party packages (gpu, ecs, ui, uic, mail, signed, update), tutorial,
 #                 guides and the language reference
-#   <pkg>.html    each opt-in package in pkgs/ on its own page (gpu, ecs, ui, uic, mail)
+#   <pkg>.html    each opt-in package in pkgs/ on its own page (gpu, ecs, ui, uic, mail, signed, update)
 #   ui-docs.html  interactive UI docs (examples/ui_docs): live component previews, code and API tables, built
 #                 as a single-file WebAssembly app and linked from every page above
 #

@@ -1,0 +1,270 @@
+module apply_test;
+
+import std.core.*;
+import std.fmt;
+import std.fs;
+import std.mem.arena_allocator.ArenaAllocator;
+import std.mem.heap_allocator.HeapAllocator;
+import std.string;
+import std.testing;
+import update;
+import update.apply.inplace;
+import update.apply.launcher;
+import update.client;
+import update.files;
+@if(target.os != "windows") import update.state;
+
+string text(string pattern, string a, mut ArenaAllocator* arena) {
+    return fmt.format(arena, pattern, [fmt.s(a)]).unwrap();
+}
+
+string under(testing.TempDir* dir, string rel, mut ArenaAllocator* arena) {
+    return files.join(dir.path(), rel, arena).unwrap();
+}
+
+void put(string file, string contents) {
+    fs.write_file(file, string.as_bytes(contents)).unwrap();
+}
+
+string read(string file, mut ArenaAllocator* arena) {
+    return fs.read_string(file, arena) catch return "<missing>";
+}
+
+// ----- inplace -----
+
+test "a staged release replaces the program and keeps it executable" {
+    mut HeapAllocator heap = HeapAllocator {};
+    mut ArenaAllocator arena = ArenaAllocator { child: &mut heap };
+    defer arena.destroy();
+    mut testing.TempDir dir = testing.temp_dir(&mut arena, "inplace").unwrap();
+    defer dir.cleanup();
+    string exe = under(&dir, "tool", &mut arena);
+    string staged = under(&dir, "staged", &mut arena);
+    put(exe, "old");
+    fs.set_executable(exe, true).unwrap();
+    fs.make_dir_all(under(&dir, "staged/bin", &mut arena)).unwrap();
+    put(under(&dir, "staged/bin/tool", &mut arena), "new");
+
+    inplace.Tool tool = inplace.Tool { name: "tool", binary: "bin/tool", exe: exe };
+    client.Staged release = client.Staged { version: "2.0.0", dir: staged };
+    inplace.apply(&tool, &release, &mut arena).unwrap();
+    string now = read(exe, &mut arena);
+    assert_eq(now, "new");
+    @if(target.os != "windows") {
+        u32 mode = fs.permissions(exe).unwrap();
+        assert((mode & 0x40) != 0);
+    }
+    bool left_over = fs.exists(staged);
+    assert(!left_over);
+}
+
+test "a release without the program changes nothing" {
+    mut HeapAllocator heap = HeapAllocator {};
+    mut ArenaAllocator arena = ArenaAllocator { child: &mut heap };
+    defer arena.destroy();
+    mut testing.TempDir dir = testing.temp_dir(&mut arena, "inplace-missing").unwrap();
+    defer dir.cleanup();
+    string exe = under(&dir, "tool", &mut arena);
+    put(exe, "old");
+    inplace.Tool tool = inplace.Tool { name: "tool", exe: exe };
+    client.Staged release = client.Staged { version: "2.0.0", dir: under(&dir, "nowhere", &mut arena) };
+    Status<update.Error> r = inplace.apply(&tool, &release, &mut arena);
+    assert_eq(update.error_name(r.unwrap_err()), "MissingFile");
+    string now = read(exe, &mut arena);
+    assert_eq(now, "old");
+}
+
+test "managed and unwritable programs are left alone" {
+    mut HeapAllocator heap = HeapAllocator {};
+    mut ArenaAllocator arena = ArenaAllocator { child: &mut heap };
+    defer arena.destroy();
+    Status<update.Error> managed = inplace.check_target("/usr/bin/tool", &mut arena);
+    assert_eq(update.error_name(managed.unwrap_err()), "Managed");
+    Status<update.Error> missing = inplace.check_target("/nonexistent-directory/tool", &mut arena);
+    assert_eq(update.error_name(missing.unwrap_err()), "NotWritable");
+    string hint = inplace.upgrade_hint("homebrew", "tool", &mut arena);
+    assert_eq(hint, "`brew upgrade tool`");
+}
+
+// ----- launcher -----
+
+/// A version of the "program": a shell script that records that it ran and then runs `body`.
+void make_version(testing.TempDir* dir, string version, string body, mut ArenaAllocator* arena) {
+    string payload = under(dir, text("payload-{}", version, arena), arena);
+    fs.make_dir_all(payload).unwrap();
+    string log = under(dir, "ran.log", arena);
+    string script = fmt.format(arena, "#!/bin/sh\necho {} >> '{}'\n{}\n", [fmt.s(version), fmt.s(log), fmt.s(body)]).unwrap();
+    string program = files.join(payload, "app.sh", arena).unwrap();
+    put(program, script);
+    fs.set_executable(program, true).unwrap();
+}
+
+/// Installs 1.0.0, which works, with the updater's data in `data/`.
+string installed(testing.TempDir* dir, mut ArenaAllocator* arena) {
+    make_version(dir, "1.0.0", "exit 0", arena);
+    string root = under(dir, "root", arena);
+    launcher.Install settings = launcher.Install { product: "app", exe: "app.sh", data_dir: under(dir, "data", arena) };
+    launcher.install(root, settings, "1.0.0", under(dir, "payload-1.0.0", arena), arena).unwrap();
+    return root;
+}
+
+void activate(testing.TempDir* dir, string root, string version, mut ArenaAllocator* arena) {
+    launcher.activate(root, version, under(dir, text("payload-{}", version, arena), arena), arena).unwrap();
+}
+
+int launch(string root, mut ArenaAllocator* arena) {
+    string[1] args = ["--hello"];
+    return launcher.run(root, &args, arena).unwrap();
+}
+
+bool has_version(string root, string version, mut ArenaAllocator* arena) {
+    string d = launcher.version_dir(root, version, arena).unwrap();
+    return fs.is_dir(d);
+}
+
+@if(target.os != "windows")
+test "the launcher passes arguments, the environment and the exit code" {
+    mut HeapAllocator heap = HeapAllocator {};
+    mut ArenaAllocator arena = ArenaAllocator { child: &mut heap };
+    defer arena.destroy();
+    mut testing.TempDir dir = testing.temp_dir(&mut arena, "launch").unwrap();
+    defer dir.cleanup();
+    string seen = under(&dir, "seen", &mut arena);
+    string body = text("echo \"$1 $VEX_LAUNCHER_VERSION\" > '{}'; exit 7", seen, &mut arena);
+    string root = installed(&dir, &mut arena);
+    make_version(&dir, "1.1.0", body, &mut arena);
+    activate(&dir, root, "1.1.0", &mut arena);
+    int code = launch(root, &mut arena);
+    assert_eq(code, 7);
+    string got = read(seen, &mut arena);
+    assert_eq(got, "--hello 1.1.0\n");
+}
+
+@if(target.os != "windows")
+test "a new version that keeps crashing is rolled back and blocked" {
+    mut HeapAllocator heap = HeapAllocator {};
+    mut ArenaAllocator arena = ArenaAllocator { child: &mut heap };
+    defer arena.destroy();
+    mut testing.TempDir dir = testing.temp_dir(&mut arena, "rollback").unwrap();
+    defer dir.cleanup();
+    string root = installed(&dir, &mut arena);
+    make_version(&dir, "2.0.0", "exit 1", &mut arena);
+    activate(&dir, root, "2.0.0", &mut arena);
+
+    // Two failures are tolerated.
+    int first = launch(root, &mut arena);
+    int second = launch(root, &mut arena);
+    assert_eq(first, 1);
+    assert_eq(second, 1);
+    launcher.Install during = launcher.load(root, &mut arena).unwrap();
+    assert_eq(during.current, "2.0.0");
+    assert_eq(during.attempts, 2 as u32);
+
+    // The third one rolls back, and the old version starts right away.
+    int third = launch(root, &mut arena);
+    assert_eq(third, 0);
+    string ran = read(under(&dir, "ran.log", &mut arena), &mut arena);
+    assert_eq(ran, "2.0.0\n2.0.0\n2.0.0\n1.0.0\n");
+    launcher.Install after = launcher.load(root, &mut arena).unwrap();
+    assert_eq(after.current, "1.0.0");
+    assert(!after.pending);
+    bool kept_bad = has_version(root, "2.0.0", &mut arena);
+    assert(!kept_bad);
+    state.State s = state.load(under(&dir, "data", &mut arena), &mut arena).unwrap();
+    assert(s.is_blocked("2.0.0"));
+}
+
+@if(target.os != "windows")
+test "a version that is killed before reporting in counts as failed too" {
+    mut HeapAllocator heap = HeapAllocator {};
+    mut ArenaAllocator arena = ArenaAllocator { child: &mut heap };
+    defer arena.destroy();
+    mut testing.TempDir dir = testing.temp_dir(&mut arena, "killed").unwrap();
+    defer dir.cleanup();
+    string root = installed(&dir, &mut arena);
+    make_version(&dir, "2.0.0", "kill -9 $$", &mut arena);
+    activate(&dir, root, "2.0.0", &mut arena);
+    _ = launch(root, &mut arena);
+    _ = launch(root, &mut arena);
+    int third = launch(root, &mut arena);
+    assert_eq(third, 0);
+}
+
+@if(target.os != "windows")
+test "quitting cleanly is not a failure" {
+    mut HeapAllocator heap = HeapAllocator {};
+    mut ArenaAllocator arena = ArenaAllocator { child: &mut heap };
+    defer arena.destroy();
+    mut testing.TempDir dir = testing.temp_dir(&mut arena, "clean-exit").unwrap();
+    defer dir.cleanup();
+    string root = installed(&dir, &mut arena);
+    make_version(&dir, "2.0.0", "exit 0", &mut arena);
+    activate(&dir, root, "2.0.0", &mut arena);
+    for (_ in 0..5) {
+        int code = launch(root, &mut arena);
+        assert_eq(code, 0);
+    }
+    launcher.Install it = launcher.load(root, &mut arena).unwrap();
+    assert_eq(it.current, "2.0.0");
+    assert_eq(it.attempts, 0 as u32);
+}
+
+test "confirmed versions keep one fallback; older ones are deleted" {
+    mut HeapAllocator heap = HeapAllocator {};
+    mut ArenaAllocator arena = ArenaAllocator { child: &mut heap };
+    defer arena.destroy();
+    mut testing.TempDir dir = testing.temp_dir(&mut arena, "prune").unwrap();
+    defer dir.cleanup();
+    string root = installed(&dir, &mut arena);
+    string[2] versions = ["1.1.0", "1.2.0"];
+    for (v in versions) {
+        make_version(&dir, v, "exit 0", &mut arena);
+        activate(&dir, root, v, &mut arena);
+        launcher.confirm(root, v, &mut arena).unwrap();
+    }
+    launcher.Install it = launcher.load(root, &mut arena).unwrap();
+    assert_eq(it.current, "1.2.0");
+    assert_eq(it.previous.len, 1 as usize);
+    assert_eq(it.previous[0], "1.1.0");
+    bool oldest = has_version(root, "1.0.0", &mut arena);
+    bool fallback = has_version(root, "1.1.0", &mut arena);
+    assert(!oldest);
+    assert(fallback);
+
+    string back = launcher.rollback(root, &mut arena).unwrap();
+    assert_eq(back, "1.1.0");
+    Result<string, update.Error> nothing_left = launcher.rollback(root, &mut arena);
+    assert_eq(update.error_name(nothing_left.unwrap_err()), "Unhealthy");
+}
+
+test "an unproven version is not kept as a fallback" {
+    mut HeapAllocator heap = HeapAllocator {};
+    mut ArenaAllocator arena = ArenaAllocator { child: &mut heap };
+    defer arena.destroy();
+    mut testing.TempDir dir = testing.temp_dir(&mut arena, "unproven").unwrap();
+    defer dir.cleanup();
+    string root = installed(&dir, &mut arena);
+    make_version(&dir, "1.1.0", "exit 0", &mut arena);
+    make_version(&dir, "1.2.0", "exit 0", &mut arena);
+    activate(&dir, root, "1.1.0", &mut arena);
+    activate(&dir, root, "1.2.0", &mut arena);
+    launcher.Install it = launcher.load(root, &mut arena).unwrap();
+    assert_eq(it.previous.len, 1 as usize);
+    assert_eq(it.previous[0], "1.0.0");
+    bool skipped = has_version(root, "1.1.0", &mut arena);
+    assert(!skipped);
+}
+
+test "uninstall removes the installation, and a missing one is reported" {
+    mut HeapAllocator heap = HeapAllocator {};
+    mut ArenaAllocator arena = ArenaAllocator { child: &mut heap };
+    defer arena.destroy();
+    mut testing.TempDir dir = testing.temp_dir(&mut arena, "uninstall").unwrap();
+    defer dir.cleanup();
+    string root = installed(&dir, &mut arena);
+    launcher.uninstall(root, &mut arena).unwrap();
+    bool still_there = fs.exists(root);
+    assert(!still_there);
+    Result<launcher.Install, update.Error> r = launcher.load(root, &mut arena);
+    assert_eq(update.error_name(r.unwrap_err()), "NotInstalled");
+}

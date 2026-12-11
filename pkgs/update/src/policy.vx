@@ -1,0 +1,239 @@
+/// Whether and when to update.
+///
+/// [resolve] layers, from weakest to strongest: the program's own defaults, a config file the user or
+/// administrator wrote, automatic detection (CI machines and package-manager installs turn updates
+/// off), and environment variables.
+///
+/// Config file (TOML; every key is optional, and other tables are ignored):
+///
+/// ```toml
+/// [update]
+/// mode = "notify"          # auto | notify | manual | off
+/// channel = "beta"
+/// pin = "1.4.2"            # only ever update to exactly this version
+/// check_interval_hours = 24
+/// ```
+///
+/// Environment, for a program named `my-app`: `MY_APP_UPDATE=off|manual|notify|auto` and
+/// `MY_APP_UPDATE_CHANNEL=beta`.
+///
+/// ```vex
+/// import std.mem.arena_allocator.ArenaAllocator;
+/// import std.mem.heap_allocator.HeapAllocator;
+/// import update.policy;
+///
+/// mut HeapAllocator heap = HeapAllocator {};
+/// mut ArenaAllocator arena = ArenaAllocator { child: &mut heap };
+/// defer arena.destroy();
+///
+/// mut policy.Policy p = policy.Policy { mode: policy.Mode.Auto };
+/// policy.apply_config(&mut p, "[update]\nchannel = \"beta\"\n", &mut arena).unwrap();
+/// assert_eq(p.channel_name(), "beta");
+/// assert(p.mode == policy.Mode.Auto);
+/// ```
+module update.policy;
+
+import std.core.*;
+import std.crypto.sha256;
+import std.fs;
+import std.io.IoError;
+import std.mem;
+import std.mem.Allocator;
+import std.os;
+import std.string;
+import std.string.builder;
+import std.toml;
+import update.Error;
+
+/// How much the program does on its own.
+pub enum Mode {
+    /// Check in the background and tell the user; they decide. The default.
+    Notify,
+    /// Check, download and stage without asking.
+    Auto,
+    /// Only check when the user asks for it.
+    Manual,
+    /// Never check, even when asked.
+    Off,
+}
+
+/// The settings that govern updating. The zero value means: `Notify`, channel `stable`, daily.
+pub struct Policy {
+    pub Mode mode;
+    /// Release channel; empty means `"stable"`.
+    pub string channel;
+    /// If set, only this exact version is ever offered.
+    pub string pin;
+    /// Hours between automatic checks; 0 means 24.
+    pub u32 check_interval_hours;
+    /// Why [resolve] turned updates off by itself: `"ci"`, or the name of the package manager that
+    /// owns the program (`"homebrew"`, `"system"`, ...). Empty otherwise.
+    pub string off_because;
+}
+
+/// The channel, `"stable"` when none is set.
+pub string channel_name(Policy* self) {
+    if (self.channel.len == 0) return "stable";
+    return self.channel;
+}
+
+/// Whether an automatic check should run now, given the Unix time of the last one (0: never).
+/// Always `false` in `Manual` and `Off` mode.
+pub bool is_due(Policy* self, i64 last_check, i64 now) {
+    if (self.mode == Mode.Manual || self.mode == Mode.Off) return false;
+    mut i64 hours = self.check_interval_hours as i64;
+    if (hours == 0) hours = 24;
+    // A last check in the future means the clock was changed: check again.
+    return last_check <= 0 || last_check > now || now - last_check >= hours * 3600;
+}
+
+/// Builds the effective policy for the program `app`: `defaults`, then the config file at
+/// `config_path` (skipped when empty or missing), then CI and package-manager detection, then the
+/// environment. Strings in the result live in `alloc`.
+///
+/// An explicit `<APP>_UPDATE` overrides the detection. A config file or variable that cannot be
+/// understood is `Error.BadConfig`.
+pub Result<Policy, Error> resolve(Policy defaults, string app, string config_path, mut Allocator alloc) {
+    mut Policy p = defaults;
+    if (config_path.len > 0) {
+        Result<string, IoError> text = fs.read_string(config_path, alloc);
+        if (text.is_ok()) {
+            try apply_config(&mut p, text.unwrap(), alloc);
+        } else if (text.unwrap_err() != IoError.NotFound) {
+            return err(Error.Io { error: text.unwrap_err() });
+        }
+    }
+    mut string reason = "";
+    if (in_ci()) {
+        reason = "ci";
+    } else {
+        Result<string, IoError> exe = os.current_exe(alloc);
+        if (exe.is_ok()) reason = package_manager(exe.unwrap()) ?? "";
+    }
+    if (reason.len > 0) {
+        p.mode = Mode.Off;
+        p.off_because = reason;
+    }
+    try apply_env(&mut p, app, alloc);
+    return ok(p);
+}
+
+/// Applies the `[update]` table of a TOML document to `p`.
+pub Status<Error> apply_config(mut Policy* p, string text, mut Allocator alloc) {
+    Status<Error> bad = Status.Err { error: Error.BadConfig };
+    toml.Value doc = toml.parse(alloc, text) catch return bad;
+    toml.Value? table = doc.find("update");
+    if (toml.Value* t = table) {
+        if (toml.Value* v = t.find("mode")) {
+            string name = v.as_str() catch return bad;
+            p.mode = parse_mode(name) catch return bad;
+            p.off_because = "";
+        }
+        if (toml.Value* v = t.find("channel")) {
+            string name = v.as_str() catch return bad;
+            p.channel = copy(name, alloc) catch return Status.Err { error: Error.OutOfMemory };
+        }
+        if (toml.Value* v = t.find("pin")) {
+            string name = v.as_str() catch return bad;
+            p.pin = copy(name, alloc) catch return Status.Err { error: Error.OutOfMemory };
+        }
+        if (toml.Value* v = t.find("check_interval_hours")) {
+            i64 hours = v.as_i64() catch return bad;
+            if (hours < 0 || hours > 24 * 366) return bad;
+            p.check_interval_hours = hours as u32;
+        }
+    }
+    return Status.Ok;
+}
+
+/// Applies `<APP>_UPDATE` and `<APP>_UPDATE_CHANNEL` to `p`. `app` is upper-cased and every other
+/// character than a letter or digit becomes `_`. Empty variables are ignored.
+pub Status<Error> apply_env(mut Policy* p, string app, mut Allocator alloc) {
+    string mode_name = env_name(app, "_UPDATE", alloc) catch return Status.Err { error: Error.OutOfMemory };
+    string channel_var = env_name(app, "_UPDATE_CHANNEL", alloc) catch return Status.Err { error: Error.OutOfMemory };
+    string mode = os.env(mode_name) ?? "";
+    if (mode.len > 0) {
+        p.mode = parse_mode(mode) catch return Status.Err { error: Error.BadConfig };
+        p.off_because = "";
+    }
+    string channel = os.env(channel_var) ?? "";
+    if (channel.len > 0) p.channel = copy(channel, alloc) catch return Status.Err { error: Error.OutOfMemory };
+    return Status.Ok;
+}
+
+/// Parses `"auto"`, `"notify"`, `"manual"` or `"off"`.
+pub Option<Mode> parse_mode(string name) {
+    if (name == "auto") return some(Mode.Auto);
+    if (name == "notify") return some(Mode.Notify);
+    if (name == "manual") return some(Mode.Manual);
+    if (name == "off") return some(Mode.Off);
+    return none();
+}
+
+/// Whether the environment looks like a CI machine, where a program must not change itself.
+pub bool in_ci() {
+    string[8] names = ["CI", "GITHUB_ACTIONS", "GITLAB_CI", "BUILDKITE", "CIRCLECI", "TF_BUILD",
+        "TEAMCITY_VERSION", "JENKINS_URL"];
+    for (name in names) {
+        string v = os.env(name) ?? "";
+        if (v.len > 0 && v != "false" && v != "0") return true;
+    }
+    return false;
+}
+
+/// The package manager that installed the program at `exe_path`, judged by where it is: `"nix"`,
+/// `"homebrew"`, `"snap"`, `"flatpak"`, `"scoop"`, `"chocolatey"`, `"windows-store"` or `"system"`
+/// (`/usr` outside `/usr/local`, `/bin`, `/sbin`). Such a program is updated by that tool, not by itself.
+///
+/// ```vex
+/// import update.policy;
+///
+/// assert_eq(policy.package_manager("/opt/homebrew/Cellar/tool/1.0/bin/tool").unwrap(), "homebrew");
+/// assert_eq(policy.package_manager("/usr/bin/tool").unwrap(), "system");
+/// assert(policy.package_manager("/home/me/.local/bin/tool").is_none());
+/// ```
+pub Option<string> package_manager(string exe_path) {
+    if (string.starts_with(exe_path, "/nix/store/")) return some("nix");
+    if (string.contains(exe_path, "/Cellar/") || string.starts_with(exe_path, "/opt/homebrew/")
+        || string.starts_with(exe_path, "/home/linuxbrew/")) return some("homebrew");
+    if (string.starts_with(exe_path, "/snap/")) return some("snap");
+    if (string.starts_with(exe_path, "/app/") || string.starts_with(exe_path, "/var/lib/flatpak/")) return some("flatpak");
+    if (string.contains(exe_path, "\\scoop\\apps\\")) return some("scoop");
+    if (string.contains(exe_path, "\\chocolatey\\")) return some("chocolatey");
+    if (string.contains(exe_path, "\\WindowsApps\\")) return some("windows-store");
+    if (string.starts_with(exe_path, "/usr/") && !string.starts_with(exe_path, "/usr/local/")) return some("system");
+    if (string.starts_with(exe_path, "/bin/") || string.starts_with(exe_path, "/sbin/")) return some("system");
+    return none();
+}
+
+/// Places an installation in one of 100 rollout groups for a release: it is offered a release with a
+/// rollout of `n` percent when its bucket is below `n`. The same installation and version always give
+/// the same bucket, and each release shuffles the groups, so the same people are not always first.
+pub u32 rollout_bucket(string install_id, string release) {
+    mut sha256.Sha256 h = sha256.create();
+    h.update_str(install_id);
+    h.update_str("\n");
+    h.update_str(release);
+    sha256.Digest d = h.finish();
+    mut u64 x = 0;
+    for (i in 0..8) { x = (x << 8) | (d.bytes[i] as u64); }
+    return (x % 100) as u32;
+}
+
+Result<string, mem.AllocError> env_name(string app, string suffix, mut Allocator alloc) {
+    mut builder.StringBuilder sb = builder.create(alloc);
+    for (c in app) {
+        mut u8 out = '_';
+        if (c >= 'a' && c <= 'z') out = c - 'a' + 'A';
+        else if ((c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')) out = c;
+        try sb.append_byte(out);
+    }
+    try sb.append(suffix);
+    return ok(sb.finish());
+}
+
+Result<string, mem.AllocError> copy(string s, mut Allocator alloc) {
+    mut builder.StringBuilder sb = builder.create(alloc);
+    try sb.append(s);
+    return ok(sb.finish());
+}

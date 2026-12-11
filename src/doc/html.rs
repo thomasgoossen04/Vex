@@ -169,6 +169,15 @@ impl Renderer<'_> {
             }
             node.module = Some(m.name.clone());
         }
+        // When documenting `std` alongside bundled packages, group non-`std` roots under one
+        // collapsible `packages` entry so the sidebar stays compact by default.
+        if root.children.contains_key("std") && root.children.len() > 1 {
+            let std_node = root.children.remove("std").unwrap();
+            let pkgs_node = Node { module: None, children: root.children };
+            root.children = BTreeMap::new();
+            root.children.insert("std".to_string(), std_node);
+            root.children.insert("packages".to_string(), pkgs_node);
+        }
         // Nodes with children are `<details>`: collapsed by default (the script opens the ancestors
         // of the current module when navigated to).
         fn walk(node: &Node, depth: usize, out: &mut String) {
@@ -442,25 +451,60 @@ impl Renderer<'_> {
         let mut out = String::new();
         let class = if owner.is_some() { "item method" } else { "item" };
         let _ = writeln!(out, "<article class=\"{class}\" id=\"{}\" data-name=\"{}\">", escape(&anchor), escape(&it.name));
-        let mut docs: Vec<&str> = Vec::new();
+        let omit_global_init = it.decls.len() > 1
+            && it.decls.iter().all(|&d| matches!(set.ast.decl(d).kind, DeclKind::Global { .. }))
+            && {
+                let first_base = self.signature_inner(mi, it.decls[0], false);
+                let first_full = self.signature_inner(mi, it.decls[0], true);
+                it.decls[1..].iter().all(|&d| self.signature_inner(mi, d, false) == first_base)
+                    && it.decls[1..].iter().any(|&d| self.signature_inner(mi, d, true) != first_full)
+            };
+        let mut groups: Vec<(String, Vec<DeclId>)> = Vec::new();
         for &d in &it.decls {
-            let decl = set.ast.decl(d);
-            out.push_str("<div class=\"item-head\">");
-            if let Some(g) = set.guard_text(d) {
-                let _ = write!(out, "<span class=\"cfg\" title=\"only built when the condition holds\">@if({})</span>", escape(&g));
-            }
-            if set.options.private && !decl.is_pub {
-                out.push_str("<span class=\"badge\">private</span>");
-            }
-            let _ = writeln!(out, "<div class=\"sig-wrap\"><pre class=\"sig\"><code>{}</code></pre>{}</div></div>", self.signature(mi, d), self.src_link(set.decl_span(d)));
-            if let Some(doc) = decl.doc.as_deref()
-                && !docs.contains(&doc)
-            {
-                docs.push(doc);
+            let sig = self.signature_inner(mi, d, !omit_global_init);
+            if let Some((_, decls)) = groups.iter_mut().find(|(s, _)| *s == sig) {
+                decls.push(d);
+            } else {
+                groups.push((sig, vec![d]));
             }
         }
-        for doc in docs {
-            let _ = writeln!(out, "<div class=\"doc\">{}</div>", self.markdown(mi, doc));
+        let exhaustive = set.guards_exhaustive(&it.decls);
+        for (sig, group_decls) in &groups {
+            out.push_str("<div class=\"item-head\">");
+            let show_guard = !(groups.len() == 1 && exhaustive);
+            if show_guard && let Some(badge) = self.guard_badge(group_decls, it.decls.len() > 1) {
+                let _ = write!(out, "<span class=\"cfg\" title=\"only built when the condition holds\">{}</span>", escape(&badge));
+            }
+            if set.options.private && group_decls.iter().all(|&d| !set.ast.decl(d).is_pub) {
+                out.push_str("<span class=\"badge\">private</span>");
+            }
+            let _ = writeln!(out, "<div class=\"sig-wrap\"><pre class=\"sig\"><code>{sig}</code></pre>{}</div></div>", self.src_link(set.decl_span(group_decls[0])));
+        }
+        let mut docs: Vec<(&str, Vec<DeclId>)> = Vec::new();
+        for &d in &it.decls {
+            if let Some(doc) = set.ast.decl(d).doc.as_deref() {
+                if let Some((_, decls)) = docs.iter_mut().find(|(text, _)| *text == doc) {
+                    decls.push(d);
+                } else {
+                    docs.push((doc, vec![d]));
+                }
+            }
+        }
+        if docs.len() == 1 {
+            let _ = writeln!(out, "<div class=\"doc\">{}</div>", self.markdown(mi, docs[0].0));
+        } else {
+            for (doc, doc_decls) in docs {
+                if let Some(badge) = self.guard_badge(&doc_decls, true) {
+                    let _ = writeln!(
+                        out,
+                        "<div class=\"doc variant-doc\"><p class=\"variant-cfg\"><span class=\"cfg\" title=\"only built when the condition holds\">{}</span></p>{}</div>",
+                        escape(&badge),
+                        self.markdown(mi, doc)
+                    );
+                } else {
+                    let _ = writeln!(out, "<div class=\"doc\">{}</div>", self.markdown(mi, doc));
+                }
+            }
         }
         if let Some(lines) = set.summaries.get(&format!("{mname}:{path}")) {
             let mut md = String::from("**Pointer parameters** (inferred, see [pointer lifetimes](spec:safety-checks/pointer-lifetimes)):\n\n");
@@ -511,7 +555,25 @@ impl Renderer<'_> {
         format!("{} <span class=\"name\">{}</span>{generics}{args}", self.code(mi, ret), escape(name))
     }
 
-    fn signature(&self, mi: usize, d: DeclId) -> String {
+    /// Formats the `@if(...)` / `@else` badge for a group of declarations (`None` if any is unguarded).
+    fn guard_badge(&self, decls: &[DeclId], short: bool) -> Option<String> {
+        let mut parts: Vec<String> = Vec::new();
+        for &d in decls {
+            let g = if short { self.set.short_guard_text(d) } else { self.set.guard_text(d) }?;
+            if !parts.contains(&g) {
+                parts.push(g);
+            }
+        }
+        if parts.is_empty() {
+            return None;
+        }
+        if parts.len() == 1 && parts[0] == "else" {
+            return Some("@else".to_string());
+        }
+        Some(format!("@if({})", parts.join(" || ")))
+    }
+
+    fn signature_inner(&self, mi: usize, d: DeclId, include_init: bool) -> String {
         let set = self.set;
         let decl = set.ast.decl(d);
         let mut out = String::new();
@@ -560,7 +622,7 @@ impl Renderer<'_> {
                     ty = format!("mut {ty}");
                 }
                 let _ = write!(out, "{} <span class=\"name\">{}</span>", self.code(mi, &ty), escape(&binding.name.name));
-                if let Some(e) = init {
+                if include_init && let Some(e) = init {
                     let _ = write!(out, " = {}", self.code(mi, &truncate(&collapse_ws(set.text(set.ast.expr(*e).span)), 72)));
                 }
             }

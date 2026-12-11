@@ -1,0 +1,248 @@
+/// Updating a command-line tool by replacing its own executable.
+///
+/// The new program is written next to the old one and renamed over it, so the tool is complete at every
+/// moment; the running process keeps the old code until it exits. (Windows does not allow replacing a
+/// running program, only renaming it: the old one is moved to `<exe>.old` and deleted at a later start.)
+///
+/// A tool installed by a package manager, or in a directory the user cannot write to, is left alone.
+///
+/// A complete tool needs two calls:
+///
+/// ```vex no_run
+/// import std.os;
+/// import std.mem.arena_allocator.ArenaAllocator;
+/// import update.apply.inplace;
+/// import update.client;
+///
+/// mut ArenaAllocator arena = ArenaAllocator { child: ctx.allocator };
+/// defer arena.destroy();
+/// mut client.Client c = client.create(client.Config { product: "tool", version: "1.0.0" }, ctx.allocator);
+/// inplace.Tool tool = inplace.Tool { name: "tool" };
+///
+/// string[] args = os.args();
+/// if (args.len > 1 && args[1] == "self-update") {
+///     os.exit(inplace.self_update(&mut c, &tool, false, &mut arena));
+/// }
+/// inplace.on_start(&mut c, &tool, &mut arena);   // at most once a day: "a new version is available"
+/// ```
+module update.apply.inplace;
+
+import std.cli;
+import std.core.*;
+import std.fmt;
+import std.fs;
+import std.mem.AllocError;
+import std.mem.Allocator;
+import std.os;
+import std.path;
+import std.time;
+import update;
+import update.Error;
+import update.client;
+import update.files;
+import update.policy;
+
+/// The program being updated.
+pub struct Tool {
+    /// Its name, used in messages.
+    pub string name;
+    /// Where the program is inside the release archive (`"bin/tool"`); empty means the archive has it at
+    /// the top, under the same file name as the installed one.
+    pub string binary;
+    /// The installed program; empty means the one running.
+    pub string exe;
+}
+
+/// The path of the installed program: `tool.exe`, or the running executable.
+pub Result<string, Error> executable(Tool* tool, mut Allocator alloc) {
+    if (tool.exe.len > 0) return ok(tool.exe);
+    string exe = os.current_exe(alloc) catch (e) return err(Error.Io { error: e });
+    return ok(exe);
+}
+
+/// Whether the program at `exe` may replace itself: `Error.Managed` if a package manager owns it
+/// (see `update.policy.package_manager`), `Error.NotWritable` if its directory is read-only.
+pub Status<Error> check_target(string exe, mut Allocator alloc) {
+    if (policy.package_manager(exe).is_some()) return Status.Err { error: Error.Managed };
+    string probe = files.concat(exe, ".probe", alloc) catch (e) return Status.Err { error: e };
+    mut fs.File f = fs.open(probe, fs.Mode.Write) catch return Status.Err { error: Error.NotWritable };
+    f.close();
+    _ = fs.remove(probe);
+    return Status.Ok;
+}
+
+/// Replaces the program at `exe` with the file `new_file`, keeping `exe`'s permissions and making it
+/// executable. On failure the old program is still in place.
+///
+/// ```vex
+/// import std.fs;
+/// import std.string;
+/// import std.testing;
+/// import update.apply.inplace;
+///
+/// import std.mem.arena_allocator.ArenaAllocator;
+///
+/// mut ArenaAllocator arena = ArenaAllocator { child: ctx.allocator };
+/// defer arena.destroy();
+/// mut testing.TempDir dir = testing.temp_dir(&mut arena, "inplace").unwrap();
+/// defer dir.cleanup();
+/// dir.write_file("tool", string.as_bytes("old")).unwrap();
+/// dir.write_file("download", string.as_bytes("new")).unwrap();
+/// string exe = dir.join(&mut arena, "tool").unwrap();
+/// inplace.install_file(dir.join(&mut arena, "download").unwrap(), exe, ctx.allocator).unwrap();
+/// string installed = fs.read_string(exe, &mut arena).unwrap();
+/// assert_eq(installed, "new");
+/// ```
+pub Status<Error> install_file(string new_file, string exe, mut Allocator alloc) {
+    try check_target(exe, alloc);
+    string next = files.concat(exe, ".new", alloc) catch (e) return Status.Err { error: e };
+    try files.copy_file(new_file, next, alloc);
+    u32 mode = fs.permissions(exe).unwrap_or(0x1ED);
+    fs.set_permissions(next, mode) catch (e) return Status.Err { error: Error.Io { error: e } };
+    fs.set_executable(next, true) catch (e) return Status.Err { error: Error.Io { error: e } };
+    Status<Error> done = move_over(next, exe, alloc);
+    if (done.is_err()) _ = fs.remove(next);
+    return done;
+}
+
+/// Renames `next` to `exe`, which may be running. Both must be in the same directory.
+pub Status<Error> move_over(string next, string exe, mut Allocator alloc) {
+    @if(target.os == "windows") {
+        string old = files.concat(exe, ".old", alloc) catch (e) return Status.Err { error: e };
+        _ = fs.remove(old);
+        fs.rename(exe, old) catch (e) return Status.Err { error: Error.Io { error: e } };
+        fs.rename(next, exe) catch (e) {
+            _ = fs.rename(old, exe);
+            return Status.Err { error: Error.Io { error: e } };
+        }
+    } @else {
+        fs.rename(next, exe) catch (e) return Status.Err { error: Error.Io { error: e } };
+    }
+    return Status.Ok;
+}
+
+/// Installs a staged release: takes the program out of it, replaces the installed one and deletes the
+/// staging directory.
+pub Status<Error> apply(Tool* tool, client.Staged* staged, mut Allocator alloc) {
+    string exe = executable(tool, alloc) catch (e) return Status.Err { error: e };
+    mut string inside = tool.binary;
+    if (inside.len == 0) inside = path.file_name(exe);
+    string new_file = files.join(staged.dir, inside, alloc) catch (e) return Status.Err { error: e };
+    if (!fs.is_file(new_file)) return Status.Err { error: Error.MissingFile };
+    try install_file(new_file, exe, alloc);
+    _ = files.remove_tree(staged.dir, alloc);
+    return Status.Ok;
+}
+
+/// Deletes the previous program that Windows could not delete while it ran. Does nothing elsewhere.
+pub void clean_up(string exe, mut Allocator alloc) {
+    @if(target.os == "windows") {
+        Result<string, Error> old = files.concat(exe, ".old", alloc);
+        if (old.is_ok()) _ = fs.remove(old.unwrap());
+    }
+}
+
+/// How to update a program that `manager` (a result of `update.policy.package_manager`) installed.
+pub string upgrade_hint(string manager, string name, mut Allocator alloc) {
+    mut string pattern = "your system's package manager";
+    if (manager == "homebrew") pattern = "`brew upgrade {}`";
+    if (manager == "nix") pattern = "`nix profile upgrade {}`";
+    if (manager == "snap") pattern = "`snap refresh {}`";
+    if (manager == "flatpak") pattern = "`flatpak update`";
+    if (manager == "scoop") pattern = "`scoop update {}`";
+    if (manager == "chocolatey") pattern = "`choco upgrade {}`";
+    if (manager == "windows-store") pattern = "the Microsoft Store";
+    return fmt.format(alloc, pattern, [fmt.s(name)]) catch return "your package manager";
+}
+
+/// Registers the `self-update` subcommand and its `--check` flag on a command-line parser. Call
+/// [self_update] when it is chosen, with `check_only` set by the flag.
+///
+/// ```vex
+/// import std.cli;
+/// import update.apply.inplace;
+///
+/// mut cli.Parser p = cli.create(ctx.allocator, "tool", "A tool");
+/// defer p.destroy();
+/// inplace.add_command(&mut p).unwrap();
+/// mut cli.Matches m = p.parse(["self-update", "--check"]).unwrap();
+/// defer m.destroy();
+/// assert_eq(m.subcommand().unwrap(), "self-update");
+/// assert(m.has("check"));
+/// ```
+pub Status<AllocError> add_command(mut cli.Parser* parser) {
+    try parser.subcommand("self-update", "Update this program to the newest release");
+    return parser.flag(0, "check", "With self-update: only say whether there is a new version");
+}
+
+/// The `self-update` command: checks, downloads and installs, printing what happens. Returns the exit
+/// code: 0 when the program is up to date afterwards (or, with `check_only`, when the check worked).
+///
+/// It runs in `Manual` mode as in any other, but not when updates are `Off`; for a package-manager
+/// install it says which command to use instead.
+pub int self_update(mut client.Client* c, Tool* tool, bool check_only, mut Allocator alloc) {
+    string exe = executable(tool, alloc) catch (e) return report(tool, e);
+    clean_up(exe, alloc);
+    Option<string> manager = policy.package_manager(exe);
+    if (manager.is_some() && !check_only) {
+        string hint = upgrade_hint(manager.unwrap(), tool.name, alloc);
+        fmt.eprintln("{} was installed by a package manager. Update it with {}.", [fmt.s(tool.name), fmt.s(hint)]);
+        return 1;
+    }
+    client.Check found = c.check(alloc) catch (e) return report(tool, e);
+    match (found) {
+        client.Check.UpToDate => {
+            fmt.println("{} {} is up to date.", [fmt.s(tool.name), fmt.s(c.config.version)]);
+            return 0;
+        }
+        client.Check.Available { release } => {
+            fmt.println("{} {} is available (installed: {}).",
+                [fmt.s(tool.name), fmt.s(release.version), fmt.s(c.config.version)]);
+            if (release.notes_url.len > 0) fmt.println("Release notes: {}", [fmt.s(release.notes_url)]);
+            if (check_only) return 0;
+            Status<Error> writable = check_target(exe, alloc);
+            if (writable.is_err()) return report(tool, writable.unwrap_err());
+            client.Staged staged = c.stage(&release, null, alloc) catch (e) return report(tool, e);
+            Status<Error> applied = apply(tool, &staged, alloc);
+            if (applied.is_err()) return report(tool, applied.unwrap_err());
+            fmt.println("Updated to {}.", [fmt.s(release.version)]);
+            return 0;
+        }
+    }
+}
+
+/// Call on every start. When the policy's interval has passed (daily by default), checks the feed: in
+/// `Notify` mode it prints a one-line notice to stderr, only if that is a terminal; in `Auto` mode it
+/// installs the update, which takes effect at the next start. Failures are silent, and the check gives
+/// up after a few seconds without an answer.
+pub void on_start(mut client.Client* c, Tool* tool, mut Allocator alloc) {
+    string exe = executable(tool, alloc) catch return;
+    clean_up(exe, alloc);
+    bool automatic = c.config.policy.mode == policy.Mode.Auto;
+    // A script's output is not the place for a notice, so don't even ask.
+    if (!automatic && !os.is_terminal(os.StdStream.Stderr)) return;
+    bool due = c.is_due(alloc) catch return;
+    if (!due) return;
+    if (c.config.http.connect_timeout.as_ns() <= 0) c.config.http.connect_timeout = time.from_secs(3);
+    if (c.config.http.timeout.as_ns() <= 0) c.config.http.timeout = time.from_secs(5);
+    client.Check found = c.check(alloc) catch return;
+    match (found) {
+        client.Check.UpToDate => {}
+        client.Check.Available { release } => {
+            if (automatic && check_target(exe, alloc).is_ok()) {
+                client.Staged staged = c.stage(&release, null, alloc) catch return;
+                if (apply(tool, &staged, alloc).is_ok() && os.is_terminal(os.StdStream.Stderr)) {
+                    fmt.eprintln("{} was updated to {}.", [fmt.s(tool.name), fmt.s(release.version)]);
+                }
+            } else if (os.is_terminal(os.StdStream.Stderr)) {
+                fmt.eprintln("{} {} is available. Run `{} self-update` to install it.",
+                    [fmt.s(tool.name), fmt.s(release.version), fmt.s(tool.name)]);
+            }
+        }
+    }
+}
+
+int report(Tool* tool, Error e) {
+    fmt.eprintln("{}: update failed: {}", [fmt.s(tool.name), fmt.s(update.describe(e))]);
+    return 1;
+}

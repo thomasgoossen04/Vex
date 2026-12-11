@@ -1,0 +1,386 @@
+/// Checks a release feed, downloads the new release and unpacks it into a staging directory.
+///
+/// A `Client` does no UI and starts no threads; every call blocks, so run it on a background thread in
+/// an interactive program (`std.thread` or a detached `spawn`), using one client from one thread at a
+/// time. To install what was staged, use `update.apply.inplace`, `update.apply.launcher` or
+/// `update.apply.handoff`.
+///
+/// Everything lives in the data directory: `update-state.json`, `downloads/` and `staging/<version>/`.
+///
+/// ```vex no_run
+/// import std.mem.arena_allocator.ArenaAllocator;
+/// import std.mem.heap_allocator.HeapAllocator;
+/// import signed;
+/// import update.client;
+///
+/// mut HeapAllocator heap = HeapAllocator {};
+/// mut ArenaAllocator arena = ArenaAllocator { child: &mut heap };
+/// defer arena.destroy();
+///
+/// signed.Keyring keys = signed.parse_keyring("{\"keys\":[]}", &mut arena).unwrap();
+/// mut client.Client c = client.create(client.Config {
+///     product: "tool",
+///     version: "1.0.0",
+///     feed_url: "https://example.com/{channel}.json",
+///     keys: keys,
+///     data_dir: "/home/me/.local/share/tool",
+/// }, &mut heap);
+///
+/// if (c.is_due(&mut arena).unwrap()) {
+///     match (c.check(&mut arena).unwrap()) {
+///         client.Check.Available { release } => {
+///             _ = c.stage(&release, null, &mut arena).unwrap();
+///         }
+///         client.Check.UpToDate => {}
+///     }
+/// }
+/// ```
+module update.client;
+
+import std.archive.ArchiveError;
+import std.archive.Limits;
+import std.archive.tar;
+import std.archive.zip;
+import std.compress;
+import std.core.*;
+import std.fs;
+import std.http;
+import std.http.client as http_client;
+import std.io;
+import std.mem.Allocator;
+import std.mem.arena_allocator.ArenaAllocator;
+import std.os;
+import std.string;
+import std.time;
+import signed;
+import update.Error;
+import update.files;
+import update.files.concat;
+import update.files.join;
+import update.manifest;
+import update.policy;
+import update.state;
+import update.verify;
+import update.version as semver;
+
+/// The largest manifest accepted.
+pub usize MAX_MANIFEST_BYTES = 1048576;
+
+/// What a `Client` needs to know. Strings and the keyring must outlive the client.
+pub struct Config {
+    /// Must equal the manifest's `product`.
+    pub string product;
+    /// The installed version.
+    pub string version;
+    /// URL of the signed manifest; `{channel}` is replaced by the policy's channel.
+    pub string feed_url;
+    /// The vendor's public keys.
+    pub signed.Keyring keys;
+    /// A directory of this installation that the user can write to; created when missing.
+    pub string data_dir;
+    /// See `update.policy.resolve`. The zero value is `Notify` on channel `stable`.
+    pub policy.Policy policy;
+    /// Settings of the HTTP client (timeouts, trust roots).
+    pub http_client.Options http;
+    /// Target to download for; empty means the one this program was built for.
+    pub string os;
+    pub string arch;
+}
+
+/// A release that can be installed.
+pub struct Release {
+    pub string version;
+    /// Page describing the release, possibly empty.
+    pub string notes_url;
+    /// The installed version is below the vendor's minimum or has been revoked: urge the user.
+    pub bool critical;
+    /// The download for this system.
+    pub manifest.Asset asset;
+}
+
+/// The answer of `check`.
+pub enum Check {
+    /// Nothing to install: no newer release, or it is not for this installation (yet).
+    UpToDate,
+    Available { Release release },
+}
+
+/// A release unpacked on disk.
+pub struct Staged {
+    pub string version;
+    /// Directory holding the archive's contents.
+    pub string dir;
+}
+
+/// The updater of one installation.
+pub struct Client {
+    /// The settings the client was created with.
+    pub Config config;
+    mut Allocator alloc;
+}
+
+/// Creates a client. `alloc` holds large temporary buffers (the connection, the archive while it is
+/// unpacked), freed before each call returns. The allocator passed to a call receives its results and
+/// some working memory, so pass an arena.
+pub Client create(Config config, mut Allocator alloc) {
+    return Client { config: config, alloc: alloc };
+}
+
+/// Whether the policy says an automatic check should run now.
+pub Result<bool, Error> is_due(mut Client* self, mut Allocator alloc) {
+    state.State s = try state.load(self.config.data_dir, alloc);
+    return ok(self.config.policy.is_due(s.last_check, now()));
+}
+
+/// Fetches the manifest, verifies it (see `update.verify.feed`) and says whether there is something to
+/// install. Runs whatever the interval; it fails with `Error.Disabled` only in `Off` mode.
+///
+/// A newer release is not offered when the policy pins another version, when it is revoked or failed to
+/// start here before, or when the staged rollout has not reached this installation yet (a critical
+/// update ignores the rollout). The result lives in `alloc`.
+pub Result<Check, Error> check(mut Client* self, mut Allocator alloc) {
+    Config* cfg = &self.config;
+    if (cfg.policy.mode == policy.Mode.Off) return err(Error.Disabled);
+    string channel = cfg.policy.channel_name();
+
+    // Recorded before fetching, so an unreachable server is not asked again on every start.
+    mut Record rec = Record { now: now() };
+    state.State before = try state.change(cfg.data_dir, &mut rec, record_attempt, alloc);
+
+    string url = try replace_channel(cfg.feed_url, channel, alloc);
+    string text = try self.fetch(url, alloc);
+    verify.Expect expect = verify.Expect {
+        product: cfg.product,
+        channel: channel,
+        installed: cfg.version,
+        highest_seen: before.highest_seen(channel),
+        now: rec.now,
+    };
+    manifest.Manifest m = try verify.feed(text, &cfg.keys, &expect, alloc);
+
+    rec.channel = channel;
+    rec.offered = m.version;
+    state.State s = try state.change(cfg.data_dir, &mut rec, record_offer, alloc);
+
+    if (!semver.is_newer(m.version, cfg.version)) return ok(Check.UpToDate);
+    if (cfg.policy.pin.len > 0 && cfg.policy.pin != m.version) return ok(Check.UpToDate);
+    if (m.is_revoked(m.version) || s.is_blocked(m.version)) return ok(Check.UpToDate);
+    bool critical = semver.is_newer(m.min_supported, cfg.version) || m.is_revoked(cfg.version);
+    if (!critical && policy.rollout_bucket(s.install_id, m.version) >= m.rollout_percent()) return ok(Check.UpToDate);
+
+    mut string target_os = cfg.os;
+    if (target_os.len == 0) target_os = os.OS;
+    mut string target_arch = cfg.arch;
+    if (target_arch.len == 0) target_arch = os.ARCH;
+    manifest.Asset asset = m.find_asset(target_os, target_arch) catch return err(Error.NoAsset);
+    Release r = Release { version: m.version, notes_url: m.notes_url, critical: critical, asset: asset };
+    return ok(Check.Available { release: r });
+}
+
+/// Downloads the release's archive and returns its path, after checking its size and SHA-256. An
+/// interrupted download is continued by the next call, and a finished one is not fetched again.
+///
+/// `progress` is called as data arrives; returning `false` cancels (`Error.Fetch`).
+pub Result<string, Error> download(
+    mut Client* self,
+    Release* release,
+    mut http_client.Progress? progress,
+    mut Allocator alloc
+) {
+    mut fs.File lock = try self.lock_downloads(alloc);
+    defer lock.close();
+    return self.download_locked(release, progress, alloc);
+}
+
+/// Downloads the release if needed, checks it once more and unpacks it into
+/// `<data_dir>/staging/<version>`, which replaces any earlier attempt. The staged version is recorded in
+/// the state. Archive entries that would land outside the directory, and links, are refused.
+pub Result<Staged, Error> stage(
+    mut Client* self,
+    Release* release,
+    mut http_client.Progress? progress,
+    mut Allocator alloc
+) {
+    mut fs.File lock = try self.lock_downloads(alloc);
+    defer lock.close();
+    string file = try self.download_locked(release, progress, alloc);
+
+    string root = try join(self.config.data_dir, "staging", alloc);
+    string dir = try join(root, release.version, alloc);
+    string partial = try concat(dir, ".partial", alloc);
+    try files.remove_tree(partial, alloc);
+    fs.make_dir_all(root) catch (e) return err(Error.Io { error: e });
+    self.unpack(file, &release.asset, partial) catch (e) {
+        _ = files.remove_tree(partial, alloc);
+        // A download that fails its checks is not worth keeping.
+        _ = fs.remove(file);
+        return err(e);
+    }
+    try files.remove_tree(dir, alloc);
+    fs.rename(partial, dir) catch (e) return err(Error.Io { error: e });
+
+    mut Record rec = Record { offered: release.version, dir: dir };
+    _ = try state.change(self.config.data_dir, &mut rec, record_staged, alloc);
+    _ = fs.remove(file);
+    return ok(Staged { version: release.version, dir: dir });
+}
+
+/// The release that is staged and newer than the installed version, if any: after a restart, a program
+/// can apply it without checking the feed again.
+pub Result<Option<Staged>, Error> staged(mut Client* self, mut Allocator alloc) {
+    state.State s = try state.load(self.config.data_dir, alloc);
+    if (!semver.is_newer(s.staged_version, self.config.version) || !fs.is_dir(s.staged_dir)) return ok(none<Staged>());
+    return ok(some(Staged { version: s.staged_version, dir: s.staged_dir }));
+}
+
+/// Records that `version` does not work: it is not offered or kept staged again.
+pub Status<Error> mark_failed(mut Client* self, string version) {
+    mut ArenaAllocator tmp = ArenaAllocator { child: self.alloc };
+    defer tmp.destroy();
+    mut Record rec = Record { offered: version };
+    _ = state.change(self.config.data_dir, &mut rec, record_failed, &mut tmp) catch (e) return Status.Err { error: e };
+    return Status.Ok;
+}
+
+// ----- state edits -----
+
+/// The argument of the `state.change` callbacks.
+struct Record {
+    i64 now;
+    string channel;
+    string offered;
+    string dir;
+}
+
+Status<Error> record_attempt(mut state.State* s, mut void* arg, mut Allocator alloc) {
+    Record* rec = arg as Record*;
+    s.last_check = rec.now;
+    return s.ensure_install_id(alloc);
+}
+
+Status<Error> record_offer(mut state.State* s, mut void* arg, mut Allocator alloc) {
+    Record* rec = arg as Record*;
+    try s.ensure_install_id(alloc);
+    return s.record_seen(rec.channel, rec.offered, alloc);
+}
+
+Status<Error> record_staged(mut state.State* s, mut void* arg, mut Allocator alloc) {
+    Record* rec = arg as Record*;
+    s.staged_version = rec.offered;
+    s.staged_dir = rec.dir;
+    return Status.Ok;
+}
+
+Status<Error> record_failed(mut state.State* s, mut void* arg, mut Allocator alloc) {
+    Record* rec = arg as Record*;
+    return s.block(rec.offered, alloc);
+}
+
+// ----- network and files -----
+
+Result<string, Error> fetch(mut Client* self, string url, mut Allocator alloc) {
+    mut http_client.Options opts = self.config.http;
+    if (opts.limits.max_body_bytes == 0) {
+        opts.limits = http.default_limits();
+        opts.limits.max_body_bytes = MAX_MANIFEST_BYTES;
+    }
+    mut http_client.Client c = http_client.create(self.alloc, opts);
+    defer c.destroy();
+    mut http_client.Response r = c.get(url) catch (e) return err(Error.Fetch { error: e });
+    defer r.destroy();
+    u16 code = r.status().code;
+    if (code != 200) return err(Error.Fetch { error: http_client.ClientError.HttpStatus { code: code } });
+    return concat(r.text(), "", alloc);
+}
+
+Result<fs.File, Error> lock_downloads(Client* self, mut Allocator alloc) {
+    fs.make_dir_all(self.config.data_dir) catch (e) return err(Error.Io { error: e });
+    string lock_path = try join(self.config.data_dir, "download.lock", alloc);
+    mut fs.File f = fs.open(lock_path, fs.Mode.Append) catch (e) return err(Error.Io { error: e });
+    bool got = f.try_lock_exclusive() catch (e) {
+        f.close();
+        return err(Error.Io { error: e });
+    }
+    if (!got) {
+        f.close();
+        return err(Error.Busy);
+    }
+    return ok(f);
+}
+
+Result<string, Error> download_locked(
+    mut Client* self,
+    Release* release,
+    mut http_client.Progress? progress,
+    mut Allocator alloc
+) {
+    // The version becomes part of file names, so it must be exactly a version.
+    if (semver.parse(release.version).is_none() || release.asset.sha256.len != 64) return err(Error.BadManifest);
+    string dir = try join(self.config.data_dir, "downloads", alloc);
+    fs.make_dir_all(dir) catch (e) return err(Error.Io { error: e });
+    // The hash is part of the name: a partial download of a rebuilt release is never continued.
+    string short_hash = string.slice(release.asset.sha256, 0, 16);
+    string stem = try concat(release.version, "-", alloc);
+    string tagged = try concat(stem, short_hash, alloc);
+    string named = try concat(tagged, ".", alloc);
+    string name = try concat(named, release.asset.format, alloc);
+    string file = try join(dir, name, alloc);
+    string part = try concat(file, ".part", alloc);
+
+    if (verify.file(file, &release.asset).is_ok()) return ok(file);
+
+    mut http_client.Client c = http_client.create(self.alloc, self.config.http);
+    defer c.destroy();
+    http_client.DownloadOptions opts = http_client.DownloadOptions {
+        resume: true,
+        max_bytes: release.asset.size,
+        progress: progress,
+    };
+    while (true) {
+        http_client.Download d = c.download(release.asset.url, part, &opts) catch (e) {
+            // More data than announced can never become right by resuming.
+            if (http_client.error_name(e) == "BodyTooLarge") {
+                _ = fs.remove(part);
+                return err(Error.SizeMismatch);
+            }
+            return err(Error.Fetch { error: e });
+        }
+        Status<Error> checked = verify.file(part, &release.asset);
+        if (checked.is_ok()) break;
+        Error why = checked.unwrap_err();
+        // Short: keep it, the next call continues it.
+        if (d.size < release.asset.size) return err(why);
+        _ = fs.remove(part);
+        // A continued file may be wrong because of what was already there: fetch it whole once.
+        if (!d.resumed) return err(why);
+    }
+    fs.rename(part, file) catch (e) return err(Error.Io { error: e });
+    return ok(file);
+}
+
+/// Reads the archive into memory, checks those bytes, and unpacks them into `dest`.
+Status<Error> unpack(Client* self, string file, manifest.Asset* asset, string dest) {
+    mut ArenaAllocator tmp = ArenaAllocator { child: self.alloc };
+    defer tmp.destroy();
+    u8[] bytes = fs.read_all(file, &mut tmp) catch (e) return Status.Err { error: Error.Io { error: e } };
+    // Checked again on the very bytes that are unpacked: the file may have changed since the download.
+    try verify.data(bytes, asset);
+    if (asset.format == "zip") {
+        _ = zip.extract(&mut tmp, bytes, dest, Limits {}) catch (e) return Status.Err { error: Error.Archive { error: e } };
+    } else {
+        u8[] plain = compress.gzip_decompress(&mut tmp, bytes) catch return Status.Err { error: Error.Archive { error: ArchiveError.Corrupt } };
+        mut io.BufferReader src = io.BufferReader { data: plain };
+        _ = tar.extract(&mut tmp, &mut src, dest, Limits {}) catch (e) return Status.Err { error: Error.Archive { error: e } };
+    }
+    return Status.Ok;
+}
+
+i64 now() {
+    return time.unix_time().as_secs();
+}
+
+Result<string, Error> replace_channel(string url, string channel, mut Allocator alloc) {
+    usize at = string.find(url, "{channel}") catch return ok(url);
+    string head = try concat(string.slice(url, 0, at), channel, alloc);
+    return concat(head, string.slice(url, at + 9, url.len), alloc);
+}

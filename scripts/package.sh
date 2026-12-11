@@ -62,6 +62,15 @@ stage_share() {
         if [ -f "$pkg/vmm.toml" ]; then cp "$pkg/vmm.toml" "$share/pkgs/$name/vmm.toml"; fi
         cp -R "$pkg/src" "$share/pkgs/$name/src"
         if [ -d "$pkg/emitters" ]; then cp -R "$pkg/emitters" "$share/pkgs/$name/emitters"; fi
+        # Programs that come with a package (the update launcher and release tool), as sources.
+        for tool in "$pkg"/tools/*/; do
+            [ -f "$tool/vmm.toml" ] || continue
+            local dest
+            dest="$share/pkgs/$name/tools/$(basename "$tool")"
+            mkdir -p "$dest"
+            cp "$tool/vmm.toml" "$dest/vmm.toml"
+            cp -R "$tool/src" "$dest/src"
+        done
     done
 }
 

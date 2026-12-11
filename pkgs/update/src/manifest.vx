@@ -1,0 +1,120 @@
+/// The update manifest: what the vendor signs to publish a release on a channel.
+///
+/// ```json
+/// {
+///   "kind": "vex.update",
+///   "product": "editor",
+///   "channel": "stable",
+///   "version": "1.5.0",
+///   "not_after": 1800000000,
+///   "min_supported": "1.2.0",
+///   "rollout": 25,
+///   "notes_url": "https://example.com/notes/1.5.0",
+///   "revoked": ["1.4.1"],
+///   "assets": [
+///     {"os": "linux", "arch": "x86_64", "url": "https://example.com/editor-1.5.0-linux.tar.gz",
+///      "sha256": "<64 hex digits>", "size": 1234567, "format": "tar.gz"}
+///   ]
+/// }
+/// ```
+///
+/// `os` and `arch` are the values of `std.os.OS` and `std.os.ARCH`; `format` is `"tar.gz"` or `"zip"`.
+/// `rollout` (percent of installations offered the release), `min_supported`, `notes_url` and
+/// `revoked` are optional. To publish, sign the JSON with `signed.sign` and serve the envelope.
+module update.manifest;
+
+import std.core.*;
+import std.encoding.hex;
+import std.json;
+import std.mem.Allocator;
+import std.string.builder;
+import update.Error;
+import update.version as semver;
+
+/// The `kind` of an update manifest.
+pub string KIND = "vex.update";
+
+/// The download for one target.
+pub struct Asset {
+    pub string os;
+    pub string arch;
+    /// Absolute `https` (or `http`) URL of the archive.
+    pub string url;
+    /// SHA-256 of the archive, 64 hex digits.
+    pub string sha256;
+    /// Size of the archive in bytes.
+    pub u64 size;
+    /// `"tar.gz"` or `"zip"`.
+    pub string format;
+}
+
+/// A release on a channel. Obtain one with `verify.feed`; do not trust one parsed any other way.
+pub struct Manifest {
+    /// Always [KIND].
+    pub string kind;
+    pub string product;
+    pub string channel;
+    /// The newest release on the channel, a semantic version.
+    pub string version;
+    /// Unix seconds after which this manifest is refused. Re-sign it before then, even without a new
+    /// release.
+    pub i64 not_after;
+    /// Installations older than this get the update as critical. Empty: none.
+    pub string min_supported;
+    /// Percent of installations offered this release; missing means all of them.
+    pub Option<u32> rollout;
+    /// Page describing the release.
+    pub string notes_url;
+    /// Releases that must not be installed. An installation running one gets the update as critical.
+    pub string[] revoked;
+    pub Asset[] assets;
+}
+
+/// Checks that `self` is well formed: kind, product and channel, parseable versions, an expiry, a
+/// rollout of at most 100, and for every asset a URL, a 64-digit hash, a size and a known format.
+pub Status<Error> check(Manifest* self) {
+    Status<Error> bad = Status.Err { error: Error.BadManifest };
+    if (self.kind != KIND || self.product.len == 0 || self.channel.len == 0) return bad;
+    if (semver.parse(self.version).is_none() || self.not_after <= 0) return bad;
+    if (self.min_supported.len > 0 && semver.parse(self.min_supported).is_none()) return bad;
+    if (self.rollout_percent() > 100) return bad;
+    for (a in self.assets) {
+        if (a.os.len == 0 || a.arch.len == 0 || a.url.len == 0 || a.size == 0) return bad;
+        if (a.format != "tar.gz" && a.format != "zip") return bad;
+        if (a.sha256.len != 64) return bad;
+        for (c in a.sha256) {
+            if (hex.digit_value(c) == 255) return bad;
+        }
+    }
+    return Status.Ok;
+}
+
+/// The asset for `os` and `arch`.
+pub Option<Asset> find_asset(Manifest* self, string os, string arch) {
+    for (a in self.assets) {
+        if (a.os == os && a.arch == arch) return some(a);
+    }
+    return none();
+}
+
+/// Whether `v` is listed in `revoked`.
+pub bool is_revoked(Manifest* self, string v) {
+    for (r in self.revoked) {
+        if (r == v) return true;
+    }
+    return false;
+}
+
+/// The rollout percentage, 100 when the manifest names none.
+pub u32 rollout_percent(Manifest* self) {
+    return self.rollout.unwrap_or(100);
+}
+
+/// Writes `self` as the JSON to sign. For release tools.
+pub Result<string, Error> to_json(Manifest* self, mut Allocator alloc) {
+    mut builder.StringBuilder out = builder.create(alloc);
+    mut json.Writer w = json.writer(&mut out, 0);
+    w.encode(self);
+    w.status() catch return err(Error.OutOfMemory);
+    return ok(out.finish());
+}

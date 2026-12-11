@@ -1,0 +1,4 @@
+[package]
+name = "handoff_server"
+version = "0.1.0"
+vex_packages = ["update"]

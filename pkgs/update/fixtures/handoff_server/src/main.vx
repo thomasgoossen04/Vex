@@ -1,0 +1,87 @@
+/// A server for testing `update.apply.handoff` (driven by `handoff_replaces_a_running_server` in the
+/// compiler's tests). It prints its port, then answers one request per connection:
+///
+/// - `version`: the version it was built with;
+/// - `upgrade <dir>`: hands over to the program `<dir>/staged/server`, answering `ok` or the error;
+/// - `quit`: exits.
+///
+/// A build whose version is `broken` exits before it reports ready.
+module main;
+
+import std.core.*;
+import std.fmt;
+import std.io;
+import std.mem.arena_allocator.ArenaAllocator;
+import std.net;
+import std.string;
+import std.time;
+import update;
+import update.apply.handoff;
+import update.client;
+import update.files;
+
+string VERSION = @embed("version.txt");
+
+int main() {
+    Option<net.TcpListener> inherited = handoff.inherited() catch return 3;
+    string version = string.trim(VERSION);
+    if (version == "broken") return 4;
+    bool first = inherited.is_none();
+    mut net.TcpListener listener = inherited ?? net.listen(net.socket_addr(net.localhost_v4(), 0)).unwrap();
+    handoff.ready().unwrap();
+    if (first) {
+        fmt.println("{}", [fmt.u(listener.local_addr().unwrap().port as u64)]);
+        _ = io.flush_stdout();
+    }
+
+    // Never outlive a failed test by much.
+    listener.set_nonblocking(true).unwrap();
+    time.Instant began = time.now();
+    while (began.elapsed().as_secs() < 120) {
+        Result<net.TcpStream, io.IoError> accepted = listener.accept();
+        if (accepted.is_err()) {
+            time.sleep(time.from_ms(5));
+            continue;
+        }
+        mut net.TcpStream conn = accepted.unwrap();
+        defer conn.close();
+        _ = conn.set_nonblocking(false);
+        mut u8[1024] buf = [];
+        usize n = conn.read(&mut buf) catch continue;
+        string request = string.trim(string.from_bytes(buf[0..n]));
+        if (request == "version") {
+            _ = io.write_str(&mut conn, version);
+        } else if (request == "quit") {
+            return 0;
+        } else if (string.starts_with(request, "upgrade ")) {
+            if (upgrade(string.slice(request, 8, request.len), &listener, &mut conn)) {
+                listener.close();
+                return 0;
+            }
+        }
+    }
+    return 5;
+}
+
+/// Replies on `conn` and returns whether the new version has taken over.
+bool upgrade(string dir, net.TcpListener* listener, mut net.TcpStream* conn) {
+    mut ArenaAllocator arena = ArenaAllocator { child: ctx.allocator };
+    defer arena.destroy();
+    mut client.Client c = client.create(client.Config {
+        product: "server",
+        version: "1.0.0",
+        data_dir: files.join(dir, "data", &mut arena).unwrap(),
+    }, ctx.allocator);
+    client.Staged staged = client.Staged {
+        version: "2.0.0",
+        dir: files.join(dir, "staged", &mut arena).unwrap(),
+    };
+    handoff.Options options = handoff.Options { binary: "server", ready_timeout: time.from_secs(20) };
+    Status<update.Error> done = handoff.upgrade(&mut c, &staged, listener, &options, &mut arena);
+    if (done.is_err()) {
+        _ = io.write_str(conn, update.error_name(done.unwrap_err()));
+        return false;
+    }
+    _ = io.write_str(conn, "ok");
+    return true;
+}

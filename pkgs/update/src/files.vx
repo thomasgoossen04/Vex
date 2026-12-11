@@ -1,0 +1,99 @@
+/// File operations shared by the update modules.
+///
+/// ```vex
+/// import std.fs;
+/// import std.string;
+/// import std.testing;
+/// import update.files;
+///
+/// import std.mem.arena_allocator.ArenaAllocator;
+///
+/// mut ArenaAllocator arena = ArenaAllocator { child: ctx.allocator };
+/// defer arena.destroy();
+/// mut testing.TempDir dir = testing.temp_dir(&mut arena, "files").unwrap();
+/// defer dir.cleanup();
+/// dir.write_file("a", string.as_bytes("x")).unwrap();
+/// string from = files.join(dir.path(), "a", &mut arena).unwrap();
+/// string to = files.join(dir.path(), "b", &mut arena).unwrap();
+/// files.copy_file(from, to, ctx.allocator).unwrap();
+/// assert(fs.is_file(to));
+/// ```
+module update.files;
+
+import std.core.*;
+import std.fs;
+import std.io.IoError;
+import std.mem.Allocator;
+import std.mem.arena_allocator.ArenaAllocator;
+import std.path;
+import std.string.builder;
+import update.Error;
+
+/// `a` followed by `b`, allocated from `alloc`.
+pub Result<string, Error> concat(string a, string b, mut Allocator alloc) {
+    mut builder.StringBuilder sb = builder.create(alloc);
+    sb.append(a) catch return err(Error.OutOfMemory);
+    sb.append(b) catch return err(Error.OutOfMemory);
+    return ok(sb.finish());
+}
+
+/// The path `name` inside `dir`.
+pub Result<string, Error> join(string dir, string name, mut Allocator alloc) {
+    mut builder.StringBuilder sb = builder.create(alloc);
+    _ = path.join(&mut sb, dir, name) catch return err(Error.OutOfMemory);
+    return ok(sb.finish());
+}
+
+/// Deletes a file or a directory with its contents; a missing path is fine. Links are removed, never
+/// followed.
+pub Status<Error> remove_tree(string target, mut Allocator alloc) {
+    // Succeeds for files, links and empty directories.
+    if (fs.remove(target).is_ok() || fs.remove_dir(target).is_ok()) return Status.Ok;
+    var listed = fs.list_dir(target, alloc);
+    if (listed.is_err()) {
+        IoError e = listed.unwrap_err();
+        if (e == IoError.NotFound) return Status.Ok;
+        return Status.Err { error: Error.Io { error: e } };
+    }
+    mut var entries = listed.unwrap();
+    for (entry in entries.items()) {
+        string child = join(target, entry.name, alloc) catch (e) return Status.Err { error: e };
+        try remove_tree(child, alloc);
+    }
+    fs.remove_dir(target) catch (e) return Status.Err { error: Error.Io { error: e } };
+    return Status.Ok;
+}
+
+/// Copies a file with its permission bits, replacing `to`. `alloc` holds the contents meanwhile.
+pub Status<Error> copy_file(string from, string to, mut Allocator alloc) {
+    mut ArenaAllocator tmp = ArenaAllocator { child: alloc };
+    defer tmp.destroy();
+    u8[] bytes = fs.read_all(from, &mut tmp) catch (e) return Status.Err { error: Error.Io { error: e } };
+    fs.write_file(to, bytes) catch (e) return Status.Err { error: Error.Io { error: e } };
+    u32 mode = fs.permissions(from) catch (e) return Status.Err { error: Error.Io { error: e } };
+    fs.set_permissions(to, mode) catch (e) return Status.Err { error: Error.Io { error: e } };
+    return Status.Ok;
+}
+
+/// Copies the directory `from` and everything in it to `to`.
+pub Status<Error> copy_tree(string from, string to, mut Allocator alloc) {
+    fs.make_dir_all(to) catch (e) return Status.Err { error: Error.Io { error: e } };
+    mut var entries = fs.list_dir(from, alloc) catch (e) return Status.Err { error: Error.Io { error: e } };
+    for (entry in entries.items()) {
+        string source = join(from, entry.name, alloc) catch (e) return Status.Err { error: e };
+        string dest = join(to, entry.name, alloc) catch (e) return Status.Err { error: e };
+        if (fs.is_dir(source)) {
+            try copy_tree(source, dest, alloc);
+        } else {
+            try copy_file(source, dest, alloc);
+        }
+    }
+    return Status.Ok;
+}
+
+/// Moves a directory, copying it when `to` is on another volume.
+pub Status<Error> move_tree(string from, string to, mut Allocator alloc) {
+    if (fs.rename(from, to).is_ok()) return Status.Ok;
+    try copy_tree(from, to, alloc);
+    return remove_tree(from, alloc);
+}

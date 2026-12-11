@@ -1,0 +1,102 @@
+/// `vxlauncher`: installs a program side by side with its versions, starts the current one, and goes
+/// back to the previous one when a new version does not come up (see `update.apply.launcher`).
+///
+/// Build it, rename it to the program's name, and ship it with the first release:
+///
+/// ```text
+/// editor --launcher-install --root DIR --from PAYLOAD --version 1.0.0 --product editor --exe bin/editor
+///        [--data-dir DIR] [--keep N]
+/// DIR/editor [arguments for the program...]
+/// DIR/editor --launcher-uninstall
+/// ```
+///
+/// `--launcher-install` copies the payload and this launcher (as `DIR/<product>`) into `DIR`. Started
+/// from there, every argument is passed on to the program.
+module main;
+
+import std.cli;
+import std.core.*;
+import std.fmt;
+import std.fs;
+import std.io;
+import std.mem.arena_allocator.ArenaAllocator;
+import std.os;
+import std.path;
+import update;
+import update.Error;
+import update.apply.launcher;
+import update.files;
+
+int main() {
+    mut ArenaAllocator arena = ArenaAllocator { child: ctx.allocator };
+    defer arena.destroy();
+    string[] args = os.args();
+    string[] rest = args[min(args.len, 1 as usize)..args.len];
+    if (rest.len > 0 && rest[0] == "--launcher-install") {
+        return install(rest[1..rest.len], &mut arena);
+    }
+    string exe = os.current_exe(&mut arena) catch return fail("cannot find my own path");
+    string root = path.parent(exe) ?? ".";
+    if (rest.len > 0 && rest[0] == "--launcher-uninstall") {
+        Status<Error> done = launcher.uninstall(root, &mut arena);
+        if (done.is_err()) return fail(update.describe(done.unwrap_err()));
+        return 0;
+    }
+    int code = launcher.run(root, rest, &mut arena) catch (e) return fail(update.describe(e));
+    return code;
+}
+
+int install(string[] args, mut ArenaAllocator* arena) {
+    mut cli.Parser p = cli.create(arena, "vxlauncher --launcher-install", "Install a program for this user");
+    defer p.destroy();
+    p.option(0, "root", "DIR", "", "Where to install").unwrap();
+    p.option(0, "from", "DIR", "", "Directory holding the program's files").unwrap();
+    p.option(0, "version", "VERSION", "", "Version of those files").unwrap();
+    p.option(0, "product", "NAME", "", "Program name; the launcher is installed under it").unwrap();
+    p.option(0, "exe", "PATH", "", "The program inside --from, such as bin/editor").unwrap();
+    p.option(0, "data-dir", "DIR", "", "The updater's data directory").unwrap();
+    p.option(0, "keep", "N", "1", "Older versions to keep").unwrap();
+    mut cli.Matches m = p.parse(args) catch return fail("bad arguments (try --launcher-install --help)");
+    defer m.destroy();
+    if (m.help_requested()) {
+        mut io.CFile out = io.stdout();
+        _ = p.write_help(&mut out);
+        return 0;
+    }
+    string[5] required = ["root", "from", "version", "product", "exe"];
+    for (name in required) {
+        string value = m.get(name) ?? "";
+        if (value.len == 0) {
+            fmt.eprintln("vxlauncher: --{} is required", [fmt.s(name)]);
+            return 2;
+        }
+    }
+    string root = m.get("root") ?? "";
+    string product = m.get("product") ?? "";
+    Option<u64> keep = m.get_u64("keep") catch return fail("--keep takes a number");
+    launcher.Install settings = launcher.Install {
+        product: product,
+        exe: m.get("exe") ?? "",
+        data_dir: m.get("data-dir") ?? "",
+        keep: keep.unwrap_or(1) as u32,
+    };
+    Status<Error> done = launcher.install(root, settings, m.get("version") ?? "", m.get("from") ?? "", arena);
+    if (done.is_err()) return fail(update.describe(done.unwrap_err()));
+
+    string self_path = os.current_exe(arena) catch return fail("cannot find my own path");
+    mut string name = product;
+    @if(target.os == "windows") {
+        name = files.concat(product, ".exe", arena) catch return fail("out of memory");
+    }
+    string installed = files.join(root, name, arena) catch return fail("out of memory");
+    Status<Error> copied = files.copy_file(self_path, installed, arena);
+    if (copied.is_err()) return fail(update.describe(copied.unwrap_err()));
+    fs.set_executable(installed, true) catch return fail("cannot make the launcher executable");
+    fmt.println("Installed {} in {}", [fmt.s(product), fmt.s(root)]);
+    return 0;
+}
+
+int fail(string why) {
+    fmt.eprintln("vxlauncher: {}", [fmt.s(why)]);
+    return 1;
+}
