@@ -53,6 +53,7 @@ stage_share() {
         std/vmm.toml > "$share/std/vmm.toml"
     cp -R std/src "$share/std/src"
     cp -R std/emitters "$share/std/emitters"
+    if [ -d std/third_party ]; then cp -R std/third_party "$share/std/third_party"; fi
     for pkg in pkgs/*; do
         [ -f "$pkg/src/lib.vx" ] || continue
         local name
@@ -62,6 +63,7 @@ stage_share() {
         if [ -f "$pkg/vmm.toml" ]; then cp "$pkg/vmm.toml" "$share/pkgs/$name/vmm.toml"; fi
         cp -R "$pkg/src" "$share/pkgs/$name/src"
         if [ -d "$pkg/emitters" ]; then cp -R "$pkg/emitters" "$share/pkgs/$name/emitters"; fi
+        if [ -d "$pkg/emitter" ]; then cp -R "$pkg/emitter" "$share/pkgs/$name/emitter"; fi
         # Programs that come with a package (the update launcher and release tool), as sources.
         for tool in "$pkg"/tools/*/; do
             [ -f "$tool/vmm.toml" ] || continue

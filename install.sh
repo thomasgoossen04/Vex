@@ -150,6 +150,9 @@ EOF
     if [ -d "$script_dir/std/emitters" ]; then
         cp -R "$script_dir/std/emitters" "$std_dir.new/emitters"
     fi
+    if [ -d "$script_dir/std/third_party" ]; then
+        cp -R "$script_dir/std/third_party" "$std_dir.new/third_party"
+    fi
     rm -rf "$std_dir"
     mv "$std_dir.new" "$std_dir"
     echo "installed $std_dir"
@@ -164,6 +167,14 @@ EOF
             [ -f "$pkg/vmm.toml" ] && cp "$pkg/vmm.toml" "$pkgs_dir.new/$pname/vmm.toml"
             cp -R "$pkg/src" "$pkgs_dir.new/$pname/src"
             [ -d "$pkg/emitters" ] && cp -R "$pkg/emitters" "$pkgs_dir.new/$pname/emitters"
+            [ -d "$pkg/emitter" ] && cp -R "$pkg/emitter" "$pkgs_dir.new/$pname/emitter"
+            for tool in "$pkg"/tools/*/; do
+                [ -f "$tool/vmm.toml" ] || continue
+                tname="$(basename "$tool")"
+                install -d "$pkgs_dir.new/$pname/tools/$tname"
+                cp "$tool/vmm.toml" "$pkgs_dir.new/$pname/tools/$tname/vmm.toml"
+                cp -R "$tool/src" "$pkgs_dir.new/$pname/tools/$tname/src"
+            done
         done
         rm -rf "$pkgs_dir"
         mv "$pkgs_dir.new" "$pkgs_dir"
@@ -237,6 +248,9 @@ if [ "$mode" = "local" ]; then
     if [ -d "$script_dir/std/emitters" ]; then
         cp -R "$script_dir/std/emitters" "$tc_dir.new/share/vex/std/emitters"
     fi
+    if [ -d "$script_dir/std/third_party" ]; then
+        cp -R "$script_dir/std/third_party" "$tc_dir.new/share/vex/std/third_party"
+    fi
     if [ -d "$script_dir/pkgs" ]; then
         install -d "$tc_dir.new/share/vex/pkgs"
         for pkg in "$script_dir"/pkgs/*; do
@@ -246,6 +260,14 @@ if [ "$mode" = "local" ]; then
             [ -f "$pkg/vmm.toml" ] && cp "$pkg/vmm.toml" "$tc_dir.new/share/vex/pkgs/$pname/vmm.toml"
             cp -R "$pkg/src" "$tc_dir.new/share/vex/pkgs/$pname/src"
             [ -d "$pkg/emitters" ] && cp -R "$pkg/emitters" "$tc_dir.new/share/vex/pkgs/$pname/emitters"
+            [ -d "$pkg/emitter" ] && cp -R "$pkg/emitter" "$tc_dir.new/share/vex/pkgs/$pname/emitter"
+            for tool in "$pkg"/tools/*/; do
+                [ -f "$tool/vmm.toml" ] || continue
+                tname="$(basename "$tool")"
+                install -d "$tc_dir.new/share/vex/pkgs/$pname/tools/$tname"
+                cp "$tool/vmm.toml" "$tc_dir.new/share/vex/pkgs/$pname/tools/$tname/vmm.toml"
+                cp -R "$tool/src" "$tc_dir.new/share/vex/pkgs/$pname/tools/$tname/src"
+            done
         done
     fi
     rm -rf "$tc_dir"

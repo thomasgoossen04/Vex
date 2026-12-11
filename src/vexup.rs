@@ -351,6 +351,10 @@ pub fn install_built_toolchain(home: &Path, version: &str, bin_src: &Path, std_s
     if std_src.join("emitters").is_dir() {
         copy_dir_recursive(&std_src.join("emitters"), &staging.join("share/vex/std/emitters"))?;
     }
+    // Vendored C libraries (Monocypher, BearSSL) imported by `std.crypto.*` and `std.tls`.
+    if std_src.join("third_party").is_dir() {
+        copy_dir_recursive(&std_src.join("third_party"), &staging.join("share/vex/std/third_party"))?;
+    }
     let vmm_toml = std_src.join("vmm.toml");
     if vmm_toml.is_file() {
         let stamped = stamp_manifest_version(&std::fs::read_to_string(&vmm_toml).map_err(|e| e.to_string())?, ver);
@@ -912,6 +916,35 @@ mod tests {
         // Running again when only latest + linked remain is a no-op.
         let removed_again = prune_old_toolchains(&home, "0.1.37").unwrap();
         assert!(removed_again.is_empty());
+
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn install_built_toolchain_copies_std_assets() {
+        let home = temp_home("install-built");
+        let bin_src = home.join("bin_src");
+        let std_src = home.join("std_src");
+        std::fs::create_dir_all(&bin_src).unwrap();
+        std::fs::create_dir_all(std_src.join("src")).unwrap();
+        std::fs::create_dir_all(std_src.join("emitters/clib")).unwrap();
+        std::fs::create_dir_all(std_src.join("third_party/monocypher")).unwrap();
+        std::fs::create_dir_all(std_src.join("third_party/bearssl/inc")).unwrap();
+        std::fs::write(bin_src.join(exe_file("vex")), "#!/bin/sh\n").unwrap();
+        std::fs::write(bin_src.join(exe_file("vmm")), "#!/bin/sh\n").unwrap();
+        std::fs::write(std_src.join("vmm.toml"), "[package]\nname = \"std\"\nversion = \"0.0.0\"\n").unwrap();
+        std::fs::write(std_src.join("src/lib.vx"), "module std;\n").unwrap();
+        std::fs::write(std_src.join("emitters/clib/main.vx"), "module main;\n").unwrap();
+        std::fs::write(std_src.join("third_party/monocypher/monocypher.h"), "/* h */\n").unwrap();
+        std::fs::write(std_src.join("third_party/bearssl/inc/bearssl.h"), "/* h */\n").unwrap();
+
+        let dest = install_built_toolchain(&home, "0.2.9", &bin_src, &std_src).unwrap();
+        assert!(dest.join("share/vex/std/src/lib.vx").is_file());
+        assert!(dest.join("share/vex/std/emitters/clib/main.vx").is_file());
+        assert!(dest.join("share/vex/std/third_party/monocypher/monocypher.h").is_file());
+        assert!(dest.join("share/vex/std/third_party/bearssl/inc/bearssl.h").is_file());
+        let manifest = std::fs::read_to_string(dest.join("share/vex/std/vmm.toml")).unwrap();
+        assert!(manifest.contains("version = \"0.2.9\""));
 
         let _ = std::fs::remove_dir_all(&home);
     }
