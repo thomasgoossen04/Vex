@@ -117,7 +117,7 @@ pub Result<DesktopGpuBackend, BackendError> DesktopGpuBackend.open(
         high_dpi: cfg.high_dpi,
         headless: cfg.headless,
     }) catch return err(BackendError.WindowFailed);
-    errdefer win.close();
+    errdefer win.destroy();
 
     mut gb.PowerPreference power = gb.PowerPreference.LowPower;
     if (cfg.high_performance_gpu) {
@@ -881,7 +881,7 @@ pub void destroy(mut DesktopGpuBackend* self) {
     self.atlas.destroy();
     self.surface.destroy();
     self.dev.destroy();
-    self.win.close();
+    self.win.destroy();
     self.verts.destroy();
     self.icon_strokes.destroy();
     self.shader_verts.destroy();

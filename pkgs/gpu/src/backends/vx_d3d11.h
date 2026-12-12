@@ -1407,9 +1407,15 @@ static inline void vx_d3d11_apply_push(vx_d3d11_ctx* c) {
                 ID3D11DeviceContext_CSSetSamplers(c->imm, b->slot, 1, &smp);
             }
         } else if (b->kind == VX_GPU_BINDING_BUFFER) {
-            if (rslot < c->buf_count && c->buffers[rslot].alive && c->buffers[rslot].uav && ps->is_compute) {
+            /* Registers start at u1: u0 belongs to the pixel shader's render target. */
+            if (rslot < c->buf_count && c->buffers[rslot].alive && c->buffers[rslot].uav) {
                 ID3D11UnorderedAccessView* uav = c->buffers[rslot].uav;
-                ID3D11DeviceContext_CSSetUnorderedAccessViews(c->imm, b->slot, 1, &uav, NULL);
+                if (ps->is_compute) {
+                    ID3D11DeviceContext_CSSetUnorderedAccessViews(c->imm, b->slot + 1, 1, &uav, NULL);
+                } else {
+                    ID3D11DeviceContext_OMSetRenderTargetsAndUnorderedAccessViews(c->imm,
+                        D3D11_KEEP_RENDER_TARGETS_AND_DEPTH_STENCIL, NULL, NULL, b->slot + 1, 1, &uav, NULL);
+                }
             }
         }
     }

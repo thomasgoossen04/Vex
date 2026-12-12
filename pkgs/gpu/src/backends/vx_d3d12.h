@@ -698,12 +698,12 @@ static inline vx_d3d12_ctx* vx_d3d12_create(uint32_t power_pref, int32_t adapter
     /* Global Root Signature:
      *   param 0: CBV b0 (push constants)
      *   param 1: SRV descriptor table t0..t15, space0 (textures)
-     *   param 2: UAV descriptor table u0..u15, space0 (storage buffers)
+     *   param 2: UAV descriptor table u1..u16, space0 (storage buffers; u0 is the pixel shader's render target)
      *   param 3: Sampler descriptor table s0..s15, space0 (samplers)
      *   param 4: SRV descriptor table t0..t7, space1 (raytracing TLASes)
      */
     D3D12_DESCRIPTOR_RANGE r_srv  = { D3D12_DESCRIPTOR_RANGE_TYPE_SRV, VX_D3D12_TABLE_SLOTS, 0, 0, D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND };
-    D3D12_DESCRIPTOR_RANGE r_uav  = { D3D12_DESCRIPTOR_RANGE_TYPE_UAV, VX_D3D12_TABLE_SLOTS, 0, 0, D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND };
+    D3D12_DESCRIPTOR_RANGE r_uav  = { D3D12_DESCRIPTOR_RANGE_TYPE_UAV, VX_D3D12_TABLE_SLOTS, 1, 0, D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND };
     D3D12_DESCRIPTOR_RANGE r_smp  = { D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER, VX_D3D12_TABLE_SLOTS, 0, 0, D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND };
     D3D12_DESCRIPTOR_RANGE r_tlas = { D3D12_DESCRIPTOR_RANGE_TYPE_SRV, VX_D3D12_TLAS_SLOTS, 0, 1, D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND };
 

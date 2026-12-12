@@ -507,7 +507,7 @@ pub Result<SoftwareBackend, BackendError> SoftwareBackend.open(mut Allocator all
         high_dpi: cfg.high_dpi,
         headless: cfg.headless,
     }) catch return err(BackendError.WindowFailed);
-    errdefer win.close();
+    errdefer win.destroy();
 
     window.Extent2D fb = win.framebuffer_size();
     mut u32 fbw = fb.width;
@@ -796,6 +796,6 @@ pub void destroy(mut SoftwareBackend* self) {
     self.open = false;
     swp.vx_sw_destroy(&mut self.presenter);
     self.surface.destroy();
-    self.win.close();
+    self.win.destroy();
     self.queued.destroy();
 }

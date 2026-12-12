@@ -23,6 +23,13 @@ pub struct HlslOutput {
     pub Span unsupported_span;
 }
 
+/// A generated function reading or writing one compound element (struct, matrix) of a byte-address buffer.
+struct Accessor {
+    string field;
+    u32 tid;
+    bool is_store;
+}
+
 struct HlslGen {
     ModuleIR* m;
     StringBuilder out;
@@ -34,6 +41,9 @@ struct HlslGen {
     i64 vin_struct_idx;
     i64 vout_struct_idx;
     BindingInfo[] bindings;
+    List<Accessor> accessors;
+    /// Buffers that `atomic_add_*` is used on; each needs a helper function.
+    List<string> atomics;
     /// The first construct this emitter cannot express.
     string unsupported;
     Span unsupported_span;
@@ -422,106 +432,260 @@ string find_first_sampler_field(HlslGen* g) {
     return "";
 }
 
-void emit_raw_buf_load(mut HlslGen* g, string field_name, u32 idx_expr, u32 res_tid) {
-    TypeIR* ty = g.m.type_at(res_tid);
-    u32 vl = reflect.vec_lanes(ty);
-    if (vl == 2) {
-        _ = g.out.append("asfloat(_vx_buf_");
-        _ = g.out.append(field_name);
-        _ = g.out.append(".Load2(((uint)(");
-        emit_expr(g, idx_expr);
-        _ = g.out.append(")) * 8u))");
-        return;
+u32 strip_distinct(ModuleIR* m, u32 tid) {
+    TypeIR* ty = m.type_at(tid);
+    if (ty.kind == TypeKind.Distinct) return strip_distinct(m, ty.elem);
+    return tid;
+}
+
+/// Structs (other than vectors and resource handles), matrices and arrays span several words and are
+/// read and written field by field.
+bool is_compound(ModuleIR* m, u32 tid) {
+    TypeIR* ty = m.type_at(tid);
+    if (ty.kind == TypeKind.Array) return true;
+    if (ty.kind != TypeKind.Struct || reflect.vec_lanes(ty) > 0) return false;
+    mut u32 hk = 0;
+    return !reflect.is_handle_type(ty, &mut hk);
+}
+
+usize accessor_index(mut HlslGen* g, string field, u32 tid, bool is_store) {
+    for (i, a in g.accessors.items()) {
+        if (a.field == field && a.tid == tid && a.is_store == is_store) return i;
     }
-    if (vl == 3) {
-        _ = g.out.append("asfloat(_vx_buf_");
-        _ = g.out.append(field_name);
-        _ = g.out.append(".Load3(((uint)(");
-        emit_expr(g, idx_expr);
-        _ = g.out.append(")) * 12u))");
-        return;
-    }
-    if (vl == 4) {
-        _ = g.out.append("asfloat(_vx_buf_");
-        _ = g.out.append(field_name);
-        _ = g.out.append(".Load4(((uint)(");
-        emit_expr(g, idx_expr);
-        _ = g.out.append(")) * 16u))");
-        return;
-    }
-    if (ty.kind == TypeKind.Prim && ty.name == "f32") {
-        _ = g.out.append("asfloat(_vx_buf_");
-        _ = g.out.append(field_name);
-        _ = g.out.append(".Load(((uint)(");
-        emit_expr(g, idx_expr);
-        _ = g.out.append(")) * 4u))");
-        return;
-    }
-    if (ty.kind == TypeKind.Prim && (ty.name == "i32" || ty.name == "i16" || ty.name == "i8")) {
-        _ = g.out.append("asint(_vx_buf_");
-        _ = g.out.append(field_name);
-        _ = g.out.append(".Load(((uint)(");
-        emit_expr(g, idx_expr);
-        _ = g.out.append(")) * 4u))");
-        return;
-    }
-    _ = g.out.append("_vx_buf_");
-    _ = g.out.append(field_name);
-    _ = g.out.append(".Load(((uint)(");
+    _ = g.accessors.push(Accessor { field: field, tid: tid, is_store: is_store });
+    return g.accessors.len() - 1;
+}
+
+void emit_accessor_name(mut HlslGen* g, usize index, bool is_store) {
+    if (is_store) _ = g.out.append("_vx_store");
+    else _ = g.out.append("_vx_load");
+    reflect.append_u64(&mut g.out, index as u64);
+}
+
+/// The byte offset of word `n` of an element index, `((uint)(idx)) * stride`.
+void emit_element_offset(mut HlslGen* g, u32 idx_expr, u32 stride) {
+    _ = g.out.append("((uint)(");
     emit_expr(g, idx_expr);
-    _ = g.out.append(")) * 4u)");
+    _ = g.out.append(")) * ");
+    reflect.append_u64(&mut g.out, stride as u64);
+    _ = g.out.append("u");
+}
+
+void emit_raw_buf_load(mut HlslGen* g, string field_name, u32 idx_expr, u32 res_tid) {
+    u32 tid = strip_distinct(g.m, res_tid);
+    if (is_compound(g.m, tid)) {
+        if (g.m.type_at(tid).kind == TypeKind.Array) {
+            unsupported(g, Span {}, "loading a whole array from a buffer is not supported in HLSL");
+        }
+        emit_accessor_name(g, accessor_index(g, field_name, tid, false), false);
+        _ = g.out.append("((uint)(");
+        emit_expr(g, idx_expr);
+        _ = g.out.append("))");
+        return;
+    }
+    TypeIR* ty = g.m.type_at(tid);
+    u32 vl = reflect.vec_lanes(ty);
+    mut string cast = "";
+    if (vl > 0 || (ty.kind == TypeKind.Prim && ty.name == "f32")) cast = "asfloat";
+    else if (ty.kind == TypeKind.Prim && (ty.name == "i32" || ty.name == "i16" || ty.name == "i8")) cast = "asint";
+    _ = g.out.append(cast);
+    _ = g.out.append("(_vx_buf_");
+    _ = g.out.append(field_name);
+    _ = g.out.append(".Load");
+    mut u32 stride = 4;
+    if (vl > 0) {
+        reflect.append_u64(&mut g.out, vl as u64);
+        stride = vl * 4;
+    }
+    _ = g.out.append("(");
+    emit_element_offset(g, idx_expr, stride);
+    _ = g.out.append("))");
 }
 
 void emit_raw_buf_store(mut HlslGen* g, string field_name, u32 idx_expr, u32 val_expr) {
-    TypeIR* ty = g.m.type_at(g.m.expr_at(val_expr).ty);
-    u32 vl = reflect.vec_lanes(ty);
-    if (vl == 2) {
-        _ = g.out.append("_vx_buf_");
-        _ = g.out.append(field_name);
-        _ = g.out.append(".Store2(((uint)(");
+    u32 tid = strip_distinct(g.m, g.m.expr_at(val_expr).ty);
+    if (is_compound(g.m, tid)) {
+        if (g.m.type_at(tid).kind == TypeKind.Array) {
+            unsupported(g, Span {}, "storing a whole array into a buffer is not supported in HLSL");
+        }
+        emit_accessor_name(g, accessor_index(g, field_name, tid, true), true);
+        _ = g.out.append("((uint)(");
         emit_expr(g, idx_expr);
-        _ = g.out.append(")) * 8u, asuint(");
+        _ = g.out.append("), ");
         emit_expr(g, val_expr);
-        _ = g.out.append("))");
+        _ = g.out.append(")");
         return;
     }
-    if (vl == 3) {
-        _ = g.out.append("_vx_buf_");
-        _ = g.out.append(field_name);
-        _ = g.out.append(".Store3(((uint)(");
-        emit_expr(g, idx_expr);
-        _ = g.out.append(")) * 12u, asuint(");
-        emit_expr(g, val_expr);
-        _ = g.out.append("))");
-        return;
-    }
-    if (vl == 4) {
-        _ = g.out.append("_vx_buf_");
-        _ = g.out.append(field_name);
-        _ = g.out.append(".Store4(((uint)(");
-        emit_expr(g, idx_expr);
-        _ = g.out.append(")) * 16u, asuint(");
-        emit_expr(g, val_expr);
-        _ = g.out.append("))");
-        return;
-    }
-    if (ty.kind == TypeKind.Prim && (ty.name == "f32" || ty.name == "i32" || ty.name == "i16" || ty.name == "i8")) {
-        _ = g.out.append("_vx_buf_");
-        _ = g.out.append(field_name);
-        _ = g.out.append(".Store(((uint)(");
-        emit_expr(g, idx_expr);
-        _ = g.out.append(")) * 4u, asuint(");
-        emit_expr(g, val_expr);
-        _ = g.out.append("))");
-        return;
-    }
+    u32 vl = reflect.vec_lanes(g.m.type_at(tid));
     _ = g.out.append("_vx_buf_");
     _ = g.out.append(field_name);
-    _ = g.out.append(".Store(((uint)(");
-    emit_expr(g, idx_expr);
-    _ = g.out.append(")) * 4u, (uint)(");
+    _ = g.out.append(".Store");
+    mut u32 stride = 4;
+    if (vl > 0) {
+        reflect.append_u64(&mut g.out, vl as u64);
+        stride = vl * 4;
+    }
+    _ = g.out.append("(");
+    emit_element_offset(g, idx_expr, stride);
+    _ = g.out.append(", asuint(");
     emit_expr(g, val_expr);
     _ = g.out.append("))");
+}
+
+/// `_vx_buf_<field>.<op><lanes>(_vx_o + offset`, leaving the argument list open.
+void emit_word_access(mut HlslGen* g, string field, string op, u32 lanes, u32 offset) {
+    _ = g.out.append("_vx_buf_");
+    _ = g.out.append(field);
+    _ = g.out.append(".");
+    _ = g.out.append(op);
+    if (lanes > 1) reflect.append_u64(&mut g.out, lanes as u64);
+    _ = g.out.append("(_vx_o + ");
+    reflect.append_u64(&mut g.out, offset as u64);
+    _ = g.out.append("u");
+}
+
+string indexed(string path, u32 i) {
+    mut StringBuilder s = builder.create(ctx.allocator);
+    _ = s.append(path);
+    _ = s.append("[");
+    reflect.append_u64(&mut s, i as u64);
+    _ = s.append("]");
+    return s.finish();
+}
+
+string member(string path, string name) {
+    mut StringBuilder s = builder.create(ctx.allocator);
+    _ = s.append(path);
+    _ = s.append(".");
+    _ = s.append(name);
+    return s.finish();
+}
+
+/// Statements reading (`is_store: false`) or writing the value `path` of type `tid` at byte `offset`.
+void emit_transfer(mut HlslGen* g, string field, u32 tid, u32 offset, string path, bool is_store) {
+    TypeIR* ty = g.m.type_at(tid);
+    if (ty.kind == TypeKind.Distinct) {
+        emit_transfer(g, field, ty.elem, offset, path, is_store);
+        return;
+    }
+    if (ty.kind == TypeKind.Array) {
+        reflect.LayoutInfo el = reflect.c_layout(g.m, ty.elem);
+        for (i in 0 as u64..ty.len) {
+            u32 k = i as u32;
+            emit_transfer(g, field, ty.elem, offset + k * el.size, indexed(path, k), is_store);
+        }
+        return;
+    }
+    if (ty.owner == "std.math.geom" && ty.name == "Ray") {
+        for (i in 0 as u32..2) {
+            mut string part = "origin";
+            if (i == 1) part = "dir";
+            _ = g.out.append("    ");
+            if (is_store) {
+                emit_word_access(g, field, "Store", 3, offset + i * 12);
+                _ = g.out.append(", asuint(");
+                _ = g.out.append(member(path, part));
+                _ = g.out.append("));\n");
+            } else {
+                _ = g.out.append(member(path, part));
+                _ = g.out.append(" = asfloat(");
+                emit_word_access(g, field, "Load", 3, offset + i * 12);
+                _ = g.out.append("));\n");
+            }
+        }
+        return;
+    }
+    u32 md = reflect.mat_dim(ty);
+    if (md > 0) {
+        // Buffers hold matrices column by column; HLSL constructors and indexing are by row.
+        if (is_store) {
+            for (c in 0 as u32..md) {
+                _ = g.out.append("    ");
+                emit_word_access(g, field, "Store", md, offset + c * md * 4);
+                _ = g.out.append(", asuint(transpose(");
+                _ = g.out.append(path);
+                _ = g.out.append(")[");
+                reflect.append_u64(&mut g.out, c as u64);
+                _ = g.out.append("]));\n");
+            }
+        } else {
+            _ = g.out.append("    ");
+            _ = g.out.append(path);
+            _ = g.out.append(" = transpose(");
+            emit_hlsl_type(g, tid);
+            _ = g.out.append("(");
+            for (c in 0 as u32..md) {
+                if (c > 0) _ = g.out.append(", ");
+                _ = g.out.append("asfloat(");
+                emit_word_access(g, field, "Load", md, offset + c * md * 4);
+                _ = g.out.append("))");
+            }
+            _ = g.out.append("));\n");
+        }
+        return;
+    }
+    if (is_compound(g.m, tid) && ty.local >= 0) {
+        mut u32 off = 0;
+        for (fl in g.m.structs[ty.local as usize].fields) {
+            reflect.LayoutInfo l = reflect.c_layout(g.m, fl.ty);
+            off = reflect.align_up(off, l.align);
+            emit_transfer(g, field, fl.ty, offset + off, member(path, fl.name), is_store);
+            off += l.size;
+        }
+        return;
+    }
+    if (is_compound(g.m, tid)) {
+        unsupported(g, Span {}, "this buffer element type is not supported");
+        return;
+    }
+    u32 vl = reflect.vec_lanes(ty);
+    mut u32 lanes = 1;
+    if (vl > 0) lanes = vl;
+    bool is_bool = ty.kind == TypeKind.Prim && ty.name == "bool";
+    _ = g.out.append("    ");
+    if (is_store) {
+        emit_word_access(g, field, "Store", lanes, offset);
+        if (is_bool) _ = g.out.append(", (uint)(");
+        else _ = g.out.append(", asuint(");
+        _ = g.out.append(path);
+        _ = g.out.append("));\n");
+        return;
+    }
+    mut string cast = "";
+    if (vl > 0 || (ty.kind == TypeKind.Prim && ty.name == "f32")) cast = "asfloat";
+    else if (ty.kind == TypeKind.Prim && (ty.name == "i32" || ty.name == "i16" || ty.name == "i8")) cast = "asint";
+    else if (ty.kind == TypeKind.Enum) cast = "asint";
+    _ = g.out.append(path);
+    _ = g.out.append(" = ");
+    _ = g.out.append(cast);
+    _ = g.out.append("(");
+    emit_word_access(g, field, "Load", lanes, offset);
+    _ = g.out.append("));\n");
+}
+
+void emit_accessor(mut HlslGen* g, usize index, Accessor a) {
+    reflect.LayoutInfo l = reflect.c_layout(g.m, a.tid);
+    if (a.is_store) _ = g.out.append("void");
+    else emit_hlsl_type(g, a.tid);
+    _ = g.out.append(" ");
+    emit_accessor_name(g, index, a.is_store);
+    _ = g.out.append("(uint _vx_i");
+    if (a.is_store) {
+        _ = g.out.append(", ");
+        emit_hlsl_type(g, a.tid);
+        _ = g.out.append(" _vx_v");
+    }
+    _ = g.out.append(") {\n    uint _vx_o = _vx_i * ");
+    reflect.append_u64(&mut g.out, l.size as u64);
+    _ = g.out.append("u;\n");
+    if (!a.is_store) {
+        _ = g.out.append("    ");
+        emit_hlsl_type(g, a.tid);
+        _ = g.out.append(" _vx_v;\n");
+    }
+    emit_transfer(g, a.field, a.tid, 0, "_vx_v", a.is_store);
+    if (!a.is_store) _ = g.out.append("    return _vx_v;\n");
+    _ = g.out.append("}\n\n");
 }
 
 void emit_gpu_intrinsic(mut HlslGen* g, string name, ExprIR* e) {
@@ -624,6 +788,11 @@ void emit_gpu_intrinsic(mut HlslGen* g, string name, ExprIR* e) {
         var f = push_field_name(g, e.args[0]);
         mut string fname = "0";
         if (f.is_some()) fname = f.unwrap();
+        mut bool known = false;
+        for (a in g.atomics.items()) {
+            if (a == fname) known = true;
+        }
+        if (!known) _ = g.atomics.push(fname);
         _ = g.out.append("_vx_atomic_add_");
         _ = g.out.append(fname);
         _ = g.out.append("(((uint)(");
@@ -864,6 +1033,8 @@ pub HlslOutput emit_entry(
         vin_struct_idx: vin_struct_idx,
         vout_struct_idx: vout_struct_idx,
         bindings: bindings,
+        accessors: list.create<Accessor>(ctx.allocator),
+        atomics: list.create<string>(ctx.allocator),
     };
 
     _ = g.out.append("// Generated by Vex `gpu` module kind (HLSL) from `");
@@ -975,13 +1146,10 @@ pub HlslOutput emit_entry(
                 _ = g.out.append("RWByteAddressBuffer _vx_buf_");
                 _ = g.out.append(b.field_name);
                 _ = g.out.append(" : register(u");
-                reflect.append_u64(&mut g.out, b.slot as u64);
+                // A pixel shader's UAV registers share a namespace with its render target, so `u0` is
+                // taken there. The D3D11 and D3D12 backends bind storage buffer `slot` at `u(slot + 1)`.
+                reflect.append_u64(&mut g.out, b.slot as u64 + 1);
                 _ = g.out.append(");\n");
-                _ = g.out.append("uint _vx_atomic_add_");
-                _ = g.out.append(b.field_name);
-                _ = g.out.append("(uint byte_off, uint val) { uint _orig = 0u; _vx_buf_");
-                _ = g.out.append(b.field_name);
-                _ = g.out.append(".InterlockedAdd(byte_off, val, _orig); return _orig; }\n");
             } else if (b.kind == reflect.BIND_TLAS) {
                 _ = g.out.append("RaytracingAccelerationStructure _vx_tlas_");
                 _ = g.out.append(b.field_name);
@@ -1095,6 +1263,9 @@ pub HlslOutput emit_entry(
         }
     }
 
+    // Buffer accessors go here, ahead of every function that may call one.
+    usize accessor_pos = g.out.view().len;
+
     // Emit non-entry helper functions
     mut List<usize> helpers = list.create<usize>(ctx.allocator);
     reflect.collect_helpers(m, f.body, &mut helpers);
@@ -1174,6 +1345,24 @@ pub HlslOutput emit_entry(
         }
     }
     _ = g.out.append("}\n");
+
+    // The code is generated first: it decides which buffer helpers must be declared before it.
+    if (g.accessors.len() > 0 || g.atomics.len() > 0) {
+        mut StringBuilder body = g.out;
+        g.out = builder.create(ctx.allocator);
+        _ = g.out.append(string.slice(body.view(), 0, accessor_pos));
+        for (field in g.atomics.items()) {
+            _ = g.out.append("uint _vx_atomic_add_");
+            _ = g.out.append(field);
+            _ = g.out.append("(uint byte_off, uint val) { uint _orig = 0u; _vx_buf_");
+            _ = g.out.append(field);
+            _ = g.out.append(".InterlockedAdd(byte_off, val, _orig); return _orig; }\n\n");
+        }
+        for (i, a in g.accessors.items()) {
+            emit_accessor(&mut g, i, a);
+        }
+        _ = g.out.append(string.slice(body.view(), accessor_pos, body.view().len));
+    }
 
     mut HlslOutput result = HlslOutput { source: g.out.finish(), unsupported: g.unsupported, unsupported_span: g.unsupported_span };
     if (result.unsupported.len > 0) result.source = "";

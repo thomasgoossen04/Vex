@@ -64,6 +64,17 @@ pub void cs_scale(ComputeParams* u) {
     }
 }
 
+pub struct Segment {
+    pub Vec4 ends;
+    pub Vec4 style;
+}
+
+@gpu.compute(local_x: 1)
+pub void cs_struct_copy(ComputeParams* u) {
+    Segment s = gpu.buffer_load<Segment>(u.input_buf, gpu.global_id(0) as usize);
+    gpu.buffer_store<Segment>(u.output_buf, gpu.global_id(0) as usize, s);
+}
+
 @gpu.push
 pub struct RayQueryParams {
     pub gpu.TlasHandle tlas;

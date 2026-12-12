@@ -38,6 +38,10 @@ test "gpu module registers vertex, fragment, and compute shaders with SPIR-V and
     assert(string.contains(cs.glsl, "local_size_x = 64"), "compute GLSL should declare local_size_x = 64");
     assert(string.contains(cs.hlsl, "[numthreads(64, 1, 1)]"), "compute HLSL should declare numthreads");
 
+    ShaderEntry copy = gpu.shader("test_shaders", "cs_struct_copy");
+    assert(string.contains(copy.hlsl, "_vx_v.style = asfloat(_vx_buf_input_buf.Load4(_vx_o + 16u));"), "HLSL should load struct elements field by field");
+    assert(string.contains(copy.hlsl, "_vx_buf_output_buf.Store4(_vx_o + 16u, asuint(_vx_v.style));"), "HLSL should store struct elements field by field");
+
     // Shared struct layout check: FrameUniforms is usable on CPU directly!
     test_shaders.FrameUniforms u = test_shaders.FrameUniforms {
         flags: 7,
