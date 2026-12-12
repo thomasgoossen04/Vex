@@ -29,6 +29,8 @@ pub struct TextCmd {
     pub Color color;
     pub string text;
     pub bool truncate;
+    /// `ui.font` face flags (bold, italic, mono).
+    pub u8 face;
 }
 
 /// A custom portable UI fragment shader draw command.
@@ -87,12 +89,25 @@ pub IconStroke[] stroke_items(IconCmd* self) {
     return self.strokes[0..self.count];
 }
 
+/// Straight-alpha RGBA8 pixels drawn scaled into `bounds`.
+pub struct ImageCmd {
+    pub Rect bounds;
+    /// Identifies the pixels across frames, so GPU backends upload them once (never 0).
+    pub u64 key;
+    pub u32 width;
+    pub u32 height;
+    /// `width * height * 4` bytes that live at least until the frame is presented.
+    pub u8[] rgba;
+    pub f32 opacity;
+}
+
 /// A single 2D drawing primitive emitted by the UI painter.
 pub enum DrawCmd {
     Quad { QuadCmd quad },
     Text { TextCmd text },
     Shader { ShaderCmd shader },
     Icon { IconCmd icon },
+    Image { ImageCmd image },
     PushClip { Rect clip },
     PopClip
 }
@@ -147,6 +162,11 @@ pub void push_shader(mut DrawList* self, ShaderCmd s) {
 /// Append a vector stroke icon command.
 pub void push_icon(mut DrawList* self, IconCmd ic) {
     _ = self.cmds.push(DrawCmd.Icon { icon: ic });
+}
+
+/// Append an image command.
+pub void push_image(mut DrawList* self, ImageCmd image) {
+    _ = self.cmds.push(DrawCmd.Image { image: image });
 }
 
 /// Push a rectangular clip region (intersected with any active clip).

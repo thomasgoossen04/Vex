@@ -229,10 +229,22 @@ fn triple_parts(triple: &str) -> (&str, &str) {
     (arch, os)
 }
 
+/// A `libs` entry on the link line: an object or library file and a `-` option as they are, else `-l<name>`.
+fn link_arg(cmd: &mut Command, lib: &str) {
+    if lib.starts_with('-') {
+        // A link-file line may hold an option and its value (`-framework Metal`).
+        cmd.args(lib.split_whitespace());
+    } else if Path::new(lib).is_absolute() {
+        cmd.arg(lib);
+    } else {
+        cmd.arg(format!("-l{lib}"));
+    }
+}
+
 impl Toolchain {
     /// Picks the C toolchain. `cc` is `zig`, `clang`, `gcc` or a path (default: `$VEX_CC`, else
     /// auto: managed/bundled zig, zig on PATH, clang, gcc). `target` is a `--target` value (default
-    /// `$VEX_TARGET`). With `install`, a missing zig is downloaded when needed.
+    /// `$VEX_TARGET`). With `install`, CI builds fetch missing Zig before considering system compilers.
     pub fn select(cc: Option<&str>, target: Option<&str>, install: bool) -> Result<Toolchain, String> {
         let env_cc = std::env::var("VEX_CC").ok().filter(|s| !s.is_empty());
         let env_target = std::env::var("VEX_TARGET").ok().filter(|s| !s.is_empty());
@@ -269,6 +281,9 @@ impl Toolchain {
                 (kind, p)
             }
             None if target.is_some() => (CcKind::Zig, zig("cross-compiling needs zig")?),
+            None if install && matches!(std::env::var("CI").as_deref(), Ok("true" | "1")) => {
+                (CcKind::Zig, zig("CI builds default to zig")?)
+            }
             None => {
                 if let Some(z) = find_zig() {
                     (CcKind::Zig, z)
@@ -523,6 +538,43 @@ impl Toolchain {
         cmd.args(cxxflags);
     }
 
+    /// Compiles one vendored C++ file to `obj`, writing its dependency file. Third-party code: always
+    /// optimized, without warnings or the debug sanitizer.
+    #[allow(clippy::too_many_arguments)]
+    pub fn compile_cpp_object(
+        &self,
+        src: &Path,
+        obj: &Path,
+        release: bool,
+        std: &str,
+        include_dirs: &[PathBuf],
+        cxxflags: &[String],
+        progress: &Progress,
+    ) -> Result<(), String> {
+        // A `.c` entry is C (a C++ library's C dependency), so its symbols keep their C names.
+        let mut cmd = if src.extension().is_some_and(|e| e == "c") {
+            let mut c = self.command();
+            self.base_flags(&mut c, release, include_dirs, &[]);
+            c.arg("-std=gnu11");
+            c
+        } else {
+            let mut cxx = self.cxx_command()?;
+            self.base_cxx_flags(&mut cxx, release, std, include_dirs, cxxflags);
+            cxx
+        };
+        cmd.args(["-O2", "-w"]);
+        if self.kind == CcKind::Zig {
+            cmd.arg("-fno-sanitize=undefined");
+        }
+        cmd.arg("-c").arg("-MMD").arg("-MF").arg(dep_file(obj)).arg(src).arg("-o").arg(obj);
+        progress.verbose_cmd(&cmd);
+        match run_cc_command(&mut cmd, progress) {
+            Ok(s) if s.success() => Ok(()),
+            Ok(_) => Err(format!("C++ compiler failed to compile `{}`", src.display())),
+            Err(e) => Err(format!("could not run the C++ compiler: {e}")),
+        }
+    }
+
     /// Compiles and links generated C23 into an executable.
     pub fn compile(&self, job: &CcJob) -> Result<(), String> {
         let cc_label = self.short_name();
@@ -587,7 +639,7 @@ impl Toolchain {
                 link.arg(rpath);
             }
             for l in &job.libs {
-                link.arg(format!("-l{l}"));
+                link_arg(&mut link, l);
             }
             for l in self.system_libs() {
                 link.arg(format!("-l{l}"));
@@ -619,7 +671,7 @@ impl Toolchain {
             cmd.arg(rpath);
         }
         for l in &job.libs {
-            cmd.arg(format!("-l{l}"));
+            link_arg(&mut cmd, l);
         }
         for l in self.system_libs() {
             cmd.arg(format!("-l{l}"));
@@ -970,7 +1022,7 @@ impl Toolchain {
                 cmd.arg(rpath);
             }
             for l in &job.libs {
-                cmd.arg(format!("-l{l}"));
+                link_arg(&mut cmd, l);
             }
             for l in self.system_libs() {
                 cmd.arg(format!("-l{l}"));

@@ -33,7 +33,8 @@ pub enum ElementKind {
     Container,
     Text,
     Shader,
-    Icon
+    Icon,
+    Image
 }
 
 /// One node in the per-frame UI tree, allocated in the frame `Arena`.
@@ -46,6 +47,19 @@ pub struct Element {
     pub Option<string> web_text;
     /// Browser-native multiline input placeholder.
     pub string web_placeholder;
+    /// HTML document shown by web backends in a sandboxed `<iframe>` in place of this element's children.
+    /// Native backends ignore it and paint the element and its children as usual (see `uic.webview`).
+    pub Option<string> web_frame;
+    /// Height of the `web_frame` iframe in logical pixels.
+    pub f32 web_frame_height;
+    /// Pixels of an `ElementKind.Image` element (see `ui.image`).
+    pub u64 image_key;
+    pub u32 image_width;
+    pub u32 image_height;
+    pub u8[] image_rgba;
+    /// URL web backends download when the element is clicked: the element is emitted as an `<a download>`.
+    /// Native backends ignore it.
+    pub Option<string> web_download;
 
     // Custom UI shader payload (valid when kind == ElementKind.Shader)
     pub string shader_mod;
@@ -138,6 +152,22 @@ pub Element Element.shader_node(string mod_name, string entry_name, fn(UiFragmen
         shader_is_animated: false,
         shader_aa_mode: ShaderAA.Rgss4,
     };
+}
+
+/// Initialize an image `Element` showing straight-alpha RGBA8 pixels, sized to them by default. `key`
+/// identifies the pixels across frames (never 0); they must live until the frame is presented.
+pub Element Element.image_node(u64 key, u32 width, u32 height, u8[] rgba) {
+    mut Element el = Element {
+        kind: ElementKind.Image,
+        style: Style.default(),
+        image_key: key,
+        image_width: width,
+        image_height: height,
+        image_rgba: rgba,
+    };
+    el.style.width = Length.px(width as f32);
+    el.style.height = Length.px(height as f32);
+    return el;
 }
 
 /// Initialize a new vector stroke icon `Element` (24x24 viewBox).
@@ -427,7 +457,19 @@ pub mut Element* text_color(mut Element* self, Color c) {
     return self;
 }
 
-/// Render text in the theme's monospace font family (`Theme.mono_font_family`) on web backends.
+/// Embolden this element's text and its descendants'.
+pub mut Element* bold(mut Element* self) {
+    self.text_style.bold = true;
+    return self;
+}
+
+/// Slant this element's text.
+pub mut Element* italic(mut Element* self) {
+    self.text_style.italic = true;
+    return self;
+}
+
+/// Use the monospace font.
 pub mut Element* mono(mut Element* self) {
     self.text_style.mono = true;
     return self;
@@ -546,6 +588,12 @@ pub mut Element* shader_aa(mut Element* self, ShaderAA mode) {
 }
 
 /// Dispatch `act` to `View.on_action` when this element is clicked.
+/// On web backends, make this element a link that downloads `url` (a string that outlives the frame).
+pub mut Element* download_href(mut Element* self, string url) {
+    self.web_download = some(url);
+    return self;
+}
+
 pub mut Element* on_click_action(mut Element* self, Action act) {
     self.click_action = some(act);
     self.interactive = true;

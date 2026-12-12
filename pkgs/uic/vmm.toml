@@ -3,3 +3,23 @@ name = "uic"
 version = "0.1.0"
 entry = "src/lib.vx"
 vex_packages = ["ui"]
+
+# `html`: render HTML natively with litehtml (vendored in `native/litehtml`, compiled into the program).
+# Off unless a project lists it: `[features] default = ["html"]`.
+[features]
+html = []
+
+[feature.html.cpp]
+sources = [
+    "native/vx_html.cpp",
+    "native/litehtml/src/*.cpp",
+    "native/litehtml/src/gumbo/src/*.c",
+]
+include_dirs = [
+    "src",
+    "native",
+    "native/litehtml/include",
+    "native/litehtml/include/litehtml",
+    "native/litehtml/src",
+    "native/litehtml/src/gumbo/src",
+]

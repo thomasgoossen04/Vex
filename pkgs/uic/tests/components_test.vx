@@ -1,7 +1,20 @@
 /// Unit tests for `pkgs/uic` (Linear / Geist component library).
 module components_test;
 
+@if(feature("html")) {
+    import std.core.*;
+    import std.io;
+    import std.net;
+    import std.thread;
+    import std.time;
+    import ui.draw.DrawCmd;
+    import std.string.builder;
+    import std.string.builder.StringBuilder;
+}
+
 import std.mem;
+import std.mem.heap_allocator.HeapAllocator;
+import std.mem.arena_allocator.ArenaAllocator;
 import std.collections.list;
 import std.collections.list.List;
 import std.fmt;
@@ -28,6 +41,11 @@ import uic.icons.LucideIcon;
 import uic.text_area.TextArea;
 import uic.tokens.Size;
 import uic.tokens.Tone;
+import uic.html;
+import uic.html.BlockKind;
+import uic.html.Document;
+import uic.webview;
+import uic.webview.WebviewOptions;
 
 test "geist dark and light themes provide distinct surface and accent tokens" {
     Theme dark = uic.geist_dark();
@@ -471,4 +489,243 @@ test "text area round trips browser edits and escapes HTML" {
     area = uic.text_area(&mut notes, 100.0);
     assert(area.changed(), "browser edit reported");
     assert(notes.text() == "One:\nTwo", "full browser value applied");
+}
+
+test "html parse reads blocks, links and entities and drops scripts and hidden text" {
+    mut HeapAllocator heap = HeapAllocator {};
+    mut ArenaAllocator arena = ArenaAllocator { child: &mut heap };
+    defer arena.destroy();
+
+    string source = "<head><style>p{color:red}</style></head><body><div style='display: none'><div>preheader</div></div><h2>Order &amp; delivery</h2><p>Track it <a href=\"https://example.com/t?a=1&amp;b=2\">here</a>.</p><ul><li>one</li><li>two</li></ul><a href='javascript:alert(1)'>bad</a><script>alert(1)</script></body>";
+    Document doc = html.parse(&mut arena, source);
+
+    assert_eq(doc.blocks.len, 5 as usize);
+    assert(doc.blocks[0].kind == BlockKind.Heading);
+    assert_eq(doc.blocks[0].spans[0].text, "Order & delivery");
+    assert_eq(doc.blocks[1].spans.len, 3 as usize);
+    assert_eq(doc.blocks[1].spans[1].link, 1 as usize);
+    assert(doc.blocks[2].kind == BlockKind.ListItem);
+    assert_eq(doc.blocks[4].spans[0].link, 0 as usize);
+    assert_eq(doc.links.len, 1 as usize);
+    assert_eq(doc.links[0], "https://example.com/t?a=1&b=2");
+}
+
+test "html parse survives unterminated markup" {
+    mut HeapAllocator heap = HeapAllocator {};
+    mut ArenaAllocator arena = ArenaAllocator { child: &mut heap };
+    defer arena.destroy();
+
+    string[6] inputs = ["<", "<a href='x", "<!-- open", "<script>never closed", "&#x110000; &#", "</"];
+    for (source in inputs) {
+        _ = html.parse(&mut arena, source);
+        _ = html.strip_directives(&mut arena, source);
+    }
+}
+
+test "webview document blocks remote content unless allowed and drops meta refresh" {
+    mut HeapAllocator heap = HeapAllocator {};
+    mut ArenaAllocator arena = ArenaAllocator { child: &mut heap };
+    defer arena.destroy();
+
+    string source = "<META http-equiv=\"refresh\" content=\"0;url=https://evil.example\"><base href=//x><p>hi</p>";
+    string blocked = webview.document(&mut arena, source, false);
+    assert(!string.contains(blocked, "evil.example"));
+    assert(!string.contains(blocked, "href=//x"));
+    assert(string.contains(blocked, "img-src data:;"));
+    assert(!string.contains(blocked, "https:"));
+    string allowed = webview.document(&mut arena, source, true);
+    assert(string.contains(allowed, "img-src data: https:"));
+
+    string page = webview.standalone_page(&mut arena, "a<b", "<p title=\"x\">y</p>", false);
+    assert(string.contains(page, "<title>a&lt;b</title>"));
+    assert(string.contains(page, "sandbox="));
+    assert(string.contains(page, "&lt;p title=&quot;x&quot;&gt;"));
+}
+
+test "webview renders a sandboxed iframe on web and native text elsewhere" {
+    mut HeapAllocator heap = HeapAllocator {};
+    mut ArenaAllocator arena = ArenaAllocator { child: &mut heap };
+    defer arena.destroy();
+
+    mut Cx c = Cx.create(&mut heap, uic.geist_dark());
+    defer c.destroy();
+    c.begin_frame(800.0, 600.0, 1.0, 0.016);
+    with ctx.active_cx = &mut c;
+
+    string source = "<p>Caf&eacute; &ldquo;menu&rdquo; <a href='https://example.com'>link</a></p>";
+    mut Element* native = webview.webview("doc", source, WebviewOptions { link_action: 7 });
+    assert(native.web_frame.is_none());
+    assert(native.child_count > 0);
+
+    c.css_motion = true;
+    mut Element* framed = webview.webview("doc", source, WebviewOptions {});
+    assert_eq(framed.child_count, 0 as usize);
+    string markup = web.build_html_fragment(&mut arena, framed, &c.theme);
+    assert(string.contains(markup, "<iframe"));
+    assert(string.contains(markup, "sandbox=\"allow-popups allow-popups-to-escape-sandbox\""));
+    assert(!string.contains(markup, "allow-scripts"));
+}
+
+
+@if(feature("html")) {
+    test "html feature lays out real CSS into elements with links and images" {
+        mut HeapAllocator heap = HeapAllocator {};
+        mut ArenaAllocator arena = ArenaAllocator { child: &mut heap };
+        defer arena.destroy();
+
+        mut Cx c = Cx.create(&mut heap, uic.geist_dark());
+        defer c.destroy();
+        c.begin_frame(800.0, 600.0, 1.0, 0.016);
+        with ctx.active_cx = &mut c;
+
+        // A 1x1 PNG.
+        string pixel = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg==";
+        string source = fmt.format(&mut arena,
+            "<table width='100%'><tr><td style='background:#ff0000'><h1>Gr\xC3\xBC\xC3\x9Fe</h1></td></tr></table><p><a href='https://example.com/a'>link</a></p><img src='{}' width='40' height='30'><script>x</script>",
+            [fmt.s(pixel)]).unwrap();
+
+        assert(webview.full_html());
+        mut Element* view = webview.webview("engine", source, WebviewOptions { link_action: 7 });
+        assert(view.child_count == 1);
+        layout.compute(view, 600.0, 2000.0, c.theme.default_text());
+        mut DrawList dl = DrawList.create(&mut heap);
+        defer dl.destroy();
+        dl.clear(600.0, 600.0, 1.0, c.theme.background);
+        c.paint_tree(view, &mut dl);
+
+        mut bool heading = false;
+        mut bool red = false;
+        mut bool image = false;
+        for (i in 0..dl.len()) {
+            DrawCmd cmd = dl.at(i);
+            match (cmd) {
+                DrawCmd.Text { text } => {
+                    if (text.text == "Gr\xC3\xBC\xC3\x9Fe") heading = (text.face & font.FACE_BOLD) != 0;
+                },
+                DrawCmd.Quad { quad } => {
+                    if (quad.background.r > 0.9 && quad.background.g < 0.1) red = true;
+                },
+                DrawCmd.Image => {
+                    image = true;
+                },
+                else => {},
+            }
+        }
+        assert(heading);
+        assert(red);
+        assert(image);
+        Option<string> url = webview.link_url(&mut arena, source, 0);
+        assert_eq(url.unwrap(), "https://example.com/a");
+
+        // Hostile nesting is refused, and the simple renderer takes over.
+        mut StringBuilder sb = builder.create(&mut arena);
+        for (_ in 0..600) {
+            _ = sb.append("<div>");
+        }
+        _ = sb.append("deep");
+        mut Element* fallback = webview.webview("deep", sb.view(), WebviewOptions {});
+        assert(fallback.child_count > 0);
+    }
+}
+
+test "webview learns its width from the previous frame and then stops asking for redraws" {
+    mut HeapAllocator heap = HeapAllocator {};
+    mut Cx c = Cx.create(&mut heap, uic.geist_dark());
+    defer c.destroy();
+    mut DrawList dl = DrawList.create(&mut heap);
+    defer dl.destroy();
+
+    mut f32 known = 0.0;
+    for (frame in 0..2) {
+        c.begin_frame(1000.0, 600.0, 1.0, 0.016);
+        with ctx.active_cx = &mut c;
+        mut Element* view = webview.webview("sized", "<p>hello</p>", WebviewOptions {});
+        mut Element* root = ui.column().width(300.0).height(400.0).child(view);
+        layout.compute(root, 1000.0, 600.0, c.theme.default_text());
+        dl.clear(1000.0, 600.0, 1.0, c.theme.background);
+        c.paint_tree(root, &mut dl);
+        if (frame == 1) {
+            known = view.layout_rect.width;
+            assert(c.rect_of(view.id).is_some());
+            assert(!c.needs_redraw);
+        }
+    }
+    assert(known > 299.0 && known < 301.0);
+}
+
+
+@if(feature("html")) {
+    struct ImageServer {
+        net.TcpListener listener;
+        atomic<int> requests;
+    }
+
+    void serve_one_image(mut void* arg) {
+        mut ImageServer* srv = arg as mut ImageServer*;
+        mut net.TcpStream conn = srv.listener.accept() catch return;
+        defer conn.close();
+        mut u8[2048] request = [];
+        _ = conn.read(&mut request) catch return;
+        _ = srv.requests.add(1);
+        // A 1x1 PNG.
+        u8[] png = [
+            137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1, 8, 6, 0, 0, 0,
+            31, 21, 196, 137, 0, 0, 0, 13, 73, 68, 65, 84, 120, 218, 99, 252, 207, 192, 240, 31, 0, 5, 5, 2, 0,
+            95, 200, 241, 210, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130,
+        ];
+        _ = io.write_str(&mut conn, "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: 70\r\nConnection: close\r\n\r\n");
+        _ = io.write_all(&mut conn, png);
+    }
+
+    usize images_drawn(mut Cx* c, mut DrawList* dl, string source, bool remote) {
+        c.begin_frame(800.0, 600.0, 1.0, 0.016);
+        with ctx.active_cx = c;
+        mut Element* view = webview.webview("remote", source, WebviewOptions { remote_content: remote });
+        layout.compute(view, 600.0, 2000.0, c.theme.default_text());
+        dl.clear(600.0, 600.0, 1.0, c.theme.background);
+        c.paint_tree(view, dl);
+        mut usize n = 0;
+        for (i in 0..dl.len()) {
+            DrawCmd cmd = dl.at(i);
+            match (cmd) {
+                DrawCmd.Image => {
+                    n += 1;
+                },
+                else => {},
+            }
+        }
+        return n;
+    }
+
+    test "html feature fetches remote images only when allowed" {
+        mut HeapAllocator heap = HeapAllocator {};
+        mut ArenaAllocator arena = ArenaAllocator { child: &mut heap };
+        defer arena.destroy();
+        mut Cx c = Cx.create(&mut heap, uic.geist_dark());
+        defer c.destroy();
+        mut DrawList dl = DrawList.create(&mut heap);
+        defer dl.destroy();
+
+        mut ImageServer srv = ImageServer { listener: net.listen(net.socket_addr(net.localhost_v4(), 0)).unwrap() };
+        u16 port = srv.listener.local_addr().unwrap().port;
+        mut thread.Thread t = thread.spawn(&mut heap, serve_one_image, (&mut srv) as mut void*).unwrap();
+        string source = fmt.format(&mut arena, "<img src='http://127.0.0.1:{}/p.png' width='20' height='20'>", [fmt.u(port as u64)]).unwrap();
+
+        // Blocked: nothing is drawn and nothing is requested.
+        usize blocked = images_drawn(&mut c, &mut dl, source, false);
+        time.sleep(time.from_ms(100));
+        int asked = srv.requests.load(MemoryOrder.acquire);
+        assert_eq(blocked, 0 as usize);
+        assert_eq(asked, 0);
+
+        mut usize drawn = 0;
+        for (_ in 0..300) {
+            drawn = images_drawn(&mut c, &mut dl, source, true);
+            if (drawn > 0) break;
+            time.sleep(time.from_ms(10));
+        }
+        t.join();
+        srv.listener.close();
+        assert_eq(drawn, 1 as usize);
+    }
 }

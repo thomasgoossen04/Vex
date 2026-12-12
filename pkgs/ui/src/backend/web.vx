@@ -227,6 +227,8 @@ void emit_element_html(
                 append_css_color(html, el.text_style.color.unwrap());
                 _ = html.append(";");
             }
+            if (el.text_style.bold) { _ = html.append("font-weight:700;"); }
+            if (el.text_style.italic) { _ = html.append("font-style:italic;"); }
             if (!cur_selectable) {
                 _ = html.append("user-select:none;-webkit-user-select:none;");
             } else {
@@ -290,6 +292,8 @@ void emit_element_html(
             }
             return;
         },
+        // Web pages show images through `web_frame` documents; raw pixel images are native only.
+        ElementKind.Image => return,
         ElementKind.Icon => {
             mut f32 sz = el.layout_rect.width;
             if (sz <= 0.0) { sz = 16.0; }
@@ -347,7 +351,24 @@ void emit_element_html(
     }
 
     bool is_text_area = el.web_text.is_some();
+    if (el.web_frame.is_some()) {
+        // Sandboxed without scripts or same-origin access: the document cannot touch this page.
+        _ = html.append("<iframe class=\"vx-box vx-n");
+        append_u64(html, cid as u64);
+        _ = html.append("\" title=\"Embedded document\" sandbox=\"allow-popups allow-popups-to-escape-sandbox\" referrerpolicy=\"no-referrer\" style=\"display:block;width:100%;flex-shrink:0;background:#fff;height:");
+        append_f32(html, el.web_frame_height);
+        _ = html.append("px;\" srcdoc=\"");
+        append_html_escaped(html, el.web_frame.unwrap());
+        _ = html.append("\"></iframe>");
+        return;
+    }
+    bool is_link = el.web_download.is_some();
     if (is_text_area) { _ = html.append("<textarea class=\"vx-box vx-text-area vx-n"); }
+    else if (is_link) {
+        _ = html.append("<a download href=\"");
+        append_html_escaped(html, el.web_download.unwrap());
+        _ = html.append("\" class=\"vx-box vx-n");
+    }
     else { _ = html.append("<div class=\"vx-box vx-n"); }
     append_u64(html, cid as u64);
     _ = html.append("\"");
@@ -366,6 +387,7 @@ void emit_element_html(
         if (el.disabled) { _ = html.append(" disabled"); }
     }
     _ = html.append(" style=\"box-sizing:border-box;");
+    if (is_link) { _ = html.append("text-decoration:none;color:inherit;cursor:pointer;"); }
     if (is_text_area) { _ = html.append("display:block;"); }
     else { _ = html.append("display:flex;"); }
     if (el.style.direction == Direction.Row) {
@@ -477,7 +499,7 @@ void emit_element_html(
             cur = c.next_sibling;
         }
     }
-    _ = html.append("</div>");
+    if (is_link) { _ = html.append("</a>"); } else { _ = html.append("</div>"); }
 }
 
 /// Inter variable font (OFL), embedded for themes whose `font_family` names `Inter Variable`.

@@ -1,0 +1,216 @@
+/// The `html` feature of `uic`: native HTML and CSS rendering with the vendored litehtml engine.
+///
+/// The engine lays a document out into boxes, text runs and images, which become ordinary `ui` elements.
+/// There is no JavaScript, and nothing is loaded from the network unless remote content is allowed.
+module uic.html_engine;
+@if(feature("html"));
+
+@c_import("vx_html.h") as eng;
+import std.core.*;
+import std.http.client;
+import std.mem;
+import std.mem.Allocator;
+import std.mem.heap_allocator.HeapAllocator;
+import std.string;
+import std.thread;
+import ui.color.Color;
+import ui.cx;
+import ui.cx.Cx;
+import ui.element.Element;
+import ui.event.Action;
+import ui.event.CursorIcon;
+import ui.font;
+import ui.style.Overflow;
+
+/// How many images are downloaded at once.
+i32 MAX_FETCHES = 4;
+
+f32 measure(mut u8* text, usize len, f32 size, i32 face) {
+    u8[] bytes = @slice(text as u8*, len);
+    return font.measure_styled(string.from_bytes(bytes), size, face as u8).width;
+}
+
+string frame_copy(mut Cx* c, mut u8* data, usize len) {
+    if (len == 0) return "";
+    mut u8[] buf = c.frame_arena.alloc_slice<u8>(len);
+    u8[] from = @slice(data as u8*, len);
+    for (i in 0..len) {
+        buf[i] = from[i];
+    }
+    return string.from_bytes(buf);
+}
+
+struct Fetch {
+    u8[4096] url;
+    usize len;
+}
+
+void fetch_image(mut void* arg) {
+    mut Fetch* job = arg as mut Fetch*;
+    mut HeapAllocator heap = HeapAllocator {};
+    mut Fetch request = *job;
+    mem.destroy(&mut heap, job);
+    string url = string.from_bytes(request.url[0..request.len]);
+
+    mut client.Client http = client.create(&mut heap, client.Options { max_redirects: 3 });
+    defer http.destroy();
+    mut bool delivered = false;
+    Result<client.Response, client.ClientError> got = http.get(url);
+    if (got.is_ok()) {
+        mut client.Response response = got.unwrap();
+        if (response.status().is_success()) {
+            u8[] body = response.body();
+            if (body.len > 0) {
+                eng.vx_html_provide(&mut request.url[0], request.len, body.ptr as mut u8*, body.len);
+                delivered = true;
+            }
+        }
+        response.destroy();
+    }
+    if (!delivered) eng.vx_html_provide(&mut request.url[0], request.len, &mut request.url[0], 0);
+}
+
+/// Start downloading the images the document still needs, a few at a time.
+void fetch_wanted(mut eng.vx_html_doc* doc) {
+    mut HeapAllocator heap = HeapAllocator {};
+    while (eng.vx_html_pending() < MAX_FETCHES) {
+        mut Fetch job = Fetch {};
+        job.len = eng.vx_html_wanted(doc, &mut job.url[0], job.url.len);
+        if (job.len == 0) return;
+        mut Fetch* owned = mem.create<Fetch>(&mut heap).expect("oom");
+        *owned = job;
+        Result<thread.Thread, thread.ThreadError> started = thread.spawn(&mut heap, fetch_image, owned as mut void*);
+        if (started.is_ok()) {
+            mut thread.Thread t = started.unwrap();
+            t.detach();
+        } else {
+            mem.destroy(&mut heap, owned);
+            eng.vx_html_provide(&mut job.url[0], job.len, &mut job.url[0], 0);
+            return;
+        }
+    }
+}
+
+/// Lay `source` out `width` pixels wide as a child tree of `root`. Returns `false` when the engine refuses
+/// the document, so the caller can fall back to plain text.
+pub bool render(
+    mut Element* root,
+    mut Cx* c,
+    string source,
+    f32 width,
+    f32 text_size,
+    bool remote_content,
+    u32 link_action,
+) {
+    u8[] bytes = string.as_bytes(source);
+    if (bytes.len == 0) return false;
+    mut i32 remote = 0;
+    if (remote_content) remote = 1;
+    mut eng.vx_html_doc? laid = eng.vx_html_layout(
+        bytes.ptr as mut u8*, bytes.len, width, text_size, remote, font.ascent_ratio(), measure,
+    );
+    if (mut eng.vx_html_doc* doc = laid) {
+        paint(root, c, doc, width, link_action);
+        return true;
+    }
+    return false;
+}
+
+/// Turn a laid-out document into elements under `root`.
+void paint(mut Element* root, mut Cx* c, mut eng.vx_html_doc* doc, f32 width, u32 link_action) {
+    fetch_wanted(doc);
+    if (eng.vx_html_pending() > 0) c.request_redraw();
+
+    // Mail laid out wider than the view is scaled down to fit.
+    mut f32 scale = 1.0;
+    f32 doc_width = eng.vx_html_width(doc);
+    if (doc_width > width) scale = width / doc_width;
+    f32 height = eng.vx_html_height(doc) * scale;
+
+    // Documents assume a white page.
+    mut Element* page = cx.div().full_width().height(height + 16.0).shrink(0.0)
+        .background(Color.hex(0xFFFFFF)).rounded(6.0);
+    page.style.overflow = Overflow.Clip;
+    _ = root.child(page);
+
+    for (i in 0..eng.vx_html_item_count(doc)) {
+        eng.vx_html_item it = eng.vx_html_item_at(doc, i);
+        f32 x = it.x * scale;
+        f32 y = it.y * scale + 8.0;
+        f32 w = it.w * scale;
+        f32 h = it.h * scale;
+        mut Element? made = null;
+        if (it.kind == eng.VX_HTML_RECT) {
+            mut Element* box = cx.div().size(w, h).background(Color.hexa(it.color)).rounded(it.radius * scale);
+            if (it.border_width > 0.0) _ = box.border(it.border_width * scale, Color.hexa(it.border_color));
+            made = box;
+        } else if (it.kind == eng.VX_HTML_TEXT) {
+            mut string text = "";
+            if (mut u8* pool = eng.vx_html_text(doc)) {
+                mut u8[] all = @slice(pool, (it.text_offset + it.text_len) as usize);
+                text = frame_copy(c, &mut all[it.text_offset as usize], it.text_len as usize);
+            }
+            // The label is left to size itself: a rounding difference must not cut its last glyph.
+            mut Element* label = cx.label(text).text_size(it.size * scale).text_color(Color.hexa(it.color)).shrink(0.0);
+            label.text_style.bold = (it.face & (font.FACE_BOLD as i32)) != 0;
+            label.text_style.italic = (it.face & (font.FACE_ITALIC as i32)) != 0;
+            label.text_style.mono = (it.face & (font.FACE_MONO as i32)) != 0;
+            made = label;
+        } else {
+            eng.vx_html_image_info info = eng.vx_html_image(doc, it.image);
+            if (info.width > 0 && info.height > 0) {
+                u8[] pixels = @slice(info.rgba as u8*, (info.width as usize) * (info.height as usize) * 4);
+                mut Element* picture = cx.image(info.key, info.width, info.height, pixels).size(w, h);
+                made = picture;
+            }
+        }
+        if (mut Element* el = made) {
+            if (it.clip_w >= 0.0) {
+                mut Element* clip = cx.div()
+                    .absolute(it.clip_x * scale, it.clip_y * scale + 8.0)
+                    .size(it.clip_w * scale, it.clip_h * scale);
+                clip.style.overflow = Overflow.Clip;
+                _ = clip.child(el.absolute(x - it.clip_x * scale, y - it.clip_y * scale - 8.0));
+                _ = page.child(clip);
+            } else {
+                _ = page.child(el.absolute(x, y));
+            }
+        }
+    }
+
+    // Link areas go on top, so a click reaches them rather than the text underneath.
+    if (link_action != 0) {
+        for (i in 0..eng.vx_html_link_count(doc)) {
+            eng.vx_html_link link = eng.vx_html_link_at(doc, i);
+            _ = page.child(
+                cx.div()
+                    .absolute(link.x * scale, link.y * scale + 8.0)
+                    .size(link.w * scale, link.h * scale)
+                    .cursor(CursorIcon.Pointer)
+                    .selectable(false)
+                    .on_click_action(Action { kind: link_action, data: link.link as u64 }),
+            );
+        }
+    }
+}
+
+/// Link number `index` of the document last laid out from `source`.
+pub Option<string> link_url(mut Allocator alloc, string source, usize index) {
+    u8[] bytes = string.as_bytes(source);
+    if (bytes.len == 0) return none();
+    mut eng.vx_html_doc? found = eng.vx_html_find(bytes.ptr as mut u8*, bytes.len);
+    if (found == null) return none();
+    if (mut eng.vx_html_doc* doc = found) {
+        if (index >= eng.vx_html_url_count(doc)) return none();
+        mut usize len = 0;
+        if (mut u8* url = eng.vx_html_url(doc, index, &mut len)) {
+            mut u8[] copy = mem.alloc_slice<u8>(alloc, len) catch return none();
+            u8[] from = @slice(url as u8*, len);
+            for (i in 0..len) {
+                copy[i] = from[i];
+            }
+            return some(string.from_bytes(copy));
+        }
+    }
+    return none();
+}

@@ -9,7 +9,7 @@
 #   ./install.sh --remote            # download prebuilt release even inside a git checkout
 #   ./install.sh --version 0.1.37    # install a specific version from GitHub Releases
 #   ./install.sh --link-dev          # build and link this checkout as toolchain `dev`
-#   ./install.sh --with-zig          # also download the pinned zig C compiler now
+#   ./install.sh --no-zig            # skip installing the pinned Zig C compiler
 #   ./install.sh --prefix /opt/vex   # legacy flat install into <prefix>/{bin,share/vex/std}
 #   ./install.sh --uninstall         # remove ~/.vex (and legacy ~/.local/bin/{vex,vmm,vex-lsp})
 set -eu
@@ -25,7 +25,7 @@ version="latest"
 mode="auto" # auto | local | remote | prefix
 prefix=""
 link_dev=0
-with_zig=0
+with_zig=1
 no_modify_path=0
 uninstall=0
 
@@ -55,6 +55,10 @@ while [ $# -gt 0 ]; do
             prefix="$2"
             mode="prefix"
             shift 2
+            ;;
+        --no-zig)
+            with_zig=0
+            shift
             ;;
         --with-zig)
             with_zig=1
@@ -168,6 +172,7 @@ EOF
             cp -R "$pkg/src" "$pkgs_dir.new/$pname/src"
             [ -d "$pkg/emitters" ] && cp -R "$pkg/emitters" "$pkgs_dir.new/$pname/emitters"
             [ -d "$pkg/emitter" ] && cp -R "$pkg/emitter" "$pkgs_dir.new/$pname/emitter"
+            [ -d "$pkg/native" ] && cp -R "$pkg/native" "$pkgs_dir.new/$pname/native"
             for tool in "$pkg"/tools/*/; do
                 [ -f "$tool/vmm.toml" ] || continue
                 tname="$(basename "$tool")"
@@ -261,6 +266,7 @@ if [ "$mode" = "local" ]; then
             cp -R "$pkg/src" "$tc_dir.new/share/vex/pkgs/$pname/src"
             [ -d "$pkg/emitters" ] && cp -R "$pkg/emitters" "$tc_dir.new/share/vex/pkgs/$pname/emitters"
             [ -d "$pkg/emitter" ] && cp -R "$pkg/emitter" "$tc_dir.new/share/vex/pkgs/$pname/emitter"
+            [ -d "$pkg/native" ] && cp -R "$pkg/native" "$tc_dir.new/share/vex/pkgs/$pname/native"
             for tool in "$pkg"/tools/*/; do
                 [ -f "$tool/vmm.toml" ] || continue
                 tname="$(basename "$tool")"
@@ -383,7 +389,7 @@ cleanup_legacy_local_bin
 ensure_path_in_profiles
 
 if [ "$with_zig" = 1 ]; then
-    "$vex_home/bin/vex" toolchain install
+    "$tc_dir/bin/vex" toolchain install
 fi
 
 echo

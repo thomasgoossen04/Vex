@@ -26,6 +26,8 @@ import uic.tokens.Size;
 import uic.tokens.Tone;
 import uic.tokens.Variant;
 import uic.typography as typo_mod;
+import uic.webview as webview_mod;
+import uic.webview.WebviewOptions;
 import uic.widgets as widgets_mod;
 
 // --- Themes ---
@@ -478,3 +480,10 @@ pub mut Element* blockquote(string text) { return typo_mod.blockquote(text); }
 
 /// Interactive accent-colored link element (check `.clicked()`).
 pub mut Element* link_text(string id_name, string text) { return typo_mod.link_text(id_name, text); }
+
+// --- Embedded documents ---
+
+/// An untrusted HTML document: sandboxed frame on web, simplified text on native (see `uic.webview`).
+pub mut Element* webview(string id_name, string source, WebviewOptions opts) {
+    return webview_mod.webview(id_name, source, opts);
+}

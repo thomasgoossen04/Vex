@@ -141,8 +141,7 @@ step through it in any C debugger, and call it from C (or call C from it).
 - **Works with C in both directions.** `@c_import("header.h") as c;` imports a C header directly, and a
   `clib module` gives C a header to call your Vex code.
 - **Cross-compiling without extra setup.** `vex build --target windows` works from Linux or macOS with no SDKs
-  to install. Vex downloads its own `zig cc` the first time it needs it, or you can use your system
-  `clang`/`gcc`.
+  to install. The installer sets up `zig cc` by default.
 - **One install, everything included.** The compiler, a package manager, a formatter, a language server, a
   standard library and a toolchain manager.
 
@@ -183,6 +182,14 @@ irm https://raw.githubusercontent.com/thomasgoossen04/Vex/main/install.ps1 | iex
 
 This puts `vex`, `vmm`, `vexup` and the standard library in `~/.vex`. There are prebuilt toolchains for Linux
 (x86_64, arm64), macOS (Apple Silicon, Intel) and Windows (x86_64).
+
+The installers and `vexup install` / `vexup update` also install the pinned Zig release. To skip it,
+pass `--no-zig` (use `sh -s -- --no-zig` in the pipeline above) or run `.\install.ps1 -NoZig`.
+
+CI jobs that unpack a Vex release directly can run `vmm build` without a separate Zig setup step.
+With `CI=true` or `CI=1`, builds download Zig if missing, even when clang or gcc is on PATH.
+Cache `~/.vex/toolchain` between runs. To use a system compiler instead, set `VEX_CC=clang` or
+`VEX_CC=gcc` and make sure it supports C23 `#embed`.
 
 <details>
 <summary>Building from source</summary>

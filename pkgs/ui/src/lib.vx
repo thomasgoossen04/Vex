@@ -143,6 +143,9 @@ pub mut Element* scroll_y(string id_name) { return cx.scroll_y(id_name); }
 /// Create a text label element.
 pub mut Element* label(string text) { return cx.label(text); }
 
+/// Create an image element showing straight-alpha RGBA8 pixels; `key` identifies them across frames.
+pub mut Element* image(u64 key, u32 width, u32 height, u8[] rgba) { return cx.image(key, width, height, rgba); }
+
 /// Create a flexible empty spacer (`grow(1.0)`).
 pub mut Element* spacer() { return cx.spacer(); }
 

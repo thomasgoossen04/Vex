@@ -18,6 +18,7 @@ import ui.clipboard;
 import ui.color.Color;
 import ui.draw.DrawList;
 import ui.draw.IconCmd;
+import ui.draw.ImageCmd;
 import ui.draw.IconStroke;
 import ui.draw.QuadCmd;
 import ui.draw.ShaderCmd;
@@ -93,6 +94,7 @@ pub struct HitEntry {
     pub usize text_order;
     pub f32 text_x;
     pub f32 text_size;
+    pub u8 text_face;
     pub usize text_offset;
     pub usize text_len;
     pub bool scrollable;
@@ -606,7 +608,7 @@ pub void process_events(mut Cx* self, UiEvent[] events) {
                         HitEntry e = self.hit_entries.items()[target.unwrap()];
                         u8[] tbuf = self.hit_text_buf.items();
                         string txt = string.from_bytes(tbuf[e.text_offset..(e.text_offset + e.text_len)]);
-                        usize new_off = font.hit_text_index(txt, e.text_size, x - e.text_x);
+                        usize new_off = font.hit_text_index_styled(txt, e.text_size, x - e.text_x, e.text_face);
                         ElementId new_id = e.id;
                         self.text_sel_focus_id = new_id;
                         self.text_sel_focus_off = new_off;
@@ -638,7 +640,7 @@ pub void process_events(mut Cx* self, UiEvent[] events) {
                         if (e.is_text) {
                             u8[] tbuf = self.hit_text_buf.items();
                             string txt = string.from_bytes(tbuf[e.text_offset..(e.text_offset + e.text_len)]);
-                            usize idx = font.hit_text_index(txt, e.text_size, x - e.text_x);
+                            usize idx = font.hit_text_index_styled(txt, e.text_size, x - e.text_x, e.text_face);
                             ElementId eid = e.id;
                             bool had_anchor = (self.text_sel_anchor_id as u64) != 0;
                             self.text_sel_focus_id = eid;
@@ -970,6 +972,7 @@ void paint_node(
                         text_order: ord,
                         text_x: inner.x,
                         text_size: text_cfg.size,
+                        text_face: text_cfg.face(),
                         text_offset: text_off,
                         text_len: el.text.len,
                     });
@@ -983,8 +986,8 @@ void paint_node(
                         if (lo > el.text.len) { lo = el.text.len; }
                         if (hi > el.text.len) { hi = el.text.len; }
                         if (hi > lo) {
-                            f32 x0 = font.measure_text(string.slice(el.text, 0, lo), text_cfg.size).width;
-                            f32 x1 = font.measure_text(string.slice(el.text, 0, hi), text_cfg.size).width;
+                            f32 x0 = font.measure_styled(string.slice(el.text, 0, lo), text_cfg.size, text_cfg.face()).width;
+                            f32 x1 = font.measure_styled(string.slice(el.text, 0, hi), text_cfg.size, text_cfg.face()).width;
                             if (x1 > x0) {
                                 out.push_quad(QuadCmd {
                                     bounds: Rect.new(inner.x + x0, inner.y, x1 - x0, text_cfg.line_height),
@@ -998,6 +1001,7 @@ void paint_node(
                     }
                 }
                 out.push_text(TextCmd {
+                    face: text_cfg.face(),
                     x: inner.x,
                     y: inner.y,
                     max_width: inner.width,
@@ -1026,6 +1030,16 @@ void paint_node(
                     aa: el.shader_aa_mode,
                 });
             }
+        },
+        ElementKind.Image => {
+            out.push_image(ImageCmd {
+                bounds: el.layout_rect.inset(el.style.padding),
+                key: el.image_key,
+                width: el.image_width,
+                height: el.image_height,
+                rgba: el.image_rgba,
+                opacity: alpha,
+            });
         },
         ElementKind.Icon => {
             Color ic_col = el.icon_color.with_alpha(el.icon_color.a * alpha);
@@ -1132,6 +1146,12 @@ pub mut Element* scroll_y(string id_name) {
     el.style.overflow = Overflow.Scroll;
     el.scroll_offset_y = c.get_state(eid.child_index(997), 0.0);
     return el;
+}
+
+/// Create an image element showing straight-alpha RGBA8 pixels (see `Element.image_node`).
+pub mut Element* image(u64 key, u32 width, u32 height, u8[] rgba) {
+    mut Cx* cx = current();
+    return cx.alloc_element(Element.image_node(key, width, height, rgba));
 }
 
 /// Create a text label element using `ctx.active_cx`.

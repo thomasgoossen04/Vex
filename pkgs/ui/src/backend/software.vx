@@ -25,6 +25,8 @@ import ui.backend.FrameInfo;
 import ui.draw.DrawCmd;
 import ui.draw.DrawList;
 import ui.draw.IconCmd;
+import ui.draw.ImageCmd;
+import ui.color.Color;
 import ui.draw.IconStroke;
 import ui.draw.QuadCmd;
 import ui.draw.ShaderCmd;
@@ -217,53 +219,130 @@ void raster_text_band(
     f32 limit_x = (t.x + t.max_width) * scale;
 
     mut f32 pen_x = t.x * scale;
-    for (i in 0..t.text.len) {
-        u32 cp = t.text[i] as u32;
-        font.GlyphMetrics g = font.glyph_metrics(cp, px);
+    mut usize i = 0;
+    while (i < t.text.len) {
+        font.Utf8Step step = font.utf8_step(t.text, i);
+        i += step.len;
+        font.GlyphMetrics g = font.glyph_metrics_styled(step.cp, px, t.face);
         f32 adv = g.xadvance * px;
         if (t.truncate && t.max_width > 0.0 && pen_x + adv > limit_x) {
             break;
         }
 
-        if (cp > 32 && g.w > 0.0 && g.h > 0.0) {
-            f32 gx0 = pen_x + g.xoff * px;
-            f32 gy0 = baseline_y + g.yoff * px;
-            f32 gw = g.w * px;
-            f32 gh = g.h * px;
-
-            f32 min_x = math.max_f(gx0, clip.x);
-            f32 max_x = math.min_f(gx0 + gw, clip.x + clip.width);
-            f32 min_y = math.max_f(math.max_f(gy0, clip.y), band_y0 as f32);
-            f32 max_y = math.min_f(math.min_f(gy0 + gh, clip.y + clip.height), band_y1 as f32);
-            if (min_x < max_x && min_y < max_y) {
-                u32 x0 = math.max_f(min_x, 0.0) as u32;
-                u32 x1 = math.min_f(math.ceil(max_x), fb_w as f32) as u32;
-                u32 y0 = math.max_f(min_y, 0.0) as u32;
-                u32 y1 = math.min_f(math.ceil(max_y), band_y1 as f32) as u32;
-
-                for (y in y0..y1) {
-                    f32 tv = ((y as f32) + 0.5 - gy0) / gh;
-                    f32 v = g.v0 + (g.v1 - g.v0) * tv;
-                    usize row_off = (y as usize) * (fb_w as usize);
-                    for (x in x0..x1) {
-                        f32 tu = ((x as f32) + 0.5 - gx0) / gw;
-                        f32 u = g.u0 + (g.u1 - g.u0) * tu;
-                        f32 cov = font.sample_alpha(u, v);
-                        if (cov > 0.002) {
-                            blend_pixel(
-                                pixels,
-                                (row_off + (x as usize)) * 4,
-                                t.color.r,
-                                t.color.g,
-                                t.color.b,
-                                t.color.a * cov,
-                            );
-                        }
-                    }
-                }
+        if (step.cp > 32 && g.w > 0.0 && g.h > 0.0) {
+            raster_glyph_band(pixels, fb_w, band_y0, band_y1, g, px, pen_x, baseline_y, t.color, t.face, clip);
+            if ((t.face & font.FACE_BOLD) != 0) {
+                f32 offset = font.BOLD_OFFSET * px;
+                raster_glyph_band(pixels, fb_w, band_y0, band_y1, g, px, pen_x + offset, baseline_y, t.color, t.face, clip);
             }
         }
         pen_x += adv;
+    }
+}
+
+void raster_glyph_band(
+    mut u8[] pixels,
+    u32 fb_w,
+    u32 band_y0,
+    u32 band_y1,
+    font.GlyphMetrics g,
+    f32 px,
+    f32 pen_x,
+    f32 baseline_y,
+    Color color,
+    u8 face,
+    Rect clip
+) {
+    f32 gx0 = pen_x + g.xoff * px;
+    f32 gy0 = baseline_y + g.yoff * px;
+    f32 gw = g.w * px;
+    f32 gh = g.h * px;
+    mut f32 slant = 0.0;
+    if ((face & font.FACE_ITALIC) != 0) slant = font.ITALIC_SLANT;
+
+    f32 min_x = math.max_f(gx0 - gh * slant, clip.x);
+    f32 max_x = math.min_f(gx0 + gw + gh * slant, clip.x + clip.width);
+    f32 min_y = math.max_f(math.max_f(gy0, clip.y), band_y0 as f32);
+    f32 max_y = math.min_f(math.min_f(gy0 + gh, clip.y + clip.height), band_y1 as f32);
+    if (min_x >= max_x || min_y >= max_y) return;
+
+    u32 x0 = math.max_f(min_x, 0.0) as u32;
+    u32 x1 = math.min_f(math.ceil(max_x), fb_w as f32) as u32;
+    u32 y0 = math.max_f(min_y, 0.0) as u32;
+    u32 y1 = math.min_f(math.ceil(max_y), band_y1 as f32) as u32;
+
+    for (y in y0..y1) {
+        f32 tv = ((y as f32) + 0.5 - gy0) / gh;
+        if (tv < 0.0 || tv > 1.0) continue;
+        f32 v = g.v0 + (g.v1 - g.v0) * tv;
+        f32 shift = (baseline_y - ((y as f32) + 0.5)) * slant;
+        usize row_off = (y as usize) * (fb_w as usize);
+        for (x in x0..x1) {
+            f32 tu = ((x as f32) + 0.5 - gx0 - shift) / gw;
+            if (tu < 0.0 || tu > 1.0) continue;
+            f32 u = g.u0 + (g.u1 - g.u0) * tu;
+            f32 cov = font.sample_alpha(u, v);
+            if (cov > 0.002) {
+                blend_pixel(pixels, (row_off + (x as usize)) * 4, color.r, color.g, color.b, color.a * cov);
+            }
+        }
+    }
+}
+
+/// Draw an image scaled into its bounds with bilinear filtering.
+void raster_image_band(
+    mut u8[] pixels,
+    u32 fb_w,
+    u32 band_y0,
+    u32 band_y1,
+    ImageCmd im,
+    Rect clip,
+    f32 scale
+) {
+    f32 qx = im.bounds.x * scale;
+    f32 qy = im.bounds.y * scale;
+    f32 qw = im.bounds.width * scale;
+    f32 qh = im.bounds.height * scale;
+    if (qw <= 0.0 || qh <= 0.0 || im.width == 0 || im.height == 0) return;
+    if (im.rgba.len < (im.width as usize) * (im.height as usize) * 4) return;
+
+    f32 min_x = math.max_f(qx, clip.x);
+    f32 max_x = math.min_f(qx + qw, clip.x + clip.width);
+    f32 min_y = math.max_f(math.max_f(qy, clip.y), band_y0 as f32);
+    f32 max_y = math.min_f(math.min_f(qy + qh, clip.y + clip.height), band_y1 as f32);
+    if (min_x >= max_x || min_y >= max_y) return;
+
+    u32 x0 = math.max_f(min_x, 0.0) as u32;
+    u32 x1 = math.min_f(math.ceil(max_x), fb_w as f32) as u32;
+    u32 y0 = math.max_f(min_y, 0.0) as u32;
+    u32 y1 = math.min_f(math.ceil(max_y), band_y1 as f32) as u32;
+    f32 last_x = (im.width - 1) as f32;
+    f32 last_y = (im.height - 1) as f32;
+
+    for (y in y0..y1) {
+        f32 sy = math.clamp_f(((y as f32) + 0.5 - qy) / qh * (im.height as f32) - 0.5, 0.0, last_y);
+        usize iy = sy as usize;
+        usize iy1 = min(iy + 1, im.height as usize - 1);
+        f32 fy = sy - (iy as f32);
+        usize row_off = (y as usize) * (fb_w as usize);
+        for (x in x0..x1) {
+            f32 sx = math.clamp_f(((x as f32) + 0.5 - qx) / qw * (im.width as f32) - 0.5, 0.0, last_x);
+            usize ix = sx as usize;
+            usize ix1 = min(ix + 1, im.width as usize - 1);
+            f32 fx = sx - (ix as f32);
+            mut f32[4] c = [];
+            for (k in 0..(4 as usize)) {
+                usize stride = im.width as usize;
+                f32 a = im.rgba[(iy * stride + ix) * 4 + k] as f32;
+                f32 b = im.rgba[(iy * stride + ix1) * 4 + k] as f32;
+                f32 d = im.rgba[(iy1 * stride + ix) * 4 + k] as f32;
+                f32 e = im.rgba[(iy1 * stride + ix1) * 4 + k] as f32;
+                f32 top = a + (b - a) * fx;
+                f32 bot = d + (e - d) * fx;
+                c[k] = (top + (bot - top) * fy) / 255.0;
+            }
+            blend_pixel(pixels, (row_off + (x as usize)) * 4, c[0], c[1], c[2], c[3] * im.opacity);
+        }
     }
 }
 
@@ -449,6 +528,9 @@ pub void render(mut SoftwareSurface* self, DrawList* list) {
                 },
                 DrawCmd.Icon { icon } => {
                     raster_icon_band(fb, w, by0, by1, icon, cur_clip, scale);
+                },
+                DrawCmd.Image { image } => {
+                    raster_image_band(fb, w, by0, by1, image, cur_clip, scale);
                 },
                 DrawCmd.PushClip { clip } => {
                     Rect scaled = Rect.new(

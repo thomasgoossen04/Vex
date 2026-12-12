@@ -27,6 +27,7 @@ import ui.draw.IconStroke;
 import ui.draw.QuadCmd;
 import ui.draw.ShaderCmd;
 import ui.draw.TextCmd;
+import ui.draw.ImageCmd;
 import ui.event.CursorIcon;
 import ui.event.Key;
 import ui.event.Modifiers;
@@ -68,7 +69,18 @@ struct DrawBatch {
     u32 vertex_count;
     Rect clip;
     Option<usize> shader_item;
+    /// The batch samples `images[..]` instead of the glyph atlas.
+    Option<usize> image_slot;
 }
+
+/// An uploaded image.
+struct ImageSlot {
+    u64 key;
+    u64 frame;
+    Option<gpu.Texture> texture;
+}
+
+usize MAX_IMAGES = 96;
 
 /// Cross-platform desktop GPU backend (`gpu.window` + `gpu.Device` + `gpu.Surface`).
 pub struct DesktopGpuBackend : Backend {
@@ -82,6 +94,8 @@ pub struct DesktopGpuBackend : Backend {
     gpu.Texture atlas;
     u64 atlas_gen;
     gpu.Sampler samp;
+    ImageSlot[96] images;
+    u64 frame_no;
     ShaderPipeSlot[16] shader_pipes;
     List<shaders.UiVertex> verts;
     List<shaders.GpuIconStroke> icon_strokes;
@@ -203,7 +217,7 @@ pub Result<DesktopGpuBackend, BackendError> DesktopGpuBackend.open(
         shader_vbuf: shader_vbuf,
         stroke_buf: stroke_buf,
         atlas: atlas,
-        atlas_gen: font.generation(),
+        atlas_gen: font.atlas_revision(),
         samp: samp,
         verts: list.create<shaders.UiVertex>(alloc),
         icon_strokes: list.create<shaders.GpuIconStroke>(alloc),
@@ -475,33 +489,129 @@ void push_text_verts(mut List<shaders.UiVertex>* verts, TextCmd t, f32 scale) {
     var params = vec4(0.0, 0.0, 0.0, -1.0); // negative w selects glyph atlas mode
 
     mut f32 pen_x = math.round(t.x * scale);
-    for (i in 0..t.text.len) {
-        if (verts.len() + 6 > MAX_UI_VERTS) { break; }
-        u32 cp = t.text[i] as u32;
-        font.GlyphMetrics g = font.glyph_metrics(cp, px);
+    mut f32 slant = 0.0;
+    if ((t.face & font.FACE_ITALIC) != 0) slant = font.ITALIC_SLANT;
+    mut usize passes = 1;
+    if ((t.face & font.FACE_BOLD) != 0) passes = 2;
+
+    mut usize i = 0;
+    while (i < t.text.len) {
+        font.Utf8Step step = font.utf8_step(t.text, i);
+        i += step.len;
+        font.GlyphMetrics g = font.glyph_metrics_styled(step.cp, px, t.face);
         f32 adv = g.xadvance * px;
         if (t.truncate && t.max_width > 0.0 && pen_x + adv > limit_x) { break; }
 
-        if (cp > 32 && g.w > 0.0 && g.h > 0.0) {
-            f32 x0 = pen_x + g.xoff * px;
-            f32 y0 = baseline_y + g.yoff * px;
-            f32 x1 = x0 + g.w * px;
-            f32 y1 = y0 + g.h * px;
+        if (step.cp > 32 && g.w > 0.0 && g.h > 0.0) {
+            for (pass in 0..passes) {
+                if (verts.len() + 6 > MAX_UI_VERTS) { return; }
+                f32 x0 = pen_x + g.xoff * px + (pass as f32) * font.BOLD_OFFSET * px;
+                f32 y0 = baseline_y + g.yoff * px;
+                f32 x1 = x0 + g.w * px;
+                f32 y1 = y0 + g.h * px;
+                f32 top = (baseline_y - y0) * slant;
+                f32 bot = (baseline_y - y1) * slant;
 
-            shaders.UiVertex v0 = shaders.UiVertex { pos: vec2(x0, y0), uv: vec2(g.u0, g.v0), color: col, border_color: bcol, params: params };
-            shaders.UiVertex v1 = shaders.UiVertex { pos: vec2(x1, y0), uv: vec2(g.u1, g.v0), color: col, border_color: bcol, params: params };
-            shaders.UiVertex v2 = shaders.UiVertex { pos: vec2(x1, y1), uv: vec2(g.u1, g.v1), color: col, border_color: bcol, params: params };
-            shaders.UiVertex v3 = shaders.UiVertex { pos: vec2(x0, y1), uv: vec2(g.u0, g.v1), color: col, border_color: bcol, params: params };
+                shaders.UiVertex v0 = shaders.UiVertex { pos: vec2(x0 + top, y0), uv: vec2(g.u0, g.v0), color: col, border_color: bcol, params: params };
+                shaders.UiVertex v1 = shaders.UiVertex { pos: vec2(x1 + top, y0), uv: vec2(g.u1, g.v0), color: col, border_color: bcol, params: params };
+                shaders.UiVertex v2 = shaders.UiVertex { pos: vec2(x1 + bot, y1), uv: vec2(g.u1, g.v1), color: col, border_color: bcol, params: params };
+                shaders.UiVertex v3 = shaders.UiVertex { pos: vec2(x0 + bot, y1), uv: vec2(g.u0, g.v1), color: col, border_color: bcol, params: params };
 
-            _ = verts.push(v0);
-            _ = verts.push(v1);
-            _ = verts.push(v2);
-            _ = verts.push(v0);
-            _ = verts.push(v2);
-            _ = verts.push(v3);
+                _ = verts.push(v0);
+                _ = verts.push(v1);
+                _ = verts.push(v2);
+                _ = verts.push(v0);
+                _ = verts.push(v2);
+                _ = verts.push(v3);
+            }
         }
         pen_x += adv;
     }
+}
+
+/// Draw every glyph of the frame's text into the atlas before it is uploaded.
+void warm_glyphs(DrawList* list, f32 scale) {
+    for (ci in 0..list.len()) {
+        DrawCmd cmd = list.at(ci);
+        match (cmd) {
+            DrawCmd.Text { text } => {
+                f32 px = math.max_f(text.size, 6.0) * scale;
+                mut usize i = 0;
+                while (i < text.text.len) {
+                    font.Utf8Step step = font.utf8_step(text.text, i);
+                    i += step.len;
+                    _ = font.glyph_metrics_styled(step.cp, px, text.face);
+                }
+            },
+            else => {},
+        }
+    }
+}
+
+/// The GPU texture of an image, uploaded on first use; the least recently drawn one is replaced when full.
+Option<usize> image_slot(mut DesktopGpuBackend* self, ImageCmd im) {
+    mut usize oldest = 0;
+    mut u64 oldest_frame = U64_MAX;
+    for (i in 0..MAX_IMAGES) {
+        if (self.images[i].key == im.key && self.images[i].texture.is_some()) {
+            self.images[i].frame = self.frame_no;
+            return some(i);
+        }
+        if (self.images[i].frame < oldest_frame) {
+            oldest = i;
+            oldest_frame = self.images[i].frame;
+        }
+    }
+    if (oldest_frame == self.frame_no) return none();
+    if (im.width == 0 || im.height == 0 || im.rgba.len < (im.width as usize) * (im.height as usize) * 4) return none();
+    Result<gpu.Texture, gb.GpuError> made = self.dev.create_texture_rgba8(im.width, im.height, im.rgba);
+    if (made.is_err()) return none();
+    if (mut gpu.Texture* old = self.images[oldest].texture.as_mut_ptr()) old.destroy();
+    self.images[oldest] = ImageSlot { key: im.key, frame: self.frame_no, texture: some(made.unwrap()) };
+    return some(oldest);
+}
+
+void queue_image_cmd(mut DesktopGpuBackend* self, ImageCmd im, f32 scale, Rect cur_clip, mut u32* batch_start) {
+    if (self.verts.len() + 6 > MAX_UI_VERTS) return;
+    Option<usize> slot = image_slot(self, im);
+    if (slot.is_none()) return;
+
+    f32 x0 = im.bounds.x * scale;
+    f32 y0 = im.bounds.y * scale;
+    f32 x1 = x0 + im.bounds.width * scale;
+    f32 y1 = y0 + im.bounds.height * scale;
+    if (x1 <= x0 || y1 <= y0) return;
+
+    u32 cur_len = self.verts.len() as u32;
+    if (cur_len > *batch_start) {
+        _ = self.batches.push(DrawBatch {
+            first_vertex: *batch_start,
+            vertex_count: cur_len - *batch_start,
+            clip: cur_clip,
+        });
+    }
+    // `params.w < -1.5` samples the bound texture inside a rounded rectangle (radius 0 here).
+    var col = vec4(1.0, 1.0, 1.0, im.opacity);
+    var none_col = vec4(0.0, 0.0, 0.0, 0.0);
+    var params = vec4((x1 - x0) * 0.5, (y1 - y0) * 0.5, 0.0, -2.0);
+    shaders.UiVertex v0 = shaders.UiVertex { pos: vec2(x0, y0), uv: vec2(0.0, 0.0), color: col, border_color: none_col, params: params };
+    shaders.UiVertex v1 = shaders.UiVertex { pos: vec2(x1, y0), uv: vec2(1.0, 0.0), color: col, border_color: none_col, params: params };
+    shaders.UiVertex v2 = shaders.UiVertex { pos: vec2(x1, y1), uv: vec2(1.0, 1.0), color: col, border_color: none_col, params: params };
+    shaders.UiVertex v3 = shaders.UiVertex { pos: vec2(x0, y1), uv: vec2(0.0, 1.0), color: col, border_color: none_col, params: params };
+    u32 first = self.verts.len() as u32;
+    _ = self.verts.push(v0);
+    _ = self.verts.push(v1);
+    _ = self.verts.push(v2);
+    _ = self.verts.push(v0);
+    _ = self.verts.push(v2);
+    _ = self.verts.push(v3);
+    _ = self.batches.push(DrawBatch {
+        first_vertex: first,
+        vertex_count: 6,
+        clip: cur_clip,
+        image_slot: slot,
+    });
+    *batch_start = self.verts.len() as u32;
 }
 
 pub bool is_open(DesktopGpuBackend* self) {
@@ -706,7 +816,13 @@ pub Status<BackendError> present(mut DesktopGpuBackend* self, DrawList* list) {
     u32 fbh = self.fb_h;
     if (fbw == 0 || fbh == 0) { return Status.Ok; }
 
-    u64 cur_gen = font.generation();
+    self.frame_no += 1;
+    // Draw new glyphs first: an overflow empties the atlas, so repeat once to have every glyph in place.
+    u64 resets = font.atlas_resets();
+    warm_glyphs(list, scale);
+    if (font.atlas_resets() != resets) warm_glyphs(list, scale);
+
+    u64 cur_gen = font.atlas_revision();
     if (cur_gen != self.atlas_gen) {
         usize atlas_bytes = (font.ATLAS_WIDTH as usize) * (font.ATLAS_HEIGHT as usize) * 4;
         Result<mut u8[], mem.AllocError> abuf_res = mem.alloc_slice<u8>(ctx.allocator, atlas_bytes);
@@ -754,6 +870,9 @@ pub Status<BackendError> present(mut DesktopGpuBackend* self, DrawList* list) {
             },
             DrawCmd.Icon { icon } => {
                 push_icon_verts(&mut self.verts, &mut self.icon_strokes, icon, scale);
+            },
+            DrawCmd.Image { image } => {
+                queue_image_cmd(self, image, scale, cur_clip, &mut batch_start);
             },
             DrawCmd.PushClip { clip } => {
                 u32 cur_len = self.verts.len() as u32;
@@ -854,7 +973,13 @@ pub Status<BackendError> present(mut DesktopGpuBackend* self, DrawList* list) {
             }
         } else {
             cmd.bind_raster_pipeline(&self.pipe);
-            cmd.push_constants(&ui_uniforms);
+            mut shaders.UiUniforms uniforms = ui_uniforms;
+            if (b.image_slot.is_some()) {
+                if (gpu.Texture* image = self.images[b.image_slot.unwrap()].texture.as_ptr()) {
+                    uniforms.atlas = image.handle();
+                }
+            }
+            cmd.push_constants(&uniforms);
             cmd.bind_vertex_buffer(self.vbuf.handle());
             cmd.draw(b.vertex_count, 1, b.first_vertex, 0);
         }
@@ -879,6 +1004,10 @@ pub void destroy(mut DesktopGpuBackend* self) {
     self.vbuf.destroy();
     self.samp.destroy();
     self.atlas.destroy();
+    for (i in 0..MAX_IMAGES) {
+        if (mut gpu.Texture* image = self.images[i].texture.as_mut_ptr()) image.destroy();
+        self.images[i].texture = none();
+    }
     self.surface.destroy();
     self.dev.destroy();
     self.win.destroy();

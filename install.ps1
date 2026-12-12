@@ -2,13 +2,14 @@
 #
 # Usage (PowerShell):
 #   irm https://raw.githubusercontent.com/thomasgoossen04/Vex/main/install.ps1 | iex
-#   .\install.ps1 [-Version "0.1.37"] [-WithZig] [-Uninstall]
+#   .\install.ps1 [-Version "0.1.37"] [-NoZig] [-Uninstall]
 
 param(
     [string]$Version = "latest",
     [switch]$WithZig,
     [switch]$NoModifyPath,
-    [switch]$Uninstall
+    [switch]$Uninstall,
+    [switch]$NoZig
 )
 
 $ErrorActionPreference = "Stop"
@@ -97,8 +98,9 @@ if (-not $NoModifyPath) {
     }
 }
 
-if ($WithZig) {
-    & (Join-Path $BinDir "vex.exe") toolchain install
+if (-not $NoZig) {
+    & (Join-Path $TcDir "bin\vex.exe") toolchain install
+    if ($LASTEXITCODE -ne 0) { throw "Zig installation failed" }
 }
 
 & (Join-Path $BinDir "vexup.exe") status

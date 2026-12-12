@@ -18,6 +18,35 @@ struct Cli {
     command: Option<Cmd>,
 }
 
+/// Zig installation options shared by install and update.
+#[derive(clap::Args)]
+struct ZigOptions {
+    /// Skip installing the pinned Zig C compiler
+    #[arg(long)]
+    no_zig: bool,
+    /// Accepted for compatibility with older installation scripts.
+    #[arg(long, hide = true, conflicts_with = "no_zig")]
+    with_zig: bool,
+}
+
+impl ZigOptions {
+    /// Use the installed release's Zig pin even when vexup or the active project uses another version.
+    fn install(&self, home: &Path, ver: &str) -> Result<(), String> {
+        if self.no_zig {
+            return Ok(());
+        }
+        let vex = vexup::toolchain_dir(home, ver).join("bin").join(vexup::exe_file("vex"));
+        let status = std::process::Command::new(&vex)
+            .args(["toolchain", "install"])
+            .status()
+            .map_err(|e| format!("cannot run `{}`: {e}", vex.display()))?;
+        if !status.success() {
+            return Err(format!("Zig installation failed for Vex {ver} ({status})"));
+        }
+        Ok(())
+    }
+}
+
 #[derive(Subcommand)]
 enum Cmd {
     /// Show the active and installed Vex toolchains and C backend status
@@ -28,9 +57,8 @@ enum Cmd {
         /// Keep previously installed toolchain versions instead of removing them
         #[arg(long)]
         keep_old: bool,
-        /// Also download or refresh the pinned Zig C compiler
-        #[arg(long)]
-        with_zig: bool,
+        #[command(flatten)]
+        zig: ZigOptions,
     },
     /// Install a specific Vex version (or `latest`) from the release server
     Install {
@@ -40,9 +68,8 @@ enum Cmd {
         /// Do not switch the global default toolchain to the newly installed version
         #[arg(long)]
         no_default: bool,
-        /// Also download the pinned Zig C compiler
-        #[arg(long)]
-        with_zig: bool,
+        #[command(flatten)]
+        zig: ZigOptions,
     },
     /// Set or show the global default Vex toolchain
     Default {
@@ -133,35 +160,29 @@ fn run_cli() -> Result<ExitCode, String> {
             vexup::print_status(&home, &cwd);
             Ok(ExitCode::SUCCESS)
         }
-        Cmd::Update { keep_old, with_zig } => {
+        Cmd::Update { keep_old, zig } => {
             let ver = vexup::install_remote_release(&home, "latest", true)?;
             eprintln!("Installed and activated Vex {ver}");
+            zig.install(&home, &ver)?;
             if !keep_old {
                 let removed = vexup::prune_old_toolchains(&home, &ver)?;
                 if !removed.is_empty() {
                     eprintln!("Removed old toolchain(s): {}", removed.join(", "));
                 }
             }
-            if with_zig {
-                let zig = toolchain::install_zig()?;
-                eprintln!("Zig {} ready at {}", toolchain::ZIG_VERSION, zig.display());
-            }
             Ok(ExitCode::SUCCESS)
         }
         Cmd::Install {
             version,
             no_default,
-            with_zig,
+            zig,
         } => {
             let ver = vexup::install_remote_release(&home, &version, !no_default)?;
+            zig.install(&home, &ver)?;
             if no_default {
                 eprintln!("Installed Vex {ver} (default unchanged)");
             } else {
                 eprintln!("Installed and activated Vex {ver}");
-            }
-            if with_zig {
-                let zig = toolchain::install_zig()?;
-                eprintln!("Zig {} ready at {}", toolchain::ZIG_VERSION, zig.display());
             }
             Ok(ExitCode::SUCCESS)
         }
@@ -351,6 +372,26 @@ fn main() -> ExitCode {
         Err(msg) => {
             eprintln!("error: {msg}");
             ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Both release commands install Zig unless explicitly opted out.
+    #[test]
+    fn zig_install_flags() {
+        for cmd in ["install", "update"] {
+            for flag in [None, Some("--no-zig"), Some("--with-zig")] {
+                let cli = Cli::try_parse_from(["vexup", cmd].into_iter().chain(flag)).unwrap();
+                let zig = match cli.command.unwrap() {
+                    Cmd::Install { zig, .. } | Cmd::Update { zig, .. } => zig,
+                    _ => unreachable!(),
+                };
+                assert_eq!(zig.no_zig, flag == Some("--no-zig"));
+            }
         }
     }
 }

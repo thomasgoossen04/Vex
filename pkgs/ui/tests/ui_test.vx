@@ -10,6 +10,10 @@ import std.math.vec.Vec4;
 import std.math.vec.vec4;
 import std.mem;
 import std.string;
+import ui.draw.ImageCmd;
+import ui.backend.software;
+import ui.backend.software.SoftwareSurface;
+import std.mem.heap_allocator.HeapAllocator;
 import ui;
 import ui.backend.BackendConfig;
 import ui.backend.NullBackend;
@@ -892,3 +896,30 @@ test "ui.store file store persists across reopen and falls back to memory when l
     assert_eq(store.sanitize_id("My App: v2!"), "My_App__v2_");
     assert_eq(store.sanitize_id(""), "app");
 }
+
+test "text is UTF-8 with fallback glyphs, bold is wider and images are drawn" {
+    mut HeapAllocator heap = HeapAllocator {};
+
+    // One two-byte character is one glyph, not two.
+    f32 accented = font.measure_text("\xC3\xA9", 20.0).width;
+    f32 plain = font.measure_text("e", 20.0).width;
+    assert(accented > plain * 0.9 && accented < plain * 1.1);
+    f32 bold = font.measure_styled("e", 20.0, font.FACE_BOLD).width;
+    assert(bold > plain);
+    usize boundary = font.hit_text_index("\xC3\xA9x", 20.0, accented * 0.8);
+    assert_eq(boundary, 2 as usize);
+
+    mut SoftwareSurface surface = SoftwareSurface.create(&mut heap, 32, 32).unwrap();
+    defer surface.destroy();
+    mut DrawList dl = DrawList.create(&mut heap);
+    defer dl.destroy();
+    dl.clear(32.0, 32.0, 1.0, Color.hex(0x000000));
+    u8[16] red = [255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255];
+    dl.push_image(ImageCmd { bounds: Rect.new(4.0, 4.0, 16.0, 16.0), key: 1, width: 2, height: 2, rgba: red, opacity: 1.0 });
+    software.render(&mut surface, &dl);
+    u8[4] inside = surface.pixel_at(10, 10);
+    u8[4] outside = surface.pixel_at(28, 28);
+    assert(inside[0] == 255 && inside[1] == 0);
+    assert(outside[0] == 0);
+}
+

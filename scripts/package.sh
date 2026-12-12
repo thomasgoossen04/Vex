@@ -64,6 +64,8 @@ stage_share() {
         cp -R "$pkg/src" "$share/pkgs/$name/src"
         if [ -d "$pkg/emitters" ]; then cp -R "$pkg/emitters" "$share/pkgs/$name/emitters"; fi
         if [ -d "$pkg/emitter" ]; then cp -R "$pkg/emitter" "$share/pkgs/$name/emitter"; fi
+        # Vendored C / C++ sources a package compiles into programs.
+        if [ -d "$pkg/native" ]; then cp -R "$pkg/native" "$share/pkgs/$name/native"; fi
         # Programs that come with a package (the update launcher and release tool), as sources.
         for tool in "$pkg"/tools/*/; do
             [ -f "$tool/vmm.toml" ] || continue

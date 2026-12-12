@@ -81,7 +81,7 @@ void measure_node(mut Element* el, f32 avail_w, f32 avail_h, ResolvedText parent
 
     match (el.kind) {
         ElementKind.Text => {
-            Size ts = font.measure_text(el.text, text_cfg.size);
+            Size ts = font.measure_styled(el.text, text_cfg.size, text_cfg.face());
             mut f32 w = ts.width + pad_h;
             mut f32 h = ts.height + pad_v;
             if (el.text_style.truncate) {
@@ -92,6 +92,15 @@ void measure_node(mut Element* el, f32 avail_w, f32 avail_h, ResolvedText parent
             el.measured_size = Size.new(
                 clamp_len(w, el.style.min_width, el.style.max_width, avail_w),
                 clamp_len(h, el.style.min_height, el.style.max_height, avail_h),
+            );
+            return;
+        },
+        ElementKind.Image => {
+            f32 iw = resolve_len(el.style.width, avail_w).unwrap_or(el.image_width as f32);
+            f32 ih = resolve_len(el.style.height, avail_h).unwrap_or(el.image_height as f32);
+            el.measured_size = Size.new(
+                clamp_len(iw + pad_h, el.style.min_width, el.style.max_width, avail_w),
+                clamp_len(ih + pad_v, el.style.min_height, el.style.max_height, avail_h),
             );
             return;
         },

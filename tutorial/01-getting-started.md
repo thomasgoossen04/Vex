@@ -20,7 +20,7 @@ curl -fsSL https://raw.githubusercontent.com/thomasgoossen04/Vex/main/install.sh
 irm https://raw.githubusercontent.com/thomasgoossen04/Vex/main/install.ps1 | iex
 ```
 
-Vex uses `zig cc` (downloaded automatically on first build) or a system `clang`/`gcc` to compile the
+Vex uses `zig cc` (installed by default) or a system `clang`/`gcc` to compile the
 generated C. Check which C compiler Vex will use:
 
 ```sh

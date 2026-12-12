@@ -1,0 +1,305 @@
+/// Show an untrusted HTML document inside an app.
+///
+/// On web backends this is a sandboxed `<iframe>`: scripts never run, the frame cannot reach the page around
+/// it, and a Content Security Policy blocks remote content unless it is allowed. Native backends have no
+/// browser engine, so they lay out a simplified version of the text with `uic.html` (headings, lists,
+/// quotes and links; no CSS or images). `standalone_page` wraps the same frame in a file that can be opened
+/// in the system browser for full fidelity.
+module uic.webview;
+
+import std.core.*;
+import std.math;
+import std.mem.Allocator;
+import std.mem.arena_allocator.ArenaAllocator;
+import std.mem.heap_allocator.HeapAllocator;
+import std.string;
+import std.string.builder;
+import std.string.builder.StringBuilder;
+import ui.cx;
+import ui.cx.Cx;
+import ui.element.Element;
+import ui.event.Action;
+import ui.event.CursorIcon;
+import ui.font;
+import ui.geom.Rect;
+import ui.theme.Theme;
+@if(feature("html")) {
+    import uic.html_engine;
+}
+import uic.html;
+import uic.html.Block;
+import uic.html.BlockKind;
+import uic.html.Document;
+
+/// Settings for `webview`. The zero value shows a 480 px frame with remote content blocked and inert links.
+pub struct WebviewOptions {
+    /// Height of the frame on web backends, which scrolls inside (0 = 480). Native content is as tall as its text.
+    pub f32 height;
+    /// Allow remote images, stylesheets and fonts. Loading them tells the sender the document was opened.
+    pub bool remote_content;
+    /// `Action.kind` dispatched when a link is clicked natively, with the link's index in
+    /// `html.parse(..).links` as data (0 = links are not clickable). Web frames open links in a new tab.
+    pub u32 link_action;
+    /// Base text size of the native rendering (0 = the theme's).
+    pub f32 text_size;
+}
+
+/// The document a frame shows: `body` behind a Content Security Policy, with its own `<meta>` and `<base>`
+/// tags removed. Use it only inside a sandboxed frame (see `standalone_page`).
+pub string document(mut Allocator alloc, string body, bool remote_content) {
+    mut StringBuilder sb = builder.create(alloc);
+    _ = sb.append("<!DOCTYPE html><meta charset=\"utf-8\"><meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline'");
+    if (remote_content) {
+        _ = sb.append(" https: http:; img-src data: https: http:; font-src data: https:; media-src https:");
+    } else {
+        _ = sb.append("; img-src data:; font-src data:");
+    }
+    _ = sb.append("; form-action 'none'\"><meta name=\"referrer\" content=\"no-referrer\"><base target=\"_blank\">");
+    _ = sb.append("<style>html{background:#fff;color:#111}body{font-family:system-ui,sans-serif;font-size:14px;overflow-wrap:anywhere}img{max-width:100%;height:auto}</style>");
+    _ = sb.append(html.strip_directives(alloc, body));
+    return sb.finish();
+}
+
+void append_escaped(mut StringBuilder* sb, string s) {
+    for (i in 0..s.len) {
+        u8 c = s[i];
+        if (c == '&') {
+            _ = sb.append("&amp;");
+        } else if (c == '<') {
+            _ = sb.append("&lt;");
+        } else if (c == '>') {
+            _ = sb.append("&gt;");
+        } else if (c == '"') {
+            _ = sb.append("&quot;");
+        } else {
+            _ = sb.append_byte(c);
+        }
+    }
+}
+
+/// A self-contained HTML file showing `body` in the same sandboxed frame as `webview`, to be written to disk
+/// and opened in a browser. The untrusted markup never runs in the file's own origin.
+pub string standalone_page(mut Allocator alloc, string title, string body, bool remote_content) {
+    mut StringBuilder sb = builder.create(alloc);
+    _ = sb.append("<!DOCTYPE html><html><head><meta charset=\"utf-8\"><title>");
+    append_escaped(&mut sb, title);
+    _ = sb.append("</title><style>html,body{margin:0;height:100%}iframe{border:0;width:100%;height:100%}</style></head><body>");
+    _ = sb.append("<iframe sandbox=\"allow-popups allow-popups-to-escape-sandbox\" referrerpolicy=\"no-referrer\" srcdoc=\"");
+    append_escaped(&mut sb, document(alloc, body, remote_content));
+    _ = sb.append("\"></iframe></body></html>");
+    return sb.finish();
+}
+
+/// Whether native backends render real HTML and CSS (the `html` feature) rather than simplified text.
+pub bool full_html() {
+    mut bool full = false;
+    @if(feature("html")) {
+        full = true;
+    }
+    return full;
+}
+
+/// The URL a `link_action` refers to: link number `index` of the document `source`, exactly as it was
+/// passed to `webview`.
+pub Option<string> link_url(mut Allocator alloc, string source, usize index) {
+    @if(feature("html")) {
+        Option<string> url = html_engine.link_url(alloc, source, index);
+        if (url.is_some()) return url;
+    }
+    Document doc = html.parse(alloc, source);
+    if (index >= doc.links.len) return none();
+    return some(doc.links[index]);
+}
+
+// --- Native rendering ---
+
+string frame_copy(mut Cx* c, string s) {
+    if (s.len == 0) return "";
+    mut u8[] buf = c.frame_arena.alloc_slice<u8>(s.len);
+    for (i in 0..s.len) {
+        buf[i] = s[i];
+    }
+    return string.from_bytes(buf);
+}
+
+struct LineState {
+    mut Element* out;
+    mut Element* row;
+    StringBuilder run;
+    usize link;
+    f32 line_w;
+    f32 run_w;
+    bool empty;
+}
+
+void emit_run(mut LineState* st, f32 size, Theme* t, u32 link_action, mut Cx* c) {
+    if (st.run.len() == 0) return;
+    string text = frame_copy(c, st.run.view());
+    mut Element* label = cx.label(text).text_size(size).text_color(t.text).shrink(0.0);
+    if (st.link > 0) {
+        _ = label.text_color(t.accent).selectable(false);
+        mut Element* hit = cx.row().shrink(0.0).child(label);
+        if (link_action != 0) {
+            _ = hit.cursor(CursorIcon.Pointer).on_click_action(Action { kind: link_action, data: (st.link - 1) as u64 });
+        }
+        _ = st.row.child(hit);
+    } else {
+        _ = st.row.child(label);
+    }
+    st.run.clear();
+    st.run_w = 0.0;
+}
+
+void end_line(mut LineState* st, f32 size, Theme* t, u32 link_action, mut Cx* c) {
+    emit_run(st, size, t, link_action, c);
+    if (!st.empty) {
+        _ = st.out.child(st.row);
+        st.row = cx.row().full_width();
+    }
+    st.line_w = 0.0;
+    st.empty = true;
+}
+
+/// Add one word (with its leading space, if any) to the current line, wrapping as needed.
+void add_word(mut LineState* st, string word, usize link, f32 max_w, f32 size, Theme* t, u32 link_action, mut Cx* c) {
+    mut string w = word;
+    if (link != st.link) {
+        emit_run(st, size, t, link_action, c);
+        st.link = link;
+    }
+    mut f32 ww = font.measure_text(w, size).width;
+    if (!st.empty && st.line_w + ww > max_w) {
+        end_line(st, size, t, link_action, c);
+        w = string.trim_start(w);
+        ww = font.measure_text(w, size).width;
+    }
+    if (w.len == 0) return;
+    // A single word longer than a line (usually a URL) is cut into pieces.
+    while (ww > max_w && w.len > 1) {
+        mut usize n = 1;
+        while (n < w.len && font.measure_text(string.slice(w, 0, n + 1), size).width <= max_w - st.line_w) {
+            n += 1;
+        }
+        // Cut between characters, never inside a UTF-8 sequence.
+        while (n > 1 && (w[n] & 0xC0) == 0x80) {
+            n -= 1;
+        }
+        while (n < w.len && (w[n] & 0xC0) == 0x80) {
+            n += 1;
+        }
+        _ = st.run.append(string.slice(w, 0, n));
+        st.empty = false;
+        end_line(st, size, t, link_action, c);
+        w = string.slice(w, n, w.len);
+        ww = font.measure_text(w, size).width;
+    }
+    _ = st.run.append(w);
+    st.line_w += ww;
+    st.empty = false;
+}
+
+mut Element* render_block(Block* b, f32 max_w, f32 base_size, Theme* t, u32 link_action, mut Cx* c, mut Allocator tmp) {
+    mut f32 size = base_size;
+    if (b.kind == BlockKind.Heading) {
+        if (b.level == 1) {
+            size = base_size * 1.55;
+        } else if (b.level == 2) {
+            size = base_size * 1.35;
+        } else if (b.level == 3) {
+            size = base_size * 1.15;
+        }
+    }
+    f32 inset = (b.indent as f32) * 16.0 + (b.quote as f32) * 14.0;
+    f32 width = math.max_f(80.0, max_w - inset);
+
+    mut Element* column = cx.column().grow(1.0).min_width(0.0).gap(3.0);
+    mut LineState st = LineState {
+        out: column,
+        row: cx.row().full_width(),
+        run: builder.create(tmp),
+        empty: true,
+    };
+
+    for (i in 0..b.spans.len) {
+        string text = b.spans[i].text;
+        usize link = b.spans[i].link;
+        if (b.kind == BlockKind.ListItem && i == 0) {
+            add_word(&mut st, text, 0, width, size, t, link_action, c);
+            add_word(&mut st, " ", 0, width, size, t, link_action, c);
+            continue;
+        }
+        if (b.kind == BlockKind.Preformatted) {
+            add_word(&mut st, text, link, width, size, t, link_action, c);
+            continue;
+        }
+        mut usize pos = 0;
+        while (pos < text.len) {
+            mut usize end = pos + 1;
+            while (end < text.len && text[end] != ' ') {
+                end += 1;
+            }
+            add_word(&mut st, string.slice(text, pos, end), link, width, size, t, link_action, c);
+            pos = end;
+        }
+    }
+    end_line(&mut st, size, t, link_action, c);
+
+    mut Element* row = cx.row().full_width();
+    if (b.indent > 0) _ = row.child(cx.div().width((b.indent as f32) * 16.0).shrink(0.0));
+    for (_ in 0..(b.quote as usize)) {
+        _ = row.child(cx.div().width(3.0).background(t.border).shrink(0.0));
+        _ = row.child(cx.div().width(11.0).shrink(0.0));
+    }
+    _ = row.child(column);
+    return row;
+}
+
+/// Show the HTML document `source`: a sandboxed frame on web backends, simplified text on native ones.
+/// `id_name` identifies the view between frames; its width is measured from the previous frame.
+pub mut Element* webview(string id_name, string source, WebviewOptions opts) {
+    mut Cx* c = cx.current();
+    Theme* t = c.theme();
+
+    mut Element* root = cx.column().id(id_name).full_width().gap(3.0);
+    mut HeapAllocator heap = HeapAllocator {};
+    mut ArenaAllocator tmp = ArenaAllocator { child: &mut heap };
+    defer tmp.destroy();
+
+    if (c.css_motion) {
+        root.web_frame = some(frame_copy(c, document(&mut tmp, source, opts.remote_content)));
+        mut f32 height = opts.height;
+        if (height <= 0.0) height = 480.0;
+        root.web_frame_height = height;
+        return root;
+    }
+
+    // Only interactive elements are remembered, with their rectangle, for the next frame.
+    root.interactive = true;
+    Option<Rect> rect = c.rect_of(root.id);
+    mut f32 width = c.viewport_w * 0.5;
+    if (rect.is_some() && rect.unwrap().width > 1.0) {
+        width = rect.unwrap().width;
+    } else {
+        c.request_redraw();
+    }
+    mut f32 size = opts.text_size;
+    if (size <= 0.0) size = t.text_size;
+
+    @if(feature("html")) {
+        if (html_engine.render(root, c, source, width - 2.0, size, opts.remote_content, opts.link_action)) {
+            return root;
+        }
+    }
+
+    Document doc = html.parse(&mut tmp, source);
+    for (i in 0..doc.blocks.len) {
+        Block* b = &doc.blocks[i];
+        if (b.gap_before && i > 0) _ = root.child(cx.div().height(size * 0.6));
+        if (b.kind == BlockKind.Rule) {
+            _ = root.child(cx.div().full_width().height(1.0).background(t.border));
+            continue;
+        }
+        _ = root.child(render_block(b, width - 2.0, size, t, opts.link_action, c, &mut tmp));
+    }
+    return root;
+}

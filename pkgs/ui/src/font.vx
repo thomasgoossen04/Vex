@@ -10,17 +10,18 @@ import std.fs;
 import std.io.IoError;
 import std.math;
 import std.mem;
-import std.string;
 import ui.geom.Size;
 
 /// Atlas texture width in pixels.
-pub u32 ATLAS_WIDTH = 1024;
+pub u32 ATLAS_WIDTH = 2048;
 /// Atlas texture height in pixels.
-pub u32 ATLAS_HEIGHT = 1024;
-/// First printable ASCII codepoint in the baked atlas.
-pub u32 FIRST_CHAR = 32;
-/// Number of printable ASCII glyphs (`32..=126`).
-pub usize GLYPH_COUNT = 95;
+pub u32 ATLAS_HEIGHT = 2048;
+
+/// Text face flags: combine with `|`. Bold and italic are synthesized from the upright face.
+pub u8 FACE_BOLD = 1;
+pub u8 FACE_ITALIC = 2;
+/// The system's monospace font, where one is found.
+pub u8 FACE_MONO = 4;
 
 /// Embedded Inter Medium TrueType font bytes.
 u8[] INTER_TTF = @embed("assets/Inter-Medium.ttf");
@@ -39,7 +40,7 @@ pub u64 generation() {
 /// Returns `true` if the font was parsed and baked successfully.
 pub bool set_custom_ttf(u8[] ttf_bytes) {
     if (ttf_bytes.len < 64) { return false; }
-    if (vf.vx_font_bake(ttf_bytes.ptr, &mut g_atlas) != 0) {
+    if (vf.vx_font_bake(ttf_bytes.ptr, ttf_bytes.len, &mut g_atlas) != 0) {
         g_font_gen += 1;
         return true;
     }
@@ -55,14 +56,14 @@ pub Result<bool, IoError> load_ttf_file(string file_path) {
 
 /// Restore the built-in embedded Inter Medium font.
 pub void reset_default() {
-    _ = vf.vx_font_bake(INTER_TTF.ptr, &mut g_atlas);
+    _ = vf.vx_font_bake(INTER_TTF.ptr, INTER_TTF.len, &mut g_atlas);
     g_font_gen += 1;
 }
 
 /// Ensure the active font atlas is baked and return a read-only pointer to it.
 vf.vx_font_atlas* ensure_atlas() {
     if (g_atlas.ready == 0) {
-        _ = vf.vx_font_bake(INTER_TTF.ptr, &mut g_atlas);
+        _ = vf.vx_font_bake(INTER_TTF.ptr, INTER_TTF.len, &mut g_atlas);
     }
     return &g_atlas;
 }
@@ -86,15 +87,26 @@ pub f32 ascent_ratio() {
     return a.ascent;
 }
 
-/// Look up normalized Inter glyph metrics for ASCII codepoint `cp` at physical pixel height `pixel_size`.
-pub GlyphMetrics glyph_metrics(u32 cp, f32 pixel_size) {
-    vf.vx_font_atlas* a = ensure_atlas();
-    usize tier = vf.vx_font_pick_tier(pixel_size) as usize;
-    mut usize idx = 0;
-    if (cp >= FIRST_CHAR && cp < FIRST_CHAR + (GLYPH_COUNT as u32)) {
-        idx = (cp - FIRST_CHAR) as usize;
-    }
-    vf.vx_glyph_info g = a.glyphs[tier][idx];
+/// Changes whenever the atlas pixels change (a new glyph was drawn), so GPU backends upload it again.
+pub u64 atlas_revision() {
+    return ensure_atlas().revision as u64;
+}
+
+/// Changes when the atlas was emptied, which invalidates glyph positions handed out before.
+pub u64 atlas_resets() {
+    return ensure_atlas().resets as u64;
+}
+
+/// Normalized metrics of codepoint `cp` in `face` at physical pixel height `pixel_size`, drawing the glyph
+/// into the atlas on first use.
+pub GlyphMetrics glyph_metrics_styled(u32 cp, f32 pixel_size, u8 face) {
+    _ = ensure_atlas();
+    i32 tier = vf.vx_font_pick_tier(pixel_size);
+    mut i32 mono = 0;
+    if ((face & FACE_MONO) != 0) mono = 1;
+    vf.vx_glyph_info g = vf.vx_font_glyph(&mut g_atlas, cp, tier, mono);
+    mut f32 advance = g.xadvance;
+    if ((face & FACE_BOLD) != 0 && advance > 0.0) advance += BOLD_OFFSET;
     return GlyphMetrics {
         u0: g.u0,
         v0: g.v0,
@@ -104,42 +116,87 @@ pub GlyphMetrics glyph_metrics(u32 cp, f32 pixel_size) {
         yoff: g.yoff,
         w: g.w,
         h: g.h,
-        xadvance: g.xadvance,
+        xadvance: advance,
     };
 }
 
-/// Measure a single-line string using Inter's proportional glyph advances.
-pub Size measure_text(string text, f32 size) {
+/// `glyph_metrics_styled` for the upright face.
+pub GlyphMetrics glyph_metrics(u32 cp, f32 pixel_size) {
+    return glyph_metrics_styled(cp, pixel_size, 0);
+}
+
+/// Synthetic bold draws each glyph twice this far apart, as a fraction of the font size.
+pub f32 BOLD_OFFSET = 0.035;
+/// Synthetic italic shifts a point right by this fraction of its height above the baseline.
+pub f32 ITALIC_SLANT = 0.2;
+
+/// A decoded codepoint and the number of bytes it occupies.
+pub struct Utf8Step {
+    pub u32 cp;
+    pub usize len;
+}
+
+/// The codepoint starting at byte `at` of `text`; a byte that starts no valid sequence is U+FFFD.
+pub Utf8Step utf8_step(string text, usize at) {
+    u8 b = text[at];
+    if (b < 0x80) return Utf8Step { cp: b as u32, len: 1 };
+    mut usize n = 0;
+    mut u32 cp = 0;
+    if ((b & 0xE0) == 0xC0) {
+        n = 2;
+        cp = (b & 0x1F) as u32;
+    } else if ((b & 0xF0) == 0xE0) {
+        n = 3;
+        cp = (b & 0x0F) as u32;
+    } else if ((b & 0xF8) == 0xF0) {
+        n = 4;
+        cp = (b & 0x07) as u32;
+    }
+    if (n == 0 || at + n > text.len) return Utf8Step { cp: 0xFFFD, len: 1 };
+    for (i in 1..n) {
+        u8 c = text[at + i];
+        if ((c & 0xC0) != 0x80) return Utf8Step { cp: 0xFFFD, len: 1 };
+        cp = (cp << 6) | ((c & 0x3F) as u32);
+    }
+    return Utf8Step { cp: cp, len: n };
+}
+
+/// Measure a single line of UTF-8 text in `face` using the glyph advances.
+pub Size measure_styled(string text, f32 size, u8 face) {
     f32 s = math.max_f(size, 6.0);
     f32 lh = s * 1.35;
-    if (text.len == 0) {
-        return Size.new(0.0, lh);
-    }
-    vf.vx_font_atlas* a = ensure_atlas();
-    usize tier = vf.vx_font_pick_tier(s) as usize;
     mut f32 w = 0.0;
-    for (i in 0..text.len) {
-        u32 cp = text[i] as u32;
-        mut usize idx = 0;
-        if (cp >= FIRST_CHAR && cp < FIRST_CHAR + (GLYPH_COUNT as u32)) {
-            idx = (cp - FIRST_CHAR) as usize;
-        }
-        w += a.glyphs[tier][idx].xadvance * s;
+    mut usize i = 0;
+    while (i < text.len) {
+        Utf8Step step = utf8_step(text, i);
+        w += glyph_metrics_styled(step.cp, s, face).xadvance * s;
+        i += step.len;
     }
     return Size.new(w, lh);
 }
 
-/// Map a local X coordinate (relative to text start) to the nearest byte offset in `text`.
+/// `measure_styled` for the upright face.
+pub Size measure_text(string text, f32 size) {
+    return measure_styled(text, size, 0);
+}
+
+/// Map a local X coordinate (relative to text start) to the nearest character boundary (a byte offset).
 pub usize hit_text_index(string text, f32 font_size, f32 local_x) {
+    return hit_text_index_styled(text, font_size, local_x, 0);
+}
+
+/// `hit_text_index` for text drawn in `face`.
+pub usize hit_text_index_styled(string text, f32 font_size, f32 local_x, u8 face) {
     if (local_x <= 0.0 || text.len == 0) { return 0; }
-    mut f32 prev_w = 0.0;
-    for (i in 0..text.len) {
-        f32 next_w = measure_text(string.slice(text, 0, i + 1), font_size).width;
-        f32 mid = (prev_w + next_w) * 0.5;
-        if (local_x < mid) {
-            return i;
-        }
-        prev_w = next_w;
+    f32 s = math.max_f(font_size, 6.0);
+    mut f32 w = 0.0;
+    mut usize i = 0;
+    while (i < text.len) {
+        Utf8Step step = utf8_step(text, i);
+        f32 advance = glyph_metrics_styled(step.cp, s, face).xadvance * s;
+        if (local_x < w + advance * 0.5) return i;
+        w += advance;
+        i += step.len;
     }
     return text.len;
 }

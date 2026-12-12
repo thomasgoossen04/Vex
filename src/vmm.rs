@@ -35,6 +35,10 @@ pub struct Manifest {
     /// `[[runtime_libs]]`: shared libraries the program loads at runtime, copied next to built executables.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub runtime_libs: Vec<RuntimeLib>,
+    /// `[feature.<name>.c]` / `[feature.<name>.cpp]`: native build settings that apply only while the feature
+    /// is enabled.
+    #[serde(default, rename = "feature", skip_serializing_if = "BTreeMap::is_empty")]
+    pub feature_configs: BTreeMap<String, FeatureConfig>,
     /// `[[pre_build]]`: cross-platform scripts/commands executed before compilation.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pre_build: Vec<PreBuildHook>,
@@ -191,6 +195,15 @@ pub struct PreBuildHook {
     pub outputs: Vec<String>,
 }
 
+/// The settings of one `[feature.<name>]` table.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct FeatureConfig {
+    #[serde(default, skip_serializing_if = "CConfig::is_empty")]
+    pub c: CConfig,
+    #[serde(default, skip_serializing_if = "CppConfig::is_empty")]
+    pub cpp: CppConfig,
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct CConfig {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -232,6 +245,14 @@ pub struct CppConfig {
     pub cxxflags: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pkg_config: Vec<String>,
+    /// C++ files compiled and linked into the program, relative to the manifest; `dir/*.cpp` takes a
+    /// whole directory.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sources: Vec<String>,
+    /// File of extra linker arguments, one per line (typically written by a `[[pre_build]]` script).
+    /// Lines starting with `-` are passed as they are; others are library files relative to the manifest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link_file: Option<String>,
 }
 
 impl CppConfig {
@@ -242,6 +263,8 @@ impl CppConfig {
             && self.libs.is_empty()
             && self.cxxflags.is_empty()
             && self.pkg_config.is_empty()
+            && self.sources.is_empty()
+            && self.link_file.is_none()
     }
 }
 
@@ -279,6 +302,9 @@ pub struct MergedCppConfig {
     pub lib_dirs: Vec<PathBuf>,
     pub libs: Vec<String>,
     pub cxxflags: Vec<String>,
+    pub sources: Vec<PathBuf>,
+    /// `(link_file, directory its relative entries are resolved against)`.
+    pub link_files: Vec<(PathBuf, PathBuf)>,
 }
 
 /// Resolved vmm project with dependency roots, merged C/C++ configuration, lockfile, selected toolchain, enabled
@@ -300,6 +326,11 @@ pub struct ResolvedProject {
     pub feature_defs: BTreeMap<String, Vec<String>>,
     /// Enabled features (closure over `feature_defs`); the `default` features unless changed by `select_features`.
     pub features: Vec<String>,
+    /// `[feature.<name>]` settings of all packages as (feature, declaring manifest dir, settings).
+    pub feature_configs: Vec<(String, PathBuf, FeatureConfig)>,
+    /// `c_config` / `cpp_config` before any feature's settings are added.
+    base_c_config: MergedCConfig,
+    base_cpp_config: MergedCppConfig,
     /// `-D NAME[=VALUE]` defines for `@if(define("NAME"))`.
     pub defines: Vec<(String, String)>,
     /// `[module_kinds]` resolved to emitter locations.
@@ -342,7 +373,8 @@ impl Manifest {
         }
         for (name, implied) in &manifest.features {
             for f in implied {
-                if !manifest.features.contains_key(f) {
+                // `default` may switch on a dependency's feature: checked once dependencies are resolved.
+                if name != "default" && !manifest.features.contains_key(f) {
                     return Err(format!("invalid `{}`: feature `{name}` enables unknown feature `{f}`", path.display()));
                 }
             }
@@ -657,6 +689,7 @@ fn write_scaffold(dir: &Path, pkg_name: &str, is_lib: bool) -> Result<(), String
         cpp: CppConfig::default(),
         module_kinds: BTreeMap::new(),
         features: BTreeMap::new(),
+        feature_configs: BTreeMap::new(),
         runtime_libs: Vec::new(),
         pre_build: Vec::new(),
         release: ReleaseConfig::default(),
@@ -866,6 +899,7 @@ impl DepResolver<'_> {
                     cpp: CppConfig::default(),
                     module_kinds: BTreeMap::new(),
                     features: BTreeMap::new(),
+                    feature_configs: BTreeMap::new(),
                     compute: ComputeConfig::default(),
                     runtime_libs: Vec::new(),
                     pre_build: Vec::new(),
@@ -931,6 +965,7 @@ fn resolve_project_inner(project_root: &Path, force_update: bool, cache_base: &P
     let mut merged_c = MergedCConfig::default();
     let mut feature_defs = manifest.features.clone();
     let mut merged_cpp = MergedCppConfig { std: "c++20".to_string(), ..Default::default() };
+    let mut feature_configs: Vec<(String, PathBuf, FeatureConfig)> = Vec::new();
     let mut runtime_libs: Vec<(RuntimeLib, PathBuf, String)> = Vec::new();
     let mut pre_build: Vec<(PreBuildHook, PathBuf, String)> = Vec::new();
 
@@ -958,6 +993,7 @@ fn resolve_project_inner(project_root: &Path, force_update: bool, cache_base: &P
         }
         merge_c_config(&mut merged_c, &node.manifest.c, &node.root)?;
         merge_cpp_config(&mut merged_cpp, &node.manifest.cpp, &node.root)?;
+        collect_feature_configs(&mut feature_configs, &node.manifest, &node.root);
     }
     let mut module_kinds = Vec::new();
     // Resolve compiler-bundled opt-in packages (`vex_packages = ["gpu"]`) from root and deps.
@@ -1002,6 +1038,7 @@ fn resolve_project_inner(project_root: &Path, force_update: bool, cache_base: &P
             }
             merge_c_config(&mut merged_c, &pkg_manifest.c, &pkg_dir)?;
             merge_cpp_config(&mut merged_cpp, &pkg_manifest.cpp, &pkg_dir)?;
+            collect_feature_configs(&mut feature_configs, &pkg_manifest, &pkg_dir);
             for lib in &pkg_manifest.runtime_libs {
                 runtime_libs.push((lib.clone(), pkg_dir.clone(), pkg_name.clone()));
             }
@@ -1017,6 +1054,7 @@ fn resolve_project_inner(project_root: &Path, force_update: bool, cache_base: &P
     }
     merge_c_config(&mut merged_c, &manifest.c, project_root)?;
     merge_cpp_config(&mut merged_cpp, &manifest.cpp, project_root)?;
+    collect_feature_configs(&mut feature_configs, &manifest, project_root);
     for lib in &manifest.runtime_libs {
         runtime_libs.push((lib.clone(), project_root.to_path_buf(), manifest.package.name.clone()));
     }
@@ -1079,12 +1117,17 @@ fn resolve_project_inner(project_root: &Path, force_update: bool, cache_base: &P
         toolchain: None,
         feature_defs,
         features: Vec::new(),
+        feature_configs,
+        base_c_config: MergedCConfig::default(),
+        base_cpp_config: MergedCppConfig::default(),
         defines,
         module_kinds,
         runtime_libs,
         pre_build,
         progress: progress.clone(),
     };
+    proj.base_c_config = proj.c_config.clone();
+    proj.base_cpp_config = proj.cpp_config.clone();
     select_features(&mut proj, &[], false)?;
     Ok(proj)
 }
@@ -1113,6 +1156,14 @@ pub fn select_features(proj: &mut ResolvedProject, requested: &[String], no_defa
     }
     enabled.sort();
     proj.features = enabled;
+    proj.c_config = proj.base_c_config.clone();
+    proj.cpp_config = proj.base_cpp_config.clone();
+    for (feature, root, config) in &proj.feature_configs {
+        if proj.features.contains(feature) {
+            merge_c_config(&mut proj.c_config, &config.c, root)?;
+            merge_cpp_config(&mut proj.cpp_config, &config.cpp, root)?;
+        }
+    }
     Ok(())
 }
 
@@ -1131,6 +1182,29 @@ fn determine_entry_file(project_root: &Path, manifest: &Manifest) -> Result<(Pat
         return Ok((lib_vx, true));
     }
     Ok((main_vx, false))
+}
+
+fn collect_feature_configs(out: &mut Vec<(String, PathBuf, FeatureConfig)>, manifest: &Manifest, root: &Path) {
+    for (feature, config) in &manifest.feature_configs {
+        out.push((feature.clone(), root.to_path_buf(), config.clone()));
+    }
+}
+
+/// The files a source entry names: itself, or for `dir/*.ext` every file of `dir` with that extension.
+fn expand_sources(root: &Path, entry: &str) -> Result<Vec<PathBuf>, String> {
+    let path = root.join(entry);
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+    let Some(ext) = name.strip_prefix("*.") else {
+        return Ok(vec![path]);
+    };
+    let dir = path.parent().unwrap_or(root);
+    let mut files: Vec<PathBuf> = std::fs::read_dir(dir)
+        .map_err(|e| format!("cannot read `{}` (source entry `{entry}`): {e}", dir.display()))?
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.extension().is_some_and(|x| x == ext))
+        .collect();
+    files.sort();
+    Ok(files)
 }
 
 fn merge_c_config(merged: &mut MergedCConfig, c: &CConfig, pkg_root: &Path) -> Result<(), String> {
@@ -1157,9 +1231,10 @@ fn merge_c_config(merged: &mut MergedCConfig, c: &CConfig, pkg_root: &Path) -> R
         }
     }
     for src in &c.c_sources {
-        let p = pkg_root.join(src);
-        if !merged.c_sources.contains(&p) {
-            merged.c_sources.push(p);
+        for p in expand_sources(pkg_root, src)? {
+            if !merged.c_sources.contains(&p) {
+                merged.c_sources.push(p);
+            }
         }
     }
     for pc in &c.pkg_config {
@@ -1173,6 +1248,19 @@ fn merge_cpp_config(merged: &mut MergedCppConfig, cpp: &CppConfig, pkg_root: &Pa
         && !std.is_empty()
     {
         merged.std = std.clone();
+    }
+    for src in &cpp.sources {
+        for p in expand_sources(pkg_root, src)? {
+            if !merged.sources.contains(&p) {
+                merged.sources.push(p);
+            }
+        }
+    }
+    if let Some(file) = &cpp.link_file {
+        let entry = (pkg_root.join(file), pkg_root.to_path_buf());
+        if !merged.link_files.contains(&entry) {
+            merged.link_files.push(entry);
+        }
     }
     for inc in &cpp.include_dirs {
         let p = pkg_root.join(inc);
@@ -1569,6 +1657,8 @@ fn run_pre_build_hooks(proj: &ResolvedProject, tc: &Toolchain, release: bool) ->
             .env("VMM_PROFILE", profile)
             .env("VMM_TARGET_OS", target_os)
             .env("VMM_TARGET_ARCH", target_arch);
+        // The full triple (with any glibc pin), for hooks that compile code the program links.
+        cmd.env("VMM_TARGET", tc.target.as_deref().unwrap_or(""));
 
         eprintln!("    Pre-build `{label}` (package `{pkg}`)...");
         let status = cmd
@@ -1813,6 +1903,102 @@ fn compile_c_sources(
     Ok(CompiledCSources { lib_dir: Some(obj_dir), libs, rebuilt })
 }
 
+/// What `[cpp] sources` and `[cpp] link_file` add to a link.
+struct CppLinkInputs {
+    /// Objects of the vendored C++ sources: linked before every library.
+    objects: Vec<String>,
+    /// Arguments read from the link files: linked after the other libraries.
+    args: Vec<String>,
+    rebuilt: bool,
+}
+
+impl CppLinkInputs {
+    fn is_empty(&self) -> bool {
+        self.objects.is_empty() && self.args.is_empty()
+    }
+
+    fn apply(&self, libs: &mut Vec<String>) {
+        libs.splice(0..0, self.objects.iter().cloned());
+        libs.extend(self.args.iter().cloned());
+    }
+}
+
+/// Compiles `[cpp] sources` to cached objects under `target/cache/cpp_sources/<target>-<profile>/` (in
+/// parallel) and reads the `[cpp] link_file`s. Object names hash the source text and the flags, so an edit
+/// changes the link line; header edits are caught by the dependency files.
+fn prepare_cpp_link(proj: &ResolvedProject, tc: &Toolchain, release: bool, include_dirs: &[PathBuf]) -> Result<CppLinkInputs, String> {
+    let cpp = &proj.cpp_config;
+    let mut args = Vec::new();
+    for (file, base) in &cpp.link_files {
+        let text = std::fs::read_to_string(file).map_err(|e| format!("cannot read `[cpp] link_file` `{}`: {e}", file.display()))?;
+        for line in text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) {
+            if line.starts_with('-') {
+                args.push(line.to_string());
+            } else {
+                args.push(base.join(line).to_string_lossy().into_owned());
+            }
+        }
+    }
+    if cpp.sources.is_empty() {
+        return Ok(CppLinkInputs { objects: Vec::new(), args, rebuilt: false });
+    }
+
+    let profile = if release { "release" } else { "debug" };
+    let obj_dir = proj.root.join("target/cache/cpp_sources").join(format!("{}-{profile}", tc.target_name()));
+    std::fs::create_dir_all(&obj_dir).map_err(|e| format!("cannot create `{}`: {e}", obj_dir.display()))?;
+    let mut includes: Vec<PathBuf> = cpp.include_dirs.clone();
+    for d in include_dirs {
+        if !includes.contains(d) {
+            includes.push(d.clone());
+        }
+    }
+
+    let mut jobs = Vec::with_capacity(cpp.sources.len());
+    for src in &cpp.sources {
+        let mut key = std::fs::read(src).map_err(|e| format!("C++ source `{}` in `[cpp] sources`: {e}", src.display()))?;
+        for part in [src.to_string_lossy().as_ref(), &tc.cache_tag(), profile, &cpp.std] {
+            key.extend_from_slice(part.as_bytes());
+            key.push(0);
+        }
+        for part in includes.iter().map(|p| p.to_string_lossy()).chain(cpp.cxxflags.iter().map(|f| f.into())) {
+            key.extend_from_slice(part.as_bytes());
+            key.push(0);
+        }
+        let stem = src.file_stem().and_then(|n| n.to_str()).unwrap_or("source");
+        let obj = obj_dir.join(format!("{stem}-{:016x}.o", fnv1a_64(&key)));
+        jobs.push((src.clone(), obj));
+    }
+    let stale: Vec<&(PathBuf, PathBuf)> = jobs
+        .iter()
+        .filter(|(_, obj)| !crate::toolchain::object_fresh(obj, &crate::toolchain::dep_file(obj)))
+        .collect();
+
+    if !stale.is_empty() {
+        proj.progress.status("Compiling", &format!("{} C++ source file(s) ({profile})", stale.len()));
+        let workers = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).min(stale.len());
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let failure = std::sync::Mutex::new(None);
+        std::thread::scope(|scope| {
+            for _ in 0..workers {
+                scope.spawn(|| {
+                    while let Some((src, obj)) = stale.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
+                        if let Err(e) = tc.compile_cpp_object(src, obj, release, &cpp.std, &includes, &cpp.cxxflags, &proj.progress) {
+                            *failure.lock().unwrap() = Some(e);
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+        if let Some(e) = failure.into_inner().unwrap() {
+            return Err(e);
+        }
+    }
+    let rebuilt = !stale.is_empty();
+    let objects = jobs.into_iter().map(|(_, obj)| obj.to_string_lossy().into_owned()).collect();
+    Ok(CppLinkInputs { objects, args, rebuilt })
+}
+
 /// Builds the executable (or test runner) of `proj`; `build_project` adds runtime-library bundling.
 fn build_executable(proj: &ResolvedProject, tc: &Toolchain, release: bool, test_mode: bool) -> Result<BuildArtifact, String> {
     let tc = tc.clone();
@@ -1842,10 +2028,16 @@ fn build_executable(proj: &ResolvedProject, tc: &Toolchain, release: bool, test_
 
     let uses_std_tls = c_code.contains("vx_tls.h");
     let c_sources = compile_c_sources(proj, &tc, release, &include_dirs, uses_std_tls)?;
-    let fingerprint = compute_build_fingerprint(&out, &c_code, proj, &tc, release, test_mode);
+    let cpp_link = prepare_cpp_link(proj, &tc, release, &include_dirs)?;
+    let fingerprint = format!(
+        "{}{}",
+        compute_build_fingerprint(&out, &c_code, proj, &tc, release, test_mode),
+        fnv1a_64(format!("{:?}{:?}", cpp_link.objects, cpp_link.args).as_bytes())
+    );
     driver::write_kind_files(&out.kind_files, &profile_dir)?;
     // The fingerprint covers the C code; the `-MMD` dep file catches edits to the C headers it includes.
     if !c_sources.rebuilt
+        && !cpp_link.rebuilt
         && exe_file.exists()
         && c_file.exists()
         && std::fs::read_to_string(&hash_file).ok().as_deref() == Some(fingerprint.as_str())
@@ -1890,7 +2082,10 @@ fn build_executable(proj: &ResolvedProject, tc: &Toolchain, release: bool, test_
             libs.push(l.clone());
         }
     }
-    let cpp_shim = out.cpp_shim.as_deref().map(|code| CppShimJob {
+    cpp_link.apply(&mut libs);
+    // An empty shim makes the C++ driver do the link, which brings in the C++ runtime.
+    let shim_code = out.cpp_shim.as_deref().or((!cpp_link.is_empty()).then_some(""));
+    let cpp_shim = shim_code.map(|code| CppShimJob {
         code,
         std: &proj.cpp_config.std,
         include_dirs: &proj.cpp_config.include_dirs,
@@ -2054,7 +2249,14 @@ fn build_incremental(proj: &ResolvedProject, tc: &Toolchain, release: bool) -> R
             libs.push(l.clone());
         }
     }
-    let cpp_shim = out.cpp_shim.as_deref().map(|code| CppShimJob {
+    let cpp_link = prepare_cpp_link(proj, tc, release, &include_dirs)?;
+    if cpp_link.rebuilt {
+        let _ = std::fs::remove_file(build_dir.join("link.stamp"));
+    }
+    cpp_link.apply(&mut libs);
+    // An empty shim makes the C++ driver do the link, which brings in the C++ runtime.
+    let shim_code = out.cpp_shim.as_deref().or((!cpp_link.is_empty()).then_some(""));
+    let cpp_shim = shim_code.map(|code| CppShimJob {
         code,
         std: &proj.cpp_config.std,
         include_dirs: &proj.cpp_config.include_dirs,
@@ -2334,7 +2536,11 @@ pub fn build_doc_tests(proj: &ResolvedProject, release: bool, filter: Option<&st
             libs.push(l.clone());
         }
     }
-    let cpp_shim = out.cpp_shim.as_deref().map(|code| CppShimJob {
+    let cpp_link = prepare_cpp_link(proj, &tc, release, &include_dirs)?;
+    cpp_link.apply(&mut libs);
+    // An empty shim makes the C++ driver do the link, which brings in the C++ runtime.
+    let shim_code = out.cpp_shim.as_deref().or((!cpp_link.is_empty()).then_some(""));
+    let cpp_shim = shim_code.map(|code| CppShimJob {
         code,
         std: &proj.cpp_config.std,
         include_dirs: &proj.cpp_config.include_dirs,
@@ -2532,5 +2738,48 @@ c_sources = ["c_src/a.c", "c_src/b.c"]
             assert_eq!(opt.as_str(), name);
         }
         assert!(Optimize::parse("fast").unwrap_err().contains("`build_time`"));
+    }
+}
+
+#[cfg(test)]
+mod feature_config_tests {
+    use super::*;
+
+    #[test]
+    fn a_dependency_feature_adds_its_native_settings_only_when_enabled() {
+        let dir = std::env::temp_dir().join(format!("vmm-feature-config-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let dep = dir.join("dep");
+        let app = dir.join("app");
+        std::fs::create_dir_all(dep.join("src")).unwrap();
+        std::fs::create_dir_all(dep.join("cc")).unwrap();
+        std::fs::create_dir_all(app.join("src")).unwrap();
+        std::fs::write(dep.join("src/lib.vx"), "module dep;\n").unwrap();
+        std::fs::write(dep.join("cc/b.cpp"), "").unwrap();
+        std::fs::write(dep.join("cc/a.cpp"), "").unwrap();
+        std::fs::write(dep.join("cc/a.h"), "").unwrap();
+        std::fs::write(
+            dep.join("vmm.toml"),
+            "[package]\nname = \"dep\"\nversion = \"0.1.0\"\n[features]\nextra = []\n[feature.extra.cpp]\nsources = [\"cc/*.cpp\"]\nlibs = [\"z\"]\n",
+        )
+        .unwrap();
+        std::fs::write(app.join("src/main.vx"), "module main;\nint main() { return 0; }\n").unwrap();
+        let manifest = "[package]\nname = \"app\"\nversion = \"0.1.0\"\n[dependencies]\ndep = { path = \"../dep\" }\n";
+
+        std::fs::write(app.join("vmm.toml"), manifest).unwrap();
+        let off = resolve_project(&app, false).unwrap();
+        assert!(off.cpp_config.sources.is_empty() && off.cpp_config.libs.is_empty());
+
+        std::fs::write(app.join("vmm.toml"), format!("{manifest}[features]\ndefault = [\"extra\"]\n")).unwrap();
+        let mut on = resolve_project(&app, false).unwrap();
+        let names: Vec<_> = on.cpp_config.sources.iter().map(|p| p.file_name().unwrap().to_owned()).collect();
+        assert_eq!(names, ["a.cpp", "b.cpp"]);
+        assert_eq!(on.cpp_config.libs, ["z"]);
+        select_features(&mut on, &[], true).unwrap();
+        assert!(on.cpp_config.sources.is_empty() && on.cpp_config.libs.is_empty());
+
+        std::fs::write(app.join("vmm.toml"), format!("{manifest}[features]\ndefault = [\"typo\"]\n")).unwrap();
+        assert!(resolve_project(&app, false).unwrap_err().contains("unknown feature `typo`"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

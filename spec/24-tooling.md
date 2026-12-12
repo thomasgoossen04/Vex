@@ -110,11 +110,16 @@ lib_dirs = ["vendor/slang/lib"]
 libs = ["slang"]
 cxxflags = ["-DFOO"]
 pkg_config = []
+sources = ["native/bridge.cpp", "vendor/lib/src/*.cpp"]   # compiled into the program
+link_file = "native/build/link.flags"                     # extra linker arguments, one per line
 
 [features]
 default = ["audio"]
 audio = []
 profiler = ["audio"]
+
+[feature.audio.cpp]       # [c] / [cpp] settings used only while `audio` is enabled
+sources = ["native/audio.cpp"]
 
 [module_kinds]
 shader = { path = "../shader-kind" }
@@ -146,10 +151,18 @@ required = false          # optional: true fails the build when it is not found
   `--no-run` only builds the runner (works for any target); `--doc` runs the
   [doc tests](spec:testing/doc-tests) instead.
 - **Features** are build-wide: the `[features]` of all packages are merged, `default` lists the ones on
-  by default, and an unknown feature name is an error.
+  by default, and an unknown feature name is an error. A project's `default` may name a feature declared
+  by a dependency, which is how an optional part of a package is switched on. `[feature.<name>.c]` and
+  `[feature.<name>.cpp]` tables hold native settings that apply only while the feature is enabled.
 - **`[c]`** and **`[cpp]`** settings of all packages are merged; `pkg_config` entries run
   `pkg-config --cflags --libs`. When `@cpp_import` is used, the C++ shim is compiled with `zig c++` /
   `clang++` (default `-std=c++20`) and the final binary is linked with the C++ standard library.
+- **`[cpp] sources`** are compiled by the C++ compiler (`.c` files by the C compiler) without warnings,
+  optimized, cached per target and profile, and linked into the program. `dir/*.cpp` takes a directory.
+- **`[cpp] link_file`** names a file of extra linker arguments, typically written by a `[[pre_build]]`
+  script: lines starting with `-` are passed to the linker, others are library files relative to the
+  manifest. Hooks receive the target in `VMM_TARGET` (empty for a native build), `VMM_TARGET_OS` and
+  `VMM_TARGET_ARCH`.
 - **`[release]`** `optimize` picks what release builds optimize for ([Release builds](spec:tooling/release-builds));
   `--optimize` overrides it. Only the built package's setting applies, not its dependencies'.
 - **`[[runtime_libs]]`** lists shared libraries the program loads at runtime (with `dlopen`). For each
@@ -201,6 +214,11 @@ Generated C is compiled, and `@c_import` headers are parsed, by one selected C t
   `~/.vex/toolchain/`, one bundled next to `vex`, or `zig` on `PATH`), else `clang`, else `gcc`. If none
   is found, `vex` and `vmm` download the pinned zig release (checksum-verified). `VEX_HOME` overrides
   `~/.vex`. The language server never downloads.
+- The Vex installers and `vexup install` / `vexup update` install the pinned Zig release by default.
+  Skip that step with `--no-zig` (PowerShell `-NoZig`). This option applies only to installation.
+- With `CI=true` or `CI=1`, builds download missing Zig before trying system compilers, including
+  when using a release archive directly. Use `--cc clang` or `VEX_CC=gcc` to select a system compiler
+  explicitly. Standard library code using C23 `#embed` needs clang 19+ or gcc 15+.
 - gcc has no way to dump a header's declarations, so with gcc, `@c_import` and `@cpp_import` headers are
   parsed by `clang` (when on `PATH`) or zig, and gcc compiles and links. Without either, gcc builds
   cannot import headers, which includes the standard library.
@@ -229,8 +247,8 @@ Compiler versions are `<major>.<minor>.<patch>`, where the patch number counts c
 
 ```text
 vexup [status]                       active and installed toolchains
-vexup update [--keep-old] [--with-zig]   install latest and remove older versions (unless `--keep-old`)
-vexup install [ver|latest] [--no-default] [--with-zig]
+vexup update [--keep-old] [--no-zig]   install latest and remove older versions (unless `--keep-old`)
+vexup install [ver|latest] [--no-default] [--no-zig]
 vexup default [ver]                  set or print the default toolchain
 vexup list [--remote]                installed or available versions
 vexup override set <ver> | unset | show    pin the current directory (.vex-version)

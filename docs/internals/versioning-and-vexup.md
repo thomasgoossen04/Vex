@@ -50,3 +50,6 @@ multicall shim in `~/.vex`) installs released toolchains side by side.
 ## Bootstrap installers
 - `install.sh` (Linux/macOS) and `install.ps1` (Windows) work both as `curl ... | sh` / `irm ... | iex` remote
   binary bootstraps and as `./install.sh` local source builds into `~/.vex`.
+- Both installers and `vexup install/update` invoke the newly installed `bin/vex toolchain install`
+  directly so project overrides and older shims cannot select a different Zig pin. `--no-zig`
+  (PowerShell `-NoZig`) skips this step. The previous opt-in flags remain accepted.

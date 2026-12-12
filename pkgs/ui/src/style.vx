@@ -3,6 +3,7 @@ module ui.style;
 
 import std.core.*;
 import ui.color.Color;
+import ui.font;
 import ui.geom.Edges;
 import ui.geom.Point;
 
@@ -185,8 +186,9 @@ pub struct TextStyle {
     pub Option<f32> line_height;
     pub Option<Color> color;
     pub bool bold;
+    pub bool italic;
     pub bool truncate;
-    /// Use the theme's monospace font family (web backends; native backends render the built-in font).
+    /// Use a monospace font: the theme's family on web, the system's on native backends.
     pub bool mono;
 }
 
@@ -196,7 +198,18 @@ pub struct ResolvedText {
     pub f32 line_height;
     pub Color color;
     pub bool bold;
+    pub bool italic;
+    pub bool mono;
     pub bool truncate;
+}
+
+/// The `ui.font` face flags of this style.
+pub u8 face(ResolvedText self) {
+    mut u8 flags = 0;
+    if (self.bold) flags = flags | font.FACE_BOLD;
+    if (self.italic) flags = flags | font.FACE_ITALIC;
+    if (self.mono) flags = flags | font.FACE_MONO;
+    return flags;
 }
 
 /// Inherit unspecified fields of `self` from `parent`.
@@ -208,6 +221,8 @@ pub ResolvedText resolve(TextStyle self, ResolvedText parent) {
         line_height: lh,
         color: self.color.unwrap_or(parent.color),
         bold: self.bold || parent.bold,
+        italic: self.italic || parent.italic,
+        mono: self.mono || parent.mono,
         truncate: self.truncate,
     };
 }
