@@ -727,12 +727,37 @@ fn embed_roots(root_dir: &Path, config: &CompileConfig) -> Vec<PathBuf> {
     roots
 }
 
+/// Whether `path`'s directory holds a file named like it in another letter case, and none with its exact name.
+fn differs_only_in_case(path: &Path) -> bool {
+    let Some(name) = path.file_name() else { return false };
+    let dir = match path.parent() {
+        Some(d) if !d.as_os_str().is_empty() => d,
+        _ => Path::new("."),
+    };
+    // A directory that cannot be listed (or an editor's unsaved file) is left to `read`.
+    let Ok(entries) = std::fs::read_dir(dir) else { return false };
+    let wanted = name.to_string_lossy();
+    let mut other_case = false;
+    for entry in entries.flatten() {
+        let found = entry.file_name();
+        if found == name {
+            return false;
+        }
+        other_case |= found.to_string_lossy().eq_ignore_ascii_case(&wanted);
+    }
+    other_case
+}
+
 fn resolve_module_file(
     root_dir: &Path,
     config: &CompileConfig,
     segments: &[String],
     read: &dyn Fn(&Path) -> Option<String>,
 ) -> (PathBuf, Option<String>) {
+    // On a case-insensitive filesystem `Address.vx` opens `address.vx`, which would turn the item import
+    // `mail.Address` into a module: only a file of exactly that name is one.
+    let read = |path: &Path| if differs_only_in_case(path) { None } else { read(path) };
+    let read: &dyn Fn(&Path) -> Option<String> = &read;
     if let Some(first) = segments.first() {
         if let Some(pkg_root) = config.package_roots.get(first) {
             let mut candidates = Vec::new();
@@ -924,5 +949,35 @@ mod verbatim_path_tests {
         assert_eq!(strip_windows_verbatim_str(r"\\?\Volume{01234567}\foo"), None);
         assert_eq!(strip_windows_verbatim_str(r"C:\Users\alice\vex"), None);
         assert_eq!(strip_windows_verbatim_str("/usr/local/share/vex/std"), None);
+    }
+}
+
+#[cfg(test)]
+mod module_case_tests {
+    use super::*;
+
+    #[test]
+    fn an_item_import_is_not_a_module_on_a_case_insensitive_filesystem() {
+        let dir = std::env::temp_dir().join(format!("vex-module-case-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("address.vx"), "module mail.address;\n").unwrap();
+        assert!(differs_only_in_case(&dir.join("Address.vx")));
+        assert!(!differs_only_in_case(&dir.join("address.vx")));
+        assert!(!differs_only_in_case(&dir.join("other.vx")));
+
+        // A reader that ignores case, as macOS does.
+        let lower = dir.join("address.vx");
+        let read = |p: &Path| {
+            let same = p.to_string_lossy().eq_ignore_ascii_case(&lower.to_string_lossy());
+            if same { std::fs::read_to_string(&lower).ok() } else { None }
+        };
+        let mut config = CompileConfig::default();
+        config.package_roots.insert("mail".to_string(), dir.clone());
+        let item = ["mail".to_string(), "Address".to_string()];
+        let module = ["mail".to_string(), "address".to_string()];
+        assert!(resolve_module_file(&dir, &config, &item, &read).1.is_none());
+        assert!(resolve_module_file(&dir, &config, &module, &read).1.is_some());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
