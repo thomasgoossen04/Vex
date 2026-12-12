@@ -35,6 +35,8 @@ plugins in `editors/`).
 affects how Vex code is written (syntax, semantics, types, built-ins, diagnostics, std API, CLI) must update
 that skill in the same change, next to `spec/`. Verify any snippet you add with `vex check`.
 
+For desktop GUI work also read `.agents/skills/building-vex-desktop-apps/SKILL.md`. Follow any user-specified UI reference first.
+
 ## Documentation comments
 
 Document new and changed compiler items with `///` doc comments. In `std/` and `pkgs/`, `///` comments are the

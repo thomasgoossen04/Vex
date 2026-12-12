@@ -77,9 +77,14 @@ vmm doc [--private] [--open] [-o page.html]
 vmm add <name> (--path P | --git URL [--tag T | --branch B | --rev R])
 vmm update                 fetch git dependencies again and update vmm.lock
 vmm clean                  remove target/
-vmm ai-setup [--agent all|agents|claude] [--global] [--no-instructions]   install the writing-vex AI skill and agent pointers
+vmm ai-setup [--agent all|agents|claude] [--global] [--no-instructions]   install writing-vex and building-vex-desktop-apps with agent pointers
 vmm lsp                    start the language server
 ```
+
+`vmm ai-setup` installs both skills and their references in each selected layout. The project pointers
+direct desktop GUI tasks to the desktop skill. Its visual defaults apply only without user or project
+UI direction. Pass `--no-instructions` to skip the pointers. Global installs also skip them.
+Rerun the command after upgrading vmm to refresh installed copies.
 
 The build commands take `--target`, `--cc`, `--optimize`, `--features a,b`, `--no-default-features`, `-D`, and the global feedback flags `-q`/`--quiet`, `-v`/`--verbose`, and `--timings`.
 

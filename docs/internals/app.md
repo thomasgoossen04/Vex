@@ -28,3 +28,11 @@ Desktop integration and application lifecycle glue built on `update`, `license`,
 ## Tests
 
 `pkgs/app/tests/app_test.vx`, run by `app_package_tests_pass` in `src/tests.rs`.
+
+## Desktop guidance in vmm
+
+`src/ai_setup.rs` embeds the desktop skill alongside `writing-vex`. Keep the canonical files in
+`.agents/skills/building-vex-desktop-apps/` and the repository's Claude symlink pointing there.
+List new references in `SKILL_FILES` so standalone binaries install the same relative links in both
+layouts. Rebuild vmm and run `cargo test ai_setup` after edits. Keep optional styling decisions in
+`visual-defaults.md` so the stack guidance also works with a user-specified design.

@@ -1,4 +1,4 @@
-//! `vmm ai-setup`: installs the embedded `writing-vex` AI agent skill and optional pointer
+//! `vmm ai-setup`: installs the embedded Vex agent skills and optional pointer
 //! snippets in `AGENTS.md` / `CLAUDE.md` so coding agents write idiomatic Vex and query docs
 //! with `vex docs`.
 
@@ -7,6 +7,25 @@ use std::path::{Path, PathBuf};
 /// The `writing-vex` skill bundled into the compiler binary (kept in sync with the language spec
 /// and CLI at `.agents/skills/writing-vex/SKILL.md`).
 pub const WRITING_VEX_SKILL: &str = include_str!("../.agents/skills/writing-vex/SKILL.md");
+
+/// Embed the same relative paths we install, including the skill's on-demand references.
+macro_rules! desktop_file {
+    ($path:literal) => {
+        (
+            concat!("building-vex-desktop-apps/", $path),
+            include_str!(concat!("../.agents/skills/building-vex-desktop-apps/", $path)),
+        )
+    };
+}
+
+/// Files relative to each agent's skills directory.
+const SKILL_FILES: &[(&str, &str)] = &[
+    ("writing-vex/SKILL.md", WRITING_VEX_SKILL),
+    desktop_file!("SKILL.md"),
+    desktop_file!("references/visual-defaults.md"),
+    desktop_file!("references/rendering.md"),
+    desktop_file!("references/shipping.md"),
+];
 
 const MARKER_START: &str = "<!-- vex:ai-setup -->";
 const MARKER_END: &str = "<!-- /vex:ai-setup -->";
@@ -19,6 +38,7 @@ const INSTRUCTION_BLOCK: &str = "\
 This project uses Vex (`.vx` files, `vmm.toml`). Before writing or editing Vex code:
 
 - Read the `writing-vex` skill (`.agents/skills/writing-vex/SKILL.md` or `.claude/skills/writing-vex/SKILL.md`) for Vex syntax, mutability, memory safety, and idioms. Do not assume C, C++, Rust, or Zig semantics.
+- For Vex desktop GUI work also read `building-vex-desktop-apps/SKILL.md` beside `writing-vex` in the same skills directory. User UI directions and references take precedence over its optional visual defaults.
 - Query documentation from the terminal instead of guessing APIs:
   - `vex docs list` — list available packages (`std`, bundled packages, project dependencies), spec chapters, guides, and tutorial
   - `vex docs search <query>` — search modules, functions, types, methods, spec, and guides (`--pkg`, `--kind`)
@@ -29,11 +49,11 @@ This project uses Vex (`.vx` files, `vmm.toml`). Before writing or editing Vex c
 /// Which agent skill layouts to install.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AiTarget {
-    /// Standard `.agents/skills/writing-vex/SKILL.md` and Claude Code `.claude/skills/writing-vex/SKILL.md`.
+    /// Both agent layouts.
     All,
-    /// Standard `.agents/skills/writing-vex/SKILL.md` (Antigravity, Codex, Cursor, OpenCode, etc.) + `AGENTS.md`.
+    /// Standard `.agents/skills/` (Antigravity, Codex, Cursor, OpenCode, etc.) + `AGENTS.md`.
     Agents,
-    /// Claude Code `.claude/skills/writing-vex/SKILL.md` + `CLAUDE.md`.
+    /// Claude Code `.claude/skills/` + `CLAUDE.md`.
     Claude,
 }
 
@@ -116,7 +136,7 @@ fn user_home_dir() -> Result<PathBuf, String> {
     Err("could not determine home directory (set $HOME)".to_string())
 }
 
-/// Installs the `writing-vex` skill and (in project mode) updates `AGENTS.md` / `CLAUDE.md`.
+/// Installs both Vex skills and (in project mode) updates `AGENTS.md` / `CLAUDE.md`.
 pub fn run_ai_setup(cwd: &Path, opts: &AiSetupOptions) -> Result<SetupReport, String> {
     let base_dir = if let Some(ref d) = opts.dir {
         d.clone()
@@ -128,13 +148,16 @@ pub fn run_ai_setup(cwd: &Path, opts: &AiSetupOptions) -> Result<SetupReport, St
 
     let mut actions = Vec::new();
 
-    if opts.target.install_agents() {
-        let skill_path = base_dir.join(".agents/skills/writing-vex/SKILL.md");
-        actions.push(write_if_changed(&skill_path, WRITING_VEX_SKILL)?);
-    }
-    if opts.target.install_claude() {
-        let skill_path = base_dir.join(".claude/skills/writing-vex/SKILL.md");
-        actions.push(write_if_changed(&skill_path, WRITING_VEX_SKILL)?);
+    for (enabled, layout) in [
+        (opts.target.install_agents(), ".agents"),
+        (opts.target.install_claude(), ".claude"),
+    ] {
+        if enabled {
+            let skills = base_dir.join(layout).join("skills");
+            for &(path, content) in SKILL_FILES {
+                actions.push(write_if_changed(&skills.join(path), content)?);
+            }
+        }
     }
 
     if !opts.global && !opts.no_instructions {
@@ -228,12 +251,17 @@ mod tests {
         let dir = temp_dir("local");
         let opts = AiSetupOptions { target: AiTarget::All, global: false, no_instructions: false, dir: Some(dir.clone()) };
         let r1 = run_ai_setup(&dir, &opts).unwrap();
-        assert_eq!(r1.actions.len(), 4);
+        assert_eq!(r1.actions.len(), 2 * (SKILL_FILES.len() + 1));
         assert!(r1.actions.iter().all(|a| a.status == FileStatus::Created));
-        assert_eq!(std::fs::read_to_string(dir.join(".agents/skills/writing-vex/SKILL.md")).unwrap(), WRITING_VEX_SKILL);
-        assert_eq!(std::fs::read_to_string(dir.join(".claude/skills/writing-vex/SKILL.md")).unwrap(), WRITING_VEX_SKILL);
-        assert!(std::fs::read_to_string(dir.join("AGENTS.md")).unwrap().contains(MARKER_START));
-        assert!(std::fs::read_to_string(dir.join("CLAUDE.md")).unwrap().contains(MARKER_START));
+        for (layout, instructions) in [(".agents", "AGENTS.md"), (".claude", "CLAUDE.md")] {
+            let skills = dir.join(layout).join("skills");
+            for &(path, content) in SKILL_FILES {
+                assert_eq!(std::fs::read_to_string(skills.join(path)).unwrap(), content);
+            }
+            let body = std::fs::read_to_string(dir.join(instructions)).unwrap();
+            assert!(body.contains(MARKER_START));
+            assert!(body.contains("building-vex-desktop-apps/SKILL.md"));
+        }
 
         // Second run is a no-op.
         let r2 = run_ai_setup(&dir, &opts).unwrap();
@@ -249,9 +277,9 @@ mod tests {
 
         let opts = AiSetupOptions { target: AiTarget::Agents, global: false, no_instructions: false, dir: Some(dir.clone()) };
         let r1 = run_ai_setup(&dir, &opts).unwrap();
-        assert_eq!(r1.actions.len(), 2);
+        assert_eq!(r1.actions.len(), SKILL_FILES.len() + 1);
         assert_eq!(r1.actions[0].status, FileStatus::Created);
-        assert_eq!(r1.actions[1].status, FileStatus::Updated);
+        assert_eq!(r1.actions.last().unwrap().status, FileStatus::Updated);
 
         let body = std::fs::read_to_string(&agents_md).unwrap();
         assert!(body.starts_with("# My Project\n\nCustom rules here.\n\n<!-- vex:ai-setup -->"));
@@ -261,7 +289,7 @@ mod tests {
         // Replacing an outdated marker block preserves surrounding user text.
         std::fs::write(&agents_md, "# Top\n<!-- vex:ai-setup -->\nold\n<!-- /vex:ai-setup -->\n# Bottom\n").unwrap();
         let r2 = run_ai_setup(&dir, &opts).unwrap();
-        assert_eq!(r2.actions[1].status, FileStatus::Updated);
+        assert_eq!(r2.actions.last().unwrap().status, FileStatus::Updated);
         let body2 = std::fs::read_to_string(&agents_md).unwrap();
         assert!(body2.starts_with("# Top\n<!-- vex:ai-setup -->"));
         assert!(body2.ends_with("<!-- /vex:ai-setup -->\n# Bottom\n"));
@@ -271,11 +299,34 @@ mod tests {
     }
 
     #[test]
+    fn ai_setup_refreshes_desktop_references_without_instructions() {
+        let dir = temp_dir("references");
+        let opts = AiSetupOptions { target: AiTarget::Agents, global: false, no_instructions: true, dir: Some(dir.clone()) };
+        run_ai_setup(&dir, &opts).unwrap();
+        let skill = dir.join(".agents/skills/building-vex-desktop-apps");
+        let entry = std::fs::read_to_string(skill.join("SKILL.md")).unwrap();
+        for link in entry.split("](references/").skip(1) {
+            let file = link.split_once(')').unwrap().0;
+            assert!(skill.join("references").join(file).is_file(), "missing {file}");
+        }
+        let reference = skill.join("references/rendering.md");
+        let original = std::fs::read_to_string(&reference).unwrap();
+        std::fs::write(&reference, "outdated").unwrap();
+        let report = run_ai_setup(&dir, &opts).unwrap();
+        let updated = report.actions.iter().filter(|a| a.status == FileStatus::Updated);
+        assert_eq!(updated.count(), 1);
+        assert_eq!(std::fs::read_to_string(reference).unwrap(), original);
+        assert!(!dir.join("AGENTS.md").exists());
+        assert!(!dir.join(".claude").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn ai_setup_global_and_no_instructions() {
         let dir = temp_dir("global");
         let opts = AiSetupOptions { target: AiTarget::Claude, global: true, no_instructions: false, dir: Some(dir.clone()) };
         let r = run_ai_setup(&dir, &opts).unwrap();
-        assert_eq!(r.actions.len(), 1);
+        assert_eq!(r.actions.len(), SKILL_FILES.len());
         assert!(dir.join(".claude/skills/writing-vex/SKILL.md").is_file());
         assert!(!dir.join("CLAUDE.md").exists());
         assert!(!dir.join("AGENTS.md").exists());

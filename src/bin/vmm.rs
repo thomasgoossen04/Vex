@@ -200,7 +200,7 @@ enum Cmd {
         #[arg(long)]
         all: bool,
     },
-    /// Install the `writing-vex` AI agent skill and project instruction pointers
+    /// Install the `writing-vex` and `building-vex-desktop-apps` skills and project instruction pointers
     AiSetup {
         /// Which agent layout to set up: `all` (default), `agents` (`.agents/skills/`), or `claude` (`.claude/skills/`)
         #[arg(long, default_value = "all", value_name = "AGENT")]

@@ -33,7 +33,7 @@ something here is not enough.
   - `vex docs list [pkg|spec|guides|tutorial]` — list available packages (`std`, bundled `pkgs/*`, current project & its `vmm.toml` dependencies), spec chapters, guides, and tutorial lessons.
   - `vex docs search <query> [--pkg PKG] [--kind KIND] [--limit N] [--private]` — search modules, structs, enums, variants, functions, methods, spec chapters, guides, and tutorial lessons.
   - `vex docs show <path> [--private]` — print full signatures, fields/variants/methods, doc comments, and examples for a module (`std.collections.map`), item (`std.collections.map.Map`), member (`std.collections.map.Map.put`), spec (`spec:generics` or `spec:generics/bounds`), guide (`guide:web/routing-and-json`), or tutorial (`tutorial:memory-and-safety`).
-- AI agent setup: `vmm ai-setup [--agent all|agents|claude] [--global] [--no-instructions] [--dir DIR]` installs this skill into `.agents/skills/writing-vex/SKILL.md` and/or `.claude/skills/writing-vex/SKILL.md` and adds a pointer block to `AGENTS.md` / `CLAUDE.md`.
+- AI agent setup: `vmm ai-setup [--agent all|agents|claude] [--global] [--no-instructions] [--dir DIR]` installs this skill and `building-vex-desktop-apps` under `.agents/skills/` and/or `.claude/skills/` and adds a pointer block to `AGENTS.md` / `CLAUDE.md`.
 - Doc tests: every ```vex block in a `///` comment is a test: `vmm test --doc`, `vex test --doc [dir|--std]`.
   The documented module is auto-imported (`import a.b;` + `import a.b.*;` unless the block imports from it);
   `import` lines stay imports, the rest is a test body; `# ` lines are hidden setup; ```vex no_run /
