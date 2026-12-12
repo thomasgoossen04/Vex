@@ -836,6 +836,8 @@ pub string build_html_document_with_wasm(
         _ = doc.append("    retryMs = Math.min(retryMs * 2, 8000);\n");
         _ = doc.append("  }\n");
         _ = doc.append("  function retry(){ retryTimer = 0; cur = []; send('sync'); }\n");
+        // Lets a page show server-side changes without user input: `window.__vxSync()` re-renders.
+        _ = doc.append("  window.__vxSync = function(){ if(!inFlight && !offline) send('sync'); };\n");
         _ = doc.append("  window.addEventListener('online', function(){ if(offline){ clearTimeout(retryTimer); retry(); } });\n");
         _ = doc.append("  async function send(ev, edit){\n");
         _ = doc.append("    if(inFlight){ const last = pending.at(-1); if(last && last.edit === edit) pending.pop(); pending.push({ev, edit}); return; }\n");
