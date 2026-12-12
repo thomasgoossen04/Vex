@@ -1,6 +1,5 @@
 module io_test;
 
-import std.core.*;
 import std.io;
 import std.io.IoError;
 import std.io.BufferWriter;

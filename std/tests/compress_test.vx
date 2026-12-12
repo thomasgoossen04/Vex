@@ -3,7 +3,6 @@ module std.tests.compress_test;
 import std.compress;
 import std.compress.CompressError;
 import std.compress.Level;
-import std.core.*;
 import std.io;
 import std.mem;
 import std.string;

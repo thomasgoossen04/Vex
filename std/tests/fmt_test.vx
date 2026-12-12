@@ -8,7 +8,6 @@ import std.io.IoError;
 import std.io.Writer;
 import std.mem;
 import std.mem.heap_allocator.HeapAllocator;
-import std.string;
 import std.string.builder;
 import std.string.builder.StringBuilder;
 

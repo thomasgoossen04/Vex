@@ -1,6 +1,5 @@
 module log_test;
 
-import std.core;
 import std.log;
 import std.log.BufferSink;
 import std.log.CallbackSink;

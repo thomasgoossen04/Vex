@@ -1,6 +1,5 @@
 module mem.fixed_buffer_allocator_test;
 
-import std.core;
 import std.mem;
 import std.mem.AllocError;
 import std.mem.fixed_buffer_allocator.FixedBufferAllocator;

@@ -5,7 +5,6 @@ import std.cli.CliError;
 import std.cli.Matches;
 import std.cli.Parser;
 import std.collections.list.List;
-import std.core.*;
 import std.mem;
 import std.string;
 

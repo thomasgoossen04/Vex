@@ -67,7 +67,7 @@ typedef struct { uint64_t allowed_access; int32_t parent_fd; } __attribute__((pa
 #define VX_LL_REFER     (1ULL << 13)
 #define VX_LL_TRUNCATE  (1ULL << 14)
 
-static int vx_landlock_apply(const char* const* ro, size_t n_ro, const char* const* rw, size_t n_rw) {
+static inline int vx_landlock_apply(const char* const* ro, size_t n_ro, const char* const* rw, size_t n_rw) {
     long abi = syscall(SYS_landlock_create_ruleset, NULL, 0, VX_LL_CREATE_RULESET_VERSION);
     if (abi < 1) return 0;                    /* not supported by this kernel */
     uint64_t handled = 0x1fffULL;             /* ABI 1 */
@@ -108,7 +108,7 @@ static int vx_landlock_apply(const char* const* ro, size_t n_ro, const char* con
 #define VX_AUDIT_ARCH 0xc00000b7U
 #endif
 
-static int vx_seccomp_apply(void) {
+static inline int vx_seccomp_apply(void) {
 #ifdef VX_AUDIT_ARCH
     static const long deny[] = {
 #ifdef SYS_ptrace
@@ -212,7 +212,7 @@ static int vx_seccomp_apply(void) {
 #endif
 }
 
-static int vx_sandbox_apply(const char* const* ro, size_t n_ro, const char* const* rw, size_t n_rw) {
+static inline int vx_sandbox_apply(const char* const* ro, size_t n_ro, const char* const* rw, size_t n_rw) {
     if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0) return -1;
     int mask = 0;
     int ll = vx_landlock_apply(ro, n_ro, rw, n_rw);
@@ -226,7 +226,7 @@ static int vx_sandbox_apply(const char* const* ro, size_t n_ro, const char* cons
 
 #else /* !__linux__ */
 
-static int vx_sandbox_apply(const char* const* ro, size_t n_ro, const char* const* rw, size_t n_rw) {
+static inline int vx_sandbox_apply(const char* const* ro, size_t n_ro, const char* const* rw, size_t n_rw) {
     (void)ro; (void)n_ro; (void)rw; (void)n_rw;
     return 0;
 }
@@ -234,7 +234,7 @@ static int vx_sandbox_apply(const char* const* ro, size_t n_ro, const char* cons
 #endif
 
 /* Splits `n` consecutive NUL-terminated strings of `blob` into a malloc'ed pointer array. */
-static const char** vx_blob_split(const char* blob, size_t n) {
+static inline const char** vx_blob_split(const char* blob, size_t n) {
     const char** v = (const char**)malloc((n + 1) * sizeof(char*));
     if (v == NULL) return NULL;
     for (size_t i = 0; i < n; i++) {
@@ -246,7 +246,7 @@ static const char** vx_blob_split(const char* blob, size_t n) {
     return v;
 }
 
-static int vx_sandbox_apply_blob(const char* ro_blob, size_t n_ro, const char* rw_blob, size_t n_rw) {
+static inline int vx_sandbox_apply_blob(const char* ro_blob, size_t n_ro, const char* rw_blob, size_t n_rw) {
     const char** ro = vx_blob_split(ro_blob, n_ro);
     const char** rw = vx_blob_split(rw_blob, n_rw);
     if (ro == NULL || rw == NULL) { free((void*)ro); free((void*)rw); return -1; }
@@ -257,7 +257,7 @@ static int vx_sandbox_apply_blob(const char* ro_blob, size_t n_ro, const char* r
 }
 
 #if defined(_WIN32)
-static int vx_sandbox_exec_blob(const char* blob, size_t argc) {
+static inline int vx_sandbox_exec_blob(const char* blob, size_t argc) {
     (void)blob; (void)argc;
     return -1;
 }
@@ -265,7 +265,7 @@ static int vx_sandbox_exec_blob(const char* blob, size_t argc) {
 #include <unistd.h>
 
 /* argv[0] (the program path) is the first string of the blob. */
-static int vx_sandbox_exec_blob(const char* blob, size_t argc) {
+static inline int vx_sandbox_exec_blob(const char* blob, size_t argc) {
     const char** argv = vx_blob_split(blob, argc);
     if (argv == NULL || argc == 0) return -1;
     execv(argv[0], (char* const*)argv);

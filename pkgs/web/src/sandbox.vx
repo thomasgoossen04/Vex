@@ -76,7 +76,7 @@ pub Result<u32, SandboxError> apply(mut Allocator alloc, string[] ro, string[] r
     for (p in ro) { at = put_c_string(ro_blob, at, p); }
     at = 0;
     for (p in rw) { at = put_c_string(rw_blob, at, p); }
-    int mask = sb.vx_sandbox_apply_blob(&ro_blob[0], ro.len, &rw_blob[0], rw.len);
+    int mask = sb.vx_sandbox_apply_blob(&ro_blob[0] as char*, ro.len, &rw_blob[0] as char*, rw.len);
     if (mask < 0) return err(SandboxError.Failed);
     return ok(mask as u32);
 }
@@ -86,6 +86,6 @@ pub SandboxError exec(mut Allocator alloc, string path, string[] args) {
     mut u8[] blob = mem.alloc_slice<u8>(alloc, path.len + 1 + blob_size(args) + 1).expect("web.sandbox: out of memory");
     mut usize at = put_c_string(blob, 0, path);
     for (a in args) { at = put_c_string(blob, at, a); }
-    _ = sb.vx_sandbox_exec_blob(&blob[0], args.len + 1);
+    _ = sb.vx_sandbox_exec_blob(&blob[0] as char*, args.len + 1);
     return SandboxError.ExecFailed;
 }

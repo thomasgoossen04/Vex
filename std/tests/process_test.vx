@@ -1,16 +1,21 @@
 module std.tests.process_test;
 
 import std.core.*;
+@if (target.os != "windows")
 import std.io;
 import std.io.IoError;
 import std.mem;
 import std.process;
 import std.process.Child;
 import std.process.Command;
+@if (target.os != "windows")
 import std.process.ExitStatus;
 import std.process.Output;
+@if (target.os != "windows")
 import std.process.PipeReader;
+@if (target.os != "windows")
 import std.process.PipeWriter;
+@if (target.os != "windows")
 import std.process.Stdio;
 import std.string;
 

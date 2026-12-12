@@ -581,10 +581,10 @@ impl Toolchain {
             for d in &job.lib_dirs {
                 link.arg("-L").arg(crate::driver::clean_path(d.clone()));
             }
-            if !job.libs.is_empty() {
-                if let Some(rpath) = self.origin_rpath_flag() {
-                    link.arg(rpath);
-                }
+            if !job.libs.is_empty()
+                && let Some(rpath) = self.origin_rpath_flag()
+            {
+                link.arg(rpath);
             }
             for l in &job.libs {
                 link.arg(format!("-l{l}"));
@@ -613,10 +613,10 @@ impl Toolchain {
         for d in &job.lib_dirs {
             cmd.arg("-L").arg(crate::driver::clean_path(d.clone()));
         }
-        if !job.libs.is_empty() {
-            if let Some(rpath) = self.origin_rpath_flag() {
-                cmd.arg(rpath);
-            }
+        if !job.libs.is_empty()
+            && let Some(rpath) = self.origin_rpath_flag()
+        {
+            cmd.arg(rpath);
         }
         for l in &job.libs {
             cmd.arg(format!("-l{l}"));
@@ -964,10 +964,10 @@ impl Toolchain {
             for d in &job.lib_dirs {
                 cmd.arg("-L").arg(crate::driver::clean_path(d.clone()));
             }
-            if !job.libs.is_empty() {
-                if let Some(rpath) = self.origin_rpath_flag() {
-                    cmd.arg(rpath);
-                }
+            if !job.libs.is_empty()
+                && let Some(rpath) = self.origin_rpath_flag()
+            {
+                cmd.arg(rpath);
             }
             for l in &job.libs {
                 cmd.arg(format!("-l{l}"));

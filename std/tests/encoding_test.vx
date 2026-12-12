@@ -1,6 +1,5 @@
 module encoding_test;
 
-import std.core.*;
 import std.encoding;
 import std.encoding.EncodingError;
 import std.encoding.base64;

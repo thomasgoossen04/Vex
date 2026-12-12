@@ -1,6 +1,5 @@
 module sync_test;
 
-import std.core.*;
 import std.sync;
 import std.sync.Channel;
 import std.sync.ChannelError;

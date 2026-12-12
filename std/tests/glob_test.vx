@@ -1,7 +1,6 @@
 module std.tests.glob_test;
 
 import std.collections.list.List;
-import std.core.*;
 import std.fs;
 import std.glob;
 import std.glob.GlobError;

@@ -1,6 +1,5 @@
 module emit_test;
 
-import std.core.*;
 import std.emit;
 import std.emit.*;
 

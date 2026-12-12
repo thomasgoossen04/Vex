@@ -4,7 +4,6 @@ import std.bench;
 import std.bench.Bench;
 import std.bench.BenchResult;
 import std.bench.Options;
-import std.core.*;
 import std.string;
 import std.string.builder;
 import std.string.builder.StringBuilder;

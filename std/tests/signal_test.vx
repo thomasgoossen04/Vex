@@ -1,6 +1,5 @@
 module std.tests.signal_test;
 
-import std.core.*;
 import std.signal;
 import std.signal.Signal;
 import std.time;

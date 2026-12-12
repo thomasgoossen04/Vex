@@ -1374,8 +1374,8 @@ impl<'a> Binder<'a> {
         Some(it)
     }
 
-    /// Emits W0006 warnings for resolved non-pub imports (excluding module-kind preludes) that were never referenced
-    /// during binding.
+    /// Emits W0006 warnings for resolved non-pub imports (excluding module-kind preludes and generated doc test
+    /// modules) that were never referenced during binding.
     fn check_unused_imports(&mut self) {
         let imports = std::mem::take(&mut self.sema.resolved_imports);
         let used = self.sema.used_imports.borrow();
@@ -1387,6 +1387,10 @@ impl<'a> Binder<'a> {
             let DeclKind::Import { path, glob, alias } = &self.ast.decl(d).kind else { continue };
             let Some(first) = path.first() else { continue };
             if self.ast.module(m).kind.as_ref().is_some_and(|k| k.span == first.span) {
+                continue;
+            }
+            // Doc test modules import the documented module for every snippet, used or not.
+            if self.ast.module(m).path.first().is_some_and(|i| i.name == crate::doctest::DOCTEST_MODULE) {
                 continue;
             }
             let dotted = path.iter().map(|i| i.name.as_str()).collect::<Vec<_>>().join(".");

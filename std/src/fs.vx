@@ -487,10 +487,11 @@ pub Status<IoError> set_executable(string file_path, bool on) {
     u32 mode = try permissions(file_path);
     @if(target.os == "windows") {
         return Status.Ok;
+    } @else {
+        mut u32 next = mode & ~(0x49 as u32);
+        if (on) next = mode | ((mode & 0x124) >> 2);
+        return set_permissions(file_path, next);
     }
-    mut u32 next = mode & ~(0x49 as u32);
-    if (on) next = mode | ((mode & 0x124) >> 2);
-    return set_permissions(file_path, next);
 }
 
 /// Creates a single directory at `dir_path`.

@@ -57,6 +57,9 @@ test "current_id is stable and yield_now returns" {
     assert_eq(thread.error_name(thread.ThreadError.SpawnFailed), "SpawnFailed");
 }
 
+// Left out under qemu-user (test.sh): qemu 11 aborts in `qemu_plugin_vcpu_init__async` when a forked
+// child, as used by `should_panic`, starts a thread.
+@if (define("VEX_QEMU") != "1")
 test "join twice panics" should_panic("already joined") {
     mut Counter c = Counter {};
     mut Thread t = thread.spawn(ctx.allocator, bump, &mut c).unwrap();

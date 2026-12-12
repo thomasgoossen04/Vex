@@ -117,7 +117,7 @@ case "$OS" in
         step "std tests (linux-static, musl)" std_cmd "$VMM" test --target linux-static
 
         run_arm64() {
-            std_cmd "$VMM" test --no-run --target linux-arm64-static || return 1
+            std_cmd "$VMM" test --no-run --target linux-arm64-static -D VEX_QEMU=1 || return 1
             # should_panic tests abort; don't let qemu write core files.
             (ulimit -c 0 && cd std && qemu-aarch64 target/aarch64-linux-musl/debug/std-test)
         }
