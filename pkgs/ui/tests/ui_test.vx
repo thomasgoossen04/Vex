@@ -923,3 +923,50 @@ test "text is UTF-8 with fallback glyphs, bold is wider and images are drawn" {
     assert(outside[0] == 0);
 }
 
+test "web SSR text_input uses native input, updates body theme CSS, and reports color scheme" {
+    mut DemoView view = DemoView {
+        volume: 50.0,
+        name_field: TextField.with_text(ctx.allocator, "web-input", "Hello").placeholder("Type here"),
+    };
+    defer view.name_field.destroy();
+
+    string doc = ui.render_static_html(&mut view, Theme.light(), "Theme Test", 800.0, 600.0, true);
+    defer mem.free_slice(ctx.allocator, @slice(doc.ptr as mut u8*, doc.len));
+    assert(string.contains(doc, "<input type=\"text\" class=\"vx-box vx-text-input"), "text_input renders as native input");
+    assert(string.contains(doc, "value=\"Hello\""), "native input carries current value");
+    assert(string.contains(doc, "placeholder=\"Type here\""), "native input carries placeholder");
+    assert(string.contains(doc, "prefers-color-scheme: dark"), "SSR page queries browser color scheme");
+
+    mut Cx cx = Cx.create(ctx.allocator, Theme.light());
+    cx.css_motion = true;
+    defer cx.destroy();
+    mut DrawList dl = DrawList.create(ctx.allocator);
+    defer dl.destroy();
+
+    // Prime hit table
+    string init_frag = ui.handle_ssr_event(&mut view, &mut cx, &mut dl, 800.0, 600.0, "");
+    mem.free_slice(ctx.allocator, @slice(init_frag.ptr as mut u8*, init_frag.len));
+    assert(cx.system_dark.is_none(), "system_dark starts unset");
+
+    // Browser reports dark color scheme
+    string scheme_frag = ui.handle_ssr_event(&mut view, &mut cx, &mut dl, 800.0, 600.0, "scheme:dark");
+    mem.free_slice(ctx.allocator, @slice(scheme_frag.ptr as mut u8*, scheme_frag.len));
+    assert(cx.system_dark.is_some() && cx.system_dark.unwrap(), "scheme:dark updates cx.system_dark");
+
+    // Switching Cx theme to dark emits updated body color/background and dark color-scheme in the fragment
+    cx.set_theme(Theme.dark());
+    string dark_frag = ui.handle_ssr_event(&mut view, &mut cx, &mut dl, 800.0, 600.0, "");
+    defer mem.free_slice(ctx.allocator, @slice(dark_frag.ptr as mut u8*, dark_frag.len));
+    assert(string.contains(dark_frag, "html{color-scheme:dark;"), "fragment declares dark color-scheme");
+    assert(string.contains(dark_frag, "body{background:rgb(14,16,21);color:rgb(242,244,248);"), "fragment updates body background and text color");
+
+    // Browser-native text edit updates TextField state
+    mut u8[96] ev_buf;
+    string edit_ev = fmt.bufprint(&mut ev_buf, "text:{}:Updated value", [fmt.u(view.name_field.id as u64)]);
+    string edit_frag = ui.handle_ssr_event(&mut view, &mut cx, &mut dl, 800.0, 600.0, edit_ev);
+    defer mem.free_slice(ctx.allocator, @slice(edit_frag.ptr as mut u8*, edit_frag.len));
+    assert(view.name_field.equals("Updated value"), "text:<id>:<val> updates TextField");
+    assert(string.contains(edit_frag, "value=\"Updated value\""), "re-rendered input reflects updated value");
+}
+
+

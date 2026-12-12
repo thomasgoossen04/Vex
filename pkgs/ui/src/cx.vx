@@ -127,6 +127,8 @@ pub struct Cx {
     /// Web runtime only: element a pointer event was aimed at by id. While non-zero, `hit_test` resolves to it
     /// regardless of clip rects, because the browser (not Vex) owns scrolling there.
     pub ElementId web_target;
+    /// Host/browser preferred color scheme (`some(true)` = dark, `some(false)` = light, `none()` = unknown).
+    pub Option<bool> system_dark;
 
     // Pointer & interaction state
     pub Point mouse_pos;
@@ -169,6 +171,7 @@ pub struct Cx {
     List<u32> frame_chars;
     ElementId web_edit_id;
     StringBuilder web_edit_value;
+    ElementId web_submit_id;
     // Pending actions to deliver to `View.on_action`
     List<Action> pending_actions;
     // Persistent animated values
@@ -596,6 +599,7 @@ pub void process_events(mut Cx* self, UiEvent[] events) {
     self.frame_chars.clear();
     self.web_edit_id = 0 as ElementId;
     self.web_edit_value.clear();
+    self.web_submit_id = 0 as ElementId;
 
     for (ev in events) {
         self.needs_redraw = true;
@@ -785,6 +789,12 @@ pub void process_events(mut Cx* self, UiEvent[] events) {
                 self.web_edit_value.clear();
                 _ = self.web_edit_value.append(value);
             },
+            UiEvent.WebTextSubmit { id } => {
+                self.web_submit_id = id;
+            },
+            UiEvent.ColorScheme { dark } => {
+                self.system_dark = some(dark);
+            },
             UiEvent.TextInput { codepoint } => {
                 _ = self.frame_chars.push(codepoint);
             },
@@ -847,6 +857,11 @@ pub Option<string> web_text_edit(Cx* self, ElementId id) {
         return some(self.web_edit_value.view());
     }
     return none();
+}
+
+/// Whether the browser-native single-line input `id` submitted (Enter) this frame.
+pub bool web_text_submitted(Cx* self, ElementId id) {
+    return (id as u64) != 0 && (self.web_submit_id as u64) == (id as u64);
 }
 
 /// Number of pending actions queued for `View.on_action`.

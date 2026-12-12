@@ -560,10 +560,29 @@ pub mut Element* text_input(mut TextField* field) {
         .border(1.0, t.border)
         .cursor(CursorIcon.Text)
         .focusable()
-        .selectable(false)
         .clip()
         .focused_style(Visual.new().with_border(t.accent));
     c.apply_interaction(el);
+
+    if (c.css_motion) {
+        Option<string> value = c.web_text_edit(field.id);
+        if (value.is_some() && !field.equals(value.unwrap())) {
+            field.set_text(value.unwrap());
+            el.was_changed = true;
+        }
+        if (c.web_text_submitted(field.id)) {
+            el.was_submitted = true;
+        }
+        string cur = field.buf.view();
+        mut u8[] arena_copy = c.frame_arena.alloc_slice<u8>(cur.len);
+        for (i in 0..cur.len) { arena_copy[i] = cur[i]; }
+        _ = el.text_color(t.text).text_size(font_size);
+        el.web_text = some(string.from_bytes(arena_copy));
+        el.web_single_line = true;
+        el.web_placeholder = field.placeholder_text;
+        return el;
+    }
+    _ = el.selectable(false);
 
     // Mouse click / drag caret & selection
     bool just_pressed = (c.just_pressed_id as u64) == (field.id as u64);
@@ -731,7 +750,7 @@ pub mut Element* text_input(mut TextField* field) {
     if (cur_text.len > 0) {
         mut u8[] arena_copy = c.frame_arena.alloc_slice<u8>(cur_text.len);
         for (i in 0..cur_text.len) { arena_copy[i] = cur_text[i]; }
-        _ = el.child(cx.label(string.from_bytes(arena_copy)));
+        _ = el.child(cx.label(string.from_bytes(arena_copy)).text_color(t.text));
     } else if (field.placeholder_text.len > 0) {
         _ = el.child(cx.label(field.placeholder_text).text_color(t.text_muted));
     }

@@ -43,9 +43,11 @@ pub struct Element {
     pub Style style;
     pub TextStyle text_style;
     pub string text;
-    /// Optional browser-native multiline input value. Native backends paint the element as usual.
+    /// Optional browser-native text input value (`<textarea>` or `<input type="text">`). Native backends paint the element as usual.
     pub Option<string> web_text;
-    /// Browser-native multiline input placeholder.
+    /// When `true` alongside `web_text`, web backends emit a single-line `<input type="text">` instead of `<textarea>`.
+    pub bool web_single_line;
+    /// Browser-native text input placeholder.
     pub string web_placeholder;
     /// HTML document shown by web backends in a sandboxed `<iframe>` in place of this element's children.
     /// Native backends ignore it and paint the element and its children as usual (see `uic.webview`).

@@ -350,7 +350,9 @@ void emit_element_html(
         ElementKind.Container => {},
     }
 
-    bool is_text_area = el.web_text.is_some();
+    bool is_text_control = el.web_text.is_some();
+    bool is_text_input = is_text_control && el.web_single_line;
+    bool is_text_area = is_text_control && !el.web_single_line;
     if (el.web_frame.is_some()) {
         // Sandboxed without scripts or same-origin access: the document cannot touch this page.
         _ = html.append("<iframe class=\"vx-box vx-n");
@@ -363,7 +365,8 @@ void emit_element_html(
         return;
     }
     bool is_link = el.web_download.is_some();
-    if (is_text_area) { _ = html.append("<textarea class=\"vx-box vx-text-area vx-n"); }
+    if (is_text_input) { _ = html.append("<input type=\"text\" class=\"vx-box vx-text-input vx-n"); }
+    else if (is_text_area) { _ = html.append("<textarea class=\"vx-box vx-text-area vx-n"); }
     else if (is_link) {
         _ = html.append("<a download href=\"");
         append_html_escaped(html, el.web_download.unwrap());
@@ -377,18 +380,23 @@ void emit_element_html(
         append_u64(html, el.id as u64);
         _ = html.append("\"");
     }
-    if (el.focusable) {
+    if (el.focusable && !is_text_control) {
         _ = html.append(" tabindex=\"0\"");
     }
-    if (is_text_area) {
+    if (is_text_control) {
         _ = html.append(" placeholder=\"");
         append_html_escaped(html, el.web_placeholder);
         _ = html.append("\"");
+        if (is_text_input) {
+            _ = html.append(" value=\"");
+            append_html_escaped(html, el.web_text.unwrap());
+            _ = html.append("\"");
+        }
         if (el.disabled) { _ = html.append(" disabled"); }
     }
     _ = html.append(" style=\"box-sizing:border-box;");
     if (is_link) { _ = html.append("text-decoration:none;color:inherit;cursor:pointer;"); }
-    if (is_text_area) { _ = html.append("display:block;"); }
+    if (is_text_control) { _ = html.append("display:block;"); }
     else { _ = html.append("display:flex;"); }
     if (el.style.direction == Direction.Row) {
         _ = html.append("flex-direction:row;");
@@ -479,11 +487,14 @@ void emit_element_html(
     if (el.cursor.is_some()) {
         append_cursor_css(html, el.cursor.unwrap());
     }
-    if (!cur_selectable) {
+    if (!cur_selectable && !is_text_control) {
         _ = html.append("user-select:none;-webkit-user-select:none;");
     }
     _ = html.append("\">");
 
+    if (is_text_input) {
+        return;
+    }
     if (is_text_area) {
         // HTML ignores the first newline after the opening tag.
         _ = html.append_byte('\n');
@@ -555,14 +566,8 @@ pub string build_html_document_with_wasm(
     _ = doc.append(".vx-box[style*=\"position:absolute\"]{transition-property:background-color,color,border-color,opacity,box-shadow,left,top,width,height,border-radius;transition-duration:240ms;transition-timing-function:cubic-bezier(.34,1.3,.5,1);}\n");
     _ = doc.append(".vx-text{transition:color 200ms cubic-bezier(.22,1,.36,1);}\n");
     // No browser default focus ring on mouse focus (it flashes white on click); keyboard focus gets an accent ring.
-    _ = doc.append(".vx-box{-webkit-tap-highlight-color:transparent;}\n.vx-box:focus{outline:none;}\n.vx-box:focus-visible{outline:2px solid ");
-    append_css_color(&mut doc, theme.accent);
-    _ = doc.append(";outline-offset:-2px;}\n");
-    _ = doc.append(".vx-text-area{font:inherit;color:inherit;resize:none;}\n.vx-text-area:focus{border-color:");
-    append_css_color(&mut doc, theme.accent);
-    _ = doc.append(" !important;}\n.vx-text-area::placeholder{color:");
-    append_css_color(&mut doc, theme.text_muted);
-    _ = doc.append(";}\n");
+    _ = doc.append(".vx-box{-webkit-tap-highlight-color:transparent;}\n.vx-box:focus{outline:none;}\n");
+    _ = doc.append(".vx-text-input,.vx-text-area{font:inherit;color:inherit;}\n.vx-text-input{min-width:0;}\n.vx-text-area{resize:none;}\n");
     _ = doc.append("@keyframes vx-in{from{opacity:0}to{opacity:1}}.vx-in{animation:vx-in 160ms ease-out;}\n");
     if (string.contains(theme.font_family, "Inter Variable")) { append_font_face(&mut doc, "Inter Variable", "100 900", INTER_WOFF2); }
     if (string.contains(theme.mono_font_family, "JetBrains Mono Variable")) { append_font_face(&mut doc, "JetBrains Mono Variable", "100 800", MONO_WOFF2); }
@@ -574,13 +579,6 @@ pub string build_html_document_with_wasm(
     _ = doc.append("html,body,#vx-root{width:100%;height:100%;font-family:");
     _ = doc.append(ff);
     _ = doc.append(";font-weight:500;-webkit-font-smoothing:antialiased;}\n");
-    _ = doc.append("body{background:");
-    append_css_color(&mut doc, theme.background);
-    _ = doc.append(";color:");
-    append_css_color(&mut doc, theme.text);
-    _ = doc.append(";font-size:");
-    append_f32(&mut doc, theme.text_size);
-    _ = doc.append("px;line-height:1.35;}\n");
     _ = doc.append(".vx-net{position:fixed;left:50%;bottom:18px;transform:translateX(-50%);z-index:2147483647;padding:9px 16px;border-radius:");
     append_f32(&mut doc, theme.corner_radius);
     _ = doc.append("px;font-size:13px;background:");
@@ -590,10 +588,7 @@ pub string build_html_document_with_wasm(
     _ = doc.append(";border:1px solid ");
     append_css_color(&mut doc, theme.danger);
     _ = doc.append(";box-shadow:0 6px 24px rgba(0,0,0,.35);animation:vx-in 160ms ease-out;}\n");
-    append_theme_scheme_css(&mut doc, theme);
-    _ = doc.append("::selection{background:");
-    append_css_color(&mut doc, theme.selection_background);
-    _ = doc.append(";}\n");
+    append_theme_css(&mut doc, theme);
     _ = doc.append(css.view());
     _ = doc.append("</style>\n</head>\n<body>\n<div id=\"vx-root\">");
     _ = doc.append(body.view());
@@ -667,16 +662,17 @@ pub string build_html_document_with_wasm(
     _ = doc.append("window.__vxMount = (function(){\n");
     _ = doc.append("  let first = true;\n");
     _ = doc.append("  const abs = n => (n.getAttribute('style') || '').includes('position:absolute');\n");
+    _ = doc.append("  const isText = n => n.nodeName === 'TEXTAREA' || n.nodeName === 'INPUT';\n");
     _ = doc.append("  function sync(a, b){\n");
     _ = doc.append("    if(a.nodeType !== b.nodeType || a.nodeName !== b.nodeName || a.nodeName === 'CANVAS'){ a.replaceWith(b); return; }\n");
     _ = doc.append("    if(a.nodeType !== 1){ if(a.nodeValue !== b.nodeValue) a.nodeValue = b.nodeValue; return; }\n");
-    _ = doc.append("    if(a.nodeName === 'TEXTAREA' && a.dataset.vxId !== b.dataset.vxId){ a.replaceWith(b); return; }\n");
+    _ = doc.append("    if(isText(a) && a.dataset.vxId !== b.dataset.vxId){ a.replaceWith(b); return; }\n");
     // A node that turns absolute (or stops being absolute) is a different element (e.g. an overlay landing where a
     // divider was): morphing it would tween its geometry from the old element's, so swap it in and fade it instead.
     _ = doc.append("    if(abs(a) !== abs(b)){ b.classList.add('vx-in'); a.replaceWith(b); return; }\n");
-    _ = doc.append("    for(const at of Array.from(a.attributes)){ if(!b.hasAttribute(at.name)) a.removeAttribute(at.name); }\n");
-    _ = doc.append("    for(const at of Array.from(b.attributes)){ if(a.getAttribute(at.name) !== at.value) a.setAttribute(at.name, at.value); }\n");
-    _ = doc.append("    if(a.nodeName === 'TEXTAREA'){ if(!window.__vxTextEdits.has(a) && !window.__vxComposing.has(a) && a.value !== b.value) a.value = b.value; return; }\n");
+    _ = doc.append("    for(const at of Array.from(a.attributes)){ if(a.nodeName === 'INPUT' && at.name === 'value') continue; if(!b.hasAttribute(at.name)) a.removeAttribute(at.name); }\n");
+    _ = doc.append("    for(const at of Array.from(b.attributes)){ if(a.nodeName === 'INPUT' && at.name === 'value') continue; if(a.getAttribute(at.name) !== at.value) a.setAttribute(at.name, at.value); }\n");
+    _ = doc.append("    if(isText(a)){ if(!window.__vxTextEdits.has(a) && !window.__vxComposing.has(a) && a.value !== b.value) a.value = b.value; return; }\n");
     _ = doc.append("    kids(a, b);\n");
     _ = doc.append("  }\n");
     _ = doc.append("  function kids(a, b){\n");
@@ -767,10 +763,11 @@ pub string build_html_document_with_wasm(
         _ = doc.append("      mount();\n");
         _ = doc.append("    }\n");
         append_text_area_events(&mut doc, false);
+        append_scheme_events(&mut doc, false);
         _ = doc.append("    let dragId = null, dragRect = null, didDrag = false;\n");
         _ = doc.append("    function rxFor(rect, x){ return rect.width > 0 ? Math.max(0, Math.min(1, (x - rect.left) / rect.width)) : 0.5; }\n");
         _ = doc.append("    document.addEventListener('pointerdown', function(e){\n");
-        _ = doc.append("      if(e.button !== 0 || e.target.closest('textarea[data-vx-id]')) return;\n");
+        _ = doc.append("      if(e.button !== 0 || e.target.closest(vxTextSel)) return;\n");
         _ = doc.append("      const el = e.target.closest('[data-vx-id]');\n");
         _ = doc.append("      if(!el) return;\n");
         _ = doc.append("      dragId = el.dataset.vxId; dragRect = el.getBoundingClientRect(); didDrag = false;\n");
@@ -782,13 +779,13 @@ pub string build_html_document_with_wasm(
         _ = doc.append("    });\n");
         _ = doc.append("    window.addEventListener('pointerup', function(){ dragId = null; dragRect = null; });\n");
         _ = doc.append("    document.addEventListener('click', function(e){\n");
-        _ = doc.append("      if(didDrag){ didDrag = false; return; } if(e.target.closest('textarea[data-vx-id]')) return;\n");
+        _ = doc.append("      if(didDrag){ didDrag = false; return; } if(e.target.closest(vxTextSel)) return;\n");
         _ = doc.append("      const el = e.target.closest('[data-vx-id]');\n");
         _ = doc.append("      if(!el) return;\n");
         _ = doc.append("      send('click:' + el.dataset.vxId + ':' + rxFor(el.getBoundingClientRect(), e.clientX).toFixed(4));\n");
         _ = doc.append("    });\n");
         _ = doc.append("    document.addEventListener('keydown', function(e){\n");
-        _ = doc.append("    if(e.target.closest?.('textarea[data-vx-id]')) return;\n");
+        _ = doc.append("    if(e.target.closest?.(vxTextSel)) return;\n");
         _ = doc.append("      if(e.ctrlKey || e.metaKey){\n");
         _ = doc.append("        if(e.key.length === 1 && e.key !== 'c' && e.key !== 'a' && e.key !== 'v'){\n");
         _ = doc.append("          e.preventDefault(); send('key:' + e.key.toUpperCase() + ':1:' + (e.shiftKey?1:0));\n");
@@ -849,7 +846,7 @@ pub string build_html_document_with_wasm(
         _ = doc.append("      if(r.headers.get('X-Vx-Mode') === 'patch') applyPatch(t); else cur = chunkify(t);\n");
         _ = doc.append("      if(edit && window.__vxTextEdits.get(edit) === ev) window.__vxTextEdits.delete(edit);\n");
         _ = doc.append("      window.__vxMount(cur.join(''));\n");
-        _ = doc.append("      if(offline){ offline = false; retryMs = 1000; netBanner(false); document.querySelectorAll('textarea[data-vx-id]').forEach(el => { const draft = window.__vxTextEdits.get(el); if(draft) pending.push({ev:draft, edit:el}); }); }\n");
+        _ = doc.append("      if(offline){ offline = false; retryMs = 1000; netBanner(false); document.querySelectorAll(vxTextSel).forEach(el => { const draft = window.__vxTextEdits.get(el); if(draft) pending.push({ev:draft, edit:el}); }); }\n");
         _ = doc.append("    } catch(err) {\n");
         _ = doc.append("      cur = []; goOffline();\n");
         _ = doc.append("    } finally {\n");
@@ -858,8 +855,9 @@ pub string build_html_document_with_wasm(
         _ = doc.append("    }\n");
         _ = doc.append("  }\n");
         append_text_area_events(&mut doc, true);
+        append_scheme_events(&mut doc, true);
         _ = doc.append("  document.addEventListener('pointerdown', function(e){\n");
-        _ = doc.append("    if(e.button !== 0 || e.target.closest('textarea[data-vx-id]')) return;\n");
+        _ = doc.append("    if(e.button !== 0 || e.target.closest(vxTextSel)) return;\n");
         _ = doc.append("    const el = e.target.closest('[data-vx-id]');\n");
         _ = doc.append("    if(!el) return;\n");
         _ = doc.append("    dragId = el.dataset.vxId; dragRect = el.getBoundingClientRect(); didDrag = false;\n");
@@ -871,13 +869,13 @@ pub string build_html_document_with_wasm(
         _ = doc.append("  });\n");
         _ = doc.append("  window.addEventListener('pointerup', function(){ dragId = null; dragRect = null; });\n");
         _ = doc.append("  document.addEventListener('click', function(e){\n");
-        _ = doc.append("    if(didDrag){ didDrag = false; return; } if(e.target.closest('textarea[data-vx-id]')) return;\n");
+        _ = doc.append("    if(didDrag){ didDrag = false; return; } if(e.target.closest(vxTextSel)) return;\n");
         _ = doc.append("    const el = e.target.closest('[data-vx-id]');\n");
         _ = doc.append("    if(!el) return;\n");
         _ = doc.append("    send('click:' + el.dataset.vxId + ':' + rxFor(el.getBoundingClientRect(), e.clientX).toFixed(4));\n");
         _ = doc.append("  });\n");
         _ = doc.append("  document.addEventListener('keydown', function(e){\n");
-        _ = doc.append("    if(e.target.closest?.('textarea[data-vx-id]')) return;\n");
+        _ = doc.append("    if(e.target.closest?.(vxTextSel)) return;\n");
         _ = doc.append("    if(e.ctrlKey || e.metaKey){\n");
         _ = doc.append("      if(e.key.length === 1 && e.key !== 'c' && e.key !== 'a' && e.key !== 'v'){\n");
         _ = doc.append("        e.preventDefault(); send('key:' + e.key.toUpperCase() + ':1:' + (e.shiftKey?1:0));\n");
@@ -910,21 +908,38 @@ pub string build_html_document(
     return build_html_document_with_wasm(alloc, root, theme, title, interactive_ssr, "", "");
 }
 
-/// Append the page's `color-scheme` and scrollbar colors for `theme`.
+/// Append the page's theme-dependent CSS rules (`color-scheme`, scrollbars, `body` background/text, focus rings,
+/// input placeholders, and selection highlight).
 ///
-/// Chromium paints a light scrollbar track unless the page declares its color scheme, so declare it and match the
-/// desktop backend's scrollbar (a `border_strong` thumb over no track) in every browser. Each fragment repeats this
-/// rule, so switching themes at runtime recolors the scrollbars.
-void append_theme_scheme_css(mut StringBuilder* sb, Theme* theme) {
+/// Each fragment repeats these rules, so switching themes at runtime updates `body` text/background,
+/// form controls, focus rings, selection, and scrollbars in every browser.
+void append_theme_css(mut StringBuilder* sb, Theme* theme) {
     _ = sb.append("html{color-scheme:");
     if (theme.dark) { _ = sb.append("dark"); } else { _ = sb.append("light"); }
     _ = sb.append(";scrollbar-color:");
     append_css_color(sb, theme.border_strong);
     _ = sb.append(" transparent;}\n");
+    _ = sb.append("body{background:");
+    append_css_color(sb, theme.background);
+    _ = sb.append(";color:");
+    append_css_color(sb, theme.text);
+    _ = sb.append(";font-size:");
+    append_f32(sb, theme.text_size);
+    _ = sb.append("px;line-height:1.35;}\n");
+    _ = sb.append(".vx-box:focus-visible{outline:2px solid ");
+    append_css_color(sb, theme.accent);
+    _ = sb.append(";outline-offset:-2px;}\n");
+    _ = sb.append(".vx-text-input:focus,.vx-text-area:focus{border-color:");
+    append_css_color(sb, theme.accent);
+    _ = sb.append(" !important;}\n.vx-text-input::placeholder,.vx-text-area::placeholder{color:");
+    append_css_color(sb, theme.text_muted);
+    _ = sb.append(";}\n::selection{background:");
+    append_css_color(sb, theme.selection_background);
+    _ = sb.append(";}\n");
 }
 
 /// Render only the inner `#vx-root` HTML fragment + `<style>` block (returned by `POST /_ui/event` in SSR mode
-/// and by each WASM frame), including the color-scheme rule for `theme`.
+/// and by each WASM frame), including the theme CSS rules for `theme`.
 pub string build_html_fragment(mut Allocator alloc, Element* root, Theme* theme) {
     mut StringBuilder css = builder.create(alloc);
     defer css.destroy();
@@ -935,7 +950,7 @@ pub string build_html_fragment(mut Allocator alloc, Element* root, Theme* theme)
 
     mut StringBuilder out = builder.create(alloc);
     _ = out.append("<style>");
-    append_theme_scheme_css(&mut out, theme);
+    append_theme_css(&mut out, theme);
     _ = out.append(css.view());
     _ = out.append("</style>");
     _ = out.append(body.view());
@@ -1014,9 +1029,10 @@ pub string diff_fragments(mut Allocator alloc, string old, string new, usize bas
     return patch;
 }
 
-/// Bridge browser-owned multiline editing without routing typing through Vex key events.
+/// Bridge browser-owned single-line and multiline text editing without routing typing through Vex key events.
 void append_text_area_events(mut StringBuilder* doc, bool ssr) {
-    _ = doc.append("  function reportText(e){ const el = e.target; if(!el.matches?.('textarea[data-vx-id]') || e.isComposing) return;\n");
+    _ = doc.append("  const vxTextSel = 'textarea[data-vx-id],input.vx-text-input[data-vx-id]';\n");
+    _ = doc.append("  function reportText(e){ const el = e.target; if(!el.matches?.(vxTextSel) || e.isComposing) return;\n");
     _ = doc.append("    const ev = 'text:' + el.dataset.vxId + ':' + el.value;\n");
     if (ssr) {
         _ = doc.append("    if(window.__vxTextEdits.get(el) === ev) return; window.__vxTextEdits.set(el, ev); send(ev, el);\n");
@@ -1025,8 +1041,24 @@ void append_text_area_events(mut StringBuilder* doc, bool ssr) {
     }
     _ = doc.append("  }\n");
     _ = doc.append("  document.addEventListener('input', reportText);\n");
-    _ = doc.append("  document.addEventListener('compositionstart', e => { if(e.target.matches?.('textarea[data-vx-id]')) window.__vxComposing.add(e.target); });\n");
+    _ = doc.append("  document.addEventListener('keydown', e => { if(e.key === 'Enter' && !e.isComposing && e.target.matches?.('input.vx-text-input[data-vx-id]')){ e.preventDefault(); send('submit:' + e.target.dataset.vxId); } });\n");
+    _ = doc.append("  document.addEventListener('compositionstart', e => { if(e.target.matches?.(vxTextSel)) window.__vxComposing.add(e.target); });\n");
     _ = doc.append("  document.addEventListener('compositionend', e => { window.__vxComposing.delete(e.target); reportText(e); });\n");
+}
+
+/// Report the browser's `prefers-color-scheme` preference on load and whenever it changes.
+void append_scheme_events(mut StringBuilder* doc, bool defer_initial) {
+    _ = doc.append("  if(window.matchMedia){\n");
+    _ = doc.append("    const mq = window.matchMedia('(prefers-color-scheme: dark)');\n");
+    _ = doc.append("    const reportScheme = dark => send('scheme:' + (dark ? 'dark' : 'light'));\n");
+    if (defer_initial) {
+        // Defer one macrotask in SSR so any page-injected fetch wrappers (e.g. CSRF headers) install first.
+        _ = doc.append("    setTimeout(() => reportScheme(mq.matches), 0);\n");
+    } else {
+        _ = doc.append("    reportScheme(mq.matches);\n");
+    }
+    _ = doc.append("    if(mq.addEventListener) mq.addEventListener('change', e => reportScheme(e.matches));\n");
+    _ = doc.append("  }\n");
 }
 
 /// Parse an SSR event payload (`"click:<id>:<rx>"`, `"key:<name>:<ctrl>:<shift>"`, `"char:<cp>"`)
@@ -1081,6 +1113,22 @@ pub void decode_ssr_event(mut Cx* cx_ptr, string payload, mut List<UiEvent>* out
                     _ = out.push(UiEvent.WebTextEdit { id: eid, value: string.slice(rest, colon + 1, rest.len) });
                 }
             }
+        }
+    } else if (string.starts_with(payload, "submit:")) {
+        string id_str = string.slice(payload, 7, payload.len);
+        Result<u64, string.ParseError> id = string.parse_u64(id_str, 10);
+        if (id.is_ok()) {
+            ElementId eid = id.unwrap() as ElementId;
+            if (cx_ptr.rect_of(eid).is_some()) {
+                _ = out.push(UiEvent.WebTextSubmit { id: eid });
+            }
+        }
+    } else if (string.starts_with(payload, "scheme:")) {
+        string mode = string.slice(payload, 7, payload.len);
+        if (string.eq(mode, "dark")) {
+            _ = out.push(UiEvent.ColorScheme { dark: true });
+        } else if (string.eq(mode, "light")) {
+            _ = out.push(UiEvent.ColorScheme { dark: false });
         }
     } else if (string.starts_with(payload, "char:")) {
         string cp_str = string.slice(payload, 5, payload.len);

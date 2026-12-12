@@ -57,8 +57,12 @@ pub enum UiEvent {
     KeyDown { Key key, Modifiers mods, bool repeat },
     KeyUp { Key key, Modifiers mods },
     TextInput { u32 codepoint },
-    /// A browser-native multiline control reported its full value.
-    WebTextEdit { ElementId id, string value }
+    /// A browser-native text control reported its full value.
+    WebTextEdit { ElementId id, string value },
+    /// A browser-native single-line text input submitted (Enter key).
+    WebTextSubmit { ElementId id },
+    /// The host/browser reported its preferred color scheme (`true` = dark, `false` = light).
+    ColorScheme { bool dark }
 }
 
 /// A value-compared UI command/action bound to shortcuts, menus, and buttons.
