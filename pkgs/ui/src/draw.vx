@@ -5,6 +5,7 @@ import std.collections.list;
 import std.collections.list.List;
 import std.mem.Allocator;
 import std.math.vec.Vec4;
+import gpu.shader.TextureHandle;
 import ui.color.Color;
 import ui.geom.Rect;
 import ui.shader.ShaderAA;
@@ -92,11 +93,13 @@ pub IconStroke[] stroke_items(IconCmd* self) {
 /// Straight-alpha RGBA8 pixels drawn scaled into `bounds`.
 pub struct ImageCmd {
     pub Rect bounds;
-    /// Identifies the pixels across frames, so GPU backends upload them once (never 0).
+    /// Borrowed, single-sample texture on the presenting device. Zero for CPU images.
+    pub TextureHandle texture;
+    /// Identifies CPU pixels across frames. Zero for borrowed GPU textures.
     pub u64 key;
     pub u32 width;
     pub u32 height;
-    /// `width * height * 4` bytes that live at least until the frame is presented.
+    /// CPU pixels through presentation, empty for borrowed GPU textures.
     pub u8[] rgba;
     pub f32 opacity;
 }

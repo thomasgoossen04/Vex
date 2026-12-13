@@ -13,6 +13,7 @@ import std.mem;
 import std.mem.Allocator;
 import std.time;
 import gpu;
+import gpu.shader.TextureHandle;
 import gpu.backend as gb;
 import gpu.window;
 import ui.backend.Backend;
@@ -69,8 +70,8 @@ struct DrawBatch {
     u32 vertex_count;
     Rect clip;
     Option<usize> shader_item;
-    /// The batch samples `images[..]` instead of the glyph atlas.
-    Option<usize> image_slot;
+    /// Sampled image for this draw only. The cache owns uploaded images exclusively.
+    TextureHandle image;
 }
 
 /// An uploaded image.
@@ -573,14 +574,25 @@ Option<usize> image_slot(mut DesktopGpuBackend* self, ImageCmd im) {
 
 void queue_image_cmd(mut DesktopGpuBackend* self, ImageCmd im, f32 scale, Rect cur_clip, mut u32* batch_start) {
     if (self.verts.len() + 6 > MAX_UI_VERTS) return;
-    Option<usize> slot = image_slot(self, im);
-    if (slot.is_none()) return;
+    mut TextureHandle image = im.texture;
+    if (!image.is_valid()) {
+        usize slot = image_slot(self, im) catch return;
+        image = self.images[slot].texture.unwrap().handle();
+    }
 
-    f32 x0 = im.bounds.x * scale;
-    f32 y0 = im.bounds.y * scale;
-    f32 x1 = x0 + im.bounds.width * scale;
-    f32 y1 = y0 + im.bounds.height * scale;
+    mut f32 x0 = im.bounds.x * scale;
+    mut f32 y0 = im.bounds.y * scale;
+    mut f32 x1 = x0 + im.bounds.width * scale;
+    mut f32 y1 = y0 + im.bounds.height * scale;
     if (x1 <= x0 || y1 <= y0) return;
+    // An image meant to be shown 1:1 is snapped to whole pixels. A fractional
+    // origin or size would resample it and blur or stair-step thin lines.
+    if (math.abs_f(x1 - x0 - (im.width as f32)) < 1.0 && math.abs_f(y1 - y0 - (im.height as f32)) < 1.0) {
+        x0 = math.round(x0);
+        y0 = math.round(y0);
+        x1 = x0 + (im.width as f32);
+        y1 = y0 + (im.height as f32);
+    }
 
     u32 cur_len = self.verts.len() as u32;
     if (cur_len > *batch_start) {
@@ -609,9 +621,16 @@ void queue_image_cmd(mut DesktopGpuBackend* self, ImageCmd im, f32 scale, Rect c
         first_vertex: first,
         vertex_count: 6,
         clip: cur_clip,
-        image_slot: slot,
+        image: image,
     });
     *batch_start = self.verts.len() as u32;
+}
+
+/// Borrow the UI device to render textures for ui.render_texture. Keep the
+/// backend alive, release caller-owned resources before closing it, and never
+/// destroy the borrowed device. Submit work before presenting the draw list.
+pub mut gpu.Device* device(mut DesktopGpuBackend* self) {
+    return &mut self.dev;
 }
 
 pub bool is_open(DesktopGpuBackend* self) {
@@ -974,11 +993,7 @@ pub Status<BackendError> present(mut DesktopGpuBackend* self, DrawList* list) {
         } else {
             cmd.bind_raster_pipeline(&self.pipe);
             mut shaders.UiUniforms uniforms = ui_uniforms;
-            if (b.image_slot.is_some()) {
-                if (gpu.Texture* image = self.images[b.image_slot.unwrap()].texture.as_ptr()) {
-                    uniforms.atlas = image.handle();
-                }
-            }
+            if (b.image.is_valid()) uniforms.atlas = b.image;
             cmd.push_constants(&uniforms);
             cmd.bind_vertex_buffer(self.vbuf.handle());
             cmd.draw(b.vertex_count, 1, b.first_vertex, 0);

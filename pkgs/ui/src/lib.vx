@@ -33,6 +33,7 @@ import ui.shader.UiShaderParams;
 import ui.theme.Theme;
 
 @if(target.arch != "wasm32") {
+    import gpu;
     import std.encoding.base64;
     import std.encoding.base64.Variant;
     import std.fmt;
@@ -142,6 +143,19 @@ pub mut Element* scroll_y(string id_name) { return cx.scroll_y(id_name); }
 
 /// Create a text label element.
 pub mut Element* label(string text) { return cx.label(text); }
+
+/// Draw a sampled 2D color texture without reading its pixels back to the CPU.
+/// Use a single-sample texture created on the presenting DesktopGpuBackend's
+/// device. Resolve MSAA first. The caller owns the texture and must keep it
+/// alive through presentation. Other backends skip it, so use ui.image there.
+@if(target.arch != "wasm32")
+pub mut Element* render_texture(gpu.Texture* texture) {
+    if (texture.sample_count != 1 || texture.depth_or_layers != 1 || !texture.handle().is_valid())
+        panic("ui.render_texture requires a live single-sample 2D texture");
+    mut Element* el = cx.image(0, texture.width, texture.height, string.as_bytes(""));
+    el.image_texture = texture.handle();
+    return el;
+}
 
 /// Create an image element showing straight-alpha RGBA8 pixels; `key` identifies them across frames.
 pub mut Element* image(u64 key, u32 width, u32 height, u8[] rgba) { return cx.image(key, width, height, rgba); }

@@ -6,3 +6,8 @@ vex_packages = ["gpu"]
 
 [module_kinds]
 ui_shader = { path = "../gpu/emitters/gpu/ui_shader.vx" }
+
+# Capability marker for applications supporting older bundled UI packages.
+[features]
+default = ["ui_render_texture"]
+ui_render_texture = []

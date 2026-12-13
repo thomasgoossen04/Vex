@@ -3,6 +3,7 @@ module ui.element;
 
 import std.core.*;
 import std.math.vec.Vec4;
+import gpu.shader.TextureHandle;
 import ui.color.Color;
 import ui.draw.IconStroke;
 import ui.event.Action;
@@ -56,6 +57,8 @@ pub struct Element {
     pub f32 web_frame_height;
     /// Pixels of an `ElementKind.Image` element (see `ui.image`).
     pub u64 image_key;
+    /// Optional borrowed GPU image for this frame, separate from the CPU image cache.
+    pub TextureHandle image_texture;
     pub u32 image_width;
     pub u32 image_height;
     pub u8[] image_rgba;

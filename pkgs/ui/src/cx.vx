@@ -1050,6 +1050,7 @@ void paint_node(
             out.push_image(ImageCmd {
                 bounds: el.layout_rect.inset(el.style.padding),
                 key: el.image_key,
+                texture: el.image_texture,
                 width: el.image_width,
                 height: el.image_height,
                 rgba: el.image_rgba,

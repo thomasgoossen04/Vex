@@ -10,6 +10,8 @@ import std.math.vec.Vec4;
 import std.math.vec.vec4;
 import std.mem;
 import std.string;
+import gpu;
+import gpu.backend as gb;
 import ui.draw.ImageCmd;
 import ui.backend.software;
 import ui.backend.software.SoftwareSurface;
@@ -970,3 +972,37 @@ test "web SSR text_input uses native input, updates body theme CSS, and reports 
 }
 
 
+
+test "render texture carries a borrowed handle through layout without CPU pixels" {
+    mut gpu.Device dev = gpu.open_with(gb.BackendKind.Null).unwrap();
+    defer dev.destroy();
+    mut gpu.Texture tex = dev.create_texture(gb.TextureDesc {
+        width: 80, height: 40, format: gb.TextureFormat.RGBA8_UNorm,
+        usage: gb.TEX_COLOR_ATTACHMENT | gb.TEX_SAMPLED,
+    }).unwrap();
+    defer tex.destroy();
+    mut Cx cx = Cx.create(ctx.allocator, Theme.dark());
+    defer cx.destroy();
+    mut DrawList dl = DrawList.create(ctx.allocator);
+    defer dl.destroy();
+    cx.begin_frame(64.0, 32.0, 1.0, 0.016);
+    with ctx.active_cx = &mut cx;
+    var root = ui.render_texture(&tex).full_size().opacity(0.5);
+    layout.compute(root, 64.0, 32.0, cx.theme.default_text());
+    dl.clear(64.0, 32.0, 1.0, Color.black());
+    cx.paint_tree(root, &mut dl);
+    assert_eq(dl.len(), 1);
+    match (dl.at(0)) {
+        DrawCmd.Image { image } => {
+            assert_eq(image.texture, tex.handle());
+            assert_eq(image.rgba.len, 0);
+            assert_eq(image.bounds, Rect.new(0.0, 0.0, 64.0, 32.0));
+            assert_eq(image.opacity, 0.5);
+        },
+        else => { panic("expected texture image"); },
+    }
+    mut SoftwareSurface surface = SoftwareSurface.create(ctx.allocator, 64, 32).unwrap();
+    defer surface.destroy();
+    surface.render(&dl);
+    assert_eq(surface.pixel_at(32, 16)[0], 0);
+}
