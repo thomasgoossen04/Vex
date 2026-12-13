@@ -317,6 +317,39 @@ Modifiers map_mods(window.Modifiers m) {
     return Modifiers { shift: m.shift, ctrl: m.ctrl, alt: m.alt, super_key: m.super_key };
 }
 
+/// The window reports the modifiers from before a key took effect: a Shift press
+/// still says "no Shift" and its release still says "Shift". Apply the key's own
+/// change, so later mouse events (which reuse these) see what is really held.
+Modifiers after_key(Modifiers before, Key key, bool down, bool other_side_held) {
+    mut Modifiers m = before;
+    bool held = down || other_side_held;
+    if (key == Key.LShift || key == Key.RShift) m.shift = held;
+    if (key == Key.LCtrl || key == Key.RCtrl) m.ctrl = held;
+    if (key == Key.LAlt || key == Key.RAlt) m.alt = held;
+    return m;
+}
+
+test "a modifier's own press and release update the modifiers" {
+    Modifiers none_held = Modifiers {};
+    assert(after_key(none_held, Key.LShift, true, false).shift);
+    Modifiers stale = Modifiers { shift: true };
+    assert(!after_key(stale, Key.LShift, false, false).shift);
+    assert(after_key(stale, Key.LShift, false, true).shift);
+    assert(!after_key(Modifiers { ctrl: true }, Key.RCtrl, false, false).ctrl);
+    assert(after_key(stale, Key.A, false, false).shift);
+}
+
+/// Whether the key on the other side of the same modifier is still down.
+bool other_side(mut DesktopGpuBackend* self, window.Key key) {
+    if (key == window.Key.LShift) return self.win.key_down(window.Key.RShift);
+    if (key == window.Key.RShift) return self.win.key_down(window.Key.LShift);
+    if (key == window.Key.LCtrl) return self.win.key_down(window.Key.RCtrl);
+    if (key == window.Key.RCtrl) return self.win.key_down(window.Key.LCtrl);
+    if (key == window.Key.LAlt) return self.win.key_down(window.Key.RAlt);
+    if (key == window.Key.RAlt) return self.win.key_down(window.Key.LAlt);
+    return false;
+}
+
 window.CursorIcon map_cursor(CursorIcon icon) {
     match (icon) {
         CursorIcon.Default => return window.CursorIcon.Default,
@@ -374,6 +407,8 @@ void translate_events(mut DesktopGpuBackend* self, window.Event[] raw, mut List<
                 _ = out.push(UiEvent.Resized { width: width, height: height, scale_factor: scale });
             },
             window.Event.Focused { focused } => {
+                // Releases that happen elsewhere are never reported here.
+                if (!focused) self.last_mods = Modifiers {};
                 _ = out.push(UiEvent.Focused { focused: focused });
             },
             window.Event.MouseMove { x, y, dx, dy } => {
@@ -418,12 +453,12 @@ void translate_events(mut DesktopGpuBackend* self, window.Event[] raw, mut List<
                 });
             },
             window.Event.KeyDown { key, mods, repeat } => {
-                Modifiers m = map_mods(mods);
+                Modifiers m = after_key(map_mods(mods), map_key(key), true, false);
                 self.last_mods = m;
                 _ = out.push(UiEvent.KeyDown { key: map_key(key), mods: m, repeat: repeat });
             },
             window.Event.KeyUp { key, mods } => {
-                Modifiers m = map_mods(mods);
+                Modifiers m = after_key(map_mods(mods), map_key(key), false, other_side(self, key));
                 self.last_mods = m;
                 _ = out.push(UiEvent.KeyUp { key: map_key(key), mods: m });
             },
