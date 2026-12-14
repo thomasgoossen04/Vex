@@ -1,0 +1,29 @@
+/// Python interoperability package (`vex_packages = ["py"]` / `--pkg py`).
+///
+/// Provides two complementary ways to combine Vex and Python:
+///
+/// 1. **Python calls Vex (`py module`)**: mark a module `py module myapi;` and write normal
+///    `pub` functions, structs, enums, methods, `Option<T>`, and `Result<T, E>`. Building a
+///    library package automatically compiles a shared library (`lib<pkg>.so` / `.dylib` / `.dll`)
+///    and emits a self-contained, type-annotated `<module>.py` SDK backed by `ctypes` (zero
+///    Python headers or `libpython` build dependency).
+/// 2. **Vex calls Python (`py.embed`)**: dynamically loads `libpython3` at runtime via
+///    `dlopen`/`LoadLibrary` so Vex programs (e.g. games or tools) can load and execute Python
+///    scripts at runtime without compile-time Python SDK dependencies.
+module py;
+
+pub import py.embed;
+
+/// Overrides the Python identifier emitted for a `pub` function, struct, enum, or method
+/// in a `py module`.
+pub attribute name {
+    string value;
+}
+
+/// Attaches a Python docstring to an exported function, struct, enum, or method in a `py module`.
+pub attribute doc {
+    string text;
+}
+
+/// Excludes a `pub` item from the generated Python SDK of a `py module`.
+pub attribute skip;

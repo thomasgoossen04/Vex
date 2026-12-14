@@ -1,0 +1,523 @@
+/// OpenAI-compatible HTTP(S) Chat Completions provider (`llm.openai`).
+///
+/// Works with OpenAI, Ollama (`/v1`), `llama-server` (`llama.cpp`), vLLM, LM Studio,
+/// OpenRouter, Groq, and any other `/chat/completions`-compatible endpoint.
+/// Supports non-streaming, SSE streaming, tool calling, and JSON Schema structured outputs.
+module llm.openai;
+
+import llm;
+import llm.FinishReason;
+import llm.LlmError;
+import llm.Provider;
+import llm.Request;
+import llm.Response;
+import llm.StreamEvent;
+import llm.StreamSink;
+import llm.ToolCall;
+import llm.Usage;
+import std.bytes;
+import std.collections.list;
+import std.collections.list.List;
+import std.core.*;
+import std.http;
+import std.http.client as http_client;
+import std.io;
+import std.json;
+import std.mem;
+import std.mem.Allocator;
+import std.string;
+import std.string.builder;
+import std.string.builder.StringBuilder;
+
+/// Default OpenAI API base URL.
+pub string DEFAULT_BASE_URL = "https://api.openai.com/v1";
+
+/// Default Ollama OpenAI-compatible base URL.
+pub string OLLAMA_BASE_URL = "http://127.0.0.1:11434/v1";
+
+/// Default OpenRouter base URL.
+pub string OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1";
+
+/// Configuration for `OpenAiProvider`. Zero fields use sensible defaults.
+pub struct Config {
+    /// Base URL without trailing slash (default: `DEFAULT_BASE_URL`).
+    pub string base_url;
+    /// Optional Bearer API key (may be empty for local servers like Ollama / llama.cpp).
+    pub string api_key;
+    /// Default model name used when `Request.model` is empty.
+    pub string default_model;
+    /// Optional `OpenAI-Organization` header value.
+    pub string organization;
+    /// Underlying HTTP(S) client options (timeouts, TLS CA bundle, etc.).
+    pub http_client.Options http;
+}
+
+/// OpenAI-compatible Chat Completions provider implementing `llm.Provider`.
+pub struct OpenAiProvider : Provider {
+    Config cfg;
+    http_client.Client http;
+}
+
+/// Creates a provider from a full `Config`.
+pub OpenAiProvider with_config(mut Allocator alloc, Config cfg) {
+    mut Config resolved = cfg;
+    if (resolved.base_url.len == 0) resolved.base_url = DEFAULT_BASE_URL;
+    return OpenAiProvider {
+        cfg: resolved,
+        http: http_client.create(alloc, resolved.http),
+    };
+}
+
+/// Creates a provider targeting `https://api.openai.com/v1`.
+pub OpenAiProvider create(mut Allocator alloc, string api_key, string default_model) {
+    return with_config(alloc, Config {
+        base_url: DEFAULT_BASE_URL,
+        api_key: api_key,
+        default_model: default_model,
+    });
+}
+
+/// Creates a provider targeting a local Ollama instance (`http://127.0.0.1:11434/v1`).
+pub OpenAiProvider ollama(mut Allocator alloc, string default_model) {
+    return with_config(alloc, Config {
+        base_url: OLLAMA_BASE_URL,
+        default_model: default_model,
+    });
+}
+
+/// Creates a provider targeting any local OpenAI-compatible server (e.g. `llama-server`, vLLM, LM Studio).
+pub OpenAiProvider local_server(mut Allocator alloc, string base_url, string default_model) {
+    return with_config(alloc, Config {
+        base_url: base_url,
+        default_model: default_model,
+    });
+}
+
+/// Creates a provider targeting OpenRouter (`https://openrouter.ai/api/v1`).
+pub OpenAiProvider openrouter(mut Allocator alloc, string api_key, string default_model) {
+    return with_config(alloc, Config {
+        base_url: OPENROUTER_BASE_URL,
+        api_key: api_key,
+        default_model: default_model,
+    });
+}
+
+/// Releases resources held by the underlying HTTP client.
+pub void destroy(mut OpenAiProvider* self) {
+    self.http.destroy();
+}
+
+// ----- internal helpers -----
+
+string copy_str(mut Allocator alloc, string s) {
+    if (s.len == 0) return "";
+    mut u8[] buf = mem.alloc_slice<u8>(alloc, s.len) catch return "";
+    _ = bytes.copy(buf, string.as_bytes(s));
+    return string.from_bytes(buf);
+}
+
+FinishReason parse_finish_reason(string s) {
+    if (s == "stop") return FinishReason.Stop;
+    if (s == "length") return FinishReason.Length;
+    if (s == "tool_calls" || s == "function_call") return FinishReason.ToolCalls;
+    if (s == "content_filter") return FinishReason.ContentFilter;
+    return FinishReason.Other;
+}
+
+Result<string, LlmError> build_endpoint_url(string base_url, mut Allocator alloc) {
+    mut StringBuilder sb = builder.create(alloc);
+    string trimmed = string.strip_suffix(base_url, "/").unwrap_or(base_url);
+    sb.append(trimmed) catch return err(LlmError.OutOfMemory);
+    sb.append("/chat/completions") catch return err(LlmError.OutOfMemory);
+    string url = sb.to_owned() catch return err(LlmError.OutOfMemory);
+    sb.destroy();
+    return ok(url);
+}
+
+Result<string, LlmError> build_request_body(
+    OpenAiProvider* self,
+    Request* req,
+    bool do_stream,
+    mut Allocator alloc
+) {
+    mut string resolved_model = req.model;
+    if (resolved_model.len == 0) resolved_model = self.cfg.default_model;
+    if (resolved_model.len == 0) return err(LlmError.InvalidConfig);
+
+    mut StringBuilder sb = builder.create(alloc);
+    mut json.Writer w = json.writer(&mut sb, 0);
+
+    w.begin_object();
+    w.key("model"); w.write_string(resolved_model);
+
+    w.key("messages");
+    w.begin_array();
+    if (req.system.len > 0) {
+        w.begin_object();
+        w.key("role"); w.write_string("system");
+        w.key("content"); w.write_string(req.system);
+        w.end_object();
+    }
+    for (m in req.messages) {
+        w.begin_object();
+        w.key("role"); w.write_string(llm.role_name(m.role));
+        w.key("content"); w.write_string(m.content);
+        if (m.tool_call_id.len > 0) {
+            w.key("tool_call_id"); w.write_string(m.tool_call_id);
+        }
+        if (m.tool_calls.len > 0) {
+            w.key("tool_calls");
+            w.begin_array();
+            for (tc in m.tool_calls) {
+                w.begin_object();
+                w.key("id"); w.write_string(tc.id);
+                w.key("type"); w.write_string("function");
+                w.key("function");
+                w.begin_object();
+                w.key("name"); w.write_string(tc.name);
+                w.key("arguments"); w.write_string(tc.arguments_json);
+                w.end_object();
+                w.end_object();
+            }
+            w.end_array();
+        }
+        w.end_object();
+    }
+    w.end_array();
+
+    if (req.tools.len > 0) {
+        w.key("tools");
+        w.begin_array();
+        for (td in req.tools) {
+            w.begin_object();
+            w.key("type"); w.write_string("function");
+            w.key("function");
+            w.begin_object();
+            w.key("name"); w.write_string(td.name);
+            if (td.description.len > 0) {
+                w.key("description"); w.write_string(td.description);
+            }
+            if (td.parameters_json.len > 0) {
+                json.Value pv = json.parse(alloc, td.parameters_json) catch (e) {
+                    sb.destroy();
+                    return err(LlmError.Json { error: e });
+                };
+                w.key("parameters"); w.write_value(&pv);
+            }
+            w.end_object();
+            w.end_object();
+        }
+        w.end_array();
+    }
+
+    match (req.response_format) {
+        ResponseFormat.Text => {},
+        ResponseFormat.JsonObject => {
+            w.key("response_format");
+            w.begin_object();
+            w.key("type"); w.write_string("json_object");
+            w.end_object();
+        },
+        ResponseFormat.JsonSchema { name, schema_json, strict } => {
+            json.Value sv = json.parse(alloc, schema_json) catch (e) {
+                sb.destroy();
+                return err(LlmError.Json { error: e });
+            };
+            w.key("response_format");
+            w.begin_object();
+            w.key("type"); w.write_string("json_schema");
+            w.key("json_schema");
+            w.begin_object();
+            w.key("name"); w.write_string(name);
+            w.key("strict"); w.write_bool(strict);
+            w.key("schema"); w.write_value(&sv);
+            w.end_object();
+            w.end_object();
+        },
+    }
+
+    if (req.temperature.is_some()) {
+        w.key("temperature"); w.write_float(req.temperature.unwrap());
+    }
+    if (req.max_tokens.is_some()) {
+        w.key("max_tokens"); w.write_uint(req.max_tokens.unwrap() as u64);
+    }
+    if (req.stop.len > 0) {
+        w.key("stop");
+        w.begin_array();
+        for (st in req.stop) w.write_string(st);
+        w.end_array();
+    }
+    if (do_stream) {
+        w.key("stream"); w.write_bool(true);
+        w.key("stream_options");
+        w.begin_object();
+        w.key("include_usage"); w.write_bool(true);
+        w.end_object();
+    }
+
+    w.end_object();
+    w.status() catch {
+        sb.destroy();
+        return err(LlmError.OutOfMemory);
+    };
+    string out = sb.to_owned() catch {
+        sb.destroy();
+        return err(LlmError.OutOfMemory);
+    };
+    sb.destroy();
+    return ok(out);
+}
+
+Status<LlmError> fill_headers(OpenAiProvider* self, mut List<http.Header>* hs, mut Allocator alloc) {
+    hs.push(http.Header { name: "Content-Type", value: "application/json" }) catch return Status.Err { error: LlmError.OutOfMemory };
+    if (self.cfg.api_key.len > 0) {
+        mut StringBuilder auth = builder.create(alloc);
+        auth.append("Bearer ") catch return Status.Err { error: LlmError.OutOfMemory };
+        auth.append(self.cfg.api_key) catch return Status.Err { error: LlmError.OutOfMemory };
+        string auth_val = auth.to_owned() catch return Status.Err { error: LlmError.OutOfMemory };
+        auth.destroy();
+        hs.push(http.Header { name: "Authorization", value: auth_val }) catch return Status.Err { error: LlmError.OutOfMemory };
+    }
+    if (self.cfg.organization.len > 0) {
+        hs.push(http.Header { name: "OpenAI-Organization", value: self.cfg.organization }) catch return Status.Err { error: LlmError.OutOfMemory };
+    }
+    return Status.Ok;
+}
+
+LlmError parse_api_error(u16 status, string body, mut Allocator alloc) {
+    Result<json.Value, json.Error> parsed = json.parse(alloc, body);
+    if (parsed.is_ok()) {
+        json.Value doc = parsed.unwrap();
+        json.Value* err_obj = doc.get("error");
+        string msg = err_obj.get("message").as_str().unwrap_or(body);
+        string code = err_obj.get("type").as_str().unwrap_or(err_obj.get("code").as_str().unwrap_or("api_error"));
+        return LlmError.Api {
+            status: status,
+            code: copy_str(alloc, code),
+            message: copy_str(alloc, msg),
+        };
+    }
+    return LlmError.Api {
+        status: status,
+        code: "http_error",
+        message: copy_str(alloc, body),
+    };
+}
+
+Usage parse_usage(json.Value* u) {
+    if (u.is_null()) return Usage {};
+    u64 inp = u.get("prompt_tokens").as_i64().unwrap_or(0) as u64;
+    u64 outp = u.get("completion_tokens").as_i64().unwrap_or(0) as u64;
+    u64 tot = u.get("total_tokens").as_i64().unwrap_or((inp + outp) as i64) as u64;
+    return Usage { input_tokens: inp, output_tokens: outp, total_tokens: tot };
+}
+
+/// Sends a non-streaming Chat Completions request.
+pub Result<Response, LlmError> complete(mut OpenAiProvider* self, Request* req, mut Allocator alloc) {
+    string url = try build_endpoint_url(self.cfg.base_url, alloc);
+    string body = try build_request_body(self, req, false, alloc);
+
+    mut List<http.Header> hs = list.create<http.Header>(alloc);
+    defer hs.destroy();
+    try fill_headers(self, &mut hs, alloc);
+
+    http_client.Request hreq = http_client.Request {
+        method: http.Method.Post,
+        url: url,
+        headers: hs.items(),
+        body: string.as_bytes(body),
+    };
+
+    mut http_client.Response hresp = self.http.send(&hreq) catch (e) return err(LlmError.Http { error: e });
+    defer hresp.destroy();
+
+    u16 status = hresp.status().code;
+    string raw = copy_str(alloc, hresp.text());
+    if (status < 200 || status >= 300) {
+        return err(parse_api_error(status, raw, alloc));
+    }
+
+    json.Value doc = json.parse(alloc, raw) catch (e) return err(LlmError.Json { error: e });
+    json.Value* choice = doc.get("choices").at(0);
+    json.Value* msg = choice.get("message");
+    string text = copy_str(alloc, msg.get("content").as_str().unwrap_or(""));
+    string model = copy_str(alloc, doc.get("model").as_str().unwrap_or(""));
+    FinishReason reason = parse_finish_reason(choice.get("finish_reason").as_str().unwrap_or("stop"));
+    Usage usage = parse_usage(doc.get("usage"));
+
+    mut List<ToolCall> calls = list.create<ToolCall>(alloc);
+    json.Value[] tc_items = msg.get("tool_calls").items();
+    for (item in tc_items) {
+        string cid = copy_str(alloc, item.get("id").as_str().unwrap_or(""));
+        json.Value* fn_obj = item.get("function");
+        string cname = copy_str(alloc, fn_obj.get("name").as_str().unwrap_or(""));
+        string cargs = copy_str(alloc, fn_obj.get("arguments").as_str().unwrap_or("{}"));
+        calls.push(ToolCall { id: cid, name: cname, arguments_json: cargs }) catch return err(LlmError.OutOfMemory);
+    }
+    mut ToolCall[] calls_slice = calls.take_items() catch return err(LlmError.OutOfMemory);
+
+    return ok(Response {
+        text: text,
+        tool_calls: calls_slice,
+        usage: usage,
+        finish_reason: reason,
+        model: model,
+        raw_json: raw,
+    });
+}
+
+struct ToolAccum {
+    string id;
+    string name;
+    StringBuilder args;
+}
+
+/// Sends a streaming Chat Completions request (SSE), delivering events to `sink` and returning
+/// the accumulated final `Response`.
+pub Result<Response, LlmError> stream(
+    mut OpenAiProvider* self,
+    Request* req,
+    mut StreamSink sink,
+    mut Allocator alloc
+) {
+    string url = try build_endpoint_url(self.cfg.base_url, alloc);
+    string body = try build_request_body(self, req, true, alloc);
+
+    mut List<http.Header> hs = list.create<http.Header>(alloc);
+    defer hs.destroy();
+    try fill_headers(self, &mut hs, alloc);
+
+    http_client.Request hreq = http_client.Request {
+        method: http.Method.Post,
+        url: url,
+        headers: hs.items(),
+        body: string.as_bytes(body),
+    };
+
+    mut http_client.Stream st = self.http.open(&hreq) catch (e) return err(LlmError.Http { error: e });
+    defer st.close();
+
+    u16 status = st.status().code;
+    if (status < 200 || status >= 300) {
+        mut u8[] err_bytes = io.read_all(&mut st, alloc) catch (e) return err(LlmError.Io { error: e });
+        return err(parse_api_error(status, string.from_bytes(err_bytes), alloc));
+    }
+
+    mut StringBuilder line_buf = builder.create(alloc);
+    defer line_buf.destroy();
+    mut StringBuilder full_text = builder.create(alloc);
+    mut List<ToolAccum> accums = list.create<ToolAccum>(alloc);
+    mut Usage usage = Usage {};
+    mut FinishReason reason = FinishReason.Stop;
+    mut string model = "";
+    mut bool done = false;
+    mut bool cancelled = false;
+
+    mut u8[4096] chunk;
+    while (!done && !cancelled) {
+        usize n = st.read(&mut chunk) catch (e) return err(LlmError.Io { error: e });
+        if (n == 0) break;
+        for (mut usize i = 0; i < n; i += 1) {
+            u8 b = chunk[i];
+            if (b == '\r') continue;
+            if (b != '\n') {
+                line_buf.append_byte(b) catch return err(LlmError.OutOfMemory);
+                continue;
+            }
+            string line = string.trim(line_buf.view());
+            if (string.starts_with(line, "data:")) {
+                string payload = string.trim(string.slice(line, 5, line.len));
+                if (payload == "[DONE]") {
+                    done = true;
+                } else if (payload.len > 0) {
+                    Result<json.Value, json.Error> parsed = json.parse(alloc, payload);
+                    if (parsed.is_ok()) {
+                        json.Value doc = parsed.unwrap();
+                        if (model.len == 0) {
+                            model = copy_str(alloc, doc.get("model").as_str().unwrap_or(""));
+                        }
+                        if (!doc.get("usage").is_null()) {
+                            usage = parse_usage(doc.get("usage"));
+                        }
+                        json.Value* choice = doc.get("choices").at(0);
+                        Option<string> fr = choice.get("finish_reason").as_str();
+                        if (fr.is_some()) reason = parse_finish_reason(fr.unwrap());
+
+                        json.Value* delta = choice.get("delta");
+                        Option<string> content_delta = delta.get("content").as_str();
+                        if (content_delta.is_some()) {
+                            string dt = content_delta.unwrap();
+                            if (dt.len > 0) {
+                                full_text.append(dt) catch return err(LlmError.OutOfMemory);
+                                StreamEvent ev = StreamEvent.TextDelta { text: dt };
+                                if (!sink.on_event(&ev)) {
+                                    cancelled = true;
+                                }
+                            }
+                        }
+                        json.Value[] tc_deltas = delta.get("tool_calls").items();
+                        for (tcd in tc_deltas) {
+                            usize idx = tcd.get("index").as_i64().unwrap_or(0) as usize;
+                            while (accums.len() <= idx) {
+                                accums.push(ToolAccum { id: "", name: "", args: builder.create(alloc) }) catch return err(LlmError.OutOfMemory);
+                            }
+                            string cid = copy_str(alloc, tcd.get("id").as_str().unwrap_or(""));
+                            json.Value* fn_obj = tcd.get("function");
+                            string cname = copy_str(alloc, fn_obj.get("name").as_str().unwrap_or(""));
+                            string cargs = fn_obj.get("arguments").as_str().unwrap_or("");
+                            if (mut ToolAccum* acc = accums.get_mut(idx)) {
+                                if (cid.len > 0) acc.id = cid;
+                                if (cname.len > 0) acc.name = cname;
+                                if (cargs.len > 0) acc.args.append(cargs) catch return err(LlmError.OutOfMemory);
+                            }
+                            StreamEvent ev = StreamEvent.ToolCallDelta {
+                                index: idx,
+                                id: cid,
+                                name: cname,
+                                arguments_delta: cargs,
+                            };
+                            if (!sink.on_event(&ev)) {
+                                cancelled = true;
+                            }
+                        }
+                    }
+                }
+            }
+            line_buf.clear();
+            if (done || cancelled) break;
+        }
+    }
+
+    if (cancelled) {
+        full_text.destroy();
+        mut ToolAccum[] acc_items = accums.items_mut();
+        for (mut acc* in acc_items) acc.args.destroy();
+        accums.destroy();
+        return err(LlmError.Cancelled);
+    }
+
+    StreamEvent done_ev = StreamEvent.Done { finish_reason: reason, usage: usage };
+    _ = sink.on_event(&done_ev);
+
+    mut List<ToolCall> calls = list.create<ToolCall>(alloc);
+    mut ToolAccum[] acc_items = accums.items_mut();
+    for (mut acc* in acc_items) {
+        string ajson = acc.args.to_owned() catch return err(LlmError.OutOfMemory);
+        acc.args.destroy();
+        calls.push(ToolCall { id: acc.id, name: acc.name, arguments_json: ajson }) catch return err(LlmError.OutOfMemory);
+    }
+    accums.destroy();
+    mut ToolCall[] calls_slice = calls.take_items() catch return err(LlmError.OutOfMemory);
+    string out_text = full_text.to_owned() catch return err(LlmError.OutOfMemory);
+    full_text.destroy();
+
+    return ok(Response {
+        text: out_text,
+        tool_calls: calls_slice,
+        usage: usage,
+        finish_reason: reason,
+        model: model,
+        raw_json: "",
+    });
+}

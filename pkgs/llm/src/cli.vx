@@ -1,0 +1,490 @@
+/// CLI agent subprocess provider (`llm.cli`): invokes installed AI CLIs such as `claude -p`,
+/// `agy -p`, or any custom command via `std.process`, reusing the user's existing CLI login.
+module llm.cli;
+
+import llm;
+import llm.FinishReason;
+import llm.LlmError;
+import llm.Provider;
+import llm.Request;
+import llm.Response;
+import llm.StreamEvent;
+import llm.StreamSink;
+import llm.ToolCall;
+import llm.Usage;
+import std.bytes;
+import std.core.*;
+import std.io;
+import std.json;
+import std.mem;
+import std.mem.Allocator;
+import std.process;
+import std.string;
+import std.string.builder;
+import std.string.builder.StringBuilder;
+
+/// How the rendered prompt is handed to the CLI process.
+pub enum PromptMode {
+    /// Passed as a trailing CLI argument (e.g. `claude -p <prompt>`, `agy -p <prompt>`).
+    Arg,
+    /// Written to the child's stdin and closed (best for very large prompts).
+    Stdin
+}
+
+/// How the CLI's stdout is parsed into a `Response` / `StreamEvent`s.
+pub enum OutputMode {
+    /// Raw UTF-8 text stdout (streamed chunk-by-chunk).
+    PlainText,
+    /// Claude CLI `--output-format json` object (`{"result": "...", "usage": {...}}`).
+    ClaudeJson,
+    /// Claude CLI `--output-format stream-json` NDJSON lines.
+    ClaudeStreamJson,
+    /// Single JSON object on stdout; extract string at `field`.
+    JsonField { string field }
+}
+
+/// Configuration for `CliProvider`.
+pub struct Config {
+    /// Executable name or path (e.g. `"claude"`, `"agy"`).
+    pub string program;
+    /// Arguments placed before the prompt (e.g. `["-p"]`).
+    pub string[] args_prefix;
+    /// Arguments placed after the prompt for non-streaming calls.
+    pub string[] args_suffix;
+    /// Arguments placed after the prompt for streaming calls (defaults to `args_suffix` if empty).
+    pub string[] stream_args_suffix;
+    /// Optional flag used to pass a model name (e.g. `"--model"`). Empty = do not pass model flag.
+    pub string model_flag;
+    /// Default model name when `Request.model` is empty.
+    pub string default_model;
+    /// Optional working directory for the child process.
+    pub string cwd;
+    /// How to pass the prompt (`PromptMode.Arg` by default).
+    pub PromptMode prompt_mode;
+    /// Output format for `complete`.
+    pub OutputMode output_mode;
+    /// Output format for `stream`.
+    pub OutputMode stream_output_mode;
+}
+
+/// Subprocess-backed LLM provider implementing `llm.Provider`.
+pub struct CliProvider : Provider {
+    Config cfg;
+}
+
+string[1] CLAUDE_PREFIX = ["-p"];
+string[2] CLAUDE_JSON_SUFFIX = ["--output-format", "json"];
+string[3] CLAUDE_STREAM_SUFFIX = ["--output-format", "stream-json", "--verbose"];
+string[1] AGY_PREFIX = ["-p"];
+
+/// Creates a provider backed by Claude Code CLI (`claude -p ... --output-format json|stream-json`).
+pub CliProvider claude(string default_model) {
+    return CliProvider {
+        cfg: Config {
+            program: "claude",
+            args_prefix: CLAUDE_PREFIX,
+            args_suffix: CLAUDE_JSON_SUFFIX,
+            stream_args_suffix: CLAUDE_STREAM_SUFFIX,
+            model_flag: "--model",
+            default_model: default_model,
+            prompt_mode: PromptMode.Arg,
+            output_mode: OutputMode.ClaudeJson,
+            stream_output_mode: OutputMode.ClaudeStreamJson,
+        },
+    };
+}
+
+/// Creates a provider backed by Antigravity CLI (`agy -p ...`).
+pub CliProvider agy(string default_model) {
+    return CliProvider {
+        cfg: Config {
+            program: "agy",
+            args_prefix: AGY_PREFIX,
+            model_flag: "--model",
+            default_model: default_model,
+            prompt_mode: PromptMode.Arg,
+            output_mode: OutputMode.PlainText,
+            stream_output_mode: OutputMode.PlainText,
+        },
+    };
+}
+
+/// Creates a provider from a custom `Config` (works with any CLI agent or script).
+pub CliProvider custom(Config cfg) {
+    return CliProvider { cfg: cfg };
+}
+
+// ----- internal helpers -----
+
+string copy_str(mut Allocator alloc, string s) {
+    if (s.len == 0) return "";
+    mut u8[] buf = mem.alloc_slice<u8>(alloc, s.len) catch return "";
+    _ = bytes.copy(buf, string.as_bytes(s));
+    return string.from_bytes(buf);
+}
+
+/// Flattens `Request` (`system`, `messages`, optional `ResponseFormat`) into a single prompt string.
+pub Result<string, LlmError> format_prompt(Request* req, mut Allocator alloc) {
+    mut StringBuilder sb = builder.create(alloc);
+    if (req.system.len > 0) {
+        sb.append("System: ") catch return err(LlmError.OutOfMemory);
+        sb.append(req.system) catch return err(LlmError.OutOfMemory);
+        sb.append("\n\n") catch return err(LlmError.OutOfMemory);
+    }
+    if (req.messages.len == 1 && req.system.len == 0 && req.messages[0].role == llm.Role.User) {
+        sb.append(req.messages[0].content) catch return err(LlmError.OutOfMemory);
+    } else {
+        for (i, m in req.messages) {
+            if (i > 0) sb.append("\n\n") catch return err(LlmError.OutOfMemory);
+            sb.append(llm.role_name(m.role)) catch return err(LlmError.OutOfMemory);
+            sb.append(": ") catch return err(LlmError.OutOfMemory);
+            sb.append(m.content) catch return err(LlmError.OutOfMemory);
+        }
+    }
+    match (req.response_format) {
+        ResponseFormat.Text => {},
+        ResponseFormat.JsonObject => {
+            sb.append("\n\nRespond with a valid JSON object only, with no surrounding prose.") catch return err(LlmError.OutOfMemory);
+        },
+        ResponseFormat.JsonSchema { name, schema_json, strict } => {
+            _ = name;
+            _ = strict;
+            sb.append("\n\nRespond with valid JSON only (no markdown fences or prose) matching this JSON Schema:\n") catch return err(LlmError.OutOfMemory);
+            sb.append(schema_json) catch return err(LlmError.OutOfMemory);
+        },
+    }
+    string out = sb.to_owned() catch return err(LlmError.OutOfMemory);
+    sb.destroy();
+    return ok(out);
+}
+
+Result<process.Command, LlmError> build_command(
+    CliProvider* self,
+    Request* req,
+    string prompt,
+    bool do_stream,
+    mut Allocator alloc
+) {
+    if (self.cfg.program.len == 0) return err(LlmError.InvalidConfig);
+    mut process.Command cmd = process.command(alloc, self.cfg.program);
+    for (a in self.cfg.args_prefix) {
+        cmd.arg(a) catch return err(LlmError.OutOfMemory);
+    }
+    mut string resolved_model = req.model;
+    if (resolved_model.len == 0) resolved_model = self.cfg.default_model;
+    if (self.cfg.model_flag.len > 0 && resolved_model.len > 0) {
+        cmd.arg(self.cfg.model_flag) catch return err(LlmError.OutOfMemory);
+        cmd.arg(resolved_model) catch return err(LlmError.OutOfMemory);
+    }
+    match (self.cfg.prompt_mode) {
+        PromptMode.Arg => {
+            cmd.arg(prompt) catch return err(LlmError.OutOfMemory);
+        },
+        PromptMode.Stdin => {},
+    }
+    string[] mut suffix = self.cfg.args_suffix;
+    if (do_stream && self.cfg.stream_args_suffix.len > 0) {
+        suffix = self.cfg.stream_args_suffix;
+    }
+    for (a in suffix) {
+        cmd.arg(a) catch return err(LlmError.OutOfMemory);
+    }
+    if (self.cfg.cwd.len > 0) {
+        _ = cmd.cwd(self.cfg.cwd);
+    }
+    match (self.cfg.prompt_mode) {
+        PromptMode.Arg => { _ = cmd.stdin_mode(process.Stdio.Null); },
+        PromptMode.Stdin => { _ = cmd.stdin_mode(process.Stdio.Pipe); },
+    }
+    _ = cmd.stdout_mode(process.Stdio.Pipe);
+    _ = cmd.stderr_mode(process.Stdio.Pipe);
+    return ok(cmd);
+}
+
+Response parse_complete_output(OutputMode mode, string stdout_s, string model, mut Allocator alloc) {
+    mut ToolCall[] no_calls;
+    match (mode) {
+        OutputMode.PlainText => {
+            return Response {
+                text: copy_str(alloc, string.trim_end(stdout_s)),
+                tool_calls: no_calls,
+                usage: Usage {},
+                finish_reason: FinishReason.Stop,
+                model: copy_str(alloc, model),
+                raw_json: "",
+            };
+        },
+        OutputMode.ClaudeJson => {
+            Result<json.Value, json.Error> parsed = json.parse(alloc, stdout_s);
+            if (parsed.is_ok()) {
+                json.Value doc = parsed.unwrap();
+                string text = copy_str(alloc, doc.get("result").as_str().unwrap_or(string.trim_end(stdout_s)));
+                json.Value* u = doc.get("usage");
+                u64 inp = u.get("input_tokens").as_i64().unwrap_or(0) as u64;
+                u64 outp = u.get("output_tokens").as_i64().unwrap_or(0) as u64;
+                return Response {
+                    text: text,
+                    tool_calls: no_calls,
+                    usage: Usage { input_tokens: inp, output_tokens: outp, total_tokens: inp + outp },
+                    finish_reason: FinishReason.Stop,
+                    model: copy_str(alloc, model),
+                    raw_json: copy_str(alloc, stdout_s),
+                };
+            }
+            return Response {
+                text: copy_str(alloc, string.trim_end(stdout_s)),
+                tool_calls: no_calls,
+                usage: Usage {},
+                finish_reason: FinishReason.Stop,
+                model: copy_str(alloc, model),
+                raw_json: copy_str(alloc, stdout_s),
+            };
+        },
+        OutputMode.JsonField { field } => {
+            Result<json.Value, json.Error> parsed = json.parse(alloc, stdout_s);
+            if (parsed.is_ok()) {
+                json.Value doc = parsed.unwrap();
+                string text = copy_str(alloc, doc.get(field).as_str().unwrap_or(""));
+                return Response {
+                    text: text,
+                    tool_calls: no_calls,
+                    usage: Usage {},
+                    finish_reason: FinishReason.Stop,
+                    model: copy_str(alloc, model),
+                    raw_json: copy_str(alloc, stdout_s),
+                };
+            }
+            return Response {
+                text: copy_str(alloc, string.trim_end(stdout_s)),
+                tool_calls: no_calls,
+                usage: Usage {},
+                finish_reason: FinishReason.Stop,
+                model: copy_str(alloc, model),
+                raw_json: copy_str(alloc, stdout_s),
+            };
+        },
+        OutputMode.ClaudeStreamJson => {
+            return Response {
+                text: copy_str(alloc, string.trim_end(stdout_s)),
+                tool_calls: no_calls,
+                usage: Usage {},
+                finish_reason: FinishReason.Stop,
+                model: copy_str(alloc, model),
+                raw_json: copy_str(alloc, stdout_s),
+            };
+        },
+    }
+}
+
+/// Runs the CLI agent to completion and returns its `Response`.
+pub Result<Response, LlmError> complete(mut CliProvider* self, Request* req, mut Allocator alloc) {
+    string prompt = try format_prompt(req, alloc);
+    mut process.Command cmd = try build_command(self, req, prompt, false, alloc);
+    defer cmd.destroy();
+
+    mut process.Child child = cmd.spawn() catch (e) return err(LlmError.Io { error: e });
+    defer child.destroy();
+
+    Option<process.PipeWriter> opt_in = child.take_stdin();
+    if (opt_in.is_some()) {
+        mut process.PipeWriter pin = opt_in.unwrap();
+        io.write_all(&mut pin, string.as_bytes(prompt)) catch (e) {
+            pin.close();
+            return err(LlmError.Io { error: e });
+        };
+        pin.close();
+    }
+
+    mut string stdout_s = "";
+    Option<process.PipeReader> opt_out = child.take_stdout();
+    if (opt_out.is_some()) {
+        mut process.PipeReader pout = opt_out.unwrap();
+        mut u8[] out_bytes = io.read_all(&mut pout, alloc) catch (e) {
+            pout.close();
+            return err(LlmError.Io { error: e });
+        };
+        pout.close();
+        stdout_s = string.from_bytes(out_bytes);
+    }
+
+    mut string stderr_s = "";
+    Option<process.PipeReader> opt_err = child.take_stderr();
+    if (opt_err.is_some()) {
+        mut process.PipeReader perr = opt_err.unwrap();
+        mut u8[] err_bytes = io.read_all(&mut perr, alloc) catch (e) {
+            perr.close();
+            return err(LlmError.Io { error: e });
+        };
+        perr.close();
+        stderr_s = string.from_bytes(err_bytes);
+    }
+
+    process.ExitStatus st = child.wait() catch (e) return err(LlmError.Io { error: e });
+    if (!st.success()) {
+        return err(LlmError.Process { code: st.code, stderr: copy_str(alloc, stderr_s) });
+    }
+
+    mut string resolved_model = req.model;
+    if (resolved_model.len == 0) resolved_model = self.cfg.default_model;
+    return ok(parse_complete_output(self.cfg.output_mode, stdout_s, resolved_model, alloc));
+}
+
+/// Runs the CLI agent and streams stdout chunks (or parsed `stream-json` deltas) to `sink`.
+pub Result<Response, LlmError> stream(
+    mut CliProvider* self,
+    Request* req,
+    mut StreamSink sink,
+    mut Allocator alloc
+) {
+    string prompt = try format_prompt(req, alloc);
+    mut process.Command cmd = try build_command(self, req, prompt, true, alloc);
+    defer cmd.destroy();
+
+    mut process.Child child = cmd.spawn() catch (e) return err(LlmError.Io { error: e });
+    defer child.destroy();
+
+    Option<process.PipeWriter> opt_in = child.take_stdin();
+    if (opt_in.is_some()) {
+        mut process.PipeWriter pin = opt_in.unwrap();
+        io.write_all(&mut pin, string.as_bytes(prompt)) catch (e) {
+            pin.close();
+            return err(LlmError.Io { error: e });
+        };
+        pin.close();
+    }
+
+    mut StringBuilder full_text = builder.create(alloc);
+    mut StringBuilder line_buf = builder.create(alloc);
+    defer line_buf.destroy();
+    mut Usage usage = Usage {};
+    mut bool cancelled = false;
+    mut bool is_claude_stream = false;
+    match (self.cfg.stream_output_mode) {
+        OutputMode.ClaudeStreamJson => is_claude_stream = true,
+        else => {},
+    }
+
+    Option<process.PipeReader> opt_out = child.take_stdout();
+    if (opt_out.is_some()) {
+        mut process.PipeReader pout = opt_out.unwrap();
+        mut u8[2048] buf;
+        while (!cancelled) {
+            usize n = pout.read(&mut buf) catch (e) {
+                pout.close();
+                full_text.destroy();
+                return err(LlmError.Io { error: e });
+            };
+            if (n == 0) break;
+            if (!is_claude_stream) {
+                string piece = string.from_bytes(buf[0..n]);
+                full_text.append(piece) catch {
+                    pout.close();
+                    full_text.destroy();
+                    return err(LlmError.OutOfMemory);
+                };
+                StreamEvent ev = StreamEvent.TextDelta { text: piece };
+                if (!sink.on_event(&ev)) cancelled = true;
+            } else {
+                for (mut usize i = 0; i < n; i += 1) {
+                    u8 b = buf[i];
+                    if (b == '\r') continue;
+                    if (b != '\n') {
+                        line_buf.append_byte(b) catch return err(LlmError.OutOfMemory);
+                        continue;
+                    }
+                    string line = string.trim(line_buf.view());
+                    if (line.len > 0) {
+                        Result<json.Value, json.Error> parsed = json.parse(alloc, line);
+                        if (parsed.is_ok()) {
+                            json.Value doc = parsed.unwrap();
+                            string ev_type = doc.get("type").as_str().unwrap_or("");
+                            if (ev_type == "content_block_delta") {
+                                string dt = doc.get("delta").get("text").as_str().unwrap_or("");
+                                if (dt.len > 0) {
+                                    full_text.append(dt) catch return err(LlmError.OutOfMemory);
+                                    StreamEvent ev = StreamEvent.TextDelta { text: dt };
+                                    if (!sink.on_event(&ev)) cancelled = true;
+                                }
+                            } else if (ev_type == "assistant") {
+                                json.Value[] parts = doc.get("message").get("content").items();
+                                for (pt in parts) {
+                                    if (pt.get("type").as_str().unwrap_or("") == "text") {
+                                        string dt = pt.get("text").as_str().unwrap_or("");
+                                        if (dt.len > 0) {
+                                            full_text.append(dt) catch return err(LlmError.OutOfMemory);
+                                            StreamEvent ev = StreamEvent.TextDelta { text: dt };
+                                            if (!sink.on_event(&ev)) cancelled = true;
+                                        }
+                                    }
+                                }
+                            } else if (ev_type == "result") {
+                                json.Value* u = doc.get("usage");
+                                u64 inp = u.get("input_tokens").as_i64().unwrap_or(0) as u64;
+                                u64 outp = u.get("output_tokens").as_i64().unwrap_or(0) as u64;
+                                usage = Usage { input_tokens: inp, output_tokens: outp, total_tokens: inp + outp };
+                                if (full_text.len() == 0) {
+                                    string r = doc.get("result").as_str().unwrap_or("");
+                                    if (r.len > 0) {
+                                        full_text.append(r) catch return err(LlmError.OutOfMemory);
+                                        StreamEvent ev = StreamEvent.TextDelta { text: r };
+                                        if (!sink.on_event(&ev)) cancelled = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    line_buf.clear();
+                    if (cancelled) break;
+                }
+            }
+        }
+        pout.close();
+    }
+
+    if (cancelled) {
+        _ = child.kill();
+        _ = child.wait();
+        full_text.destroy();
+        return err(LlmError.Cancelled);
+    }
+
+    mut string stderr_s = "";
+    Option<process.PipeReader> opt_err = child.take_stderr();
+    if (opt_err.is_some()) {
+        mut process.PipeReader perr = opt_err.unwrap();
+        mut u8[] err_bytes = io.read_all(&mut perr, alloc) catch (e) {
+            perr.close();
+            full_text.destroy();
+            return err(LlmError.Io { error: e });
+        };
+        perr.close();
+        stderr_s = string.from_bytes(err_bytes);
+    }
+
+    process.ExitStatus st = child.wait() catch (e) {
+        full_text.destroy();
+        return err(LlmError.Io { error: e });
+    };
+    if (!st.success()) {
+        full_text.destroy();
+        return err(LlmError.Process { code: st.code, stderr: copy_str(alloc, stderr_s) });
+    }
+
+    StreamEvent done_ev = StreamEvent.Done { finish_reason: FinishReason.Stop, usage: usage };
+    _ = sink.on_event(&done_ev);
+
+    string out_text = full_text.to_owned() catch return err(LlmError.OutOfMemory);
+    full_text.destroy();
+    mut ToolCall[] no_calls;
+    mut string resolved_model = req.model;
+    if (resolved_model.len == 0) resolved_model = self.cfg.default_model;
+
+    return ok(Response {
+        text: out_text,
+        tool_calls: no_calls,
+        usage: usage,
+        finish_reason: FinishReason.Stop,
+        model: copy_str(alloc, resolved_model),
+        raw_json: "",
+    });
+}

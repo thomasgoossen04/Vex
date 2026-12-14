@@ -664,6 +664,7 @@ void queue_image_cmd(mut DesktopGpuBackend* self, ImageCmd im, f32 scale, Rect c
 /// Borrow the UI device to render textures for ui.render_texture. Keep the
 /// backend alive, release caller-owned resources before closing it, and never
 /// destroy the borrowed device. Submit work before presenting the draw list.
+@view
 pub mut gpu.Device* device(mut DesktopGpuBackend* self) {
     return &mut self.dev;
 }

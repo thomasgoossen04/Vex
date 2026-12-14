@@ -100,6 +100,9 @@ enum Cmd {
         /// Build optimized release binary (see `--optimize`)
         #[arg(long)]
         release: bool,
+        /// Build a library package as a shared library (`.so`/`.dylib`/`.dll`)
+        #[arg(long)]
+        shared: bool,
         #[command(flatten)]
         tc: TcArgs,
     },
@@ -295,8 +298,11 @@ fn run_cmd(command: Cmd, progress: &Progress) -> Result<ExitCode, String> {
             progress.status("Initialized", &format!("Vex package in {}", manifest.display()));
             Ok(ExitCode::SUCCESS)
         }
-        Cmd::Build { release, tc } => {
-            let proj = load_project(&tc, false, progress)?;
+        Cmd::Build { release, shared, tc } => {
+            let mut proj = load_project(&tc, false, progress)?;
+            if shared {
+                proj.shared = true;
+            }
             let art = build_project(&proj, release, false)?;
             progress.status("Finished", &format_finished(&art, release, progress));
             progress.print_timings();

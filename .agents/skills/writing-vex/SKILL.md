@@ -18,8 +18,8 @@ something here is not enough.
 
 - Single file: `vex check f.vx` (diagnostics only, fastest), `vex run f.vx`, `vex test f.vx [--filter s]`,
   `vex emit f.vx` (see the C). In this repo use `cargo run -- <cmd>` or `target/debug/vex`.
-- Package (`vmm.toml` + `src/main.vx` or `src/lib.vx`): `vmm check | run | test [filter] | build`.
-  `vmm build` of a library package (no `src/main.vx`) produces the static library `target/<profile>/lib<name>.a`.
+- Package (`vmm.toml` + `src/main.vx` or `src/lib.vx`): `vmm check | run | test [filter] | build [--shared]`.
+  `vmm build` of a library package (no `src/main.vx`) produces the static library `target/<profile>/lib<name>.a`, or a shared library (`lib<name>.so` / `lib<name>.dylib` / `<name>.dll`) with `--shared`, `[package] lib_kind = "shared"`, or automatically when the library uses `py module`. `vex build --shared file.vx` also emits a shared library.
   `vmm test --no-run [--target t]` builds the test runner without running it (cross targets).
   Release builds (`--release`) optimize per `[release] optimize = "balanced" | "speed" | "size" | "build_time"`
   in `vmm.toml` or `--optimize MODE` (`vex` and `vmm`): `balanced` (default) = parallel per-module units at `-O2`
@@ -255,6 +255,18 @@ string name = "vex";         // s[i] is u8, bounds-checked; for (ch in name) {}
   re-fetch after any mutation of the owner (`v = xs.items();`; E0595). Element pointers (`get`, `first`, `pool.get_mut`)
   are stricter `@borrow`: inline or `if (var p = ...)` only. To return a list's elements, move them out:
   `return xs.take_items().unwrap();` (owned `mut T[]`, free with `mem.free_slice(alloc, s)`); for a builder, `sb.finish()`.
+- **AI agents MUST annotate with `@borrow` / `@view`.** Whenever you write or change a function that returns a
+  pointer or slice into its first parameter (the receiver, e.g. `return &mut self.field;` or a slice of its
+  buffer), put `@view` or `@borrow` on it. Without the annotation the compiler lets callers keep using the result
+  after the owner is mutated; a doc comment saying "borrowed" enforces nothing.
+  - `@view`: callers may keep the result in a local until the owner is mutated (whole buffers, long-lived
+    sub-objects such as a backend's device).
+  - `@borrow`: stricter, inline or `if (var p = ...)` only (element pointers such as `get`, `first`).
+  ```vex
+  @view
+  pub mut gpu.Device* device(mut Backend* self) { return &mut self.dev; }
+  ```
+  After adding or reviewing such code, check every new function returning a pointer or slice for a missing annotation.
 - Return structs by value freely; return pointers only to globals, params' data, or caller arenas.
 - Raw memory / generic allocators: `@sizeof(T)` / `@alignof(T)` give `usize` (work on type params in
   generic bodies; not usable as array lengths or in `static_assert`). `@slice(p, n)` turns `mut T*` →
@@ -714,6 +726,18 @@ int main() {
 - `app.lifecycle`: `start(&cfg, alloc) -> StartResult.Ready{runtime} | Secondary`, `shutdown(&mut rt)`, `run<V: ui.View>(&cfg, &mut view, ui_cfg, alloc)`.
 - `app.ui`: `uic` components `update_banner`, `critical_update_dialog`, `license_banner`, `license_activation_dialog`, `license_details_panel`, `crash_report_prompt`, `recovery_panel`, schema-driven `settings_panel<T>`.
 - Packaging: `pkgs/app/tools/vxbundle` (`macos | linux | windows` bundle/AppDir/registry staging).
+
+### `py` opt-in package (`vex_packages = ["py"]` / `--pkg py`)
+- Bidirectional Python 3 interoperability with zero compile-time Python headers or `libpython` dependencies (`pkgs/py`, example: `examples/py_sdk`).
+- **Python calls Vex (`py module name;`)**: implicitly imports `py` (`@py.name("...")`, `@py.doc("...")`, `@py.skip`). Emits a `VX_PY_EXPORT` C23 FFI shim plus a self-contained, type-annotated `<name>.py` SDK backed by `ctypes`, and `vmm build` automatically compiles a shared library (`lib<pkg>.so` / `.dylib` / `.dll`). Supports primitives, `string`, `u8[]`, numeric slices, transparent `pub struct` (`@dataclass`), simple `pub enum` (`IntEnum`), opaque `pub struct` handles (class with `@classmethod` constructors, methods, `close()`, `__enter__`/`__exit__`, `__del__` via `destroy`), `Option<T>` (`T | None`), and `Result<T, E>` / `Status<E>` (raises `VexError`).
+- **Vex calls Python (`import py.embed;`)**: dynamically loads `libpython3` at runtime via `dlopen`/`LoadLibrary` (`embed.open(alloc, embed.Options { library_path, add_sys_paths })` → `Runtime`, `rt.close()`, `rt.version(alloc)`, `rt.add_sys_path(dir)`, `rt.exec(code)`, `rt.exec_file(path)`, `rt.eval_{i64,f64,bool}(expr)`, `rt.eval_string(expr, alloc)`, `rt.set_{i64,f64,bool,string}(name, val)`). Python exceptions are captured into `embed.PyError`.
+
+### `llm` opt-in package (`vex_packages = ["llm"]` / `--pkg llm`)
+- Generic AI / LLM interface (`pkgs/llm`, example: `examples/llm_demo`) abstracting HTTP(S) APIs, CLI agent subprocesses, and future embedded runtimes behind `interface llm.Provider` (`complete(mut self, Request*, mut Allocator)`, `stream(mut self, Request*, mut StreamSink, mut Allocator)`).
+- Core (`import llm;`): `Role`, `Message` (`Message.system/user/assistant/tool_result`), `ToolDef`, `ToolCall`, `ResponseFormat` (`Text | JsonObject | JsonSchema`), `Request`, `Response`, `Usage`, `FinishReason`, `StreamEvent` (`TextDelta | ToolCallDelta | Done`), `interface StreamSink { bool on_event(mut self, StreamEvent* ev); }` (return `false` to cancel), `LlmError` (`error_name`), `llm.prompt(p, model, text, alloc)`, `llm.complete_structured<T>(p, &req, &mut out, alloc)`.
+- Schemas (`import llm.schema;`): `@schema.Desc("...")`, `schema.json_schema<T>(alloc)` (Draft 2020-12 JSON Schema from `@schema(T)`), `schema.tool_def<T>(name, desc, alloc)`.
+- OpenAI-compatible HTTP(S) (`import llm.openai;`): `OpenAiProvider : Provider` (`openai.create(alloc, api_key, model)`, `openai.ollama(alloc, model)`, `openai.local_server(alloc, base_url, model)`, `openai.openrouter(alloc, api_key, model)`, `openai.with_config(alloc, cfg)`, `.destroy()`). Full SSE streaming, tool calling, and structured outputs.
+- CLI agents (`import llm.cli;`): `CliProvider : Provider` (`cli.claude(model)`, `cli.agy(model)`, `cli.custom(cli.Config { program, args_prefix, args_suffix, stream_args_suffix, model_flag, default_model, cwd, prompt_mode: PromptMode.Arg|Stdin, output_mode: OutputMode.PlainText|ClaudeJson|ClaudeStreamJson|JsonField, stream_output_mode })`).
 
 ### `std.gc`, `std.compute`, `std.emit`, `std.clib`
 - `std.gc`: `new<T>(T value) -> mut T*`, `new_slice<T>(usize n) -> mut T[]`, `alloc_bytes(size, align) -> mut u8?`,

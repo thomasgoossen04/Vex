@@ -1,0 +1,258 @@
+/// Embedded CPython 3 runtime (`py.embed`): load and execute Python code or `.py` files from Vex
+/// at runtime with zero compile-time Python SDK dependencies.
+///
+/// `libpython3` is located and loaded dynamically via `dlopen` / `LoadLibrary` (searching
+/// `Options.library_path`, `VEX_PYTHON_LIB`, and standard system sonames). Python exceptions are
+/// captured into `PyError` rather than aborting the host process.
+///
+/// ```vex no_run
+/// import py.embed;
+///
+/// mut embed.Runtime rt = embed.open(ctx.allocator, embed.Options {}).expect("libpython3");
+/// defer rt.close();
+/// rt.exec("x = 21 * 2").unwrap();
+/// i64 v = rt.eval_i64("x").unwrap();
+/// assert_eq(v, 42);
+/// ```
+module py.embed;
+
+import std.bytes;
+import std.core.*;
+import std.fs;
+import std.io;
+import std.mem;
+import std.mem.Allocator;
+import std.string;
+
+@c_import("vx_py_embed.h") as cpy;
+
+/// Category of an embedded Python runtime error.
+pub enum ErrorKind {
+    /// `libpython3` shared library could not be found on this system.
+    LibraryNotFound,
+    /// `libpython3` was loaded, but initialization or symbol lookup failed.
+    InitFailed,
+    /// Python raised an exception while executing or evaluating code.
+    RuntimeError,
+    /// Reading a `.py` script file failed.
+    IoError,
+    /// Memory allocation failed.
+    OutOfMemory
+}
+
+/// An error returned by `py.embed` operations.
+pub struct PyError {
+    pub ErrorKind kind;
+    /// Human-readable error or Python exception message (allocated with the runtime's or call's allocator).
+    pub string message;
+}
+
+/// Short name for an `ErrorKind`.
+pub string error_name(ErrorKind k) {
+    match (k) {
+        ErrorKind.LibraryNotFound => return "LibraryNotFound",
+        ErrorKind.InitFailed => return "InitFailed",
+        ErrorKind.RuntimeError => return "RuntimeError",
+        ErrorKind.IoError => return "IoError",
+        ErrorKind.OutOfMemory => return "OutOfMemory",
+    }
+}
+
+/// Configuration for `embed.open`. Zero values use sensible defaults.
+pub struct Options {
+    /// Optional explicit path to `libpython3.so` / `libpython3.dylib` / `python3.dll`.
+    /// When empty, checks `VEX_PYTHON_LIB` and then standard system library names.
+    pub string library_path;
+    /// Directories to prepend to Python's `sys.path` on startup.
+    pub string[] add_sys_paths;
+}
+
+/// Handle to the embedded CPython 3 interpreter.
+pub struct Runtime {
+    mut Allocator alloc;
+    bool active;
+}
+
+// ----- internal helpers -----
+
+Result<mut u8[], PyError> to_cstr(mut Allocator alloc, string s) {
+    mut u8[] buf = mem.alloc_slice<u8>(alloc, s.len + 1) catch return err(PyError { kind: ErrorKind.OutOfMemory, message: "out of memory" });
+    if (s.len > 0) _ = bytes.copy(buf[0..s.len], string.as_bytes(s));
+    buf[s.len] = 0;
+    return ok(buf);
+}
+
+string copy_c_msg(mut Allocator alloc, char? raw) {
+    if (char* p = raw) {
+        usize n = cpy.strlen(p);
+        if (n == 0) return "";
+        mut u8[] buf = mem.alloc_slice<u8>(alloc, n) catch return "out of memory";
+        u8[] src = @slice(p as u8*, n);
+        _ = bytes.copy(buf, src);
+        return string.from_bytes(buf);
+    }
+    return "";
+}
+
+PyError last_py_err(mut Allocator alloc, ErrorKind kind) {
+    return PyError { kind: kind, message: copy_c_msg(alloc, cpy.vx_py_embed_last_error()) };
+}
+
+// ----- Public API -----
+
+/// Opens (or attaches to) the embedded CPython 3 runtime.
+pub Result<Runtime, PyError> open(mut Allocator alloc, Options opts) {
+    mut u8[] path_buf = try to_cstr(alloc, opts.library_path);
+    defer mem.free_slice(alloc, path_buf);
+
+    i32 rc = cpy.vx_py_embed_init(path_buf.ptr as char*);
+    if (rc == 1) return err(last_py_err(alloc, ErrorKind.LibraryNotFound));
+    if (rc != 0) return err(last_py_err(alloc, ErrorKind.InitFailed));
+
+    mut Runtime rt = Runtime { alloc: alloc, active: true };
+    for (dir in opts.add_sys_paths) {
+        Status<PyError> st = rt.add_sys_path(dir);
+        if (st.is_err()) return err(st.unwrap_err());
+    }
+    return ok(rt);
+}
+
+/// Releases the Vex runtime handle. (CPython itself remains initialized for the process lifetime
+/// because many Python extension modules cannot be safely re-initialized after `Py_FinalizeEx`.)
+pub void close(mut Runtime* self) {
+    self.active = false;
+}
+
+/// Returns the loaded Python version string (e.g. `"3.12.3 ..."`), allocated with `alloc`.
+pub string version(Runtime* self, mut Allocator alloc) {
+    if (!self.active) return "";
+    return copy_c_msg(alloc, cpy.vx_py_embed_version());
+}
+
+/// Prepends `dir` to Python's `sys.path` so scripts can `import` modules from that directory.
+pub Status<PyError> add_sys_path(mut Runtime* self, string dir) {
+    assert(self.active, "py.embed.Runtime is closed");
+    if (!cpy.vx_py_embed_add_sys_path(dir.ptr as char*, dir.len)) {
+        return Status.Err { error: last_py_err(self.alloc, ErrorKind.RuntimeError) };
+    }
+    return Status.Ok;
+}
+
+/// Executes Python statements in the `__main__` module namespace.
+pub Status<PyError> exec(mut Runtime* self, string code) {
+    assert(self.active, "py.embed.Runtime is closed");
+    mut u8[] cbuf = to_cstr(self.alloc, code) catch (e) return Status.Err { error: e };
+    defer mem.free_slice(self.alloc, cbuf);
+    if (!cpy.vx_py_embed_exec(cbuf.ptr as char*)) {
+        return Status.Err { error: last_py_err(self.alloc, ErrorKind.RuntimeError) };
+    }
+    return Status.Ok;
+}
+
+/// Reads a `.py` file from disk and executes it in the `__main__` module namespace.
+pub Status<PyError> exec_file(mut Runtime* self, string path) {
+    assert(self.active, "py.embed.Runtime is closed");
+    mut u8[] src = fs.read_all(path, self.alloc) catch (e) {
+        return Status.Err { error: PyError { kind: ErrorKind.IoError, message: io.error_name(e) } };
+    };
+    defer mem.free_slice(self.alloc, src);
+    return self.exec(string.from_bytes(src));
+}
+
+/// Evaluates a Python expression and converts the result to `i64`.
+pub Result<i64, PyError> eval_i64(mut Runtime* self, string expr) {
+    assert(self.active, "py.embed.Runtime is closed");
+    mut u8[] cbuf = try to_cstr(self.alloc, expr);
+    defer mem.free_slice(self.alloc, cbuf);
+    mut i64 out = 0;
+    if (!cpy.vx_py_embed_eval_i64(cbuf.ptr as char*, &mut out)) {
+        return err(last_py_err(self.alloc, ErrorKind.RuntimeError));
+    }
+    return ok(out);
+}
+
+/// Evaluates a Python expression and converts the result to `f64`.
+pub Result<f64, PyError> eval_f64(mut Runtime* self, string expr) {
+    assert(self.active, "py.embed.Runtime is closed");
+    mut u8[] cbuf = try to_cstr(self.alloc, expr);
+    defer mem.free_slice(self.alloc, cbuf);
+    mut f64 out = 0.0;
+    if (!cpy.vx_py_embed_eval_f64(cbuf.ptr as char*, &mut out)) {
+        return err(last_py_err(self.alloc, ErrorKind.RuntimeError));
+    }
+    return ok(out);
+}
+
+/// Evaluates a Python expression and converts the result to `bool`.
+pub Result<bool, PyError> eval_bool(mut Runtime* self, string expr) {
+    assert(self.active, "py.embed.Runtime is closed");
+    mut u8[] cbuf = try to_cstr(self.alloc, expr);
+    defer mem.free_slice(self.alloc, cbuf);
+    mut bool out = false;
+    if (!cpy.vx_py_embed_eval_bool(cbuf.ptr as char*, &mut out)) {
+        return err(last_py_err(self.alloc, ErrorKind.RuntimeError));
+    }
+    return ok(out);
+}
+
+/// Evaluates a Python expression and returns its `str(...)` representation, allocated with `alloc`.
+pub Result<string, PyError> eval_string(mut Runtime* self, string expr, mut Allocator alloc) {
+    assert(self.active, "py.embed.Runtime is closed");
+    mut u8[] cbuf = try to_cstr(self.alloc, expr);
+    defer mem.free_slice(self.alloc, cbuf);
+    mut usize out_len = 0;
+    mut char? raw = cpy.vx_py_embed_eval_str(cbuf.ptr as char*, &mut out_len);
+    if (mut char* p = raw) {
+        defer cpy.vx_py_embed_free_cstr(p);
+        if (out_len == 0) return ok("");
+        mut u8[] out = mem.alloc_slice<u8>(alloc, out_len) catch return err(PyError { kind: ErrorKind.OutOfMemory, message: "out of memory" });
+        u8[] src = @slice(p as u8*, out_len);
+        _ = bytes.copy(out, src);
+        return ok(string.from_bytes(out));
+    }
+    return err(last_py_err(alloc, ErrorKind.RuntimeError));
+}
+
+/// Sets a global integer variable in `__main__`.
+pub Status<PyError> set_i64(mut Runtime* self, string name, i64 value) {
+    assert(self.active, "py.embed.Runtime is closed");
+    mut u8[] cbuf = to_cstr(self.alloc, name) catch (e) return Status.Err { error: e };
+    defer mem.free_slice(self.alloc, cbuf);
+    if (!cpy.vx_py_embed_set_i64(cbuf.ptr as char*, value)) {
+        return Status.Err { error: last_py_err(self.alloc, ErrorKind.RuntimeError) };
+    }
+    return Status.Ok;
+}
+
+/// Sets a global floating-point variable in `__main__`.
+pub Status<PyError> set_f64(mut Runtime* self, string name, f64 value) {
+    assert(self.active, "py.embed.Runtime is closed");
+    mut u8[] cbuf = to_cstr(self.alloc, name) catch (e) return Status.Err { error: e };
+    defer mem.free_slice(self.alloc, cbuf);
+    if (!cpy.vx_py_embed_set_f64(cbuf.ptr as char*, value)) {
+        return Status.Err { error: last_py_err(self.alloc, ErrorKind.RuntimeError) };
+    }
+    return Status.Ok;
+}
+
+/// Sets a global boolean variable in `__main__`.
+pub Status<PyError> set_bool(mut Runtime* self, string name, bool value) {
+    assert(self.active, "py.embed.Runtime is closed");
+    mut u8[] cbuf = to_cstr(self.alloc, name) catch (e) return Status.Err { error: e };
+    defer mem.free_slice(self.alloc, cbuf);
+    if (!cpy.vx_py_embed_set_bool(cbuf.ptr as char*, value)) {
+        return Status.Err { error: last_py_err(self.alloc, ErrorKind.RuntimeError) };
+    }
+    return Status.Ok;
+}
+
+/// Sets a global string variable in `__main__`.
+pub Status<PyError> set_string(mut Runtime* self, string name, string value) {
+    assert(self.active, "py.embed.Runtime is closed");
+    mut u8[] cbuf = to_cstr(self.alloc, name) catch (e) return Status.Err { error: e };
+    defer mem.free_slice(self.alloc, cbuf);
+    if (!cpy.vx_py_embed_set_str(cbuf.ptr as char*, value.ptr as char*, value.len)) {
+        return Status.Err { error: last_py_err(self.alloc, ErrorKind.RuntimeError) };
+    }
+    return Status.Ok;
+}

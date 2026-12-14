@@ -1,0 +1,83 @@
+/// Demonstrates `pkgs/llm` across OpenAI-compatible HTTP(S), CLI agents (`claude -p` / `agy -p`),
+/// streaming, and `@schema`-based structured output.
+module main;
+
+import llm;
+import llm.Message;
+import llm.Request;
+import llm.Response;
+import llm.StreamEvent;
+import llm.StreamSink;
+import llm.cli;
+import llm.openai;
+import llm.schema;
+import std.core.*;
+import std.fmt;
+import std.io;
+import std.mem.arena_allocator.ArenaAllocator;
+import std.mem.heap_allocator.HeapAllocator;
+import std.os;
+
+struct Summary {
+    @schema.Desc("One-sentence summary") string headline;
+    @schema.Desc("Key bullet points") string[] points;
+}
+
+struct PrintSink : StreamSink {}
+
+bool on_event(mut PrintSink* self, StreamEvent* ev) {
+    _ = self;
+    match (ev) {
+        StreamEvent.TextDelta { text } => {
+            io.print(*text);
+            io.flush_stdout();
+            return true;
+        },
+        StreamEvent.Done => {
+            io.println("");
+            return true;
+        },
+        else => return true,
+    }
+}
+
+void run_with(mut llm.Provider p, string prompt_text, mut ArenaAllocator* arena) {
+    Message[1] msgs = [Message.user(prompt_text)];
+    Request req = Request { messages: msgs };
+    mut PrintSink sink = PrintSink {};
+    Result<Response, llm.LlmError> r = p.stream(&req, &mut sink, arena);
+    if (r.is_err()) {
+        fmt.eprintln("LLM error: {}", [fmt.s(llm.error_name(r.unwrap_err()))]);
+    }
+}
+
+int main() {
+    mut HeapAllocator heap = HeapAllocator {};
+    mut ArenaAllocator arena = ArenaAllocator { child: &mut heap };
+    defer arena.destroy();
+
+    // Always show the generated JSON Schema for `Summary` (works offline).
+    string js = schema.json_schema<Summary>(&mut arena).unwrap();
+    fmt.println("Generated JSON Schema for Summary:\n{}", [fmt.s(js)]);
+
+    // Pick a backend based on environment variables (otherwise exit cleanly after printing schema).
+    Option<string> key = os.env("OPENAI_API_KEY");
+    Option<string> cli_agent = os.env("LLM_CLI");
+    if (key.is_some()) {
+        mut openai.OpenAiProvider p = openai.create(&mut arena, key.unwrap(), "gpt-4o-mini");
+        defer p.destroy();
+        run_with(&mut p, "Say hello from Vex in one short sentence.", &mut arena);
+    } else if (cli_agent.is_some()) {
+        string which = cli_agent.unwrap();
+        if (which == "claude") {
+            mut cli.CliProvider p = cli.claude("");
+            run_with(&mut p, "Say hello from Vex in one short sentence.", &mut arena);
+        } else {
+            mut cli.CliProvider p = cli.agy("");
+            run_with(&mut p, "Say hello from Vex in one short sentence.", &mut arena);
+        }
+    } else {
+        io.println("Set OPENAI_API_KEY or LLM_CLI=claude|agy to run a live completion.");
+    }
+    return 0;
+}

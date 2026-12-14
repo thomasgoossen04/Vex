@@ -1,0 +1,4 @@
+[package]
+name = "llm_demo"
+version = "0.1.0"
+vex_packages = ["llm"]

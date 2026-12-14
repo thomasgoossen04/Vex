@@ -96,6 +96,9 @@ pub struct PackageMeta {
     /// Compiler-bundled opt-in first-party packages (e.g. `["gpu"]`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub vex_packages: Vec<String>,
+    /// Library output kind for library packages (`"static"` (default) or `"shared"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lib_kind: Option<String>,
 }
 
 fn default_version() -> String {
@@ -341,6 +344,8 @@ pub struct ResolvedProject {
     pub pre_build: Vec<(PreBuildHook, PathBuf, String)>,
     /// What release builds optimize for: the root manifest's `[release] optimize`, overridden by `--optimize`.
     pub optimize: Optimize,
+    /// Build a library package as a shared library (`.so`/`.dylib`/`.dll`), set by `--shared` or `lib_kind = "shared"`.
+    pub shared: bool,
     /// CLI progress/timing reporter (default: silent no-op).
     pub progress: Progress,
 }
@@ -410,6 +415,9 @@ impl Manifest {
         }
         if !self.package.vex_packages.is_empty() {
             out.push_str(&format!("vex_packages = {:?}\n", self.package.vex_packages));
+        }
+        if let Some(kind) = &self.package.lib_kind {
+            out.push_str(&format!("lib_kind = {:?}\n", kind));
         }
         out.push_str("\n[dependencies]\n");
         for (name, spec) in &self.dependencies {
@@ -683,6 +691,7 @@ fn write_scaffold(dir: &Path, pkg_name: &str, is_lib: bool) -> Result<(), String
             vex: None,
             toolchain: None,
             vex_packages: Vec::new(),
+            lib_kind: None,
         },
         dependencies: BTreeMap::new(),
         c: CConfig::default(),
@@ -893,6 +902,7 @@ impl DepResolver<'_> {
                         vex: None,
                         toolchain: None,
                         vex_packages: Vec::new(),
+                        lib_kind: None,
                     },
                     dependencies: BTreeMap::new(),
                     c: CConfig::default(),
@@ -1104,9 +1114,11 @@ fn resolve_project_inner(project_root: &Path, force_update: bool, cache_base: &P
     }
 
     let optimize = manifest.release.optimize.unwrap_or_default();
+    let shared = manifest.package.lib_kind.as_deref() == Some("shared");
     let mut proj = ResolvedProject {
         root: project_root.to_path_buf(),
         optimize,
+        shared,
         manifest,
         entry_file,
         is_lib,
@@ -1557,7 +1569,9 @@ pub fn build_project(proj: &ResolvedProject, release: bool, test_mode: bool) -> 
     let proj = &ResolvedProject { toolchain: Some(tc.clone()), ..proj.clone() };
     run_pre_build_hooks(proj, &tc, release)?;
     if !test_mode && is_library(proj) {
-        return build_library(proj, &tc, release);
+        let artifact = build_library(proj, &tc, release)?;
+        bundle_runtime_libs(proj, &tc, &artifact.exe_file)?;
+        return Ok(artifact);
     }
     let artifact = build_executable(proj, &tc, release, test_mode)?;
     bundle_runtime_libs(proj, &tc, &artifact.exe_file)?;
@@ -2123,10 +2137,16 @@ pub fn is_library(proj: &ResolvedProject) -> bool {
     proj.is_lib && !proj.root.join("src/main.vx").exists()
 }
 
-/// Builds a library package into the static library `target/<profile>/lib<name>.a` (one translation unit
-/// holding every module under `src/`), next to the files of its custom module kinds (e.g. `clib` headers),
-/// so C programs can link it.
+/// Builds a library package into either a static library (`lib<name>.a`) or a shared library
+/// (`lib<name>.so` / `lib<name>.dylib` / `<name>.dll`) next to the files of its custom module kinds
+/// (e.g. `clib` headers or `py` SDK wrappers).
 fn build_library(proj: &ResolvedProject, tc: &Toolchain, release: bool) -> Result<BuildArtifact, String> {
+    if let Some(kind) = proj.manifest.package.lib_kind.as_deref()
+        && kind != "static"
+        && kind != "shared"
+    {
+        return Err(format!("invalid [package] lib_kind `{kind}` (expected \"static\" or \"shared\")"));
+    }
     let out = check_project_with(proj, false, release, EmbedPaths::Absolute)?;
     let c_code = out.c_code.clone().unwrap();
     let profile_dir = profile_dir(proj, Some(tc), release);
@@ -2134,37 +2154,94 @@ fn build_library(proj: &ResolvedProject, tc: &Toolchain, release: bool) -> Resul
     std::fs::create_dir_all(&profile_dir).map_err(|e| format!("cannot create `{}`: {e}", profile_dir.display()))?;
     std::fs::create_dir_all(&cache_dir).map_err(|e| format!("cannot create `{}`: {e}", cache_dir.display()))?;
     let name = &proj.manifest.package.name;
-    let lib_file = profile_dir.join(format!("lib{name}.a"));
+    let has_py_sdk = out.kind_files.iter().any(|(f, _)| f.ends_with(".py"));
+    let is_shared = proj.shared
+        || proj.manifest.package.lib_kind.as_deref() == Some("shared")
+        || (proj.manifest.package.lib_kind.is_none() && has_py_sdk);
+    let lib_file = if is_shared {
+        profile_dir.join(tc.shared_lib_name(name))
+    } else {
+        profile_dir.join(format!("lib{name}.a"))
+    };
     let c_file = profile_dir.join(format!("{name}.c"));
-    let hash_file = cache_dir.join(format!("{}-{}-lib{name}.hash", tc.target_name(), if release { "release" } else { "debug" }));
+    let kind_tag = if is_shared { "shared" } else { "static" };
+    let hash_file = cache_dir.join(format!("{}-{}-{kind_tag}-{name}.hash", tc.target_name(), if release { "release" } else { "debug" }));
     let mut include_dirs = vec![proj.entry_file.parent().unwrap_or(Path::new(".")).to_path_buf()];
     include_dirs.extend(out.package_roots.iter().cloned());
     include_dirs.extend(proj.c_config.include_dirs.iter().cloned());
     driver::write_kind_files(&out.kind_files, &profile_dir)?;
-    let fingerprint = compute_build_fingerprint(&out, &c_code, proj, tc, release, false);
+    let mut fingerprint = compute_build_fingerprint(&out, &c_code, proj, tc, release, false);
+    fingerprint.push_str(kind_tag);
     let cached = lib_file.exists()
         && c_file.exists()
         && std::fs::read_to_string(&hash_file).ok().as_deref() == Some(fingerprint.as_str())
         && crate::toolchain::object_fresh(&lib_file, &crate::toolchain::dep_file(&c_file));
     if !cached {
         std::fs::write(&c_file, &c_code).map_err(|e| format!("cannot write `{}`: {e}", c_file.display()))?;
-        let cpp_shim = out.cpp_shim.as_deref().map(|code| CppShimJob {
-            code,
-            std: &proj.cpp_config.std,
-            include_dirs: &proj.cpp_config.include_dirs,
-            cxxflags: &proj.cpp_config.cxxflags,
-        });
-        tc.compile_static_lib(&CcJob {
-            c_file: &c_file,
-            exe: &lib_file,
-            release,
-            include_dirs: include_dirs.clone(),
-            lib_dirs: Vec::new(),
-            libs: Vec::new(),
-            cflags: proj.c_config.cflags.clone(),
-            cpp_shim,
-            progress: proj.progress.clone(),
-        })?;
+        if is_shared {
+            let uses_std_tls = c_code.contains("vx_tls.h");
+            let c_sources = compile_c_sources(proj, tc, release, &include_dirs, uses_std_tls)?;
+            let mut lib_dirs = proj.c_config.lib_dirs.clone();
+            if let Some(dir) = c_sources.lib_dir
+                && !lib_dirs.contains(&dir)
+            {
+                lib_dirs.push(dir);
+            }
+            for d in &proj.cpp_config.lib_dirs {
+                if !lib_dirs.contains(d) {
+                    lib_dirs.push(d.clone());
+                }
+            }
+            let mut libs = c_sources.libs;
+            for l in &proj.c_config.libs {
+                if !libs.contains(l) {
+                    libs.push(l.clone());
+                }
+            }
+            for l in &proj.cpp_config.libs {
+                if !libs.contains(l) {
+                    libs.push(l.clone());
+                }
+            }
+            let cpp_link = prepare_cpp_link(proj, tc, release, &include_dirs)?;
+            cpp_link.apply(&mut libs);
+            let shim_code = out.cpp_shim.as_deref().or((!cpp_link.is_empty()).then_some(""));
+            let cpp_shim = shim_code.map(|code| CppShimJob {
+                code,
+                std: &proj.cpp_config.std,
+                include_dirs: &proj.cpp_config.include_dirs,
+                cxxflags: &proj.cpp_config.cxxflags,
+            });
+            tc.compile_shared_lib(&CcJob {
+                c_file: &c_file,
+                exe: &lib_file,
+                release,
+                include_dirs: include_dirs.clone(),
+                lib_dirs,
+                libs,
+                cflags: proj.c_config.cflags.clone(),
+                cpp_shim,
+                progress: proj.progress.clone(),
+            })?;
+        } else {
+            let cpp_shim = out.cpp_shim.as_deref().map(|code| CppShimJob {
+                code,
+                std: &proj.cpp_config.std,
+                include_dirs: &proj.cpp_config.include_dirs,
+                cxxflags: &proj.cpp_config.cxxflags,
+            });
+            tc.compile_static_lib(&CcJob {
+                c_file: &c_file,
+                exe: &lib_file,
+                release,
+                include_dirs: include_dirs.clone(),
+                lib_dirs: Vec::new(),
+                libs: Vec::new(),
+                cflags: proj.c_config.cflags.clone(),
+                cpp_shim,
+                progress: proj.progress.clone(),
+            })?;
+        }
         let _ = std::fs::write(&hash_file, &fingerprint);
     } else {
         proj.progress.record_timing("cc compile & archive", std::time::Duration::ZERO, Some("cached".into()));

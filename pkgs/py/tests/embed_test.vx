@@ -1,0 +1,58 @@
+module embed_test;
+
+import py.embed;
+import std.core.*;
+import std.mem.arena_allocator.ArenaAllocator;
+import std.mem.heap_allocator.HeapAllocator;
+import std.string;
+import std.testing;
+
+test "py.embed exec, eval, globals, file and exception capture" {
+    mut HeapAllocator heap = HeapAllocator {};
+    mut ArenaAllocator arena = ArenaAllocator { child: &mut heap };
+    defer arena.destroy();
+
+    Result<embed.Runtime, embed.PyError> opened = embed.open(&mut arena, embed.Options {});
+    if (opened.is_err()) {
+        // Allow environments without libpython3 installed to pass cleanly.
+        assert_eq(embed.error_name(opened.unwrap_err().kind), "LibraryNotFound");
+        return;
+    }
+
+    mut embed.Runtime rt = opened.unwrap();
+    defer rt.close();
+
+    string ver = rt.version(&mut arena);
+    assert(ver.len > 0, "expected non-empty Python version");
+
+    rt.set_i64("base_hp", 100).unwrap();
+    rt.set_f64("scale", 1.5).unwrap();
+    rt.set_bool("crit", true).unwrap();
+    rt.set_string("hero", "Vex").unwrap();
+
+    rt.exec("damage = int(base_hp * scale) * (2 if crit else 1)").unwrap();
+    i64 dmg = rt.eval_i64("damage").unwrap();
+    assert_eq(dmg, 300);
+    f64 sc = rt.eval_f64("scale * 2.0").unwrap();
+    assert_eq(sc, 3.0);
+    bool is_vex = rt.eval_bool("hero == 'Vex'").unwrap();
+    assert(is_vex, "hero should equal Vex");
+    string label = rt.eval_string("f'{hero}:{damage}'", &mut arena).unwrap();
+    assert_eq(label, "Vex:300");
+
+    // Exception capture: should return RuntimeError without crashing.
+    Status<embed.PyError> bad = rt.exec("1 / 0");
+    assert(bad.is_err(), "division by zero must fail");
+    embed.PyError err_val = bad.unwrap_err();
+    assert_eq(embed.error_name(err_val.kind), "RuntimeError");
+    assert(string.contains(err_val.message, "ZeroDivisionError"), "expected ZeroDivisionError in message");
+
+    // Script file execution (game scripting workflow).
+    mut testing.TempDir tmp = testing.temp_dir(&mut arena, "vex_py_embed_").unwrap();
+    defer tmp.cleanup();
+    tmp.write_file("ai.py", string.as_bytes("def decide(hp):\n    return 'heal' if hp < 30 else 'attack'\naction = decide(20)\n")).unwrap();
+    string script_path = tmp.join(&mut arena, "ai.py").unwrap();
+    rt.exec_file(script_path).unwrap();
+    string act = rt.eval_string("action", &mut arena).unwrap();
+    assert_eq(act, "heal");
+}

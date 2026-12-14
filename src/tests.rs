@@ -160,14 +160,24 @@ fn every_example_is_a_vmm_project_that_builds() {
         .map(|e| e.file_name().to_string_lossy().into_owned())
         .collect();
     names.sort();
-    assert_eq!(names, ["basics", "billion_rows", "clib", "ecs", "fractal", "gc", "gpu", "hello", "license_server", "office_app", "parallel", "raytracing", "savegame", "self_updating_cli", "showcase", "systems", "todo", "triangle", "ui_demo", "ui_docs", "web_hello"]);
+    assert_eq!(names, ["basics", "billion_rows", "clib", "ecs", "fractal", "gc", "gpu", "hello", "license_server", "llm_demo", "office_app", "parallel", "py_sdk", "raytracing", "savegame", "self_updating_cli", "showcase", "systems", "todo", "triangle", "ui_demo", "ui_docs", "web_hello"]);
     for name in &names {
         let proj = resolve_project_with_cache(&examples.join(name), false, &cache_dir).unwrap();
         let art = build_project(&proj, false, false).unwrap_or_else(|e| panic!("{name}: {e}"));
         if crate::vmm::is_library(&proj) {
-            // `clib`: a static library plus the generated header.
             assert!(art.exe_file.is_file(), "{name}: {}", art.exe_file.display());
-            assert!(art.exe_file.with_file_name("geom.h").is_file(), "{name}: missing geom.h");
+            if name == "clib" {
+                assert!(art.exe_file.with_file_name("geom.h").is_file(), "{name}: missing geom.h");
+            } else if name == "py_sdk" {
+                assert!(art.exe_file.with_file_name("py_sdk.py").is_file(), "{name}: missing py_sdk.py");
+                if let Ok(py_run) = Command::new("python3").arg(examples.join(name).join("test_sdk.py")).output() {
+                    assert!(
+                        py_run.status.success(),
+                        "{name} python3 test failed: {}",
+                        String::from_utf8_lossy(&py_run.stderr)
+                    );
+                }
+            }
             let tests = build_project(&proj, false, true).unwrap_or_else(|e| panic!("{name} tests: {e}"));
             let test_run = Command::new(&tests.exe_file).output().unwrap();
             assert!(test_run.status.success(), "{name} tests: {}", String::from_utf8_lossy(&test_run.stdout));
@@ -5609,6 +5619,26 @@ fn signed_package_tests_pass() {
     let art = build_project(&proj, false, true).unwrap_or_else(|e| panic!("signed tests: {e}"));
     let run = Command::new(&art.exe_file).output().unwrap();
     assert!(run.status.success(), "signed tests: {}", String::from_utf8_lossy(&run.stdout));
+}
+
+#[test]
+fn py_package_tests_pass() {
+    use crate::vmm::{build_project, resolve_project_with_cache};
+    let dir = crate::driver::bundled_package_dir("py").expect("pkgs/py should be discovered");
+    let proj = resolve_project_with_cache(&dir, false, &scratch("py-pkg-cache")).unwrap();
+    let art = build_project(&proj, false, true).unwrap_or_else(|e| panic!("py tests: {e}"));
+    let run = Command::new(&art.exe_file).output().unwrap();
+    assert!(run.status.success(), "py tests: {}", String::from_utf8_lossy(&run.stdout));
+}
+
+#[test]
+fn llm_package_tests_pass() {
+    use crate::vmm::{build_project, resolve_project_with_cache};
+    let dir = crate::driver::bundled_package_dir("llm").expect("pkgs/llm should be discovered");
+    let proj = resolve_project_with_cache(&dir, false, &scratch("llm-pkg-cache")).unwrap();
+    let art = build_project(&proj, false, true).unwrap_or_else(|e| panic!("llm tests: {e}"));
+    let run = Command::new(&art.exe_file).output().unwrap();
+    assert!(run.status.success(), "llm tests: {}", String::from_utf8_lossy(&run.stdout));
 }
 
 #[test]

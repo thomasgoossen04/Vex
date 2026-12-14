@@ -1,0 +1,1504 @@
+/// The `py` module kind: compiles a Vex module normally AND emits:
+/// 1. A C23 FFI shim (`VX_PY_EXPORT`) handling Vex `string`, slices, `Option<T>`, `Result<T, E>`,
+///    `Status<E>`, transparent structs, simple enums, and opaque handles.
+/// 2. A self-contained, type-annotated Python 3.9+ SDK (`<c_prefix>.py`) backed by `ctypes`
+///    (zero Python headers or `libpython` build dependency).
+module py_emitter;
+
+import std.core.*;
+import std.emit as em;
+import std.emit.*;
+import std.string;
+import std.string.builder;
+import std.string.builder.StringBuilder;
+
+struct PyKind : ModuleEmitter {}
+
+KindInfo info(PyKind* self) {
+    return KindInfo {
+        mode: EmitMode.AlongsideC,
+        policy: em.permissive(),
+        prelude: "py",
+    };
+}
+
+// ----- Attribute & name helpers -----
+
+bool has_skip(AttrIR[] attrs) {
+    for (a in attrs) {
+        if (a.name == "skip") return true;
+    }
+    return false;
+}
+
+string py_name(string fallback, AttrIR[] attrs) {
+    return em.attr_value(attrs, "name", "value").unwrap_or(fallback);
+}
+
+string py_doc(string fallback, AttrIR[] attrs) {
+    return em.attr_value(attrs, "doc", "text").unwrap_or(fallback);
+}
+
+void append_i64(mut StringBuilder* out, i64 v) {
+    if (v == 0) {
+        _ = out.append_byte('0');
+        return;
+    }
+    mut u64 n = 0;
+    if (v < 0) {
+        _ = out.append_byte('-');
+        n = (-(v + 1)) as u64 + 1;
+    } else {
+        n = v as u64;
+    }
+    mut u8[24] buf;
+    mut usize k = 0;
+    while (n > 0) {
+        buf[k] = ('0' as u8) + (n % 10) as u8;
+        n = n / 10;
+        k += 1;
+    }
+    while (k > 0) {
+        k -= 1;
+        _ = out.append_byte(buf[k]);
+    }
+}
+
+void append_py_str_lit(mut StringBuilder* out, string s) {
+    _ = out.append_byte('"');
+    for (c in s) {
+        if (c == '\\') {
+            _ = out.append("\\\\");
+        } else if (c == '"') {
+            _ = out.append("\\\"");
+        } else if (c == '\n') {
+            _ = out.append("\\n");
+        } else if (c == '\r') {
+            _ = out.append("\\r");
+        } else if (c == '\t') {
+            _ = out.append("\\t");
+        } else {
+            _ = out.append_byte(c);
+        }
+    }
+    _ = out.append_byte('"');
+}
+
+void append_py_docstring(mut StringBuilder* out, string doc, string indent) {
+    string trimmed = string.trim(doc);
+    if (trimmed.len == 0) return;
+    _ = out.append(indent);
+    _ = out.append("\"\"\"");
+    for (c in trimmed) {
+        if (c == '\\') {
+            _ = out.append("\\\\");
+        } else if (c == '"') {
+            _ = out.append("\\\"");
+        } else if (c == '\n') {
+            _ = out.append("\n");
+            _ = out.append(indent);
+        } else if (c != '\r') {
+            _ = out.append_byte(c);
+        }
+    }
+    _ = out.append("\"\"\"\n");
+}
+
+// ----- Type classification -----
+
+bool is_transparent(StructIR* s) {
+    if (!s.is_pub || has_skip(s.attrs)) return false;
+    for (f in s.fields) {
+        if (!f.is_pub) return false;
+    }
+    return true;
+}
+
+bool is_opaque_local_struct(ModuleIR* m, TypeIR* t) {
+    if (t.kind != TypeKind.Struct || t.local < 0) return false;
+    StructIR* s = &m.structs[t.local as usize];
+    return s.is_pub && !has_skip(s.attrs) && !is_transparent(s);
+}
+
+bool is_transparent_local_struct(ModuleIR* m, TypeIR* t) {
+    if (t.kind != TypeKind.Struct || t.local < 0) return false;
+    return is_transparent(&m.structs[t.local as usize]);
+}
+
+bool is_simple_local_enum(ModuleIR* m, TypeIR* t) {
+    if (t.kind != TypeKind.Enum || t.local < 0) return false;
+    EnumIR* e = &m.enums[t.local as usize];
+    return e.is_pub && !e.is_tagged && !has_skip(e.attrs);
+}
+
+bool is_opaque_ptr(ModuleIR* m, TypeIR* t) {
+    if (t.kind != TypeKind.Ptr) return false;
+    TypeIR* e = m.type_at(t.elem);
+    return is_opaque_local_struct(m, e);
+}
+
+bool is_numeric_prim(string name) {
+    return name == "bool" || name == "char"
+        || name == "i8" || name == "i16" || name == "i32" || name == "int" || name == "i64" || name == "isize"
+        || name == "u8" || name == "byte" || name == "u16" || name == "u32" || name == "uint" || name == "u64" || name == "usize"
+        || name == "f32" || name == "float" || name == "f64" || name == "double";
+}
+
+bool is_int_prim(string name) {
+    return name == "i8" || name == "i16" || name == "i32" || name == "int" || name == "i64" || name == "isize"
+        || name == "u8" || name == "byte" || name == "u16" || name == "u32" || name == "uint" || name == "u64" || name == "usize";
+}
+
+string prim_c_type(string name) {
+    if (name == "void") return "void";
+    if (name == "bool") return "bool";
+    if (name == "char") return "char";
+    if (name == "i8") return "int8_t";
+    if (name == "i16") return "int16_t";
+    if (name == "i32" || name == "int") return "int32_t";
+    if (name == "i64") return "int64_t";
+    if (name == "isize") return "ptrdiff_t";
+    if (name == "u8" || name == "byte") return "uint8_t";
+    if (name == "u16") return "uint16_t";
+    if (name == "u32" || name == "uint") return "uint32_t";
+    if (name == "u64") return "uint64_t";
+    if (name == "usize") return "size_t";
+    if (name == "f32" || name == "float") return "float";
+    if (name == "f64" || name == "double") return "double";
+    return name;
+}
+
+string prim_slice_ident(string name) {
+    return prim_c_type(name);
+}
+
+string prim_ctypes(string name) {
+    if (name == "void") return "None";
+    if (name == "bool") return "ctypes.c_bool";
+    if (name == "char") return "ctypes.c_char";
+    if (name == "i8") return "ctypes.c_int8";
+    if (name == "i16") return "ctypes.c_int16";
+    if (name == "i32" || name == "int") return "ctypes.c_int32";
+    if (name == "i64") return "ctypes.c_int64";
+    if (name == "isize") return "ctypes.c_ssize_t";
+    if (name == "u8" || name == "byte") return "ctypes.c_uint8";
+    if (name == "u16") return "ctypes.c_uint16";
+    if (name == "u32" || name == "uint") return "ctypes.c_uint32";
+    if (name == "u64") return "ctypes.c_uint64";
+    if (name == "usize") return "ctypes.c_size_t";
+    if (name == "f32" || name == "float") return "ctypes.c_float";
+    if (name == "f64" || name == "double") return "ctypes.c_double";
+    return "ctypes.c_void_p";
+}
+
+string prim_py_annot(string name) {
+    if (name == "void") return "None";
+    if (name == "bool") return "bool";
+    if (name == "f32" || name == "float" || name == "f64" || name == "double") return "float";
+    if (name == "char") return "bytes";
+    return "int";
+}
+
+// ----- Option / Result / Status wrapper decoding from TypeIR.name -----
+
+enum WrapKind {
+    Plain,
+    Option,
+    Result,
+    Status
+}
+
+struct ReturnWrap {
+    WrapKind kind;
+    /// Inner Ok/Some type spelling (empty for Plain / Status).
+    string ok_ty;
+    /// Inner Err type spelling (empty for Plain / Option).
+    string err_ty;
+}
+
+ReturnWrap classify_return_wrap(TypeIR* t) {
+    if (t.kind != TypeKind.Enum || t.owner != "std.core") {
+        return ReturnWrap { kind: WrapKind.Plain };
+    }
+    if (string.starts_with(t.name, "Option<") && string.ends_with(t.name, ">")) {
+        string inner = string.trim(string.slice(t.name, 7, t.name.len - 1));
+        return ReturnWrap { kind: WrapKind.Option, ok_ty: inner };
+    }
+    if (string.starts_with(t.name, "Status<") && string.ends_with(t.name, ">")) {
+        string inner = string.trim(string.slice(t.name, 7, t.name.len - 1));
+        return ReturnWrap { kind: WrapKind.Status, err_ty: inner };
+    }
+    if (string.starts_with(t.name, "Result<") && string.ends_with(t.name, ">")) {
+        string inner = string.slice(t.name, 7, t.name.len - 1);
+        // Split at the top-level comma (respecting nested <>).
+        mut usize depth = 0;
+        for (mut usize i = 0; i < inner.len; i += 1) {
+            u8 ch = inner[i];
+            if (ch == '<') depth += 1;
+            else if (ch == '>' && depth > 0) depth -= 1;
+            else if (ch == ',' && depth == 0) {
+                string ok_s = string.trim(string.slice(inner, 0, i));
+                string err_s = string.trim(string.slice(inner, i + 1, inner.len));
+                return ReturnWrap { kind: WrapKind.Result, ok_ty: ok_s, err_ty: err_s };
+            }
+        }
+    }
+    return ReturnWrap { kind: WrapKind.Plain };
+}
+
+i64 find_local_struct_by_name(ModuleIR* m, string name) {
+    for (i, s in m.structs) {
+        if (s.name == name) return i as i64;
+    }
+    return -1;
+}
+
+i64 find_local_enum_by_name(ModuleIR* m, string name) {
+    for (i, e in m.enums) {
+        if (e.name == name) return i as i64;
+    }
+    return -1;
+}
+
+/// Checks if a type spelling (from Option<T> / Result<T, E>) is a supported payload type.
+string inner_value_problem(ModuleIR* m, string ty_s) {
+    if (ty_s == "string" || ty_s == "u8[]" || ty_s == "mut u8[]" || ty_s == "byte[]" || ty_s == "mut byte[]") return "";
+    if (is_numeric_prim(ty_s)) return "";
+    // Pointer to local opaque struct: `Session*`, `mut Session*`, `Session?`, `mut Session?`.
+    string stripped = string.strip_prefix(ty_s, "mut ").unwrap_or(ty_s);
+    if (string.ends_with(stripped, "*") || string.ends_with(stripped, "?")) {
+        string base = string.slice(stripped, 0, stripped.len - 1);
+        i64 si = find_local_struct_by_name(m, base);
+        if (si >= 0 && is_opaque_local_struct(m, &TypeIR { kind: TypeKind.Struct, local: si })) return "";
+    }
+    i64 si = find_local_struct_by_name(m, ty_s);
+    if (si >= 0 && is_transparent(&m.structs[si as usize])) return "";
+    i64 ei = find_local_enum_by_name(m, ty_s);
+    if (ei >= 0 && m.enums[ei as usize].is_pub && !m.enums[ei as usize].is_tagged && !has_skip(m.enums[ei as usize].attrs)) return "";
+    return "is not a Python-exportable payload type";
+}
+
+/// Checks if an error type spelling (from Result<T, E> / Status<E>) is supported.
+string inner_err_problem(ModuleIR* m, string err_s) {
+    if (err_s == "string" || is_int_prim(err_s)) return "";
+    i64 ei = find_local_enum_by_name(m, err_s);
+    if (ei >= 0 && !m.enums[ei as usize].is_tagged) return "";
+    return "is not a supported Python error type (use `string`, an integer, or a simple local enum)";
+}
+
+// ----- Validation (`check`) -----
+
+string field_problem(ModuleIR* m, u32 t_id) {
+    TypeIR* t = m.type_at(t_id);
+    if (t.kind == TypeKind.Prim && t.name != "void") return "";
+    if (is_simple_local_enum(m, t)) return "";
+    if (is_transparent_local_struct(m, t)) return "";
+    return "is not supported in a Python dataclass struct (use primitives, simple enums, or nested transparent structs)";
+}
+
+string param_problem(ModuleIR* m, u32 t_id) {
+    TypeIR* t = m.type_at(t_id);
+    if (t.kind == TypeKind.Prim && t.name != "void") return "";
+    if (t.kind == TypeKind.String) return "";
+    if (is_simple_local_enum(m, t)) return "";
+    if (is_transparent_local_struct(m, t)) return "";
+    if (is_opaque_ptr(m, t)) return "";
+    if (t.kind == TypeKind.Slice) {
+        TypeIR* e = m.type_at(t.elem);
+        if (e.kind == TypeKind.Prim && is_numeric_prim(e.name)) return "";
+        return "slice element type must be a primitive number or `u8`";
+    }
+    return "is not a Python-exportable parameter type";
+}
+
+string ret_problem(ModuleIR* m, u32 t_id) {
+    TypeIR* t = m.type_at(t_id);
+    if (t.kind == TypeKind.Prim) return "";
+    if (t.kind == TypeKind.String) return "";
+    if (is_simple_local_enum(m, t)) return "";
+    if (is_transparent_local_struct(m, t)) return "";
+    if (is_opaque_ptr(m, t)) return "";
+    if (t.kind == TypeKind.Slice) {
+        TypeIR* e = m.type_at(t.elem);
+        if (e.kind == TypeKind.Prim && (e.name == "u8" || e.name == "byte")) return "";
+        return "only `u8[]` slices may be returned directly to Python";
+    }
+    ReturnWrap w = classify_return_wrap(t);
+    match (w.kind) {
+        WrapKind.Option => return inner_value_problem(m, w.ok_ty),
+        WrapKind.Status => return inner_err_problem(m, w.err_ty),
+        WrapKind.Result => {
+            string ok_p = inner_value_problem(m, w.ok_ty);
+            if (ok_p.len > 0) return ok_p;
+            return inner_err_problem(m, w.err_ty);
+        },
+        else => return "is not a Python-exportable return type",
+    }
+}
+
+void report_type_err(mut EmitCtx* ec, Span sp, string item, string what, string ty_name, string why) {
+    mut StringBuilder msg = builder.create(ctx.allocator);
+    _ = msg.append("`py` export `");
+    _ = msg.append(item);
+    _ = msg.append("`: ");
+    _ = msg.append(what);
+    _ = msg.append(" of type `");
+    _ = msg.append(ty_name);
+    _ = msg.append("` ");
+    _ = msg.append(why);
+    ec.error(sp, msg.view());
+}
+
+void check(mut PyKind* self, ModuleIR* m, mut EmitCtx* ec) {
+    for (s in m.structs) {
+        if (!is_transparent(&s)) continue;
+        for (fl in s.fields) {
+            string why = field_problem(m, fl.ty);
+            if (why.len > 0) {
+                report_type_err(ec, s.span, s.name, fl.name, m.type_at(fl.ty).name, why);
+            }
+        }
+    }
+    for (f in m.funcs) {
+        if (!f.is_pub || f.name == "main" || has_skip(f.attrs)) continue;
+        string rwhy = ret_problem(m, f.ret);
+        if (rwhy.len > 0) {
+            report_type_err(ec, f.span, f.name, "return type", m.type_at(f.ret).name, rwhy);
+        }
+        for (p in f.params) {
+            string pwhy = param_problem(m, p.ty);
+            if (pwhy.len > 0) {
+                report_type_err(ec, f.span, f.name, p.name, m.type_at(p.ty).name, pwhy);
+            }
+        }
+    }
+}
+
+// ----- Inner type helpers for Option / Result -----
+
+enum InnerKind {
+    Prim,
+    String,
+    Bytes,
+    Struct,
+    Enum,
+    OpaquePtr
+}
+
+struct InnerInfo {
+    InnerKind kind;
+    string c_out_type;
+    string ctypes_type;
+    string py_annot;
+    string py_struct_name;
+    string c_struct_name;
+}
+
+InnerInfo describe_inner(ModuleIR* m, string ty_s) {
+    if (ty_s == "string") {
+        return InnerInfo { kind: InnerKind.String, c_out_type: "vx_py_buf", ctypes_type: "_VxBuf", py_annot: "str" };
+    }
+    if (ty_s == "u8[]" || ty_s == "mut u8[]" || ty_s == "byte[]" || ty_s == "mut byte[]") {
+        return InnerInfo { kind: InnerKind.Bytes, c_out_type: "vx_py_buf", ctypes_type: "_VxBuf", py_annot: "bytes" };
+    }
+    if (is_numeric_prim(ty_s)) {
+        return InnerInfo {
+            kind: InnerKind.Prim,
+            c_out_type: prim_c_type(ty_s),
+            ctypes_type: prim_ctypes(ty_s),
+            py_annot: prim_py_annot(ty_s),
+        };
+    }
+    string stripped = string.strip_prefix(ty_s, "mut ").unwrap_or(ty_s);
+    if (string.ends_with(stripped, "*") || string.ends_with(stripped, "?")) {
+        string base = string.slice(stripped, 0, stripped.len - 1);
+        i64 si = find_local_struct_by_name(m, base);
+        if (si >= 0) {
+            StructIR* s = &m.structs[si as usize];
+            string pn = py_name(s.name, s.attrs);
+            return InnerInfo {
+                kind: InnerKind.OpaquePtr,
+                c_out_type: "void*",
+                ctypes_type: "ctypes.c_void_p",
+                py_annot: pn,
+                py_struct_name: pn,
+                c_struct_name: s.c_name,
+            };
+        }
+    }
+    i64 si = find_local_struct_by_name(m, ty_s);
+    if (si >= 0) {
+        StructIR* s = &m.structs[si as usize];
+        string pn = py_name(s.name, s.attrs);
+        mut StringBuilder ct = builder.create(ctx.allocator);
+        _ = ct.append("_");
+        _ = ct.append(pn);
+        _ = ct.append("C");
+        return InnerInfo {
+            kind: InnerKind.Struct,
+            c_out_type: s.c_name,
+            ctypes_type: ct.finish(),
+            py_annot: pn,
+            py_struct_name: pn,
+            c_struct_name: s.c_name,
+        };
+    }
+    i64 ei = find_local_enum_by_name(m, ty_s);
+    if (ei >= 0) {
+        EnumIR* e = &m.enums[ei as usize];
+        string pn = py_name(e.name, e.attrs);
+        return InnerInfo {
+            kind: InnerKind.Enum,
+            c_out_type: "int32_t",
+            ctypes_type: "ctypes.c_int32",
+            py_annot: pn,
+            py_struct_name: pn,
+        };
+    }
+    return InnerInfo { kind: InnerKind.Prim, c_out_type: "int32_t", ctypes_type: "ctypes.c_int32", py_annot: "int" };
+}
+
+// ----- C shim emission -----
+
+void emit_c_shim_header(mut StringBuilder* c) {
+    _ = c.append("#ifndef VX_PY_RUNTIME_DEFINED\n");
+    _ = c.append("#define VX_PY_RUNTIME_DEFINED\n");
+    _ = c.append("#if defined(_WIN32)\n");
+    _ = c.append("#define VX_PY_EXPORT __declspec(dllexport)\n");
+    _ = c.append("#else\n");
+    _ = c.append("#define VX_PY_EXPORT __attribute__((visibility(\"default\")))\n");
+    _ = c.append("#endif\n");
+    _ = c.append("typedef struct vx_py_buf { uint8_t* ptr; size_t len; } vx_py_buf;\n");
+    _ = c.append("[[maybe_unused]] static inline vx_py_buf vx_py_copy_bytes(const uint8_t* ptr, size_t len) {\n");
+    _ = c.append("    vx_py_buf out = { nullptr, len };\n");
+    _ = c.append("    if (len > 0 && ptr != nullptr) {\n");
+    _ = c.append("        uint8_t* copy = (uint8_t*)malloc(len);\n");
+    _ = c.append("        if (copy != nullptr) { memcpy(copy, ptr, len); out.ptr = copy; }\n");
+    _ = c.append("        else { out.len = 0; }\n");
+    _ = c.append("    }\n");
+    _ = c.append("    return out;\n");
+    _ = c.append("}\n");
+    _ = c.append("[[maybe_unused]] static inline vx_py_buf vx_py_err_i64(int64_t code) {\n");
+    _ = c.append("    char tmp[64];\n");
+    _ = c.append("    int n = snprintf(tmp, sizeof(tmp), \"error code %lld\", (long long)code);\n");
+    _ = c.append("    if (n < 0) n = 0;\n");
+    _ = c.append("    return vx_py_copy_bytes((const uint8_t*)tmp, (size_t)n);\n");
+    _ = c.append("}\n");
+    _ = c.append("VX_PY_EXPORT void vx_py_free(void* p) { free(p); }\n");
+    _ = c.append("#endif\n\n");
+}
+
+void emit_c_shim_param_decl(ModuleIR* m, ParamIR* p, usize idx, mut StringBuilder* c) {
+    TypeIR* t = m.type_at(p.ty);
+    if (t.kind == TypeKind.Prim) {
+        _ = c.append(prim_c_type(t.name));
+        _ = c.append(" p_");
+        append_i64(c, idx as i64);
+    } else if (t.kind == TypeKind.String) {
+        _ = c.append("const uint8_t* p_");
+        append_i64(c, idx as i64);
+        _ = c.append("_ptr, size_t p_");
+        append_i64(c, idx as i64);
+        _ = c.append("_len");
+    } else if (t.kind == TypeKind.Slice) {
+        TypeIR* e = m.type_at(t.elem);
+        if (!t.mutable) _ = c.append("const ");
+        _ = c.append(prim_c_type(e.name));
+        _ = c.append("* p_");
+        append_i64(c, idx as i64);
+        _ = c.append("_ptr, size_t p_");
+        append_i64(c, idx as i64);
+        _ = c.append("_len");
+    } else if (is_simple_local_enum(m, t)) {
+        _ = c.append("int32_t p_");
+        append_i64(c, idx as i64);
+    } else if (is_transparent_local_struct(m, t)) {
+        _ = c.append(t.c_name);
+        _ = c.append(" p_");
+        append_i64(c, idx as i64);
+    } else if (is_opaque_ptr(m, t)) {
+        _ = c.append("void* p_");
+        append_i64(c, idx as i64);
+    }
+}
+
+void emit_c_shim_call_arg(ModuleIR* m, ParamIR* p, usize idx, mut StringBuilder* c) {
+    TypeIR* t = m.type_at(p.ty);
+    if (t.kind == TypeKind.Prim) {
+        _ = c.append("p_");
+        append_i64(c, idx as i64);
+    } else if (t.kind == TypeKind.String) {
+        _ = c.append("(vx_string){ p_");
+        append_i64(c, idx as i64);
+        _ = c.append("_ptr, p_");
+        append_i64(c, idx as i64);
+        _ = c.append("_len }");
+    } else if (t.kind == TypeKind.Slice) {
+        TypeIR* e = m.type_at(t.elem);
+        _ = c.append("(");
+        if (t.mutable) _ = c.append("vx_mslice_");
+        else _ = c.append("vx_slice_");
+        _ = c.append(prim_slice_ident(e.name));
+        _ = c.append("){ p_");
+        append_i64(c, idx as i64);
+        _ = c.append("_ptr, p_");
+        append_i64(c, idx as i64);
+        _ = c.append("_len }");
+    } else if (is_simple_local_enum(m, t)) {
+        _ = c.append("(");
+        _ = c.append(t.c_name);
+        _ = c.append(")p_");
+        append_i64(c, idx as i64);
+    } else if (is_transparent_local_struct(m, t)) {
+        _ = c.append("p_");
+        append_i64(c, idx as i64);
+    } else if (is_opaque_ptr(m, t)) {
+        TypeIR* e = m.type_at(t.elem);
+        _ = c.append("(");
+        if (!t.mutable) _ = c.append("const ");
+        _ = c.append(e.c_name);
+        _ = c.append("*)p_");
+        append_i64(c, idx as i64);
+    }
+}
+
+void emit_c_err_assign(ModuleIR* m, string err_s, string expr, mut StringBuilder* c) {
+    if (err_s == "string") {
+        _ = c.append("*vx_py_err = vx_py_copy_bytes(");
+        _ = c.append(expr);
+        _ = c.append(".ptr, ");
+        _ = c.append(expr);
+        _ = c.append(".len);\n");
+    } else {
+        i64 ei = find_local_enum_by_name(m, err_s);
+        if (ei >= 0) {
+            EnumIR* en = &m.enums[ei as usize];
+            _ = c.append("switch ((int32_t)");
+            _ = c.append(expr);
+            _ = c.append(") {\n");
+            for (v in en.variants) {
+                _ = c.append("        case ");
+                append_i64(c, v.discr);
+                _ = c.append(": *vx_py_err = vx_py_copy_bytes((const uint8_t*)\"");
+                _ = c.append(v.name);
+                _ = c.append("\", ");
+                append_i64(c, v.name.len as i64);
+                _ = c.append("); break;\n");
+            }
+            _ = c.append("        default: *vx_py_err = vx_py_err_i64((int64_t)");
+            _ = c.append(expr);
+            _ = c.append("); break;\n    }\n");
+        } else {
+            _ = c.append("*vx_py_err = vx_py_err_i64((int64_t)");
+            _ = c.append(expr);
+            _ = c.append(");\n");
+        }
+    }
+}
+
+void emit_c_inner_out_assign(InnerInfo* info, string expr, mut StringBuilder* c) {
+    match (info.kind) {
+        InnerKind.String => {
+            _ = c.append("*vx_py_out = vx_py_copy_bytes(");
+            _ = c.append(expr);
+            _ = c.append(".ptr, ");
+            _ = c.append(expr);
+            _ = c.append(".len);\n");
+        },
+        InnerKind.Bytes => {
+            _ = c.append("*vx_py_out = vx_py_copy_bytes(");
+            _ = c.append(expr);
+            _ = c.append(".ptr, ");
+            _ = c.append(expr);
+            _ = c.append(".len);\n");
+        },
+        InnerKind.Enum => {
+            _ = c.append("*vx_py_out = (int32_t)");
+            _ = c.append(expr);
+            _ = c.append(";\n");
+        },
+        InnerKind.OpaquePtr => {
+            _ = c.append("*vx_py_out = (void*)");
+            _ = c.append(expr);
+            _ = c.append(";\n");
+        },
+        else => {
+            _ = c.append("*vx_py_out = ");
+            _ = c.append(expr);
+            _ = c.append(";\n");
+        },
+    }
+}
+
+void emit_c_shim_func(ModuleIR* m, FuncIR* f, mut StringBuilder* c) {
+    TypeIR* rt = m.type_at(f.ret);
+    ReturnWrap w = classify_return_wrap(rt);
+
+    _ = c.append("VX_PY_EXPORT ");
+    match (w.kind) {
+        WrapKind.Option => { _ = c.append("bool"); },
+        WrapKind.Result => { _ = c.append("bool"); },
+        WrapKind.Status => { _ = c.append("bool"); },
+        WrapKind.Plain => {
+            if (rt.kind == TypeKind.Prim) _ = c.append(prim_c_type(rt.name));
+            else if (rt.kind == TypeKind.String || rt.kind == TypeKind.Slice) _ = c.append("vx_py_buf");
+            else if (is_simple_local_enum(m, rt)) _ = c.append("int32_t");
+            else if (is_transparent_local_struct(m, rt)) _ = c.append(rt.c_name);
+            else if (is_opaque_ptr(m, rt)) _ = c.append("void*");
+            else _ = c.append("void");
+        },
+    }
+    _ = c.append(" vx_py_");
+    _ = c.append(f.c_name);
+    _ = c.append("(");
+
+    mut usize param_count = 0;
+    for (i, p in f.params) {
+        if (param_count > 0) _ = c.append(", ");
+        emit_c_shim_param_decl(m, &p, i, c);
+        param_count += 1;
+    }
+    match (w.kind) {
+        WrapKind.Option => {
+            InnerInfo info = describe_inner(m, w.ok_ty);
+            if (param_count > 0) _ = c.append(", ");
+            _ = c.append(info.c_out_type);
+            _ = c.append("* vx_py_out");
+            param_count += 1;
+        },
+        WrapKind.Result => {
+            InnerInfo info = describe_inner(m, w.ok_ty);
+            if (param_count > 0) _ = c.append(", ");
+            _ = c.append(info.c_out_type);
+            _ = c.append("* vx_py_out, vx_py_buf* vx_py_err");
+            param_count += 1;
+        },
+        WrapKind.Status => {
+            if (param_count > 0) _ = c.append(", ");
+            _ = c.append("vx_py_buf* vx_py_err");
+            param_count += 1;
+        },
+        WrapKind.Plain => {},
+    }
+    if (param_count == 0) _ = c.append("void");
+    _ = c.append(") {\n    ");
+
+    // Build call expression.
+    mut StringBuilder call = builder.create(ctx.allocator);
+    _ = call.append(f.c_name);
+    _ = call.append("(");
+    for (i, p in f.params) {
+        if (i > 0) _ = call.append(", ");
+        emit_c_shim_call_arg(m, &p, i, &mut call);
+    }
+    _ = call.append(")");
+
+    match (w.kind) {
+        WrapKind.Option => {
+            InnerInfo info = describe_inner(m, w.ok_ty);
+            _ = c.append(rt.c_name);
+            _ = c.append(" vx_r = ");
+            _ = c.append(call.view());
+            _ = c.append(";\n    if (vx_r.tag == 0) return false;\n    ");
+            emit_c_inner_out_assign(&info, "vx_r.data.Some.value", c);
+            _ = c.append("    return true;\n");
+        },
+        WrapKind.Result => {
+            InnerInfo info = describe_inner(m, w.ok_ty);
+            _ = c.append(rt.c_name);
+            _ = c.append(" vx_r = ");
+            _ = c.append(call.view());
+            _ = c.append(";\n    if (vx_r.tag == 0) {\n        ");
+            emit_c_inner_out_assign(&info, "vx_r.data.Ok.value", c);
+            _ = c.append("        return true;\n    }\n    ");
+            emit_c_err_assign(m, w.err_ty, "vx_r.data.Err.error", c);
+            _ = c.append("    return false;\n");
+        },
+        WrapKind.Status => {
+            _ = c.append(rt.c_name);
+            _ = c.append(" vx_r = ");
+            _ = c.append(call.view());
+            _ = c.append(";\n    if (vx_r.tag == 0) return true;\n    ");
+            emit_c_err_assign(m, w.err_ty, "vx_r.data.Err.error", c);
+            _ = c.append("    return false;\n");
+        },
+        WrapKind.Plain => {
+            if (rt.kind == TypeKind.Prim && rt.name == "void") {
+                _ = c.append(call.view());
+                _ = c.append(";\n");
+            } else if (rt.kind == TypeKind.String) {
+                _ = c.append("vx_string vx_r = ");
+                _ = c.append(call.view());
+                _ = c.append(";\n    return vx_py_copy_bytes(vx_r.ptr, vx_r.len);\n");
+            } else if (rt.kind == TypeKind.Slice) {
+                if (rt.mutable) _ = c.append("vx_mslice_uint8_t vx_r = ");
+                else _ = c.append("vx_slice_uint8_t vx_r = ");
+                _ = c.append(call.view());
+                _ = c.append(";\n    return vx_py_copy_bytes(vx_r.ptr, vx_r.len);\n");
+            } else if (is_simple_local_enum(m, rt)) {
+                _ = c.append("return (int32_t)");
+                _ = c.append(call.view());
+                _ = c.append(";\n");
+            } else if (is_opaque_ptr(m, rt)) {
+                _ = c.append("return (void*)");
+                _ = c.append(call.view());
+                _ = c.append(";\n");
+            } else {
+                _ = c.append("return ");
+                _ = c.append(call.view());
+                _ = c.append(";\n");
+            }
+        },
+    }
+    _ = c.append("}\n\n");
+}
+
+// ----- Python SDK emission -----
+
+/// Returns the local opaque struct index if `f` is a method on that opaque struct, else -1.
+i64 method_opaque_owner(ModuleIR* m, FuncIR* f) {
+    if (!f.is_method || f.params.len == 0) return -1;
+    TypeIR* p0 = m.type_at(f.params[0].ty);
+    if (!is_opaque_ptr(m, p0)) return -1;
+    return m.type_at(p0.elem).local;
+}
+
+/// Returns the local opaque struct index if `f` is an associated function `Type.name`, else -1.
+i64 assoc_opaque_owner(ModuleIR* m, FuncIR* f) {
+    if (f.is_method) return -1;
+    for (si, s in m.structs) {
+        if (!s.is_pub || has_skip(s.attrs) || is_transparent(&s)) continue;
+        mut StringBuilder expected = builder.create(ctx.allocator);
+        _ = expected.append(s.c_name);
+        _ = expected.append("_");
+        _ = expected.append(f.name);
+        if (f.c_name == expected.view()) return si as i64;
+    }
+    return -1;
+}
+
+string py_param_annot(ModuleIR* m, TypeIR* t) {
+    if (t.kind == TypeKind.Prim) return prim_py_annot(t.name);
+    if (t.kind == TypeKind.String) return "str";
+    if (t.kind == TypeKind.Slice) {
+        TypeIR* e = m.type_at(t.elem);
+        if (e.name == "u8" || e.name == "byte") return "bytes | bytearray | memoryview";
+        if (e.name == "f32" || e.name == "f64" || e.name == "float" || e.name == "double") return "Sequence[float]";
+        return "Sequence[int]";
+    }
+    if (is_simple_local_enum(m, t)) {
+        EnumIR* e = &m.enums[t.local as usize];
+        return py_name(e.name, e.attrs);
+    }
+    if (is_transparent_local_struct(m, t)) {
+        StructIR* s = &m.structs[t.local as usize];
+        return py_name(s.name, s.attrs);
+    }
+    if (is_opaque_ptr(m, t)) {
+        StructIR* s = &m.structs[m.type_at(t.elem).local as usize];
+        string pn = py_name(s.name, s.attrs);
+        if (t.nullable) {
+            mut StringBuilder sb = builder.create(ctx.allocator);
+            _ = sb.append(pn);
+            _ = sb.append(" | None");
+            return sb.finish();
+        }
+        return pn;
+    }
+    return "object";
+}
+
+string py_ret_annot(ModuleIR* m, TypeIR* rt) {
+    ReturnWrap w = classify_return_wrap(rt);
+    match (w.kind) {
+        WrapKind.Option => {
+            InnerInfo info = describe_inner(m, w.ok_ty);
+            mut StringBuilder sb = builder.create(ctx.allocator);
+            _ = sb.append(info.py_annot);
+            _ = sb.append(" | None");
+            return sb.finish();
+        },
+        WrapKind.Result => {
+            InnerInfo info = describe_inner(m, w.ok_ty);
+            return info.py_annot;
+        },
+        WrapKind.Status => return "None",
+        WrapKind.Plain => {
+            if (rt.kind == TypeKind.Prim) return prim_py_annot(rt.name);
+            if (rt.kind == TypeKind.String) return "str";
+            if (rt.kind == TypeKind.Slice) return "bytes";
+            if (is_simple_local_enum(m, rt)) {
+                EnumIR* e = &m.enums[rt.local as usize];
+                return py_name(e.name, e.attrs);
+            }
+            if (is_transparent_local_struct(m, rt)) {
+                StructIR* s = &m.structs[rt.local as usize];
+                return py_name(s.name, s.attrs);
+            }
+            if (is_opaque_ptr(m, rt)) {
+                StructIR* s = &m.structs[m.type_at(rt.elem).local as usize];
+                string pn = py_name(s.name, s.attrs);
+                if (rt.nullable) {
+                    mut StringBuilder sb = builder.create(ctx.allocator);
+                    _ = sb.append(pn);
+                    _ = sb.append(" | None");
+                    return sb.finish();
+                }
+                return pn;
+            }
+            return "None";
+        },
+    }
+}
+
+void emit_py_argtypes(ModuleIR* m, FuncIR* f, mut StringBuilder* py) {
+    TypeIR* rt = m.type_at(f.ret);
+    ReturnWrap w = classify_return_wrap(rt);
+    _ = py.append("_lib.vx_py_");
+    _ = py.append(f.c_name);
+    _ = py.append(".argtypes = [");
+    mut usize n = 0;
+    for (p in f.params) {
+        TypeIR* t = m.type_at(p.ty);
+        if (n > 0) _ = py.append(", ");
+        if (t.kind == TypeKind.Prim) {
+            _ = py.append(prim_ctypes(t.name));
+        } else if (t.kind == TypeKind.String) {
+            _ = py.append("ctypes.c_char_p, ctypes.c_size_t");
+        } else if (t.kind == TypeKind.Slice) {
+            TypeIR* e = m.type_at(t.elem);
+            if (e.name == "u8" || e.name == "byte") {
+                _ = py.append("ctypes.c_void_p, ctypes.c_size_t");
+            } else {
+                _ = py.append("ctypes.POINTER(");
+                _ = py.append(prim_ctypes(e.name));
+                _ = py.append("), ctypes.c_size_t");
+            }
+        } else if (is_simple_local_enum(m, t)) {
+            _ = py.append("ctypes.c_int32");
+        } else if (is_transparent_local_struct(m, t)) {
+            StructIR* s = &m.structs[t.local as usize];
+            _ = py.append("_");
+            _ = py.append(py_name(s.name, s.attrs));
+            _ = py.append("C");
+        } else if (is_opaque_ptr(m, t)) {
+            _ = py.append("ctypes.c_void_p");
+        }
+        n += 1;
+    }
+    match (w.kind) {
+        WrapKind.Option => {
+            InnerInfo info = describe_inner(m, w.ok_ty);
+            if (n > 0) _ = py.append(", ");
+            _ = py.append("ctypes.POINTER(");
+            _ = py.append(info.ctypes_type);
+            _ = py.append(")");
+        },
+        WrapKind.Result => {
+            InnerInfo info = describe_inner(m, w.ok_ty);
+            if (n > 0) _ = py.append(", ");
+            _ = py.append("ctypes.POINTER(");
+            _ = py.append(info.ctypes_type);
+            _ = py.append("), ctypes.POINTER(_VxBuf)");
+        },
+        WrapKind.Status => {
+            if (n > 0) _ = py.append(", ");
+            _ = py.append("ctypes.POINTER(_VxBuf)");
+        },
+        WrapKind.Plain => {},
+    }
+    _ = py.append("]\n");
+
+    _ = py.append("_lib.vx_py_");
+    _ = py.append(f.c_name);
+    _ = py.append(".restype = ");
+    match (w.kind) {
+        WrapKind.Option => { _ = py.append("ctypes.c_bool"); },
+        WrapKind.Result => { _ = py.append("ctypes.c_bool"); },
+        WrapKind.Status => { _ = py.append("ctypes.c_bool"); },
+        WrapKind.Plain => {
+            if (rt.kind == TypeKind.Prim) _ = py.append(prim_ctypes(rt.name));
+            else if (rt.kind == TypeKind.String || rt.kind == TypeKind.Slice) _ = py.append("_VxBuf");
+            else if (is_simple_local_enum(m, rt)) _ = py.append("ctypes.c_int32");
+            else if (is_transparent_local_struct(m, rt)) {
+                StructIR* s = &m.structs[rt.local as usize];
+                _ = py.append("_");
+                _ = py.append(py_name(s.name, s.attrs));
+                _ = py.append("C");
+            } else if (is_opaque_ptr(m, rt)) _ = py.append("ctypes.c_void_p");
+            else _ = py.append("None");
+        },
+    }
+    _ = py.append("\n");
+}
+
+void emit_py_func_body(
+    ModuleIR* m,
+    FuncIR* f,
+    string indent,
+    bool is_method_on_handle,
+    mut StringBuilder* py
+) {
+    TypeIR* rt = m.type_at(f.ret);
+    ReturnWrap w = classify_return_wrap(rt);
+
+    if (is_method_on_handle) {
+        _ = py.append(indent);
+        _ = py.append("if not self._ptr:\n");
+        _ = py.append(indent);
+        _ = py.append("    raise VexError(\"handle has been closed\")\n");
+    }
+
+    // Prepare marshaled arguments.
+    mut StringBuilder args = builder.create(ctx.allocator);
+    for (i, p in f.params) {
+        TypeIR* t = m.type_at(p.ty);
+        if (i > 0) _ = args.append(", ");
+        if (i == 0 && is_method_on_handle) {
+            _ = args.append("self._ptr");
+            continue;
+        }
+        if (t.kind == TypeKind.Prim) {
+            _ = args.append(p.name);
+        } else if (t.kind == TypeKind.String) {
+            _ = py.append(indent);
+            _ = py.append("_b_");
+            _ = py.append(p.name);
+            _ = py.append(" = ");
+            _ = py.append(p.name);
+            _ = py.append(".encode(\"utf-8\")\n");
+            _ = args.append("_b_");
+            _ = args.append(p.name);
+            _ = args.append(", len(_b_");
+            _ = args.append(p.name);
+            _ = args.append(")");
+        } else if (t.kind == TypeKind.Slice) {
+            TypeIR* e = m.type_at(t.elem);
+            if (e.name == "u8" || e.name == "byte") {
+                _ = py.append(indent);
+                _ = py.append("_b_");
+                _ = py.append(p.name);
+                _ = py.append(" = bytes(");
+                _ = py.append(p.name);
+                _ = py.append(")\n");
+                _ = args.append("ctypes.cast(ctypes.c_char_p(_b_");
+                _ = args.append(p.name);
+                _ = args.append("), ctypes.c_void_p), len(_b_");
+                _ = args.append(p.name);
+                _ = args.append(")");
+            } else {
+                _ = py.append(indent);
+                _ = py.append("_a_");
+                _ = py.append(p.name);
+                _ = py.append(" = (");
+                _ = py.append(prim_ctypes(e.name));
+                _ = py.append(" * len(");
+                _ = py.append(p.name);
+                _ = py.append("))(*");
+                _ = py.append(p.name);
+                _ = py.append(")\n");
+                _ = args.append("_a_");
+                _ = args.append(p.name);
+                _ = args.append(", len(_a_");
+                _ = args.append(p.name);
+                _ = args.append(")");
+            }
+        } else if (is_simple_local_enum(m, t)) {
+            _ = args.append("int(");
+            _ = args.append(p.name);
+            _ = args.append(")");
+        } else if (is_transparent_local_struct(m, t)) {
+            _ = args.append(p.name);
+            _ = args.append("._to_c()");
+        } else if (is_opaque_ptr(m, t)) {
+            if (t.nullable) {
+                _ = args.append("(None if ");
+                _ = args.append(p.name);
+                _ = args.append(" is None else ");
+                _ = args.append(p.name);
+                _ = args.append("._ptr)");
+            } else {
+                _ = args.append(p.name);
+                _ = args.append("._ptr");
+            }
+        }
+    }
+
+    match (w.kind) {
+        WrapKind.Option => {
+            InnerInfo info = describe_inner(m, w.ok_ty);
+            _ = py.append(indent);
+            _ = py.append("_out = ");
+            _ = py.append(info.ctypes_type);
+            _ = py.append("()\n");
+            _ = py.append(indent);
+            _ = py.append("if not _lib.vx_py_");
+            _ = py.append(f.c_name);
+            _ = py.append("(");
+            if (args.len() > 0) {
+                _ = py.append(args.view());
+                _ = py.append(", ");
+            }
+            _ = py.append("ctypes.byref(_out)):\n");
+            _ = py.append(indent);
+            _ = py.append("    return None\n");
+            _ = py.append(indent);
+            _ = py.append("return ");
+            emit_py_inner_unpack(&info, "_out", py);
+            _ = py.append("\n");
+        },
+        WrapKind.Result => {
+            InnerInfo info = describe_inner(m, w.ok_ty);
+            _ = py.append(indent);
+            _ = py.append("_out = ");
+            _ = py.append(info.ctypes_type);
+            _ = py.append("()\n");
+            _ = py.append(indent);
+            _ = py.append("_err = _VxBuf()\n");
+            _ = py.append(indent);
+            _ = py.append("if not _lib.vx_py_");
+            _ = py.append(f.c_name);
+            _ = py.append("(");
+            if (args.len() > 0) {
+                _ = py.append(args.view());
+                _ = py.append(", ");
+            }
+            _ = py.append("ctypes.byref(_out), ctypes.byref(_err)):\n");
+            _ = py.append(indent);
+            _ = py.append("    raise VexError(_consume_str(_err))\n");
+            _ = py.append(indent);
+            _ = py.append("return ");
+            emit_py_inner_unpack(&info, "_out", py);
+            _ = py.append("\n");
+        },
+        WrapKind.Status => {
+            _ = py.append(indent);
+            _ = py.append("_err = _VxBuf()\n");
+            _ = py.append(indent);
+            _ = py.append("if not _lib.vx_py_");
+            _ = py.append(f.c_name);
+            _ = py.append("(");
+            if (args.len() > 0) {
+                _ = py.append(args.view());
+                _ = py.append(", ");
+            }
+            _ = py.append("ctypes.byref(_err)):\n");
+            _ = py.append(indent);
+            _ = py.append("    raise VexError(_consume_str(_err))\n");
+        },
+        WrapKind.Plain => {
+            _ = py.append(indent);
+            if (rt.kind == TypeKind.Prim && rt.name == "void") {
+                _ = py.append("_lib.vx_py_");
+                _ = py.append(f.c_name);
+                _ = py.append("(");
+                _ = py.append(args.view());
+                _ = py.append(")\n");
+            } else if (rt.kind == TypeKind.String) {
+                _ = py.append("return _consume_str(_lib.vx_py_");
+                _ = py.append(f.c_name);
+                _ = py.append("(");
+                _ = py.append(args.view());
+                _ = py.append("))\n");
+            } else if (rt.kind == TypeKind.Slice) {
+                _ = py.append("return _consume_bytes(_lib.vx_py_");
+                _ = py.append(f.c_name);
+                _ = py.append("(");
+                _ = py.append(args.view());
+                _ = py.append("))\n");
+            } else if (is_simple_local_enum(m, rt)) {
+                EnumIR* e = &m.enums[rt.local as usize];
+                _ = py.append("return ");
+                _ = py.append(py_name(e.name, e.attrs));
+                _ = py.append("(_lib.vx_py_");
+                _ = py.append(f.c_name);
+                _ = py.append("(");
+                _ = py.append(args.view());
+                _ = py.append("))\n");
+            } else if (is_transparent_local_struct(m, rt)) {
+                StructIR* s = &m.structs[rt.local as usize];
+                _ = py.append("return ");
+                _ = py.append(py_name(s.name, s.attrs));
+                _ = py.append("._from_c(_lib.vx_py_");
+                _ = py.append(f.c_name);
+                _ = py.append("(");
+                _ = py.append(args.view());
+                _ = py.append("))\n");
+            } else if (is_opaque_ptr(m, rt)) {
+                StructIR* s = &m.structs[m.type_at(rt.elem).local as usize];
+                _ = py.append("_ptr = _lib.vx_py_");
+                _ = py.append(f.c_name);
+                _ = py.append("(");
+                _ = py.append(args.view());
+                _ = py.append(")\n");
+                if (rt.nullable) {
+                    _ = py.append(indent);
+                    _ = py.append("if not _ptr:\n");
+                    _ = py.append(indent);
+                    _ = py.append("    return None\n");
+                }
+                _ = py.append(indent);
+                _ = py.append("return ");
+                _ = py.append(py_name(s.name, s.attrs));
+                _ = py.append("(_ptr)\n");
+            } else {
+                _ = py.append("return _lib.vx_py_");
+                _ = py.append(f.c_name);
+                _ = py.append("(");
+                _ = py.append(args.view());
+                _ = py.append(")\n");
+            }
+        },
+    }
+}
+
+void emit_py_inner_unpack(InnerInfo* info, string var_name, mut StringBuilder* py) {
+    match (info.kind) {
+        InnerKind.String => {
+            _ = py.append("_consume_str(");
+            _ = py.append(var_name);
+            _ = py.append(")");
+        },
+        InnerKind.Bytes => {
+            _ = py.append("_consume_bytes(");
+            _ = py.append(var_name);
+            _ = py.append(")");
+        },
+        InnerKind.Struct => {
+            _ = py.append(info.py_struct_name);
+            _ = py.append("._from_c(");
+            _ = py.append(var_name);
+            _ = py.append(")");
+        },
+        InnerKind.Enum => {
+            _ = py.append(info.py_struct_name);
+            _ = py.append("(");
+            _ = py.append(var_name);
+            _ = py.append(".value)");
+        },
+        InnerKind.OpaquePtr => {
+            _ = py.append(info.py_struct_name);
+            _ = py.append("(");
+            _ = py.append(var_name);
+            _ = py.append(".value)");
+        },
+        InnerKind.Prim => {
+            _ = py.append(var_name);
+            _ = py.append(".value");
+        },
+    }
+}
+
+void emit(mut PyKind* self, ModuleIR* m, mut EmitCtx* ec) {
+    // 1. Emit C shim snippet.
+    mut StringBuilder c = builder.create(ctx.allocator);
+    emit_c_shim_header(&mut c);
+    for (f in m.funcs) {
+        if (!f.is_pub || f.name == "main" || has_skip(f.attrs)) continue;
+        emit_c_shim_func(m, &f, &mut c);
+    }
+    ec.add_c(c.view());
+
+    // 2. Emit Python SDK file `<c_prefix>.py`.
+    mut StringBuilder py = builder.create(ctx.allocator);
+    _ = py.append("# Generated by vex from `py module ");
+    _ = py.append(m.path);
+    _ = py.append("`. Do not edit.\n");
+    _ = py.append("from __future__ import annotations\n\n");
+    _ = py.append("import ctypes\n");
+    _ = py.append("import os\n");
+    _ = py.append("import sys\n");
+    _ = py.append("from dataclasses import dataclass\n");
+    _ = py.append("from enum import IntEnum\n");
+    _ = py.append("from pathlib import Path\n");
+    _ = py.append("from typing import Sequence\n\n\n");
+
+    _ = py.append("class VexError(Exception):\n");
+    _ = py.append("    \"\"\"Raised when a Vex function returns an error or a closed handle is used.\"\"\"\n\n\n");
+
+    _ = py.append("class _VxBuf(ctypes.Structure):\n");
+    _ = py.append("    _fields_ = [(\"ptr\", ctypes.c_void_p), (\"len\", ctypes.c_size_t)]\n\n\n");
+
+    _ = py.append("def _load_lib() -> ctypes.CDLL:\n");
+    _ = py.append("    env_path = os.environ.get(\"VEX_PY_LIB_PATH\")\n");
+    _ = py.append("    if env_path:\n");
+    _ = py.append("        return ctypes.CDLL(env_path)\n");
+    _ = py.append("    here = Path(__file__).resolve().parent\n");
+    _ = py.append("    ext = \".dll\" if sys.platform == \"win32\" else (\".dylib\" if sys.platform == \"darwin\" else \".so\")\n");
+    _ = py.append("    prefix = \"\" if sys.platform == \"win32\" else \"lib\"\n");
+    _ = py.append("    direct = here / f\"{prefix}");
+    _ = py.append(m.c_prefix);
+    _ = py.append("{ext}\"\n");
+    _ = py.append("    if direct.exists():\n");
+    _ = py.append("        return ctypes.CDLL(str(direct))\n");
+    _ = py.append("    candidates = sorted(here.glob(f\"*{ext}\"))\n");
+    _ = py.append("    if len(candidates) == 1:\n");
+    _ = py.append("        return ctypes.CDLL(str(candidates[0]))\n");
+    _ = py.append("    if sys.platform != \"win32\":\n");
+    _ = py.append("        try:\n");
+    _ = py.append("            host = ctypes.CDLL(None)\n");
+    _ = py.append("            if hasattr(host, \"vx_py_free\"):\n");
+    _ = py.append("                return host\n");
+    _ = py.append("        except OSError:\n");
+    _ = py.append("            pass\n");
+    _ = py.append("    raise OSError(f\"could not locate shared library for module `");
+    _ = py.append(m.path);
+    _ = py.append("` in {here}\")\n\n\n");
+
+    _ = py.append("_lib = _load_lib()\n");
+    _ = py.append("_lib.vx_py_free.argtypes = [ctypes.c_void_p]\n");
+    _ = py.append("_lib.vx_py_free.restype = None\n\n\n");
+
+    _ = py.append("def _consume_bytes(buf: _VxBuf) -> bytes:\n");
+    _ = py.append("    if not buf.ptr or buf.len == 0:\n");
+    _ = py.append("        if buf.ptr:\n");
+    _ = py.append("            _lib.vx_py_free(buf.ptr)\n");
+    _ = py.append("        return b\"\"\n");
+    _ = py.append("    try:\n");
+    _ = py.append("        return ctypes.string_at(buf.ptr, buf.len)\n");
+    _ = py.append("    finally:\n");
+    _ = py.append("        _lib.vx_py_free(buf.ptr)\n\n\n");
+
+    _ = py.append("def _consume_str(buf: _VxBuf) -> str:\n");
+    _ = py.append("    return _consume_bytes(buf).decode(\"utf-8\")\n\n");
+
+    // Simple enums -> IntEnum.
+    for (e in m.enums) {
+        if (!e.is_pub || e.is_tagged || has_skip(e.attrs)) continue;
+        string ename = py_name(e.name, e.attrs);
+        _ = py.append("\nclass ");
+        _ = py.append(ename);
+        _ = py.append("(IntEnum):\n");
+        append_py_docstring(&mut py, py_doc(e.doc, e.attrs), "    ");
+        for (v in e.variants) {
+            _ = py.append("    ");
+            _ = py.append(v.name);
+            _ = py.append(" = ");
+            append_i64(&mut py, v.discr);
+            _ = py.append("\n");
+        }
+        if (e.variants.len == 0) _ = py.append("    pass\n");
+    }
+
+    // Transparent structs -> ctypes.Structure + @dataclass.
+    for (s in m.structs) {
+        if (!is_transparent(&s)) continue;
+        string sname = py_name(s.name, s.attrs);
+        _ = py.append("\nclass _");
+        _ = py.append(sname);
+        _ = py.append("C(ctypes.Structure):\n");
+        _ = py.append("    _fields_ = [\n");
+        if (s.fields.len == 0) {
+            _ = py.append("        (\"vx_empty\", ctypes.c_char),\n");
+        } else {
+            for (fl in s.fields) {
+                TypeIR* ft = m.type_at(fl.ty);
+                _ = py.append("        (");
+                append_py_str_lit(&mut py, fl.name);
+                _ = py.append(", ");
+                if (ft.kind == TypeKind.Prim) _ = py.append(prim_ctypes(ft.name));
+                else if (is_simple_local_enum(m, ft)) _ = py.append("ctypes.c_int32");
+                else if (is_transparent_local_struct(m, ft)) {
+                    StructIR* ns = &m.structs[ft.local as usize];
+                    _ = py.append("_");
+                    _ = py.append(py_name(ns.name, ns.attrs));
+                    _ = py.append("C");
+                }
+                _ = py.append("),\n");
+            }
+        }
+        _ = py.append("    ]\n\n");
+
+        _ = py.append("@dataclass\nclass ");
+        _ = py.append(sname);
+        _ = py.append(":\n");
+        append_py_docstring(&mut py, py_doc(s.doc, s.attrs), "    ");
+        if (s.fields.len == 0) {
+            _ = py.append("    pass\n");
+        } else {
+            for (fl in s.fields) {
+                TypeIR* ft = m.type_at(fl.ty);
+                _ = py.append("    ");
+                _ = py.append(fl.name);
+                _ = py.append(": ");
+                _ = py.append(py_param_annot(m, ft));
+                _ = py.append("\n");
+            }
+        }
+        _ = py.append("\n    def _to_c(self) -> _");
+        _ = py.append(sname);
+        _ = py.append("C:\n");
+        _ = py.append("        return _");
+        _ = py.append(sname);
+        _ = py.append("C(");
+        for (i, fl in s.fields) {
+            TypeIR* ft = m.type_at(fl.ty);
+            if (i > 0) _ = py.append(", ");
+            _ = py.append(fl.name);
+            _ = py.append("=");
+            if (is_simple_local_enum(m, ft)) {
+                _ = py.append("int(self.");
+                _ = py.append(fl.name);
+                _ = py.append(")");
+            } else if (is_transparent_local_struct(m, ft)) {
+                _ = py.append("self.");
+                _ = py.append(fl.name);
+                _ = py.append("._to_c()");
+            } else {
+                _ = py.append("self.");
+                _ = py.append(fl.name);
+            }
+        }
+        _ = py.append(")\n\n    @classmethod\n    def _from_c(cls, raw: _");
+        _ = py.append(sname);
+        _ = py.append("C) -> ");
+        _ = py.append(sname);
+        _ = py.append(":\n        return cls(");
+        for (i, fl in s.fields) {
+            TypeIR* ft = m.type_at(fl.ty);
+            if (i > 0) _ = py.append(", ");
+            _ = py.append(fl.name);
+            _ = py.append("=");
+            if (is_simple_local_enum(m, ft)) {
+                EnumIR* ne = &m.enums[ft.local as usize];
+                _ = py.append(py_name(ne.name, ne.attrs));
+                _ = py.append("(raw.");
+                _ = py.append(fl.name);
+                _ = py.append(")");
+            } else if (is_transparent_local_struct(m, ft)) {
+                StructIR* ns = &m.structs[ft.local as usize];
+                _ = py.append(py_name(ns.name, ns.attrs));
+                _ = py.append("._from_c(raw.");
+                _ = py.append(fl.name);
+                _ = py.append(")");
+            } else {
+                _ = py.append("raw.");
+                _ = py.append(fl.name);
+            }
+        }
+        _ = py.append(")\n");
+    }
+
+    // Bind ctypes argtypes/restype for all exported functions.
+    _ = py.append("\n");
+    for (f in m.funcs) {
+        if (!f.is_pub || f.name == "main" || has_skip(f.attrs)) continue;
+        emit_py_argtypes(m, &f, &mut py);
+    }
+
+    // Opaque structs -> Python handle classes with constructors, methods, close(), context manager, __del__.
+    for (si, s in m.structs) {
+        if (!s.is_pub || has_skip(s.attrs) || is_transparent(&s)) continue;
+        string sname = py_name(s.name, s.attrs);
+        _ = py.append("\nclass ");
+        _ = py.append(sname);
+        _ = py.append(":\n");
+        append_py_docstring(&mut py, py_doc(s.doc, s.attrs), "    ");
+        _ = py.append("    def __init__(self, _ptr: int) -> None:\n");
+        _ = py.append("        self._ptr: int = _ptr\n\n");
+
+        // Find optional `destroy` method.
+        mut string destroy_c = "";
+        for (f in m.funcs) {
+            if (!f.is_pub || has_skip(f.attrs)) continue;
+            if (method_opaque_owner(m, &f) == si as i64 && f.name == "destroy" && f.params.len == 1) {
+                destroy_c = f.c_name;
+            }
+        }
+
+        // Associated constructors: `Type.name(...)`.
+        for (f in m.funcs) {
+            if (!f.is_pub || has_skip(f.attrs)) continue;
+            if (assoc_opaque_owner(m, &f) != si as i64) continue;
+            string mname = py_name(f.name, f.attrs);
+            _ = py.append("    @classmethod\n    def ");
+            _ = py.append(mname);
+            _ = py.append("(cls");
+            for (p in f.params) {
+                _ = py.append(", ");
+                _ = py.append(p.name);
+                _ = py.append(": ");
+                _ = py.append(py_param_annot(m, m.type_at(p.ty)));
+            }
+            _ = py.append(") -> ");
+            _ = py.append(py_ret_annot(m, m.type_at(f.ret)));
+            _ = py.append(":\n");
+            append_py_docstring(&mut py, py_doc(f.doc, f.attrs), "        ");
+            emit_py_func_body(m, &f, "        ", false, &mut py);
+            _ = py.append("\n");
+        }
+
+        // Instance methods: `fn(Type* self, ...)`.
+        for (f in m.funcs) {
+            if (!f.is_pub || has_skip(f.attrs)) continue;
+            if (method_opaque_owner(m, &f) != si as i64) continue;
+            if (f.name == "destroy" && f.params.len == 1) continue;
+            string mname = py_name(f.name, f.attrs);
+            _ = py.append("    def ");
+            _ = py.append(mname);
+            _ = py.append("(self");
+            for (i, p in f.params) {
+                if (i == 0) continue;
+                _ = py.append(", ");
+                _ = py.append(p.name);
+                _ = py.append(": ");
+                _ = py.append(py_param_annot(m, m.type_at(p.ty)));
+            }
+            _ = py.append(") -> ");
+            _ = py.append(py_ret_annot(m, m.type_at(f.ret)));
+            _ = py.append(":\n");
+            append_py_docstring(&mut py, py_doc(f.doc, f.attrs), "        ");
+            emit_py_func_body(m, &f, "        ", true, &mut py);
+            _ = py.append("\n");
+        }
+
+        if (destroy_c.len > 0) {
+            _ = py.append("    def close(self) -> None:\n");
+            _ = py.append("        if self._ptr:\n");
+            _ = py.append("            ptr = self._ptr\n");
+            _ = py.append("            self._ptr = 0\n");
+            _ = py.append("            _lib.vx_py_");
+            _ = py.append(destroy_c);
+            _ = py.append("(ptr)\n\n");
+            _ = py.append("    def __enter__(self) -> ");
+            _ = py.append(sname);
+            _ = py.append(":\n        return self\n\n");
+            _ = py.append("    def __exit__(self, exc_type: object, exc: object, tb: object) -> None:\n");
+            _ = py.append("        self.close()\n\n");
+            _ = py.append("    def __del__(self) -> None:\n");
+            _ = py.append("        self.close()\n");
+        }
+    }
+
+    // Free functions.
+    for (f in m.funcs) {
+        if (!f.is_pub || f.name == "main" || has_skip(f.attrs)) continue;
+        if (method_opaque_owner(m, &f) >= 0) continue;
+        if (assoc_opaque_owner(m, &f) >= 0) continue;
+        string fname = py_name(f.name, f.attrs);
+        _ = py.append("\ndef ");
+        _ = py.append(fname);
+        _ = py.append("(");
+        for (i, p in f.params) {
+            if (i > 0) _ = py.append(", ");
+            _ = py.append(p.name);
+            _ = py.append(": ");
+            _ = py.append(py_param_annot(m, m.type_at(p.ty)));
+        }
+        _ = py.append(") -> ");
+        _ = py.append(py_ret_annot(m, m.type_at(f.ret)));
+        _ = py.append(":\n");
+        append_py_docstring(&mut py, py_doc(f.doc, f.attrs), "    ");
+        emit_py_func_body(m, &f, "    ", false, &mut py);
+    }
+
+    mut StringBuilder file = builder.create(ctx.allocator);
+    _ = file.append(m.c_prefix);
+    _ = file.append(".py");
+    ec.add_file(file.view(), py.view());
+}
+
+int main() {
+    mut PyKind k = PyKind {};
+    return em.run(&mut k);
+}

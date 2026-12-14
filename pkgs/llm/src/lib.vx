@@ -1,0 +1,262 @@
+/// Generic LLM / AI interface package (`vex_packages = ["llm"]` / `--pkg llm`).
+///
+/// Abstracts different ways to call Large Language Models behind one `Provider` interface:
+/// - `llm.openai`: OpenAI-compatible HTTP(S) Chat Completions API (OpenAI, Ollama, llama.cpp
+///   server, vLLM, LM Studio, OpenRouter, Groq, etc.) with SSE streaming, tool calling, and
+///   JSON Schema structured outputs.
+/// - `llm.cli`: CLI agent subprocess runner (`claude -p`, `agy -p`, or any custom command) so
+///   applications can reuse existing CLI authentication within terms of service.
+/// - `llm.schema`: Draft 2020-12 JSON Schema generator from Vex structs via `@schema(T)` for
+///   structured outputs (`complete_structured<T>`) and tool definitions (`schema.tool_def<T>`).
+/// - Future local embedded runtimes (e.g. `llama.cpp`) can implement `llm.Provider` directly
+///   without changing caller code.
+///
+/// **Memory.** Every call takes a `mut Allocator` (pass an `ArenaAllocator` and destroy/reset it
+/// to free the entire `Response` at once).
+///
+/// ```vex
+/// import llm;
+/// import llm.Message;
+///
+/// Message m = Message.user("Hello!");
+/// assert_eq(llm.role_name(m.role), "user");
+/// assert_eq(m.content, "Hello!");
+/// ```
+module llm;
+
+pub import llm.cli;
+pub import llm.openai;
+pub import llm.schema;
+
+import std.core.*;
+import std.http.client as http_client;
+import std.io;
+import std.json;
+import std.mem.Allocator;
+import std.string;
+
+/// Role of a message in a conversation.
+pub enum Role {
+    System,
+    User,
+    Assistant,
+    Tool
+}
+
+/// Wire string name for a `Role` (`"system"`, `"user"`, `"assistant"`, `"tool"`).
+pub string role_name(Role r) {
+    match (r) {
+        Role.System => return "system",
+        Role.User => return "user",
+        Role.Assistant => return "assistant",
+        Role.Tool => return "tool",
+    }
+}
+
+/// Definition of a callable tool / function exposed to the model.
+pub struct ToolDef {
+    pub string name;
+    pub string description;
+    /// JSON Schema object describing the tool's parameters (e.g. from `llm.schema.json_schema<Args>`).
+    pub string parameters_json;
+}
+
+/// A tool / function call requested by the model.
+pub struct ToolCall {
+    pub string id;
+    pub string name;
+    /// Raw JSON object string of the arguments.
+    pub string arguments_json;
+}
+
+/// One message in a chat conversation.
+pub struct Message {
+    pub Role role;
+    pub string content;
+    /// Set on `Role.Tool` messages to match the originating `ToolCall.id`.
+    pub string tool_call_id;
+    /// Tool calls emitted on `Role.Assistant` messages.
+    pub ToolCall[] tool_calls;
+}
+
+/// Creates a `Role.System` message.
+pub Message Message.system(string content) {
+    return Message { role: Role.System, content: content };
+}
+
+/// Creates a `Role.User` message.
+pub Message Message.user(string content) {
+    return Message { role: Role.User, content: content };
+}
+
+/// Creates a `Role.Assistant` message.
+pub Message Message.assistant(string content) {
+    return Message { role: Role.Assistant, content: content };
+}
+
+/// Creates a `Role.Tool` result message replying to `tool_call_id`.
+pub Message Message.tool_result(string tool_call_id, string content) {
+    return Message { role: Role.Tool, content: content, tool_call_id: tool_call_id };
+}
+
+/// Desired output format of a completion request.
+pub enum ResponseFormat {
+    /// Free-form text (default).
+    Text,
+    /// Any valid JSON object (`{"type": "json_object"}`).
+    JsonObject,
+    /// JSON conforming to a specific JSON Schema (`{"type": "json_schema", ...}`).
+    JsonSchema {
+        string name,
+        string schema_json,
+        bool strict
+    }
+}
+
+/// Parameters for a completion or streaming request. Zero fields use provider defaults.
+pub struct Request {
+    /// Model identifier (empty = provider's default model).
+    pub string model;
+    /// Optional system prompt prepended ahead of `messages`.
+    pub string system;
+    /// Conversation history.
+    pub Message[] messages;
+    /// Optional callable tools.
+    pub ToolDef[] tools;
+    /// Desired response format (`ResponseFormat.Text` by default).
+    pub ResponseFormat response_format;
+    pub Option<f64> temperature;
+    pub Option<u32> max_tokens;
+    pub string[] stop;
+}
+
+/// Token usage reported by the provider (zeros when not reported).
+pub struct Usage {
+    pub u64 input_tokens;
+    pub u64 output_tokens;
+    pub u64 total_tokens;
+}
+
+/// Why generation stopped.
+pub enum FinishReason {
+    Stop,
+    Length,
+    ToolCalls,
+    ContentFilter,
+    Other
+}
+
+/// Completed response from a provider. Strings and slices are owned by the caller's allocator.
+pub struct Response {
+    pub string text;
+    pub ToolCall[] tool_calls;
+    pub Usage usage;
+    pub FinishReason finish_reason;
+    pub string model;
+    pub string raw_json;
+}
+
+/// Incremental event delivered to a `StreamSink`.
+pub enum StreamEvent {
+    TextDelta { string text },
+    ToolCallDelta {
+        usize index,
+        string id,
+        string name,
+        string arguments_delta
+    },
+    Done {
+        FinishReason finish_reason,
+        Usage usage
+    }
+}
+
+/// Receiver for streaming LLM events. Return `false` from `on_event` to cancel the stream early.
+pub interface StreamSink {
+    bool on_event(mut self, StreamEvent* ev);
+}
+
+/// Errors returned by LLM providers and helpers.
+pub enum LlmError {
+    Http { http_client.ClientError error },
+    Api { u16 status, string code, string message },
+    Process { i32 code, string stderr },
+    Io { io.IoError error },
+    Json { json.Error error },
+    Schema { string message },
+    Cancelled,
+    Unsupported,
+    InvalidConfig,
+    OutOfMemory
+}
+
+/// Short variant name for an `LlmError`.
+pub string error_name(LlmError e) {
+    match (e) {
+        LlmError.Http => return "Http",
+        LlmError.Api => return "Api",
+        LlmError.Process => return "Process",
+        LlmError.Io => return "Io",
+        LlmError.Json => return "Json",
+        LlmError.Schema => return "Schema",
+        LlmError.Cancelled => return "Cancelled",
+        LlmError.Unsupported => return "Unsupported",
+        LlmError.InvalidConfig => return "InvalidConfig",
+        LlmError.OutOfMemory => return "OutOfMemory",
+    }
+}
+
+/// Common interface implemented by every LLM backend (OpenAI-compatible HTTP, CLI agents,
+/// and future embedded local runtimes such as `llama.cpp`).
+pub interface Provider {
+    Result<Response, LlmError> complete(mut self, Request* req, mut Allocator alloc);
+    Result<Response, LlmError> stream(mut self, Request* req, mut StreamSink sink, mut Allocator alloc);
+}
+
+// ----- High-level helpers -----
+
+/// Single-turn prompt convenience helper.
+pub Result<string, LlmError> prompt(mut Provider p, string model, string text, mut Allocator alloc) {
+    Message[1] msgs = [Message.user(text)];
+    Request req = Request { model: model, messages: msgs };
+    Response resp = try p.complete(&req, alloc);
+    return ok(resp.text);
+}
+
+/// Extracts a JSON payload from `text`, stripping optional Markdown ```json ... ``` fences.
+pub string extract_json_text(string text) {
+    string s = string.trim(text);
+    if (string.starts_with(s, "```")) {
+        Option<usize> nl = string.find_byte(s, '\n');
+        if (nl.is_some()) {
+            string after = string.slice(s, nl.unwrap() + 1, s.len);
+            Option<usize> close = string.rfind(after, "```");
+            if (close.is_some()) {
+                return string.trim(string.slice(after, 0, close.unwrap()));
+            }
+        }
+    }
+    return s;
+}
+
+/// Calls `p.complete` with a JSON Schema derived from `@schema(T)` and decodes the response
+/// directly into `out`.
+pub Result<Response, LlmError> complete_structured<T>(
+    mut Provider p,
+    Request* req,
+    mut T* out,
+    mut Allocator alloc
+) {
+    string schema_json = try schema.json_schema<T>(alloc);
+    mut Request sreq = *req;
+    sreq.response_format = ResponseFormat.JsonSchema {
+        name: "response",
+        schema_json: schema_json,
+        strict: true,
+    };
+    Response resp = try p.complete(&sreq, alloc);
+    string raw = extract_json_text(resp.text);
+    json.Value doc = json.parse(alloc, raw) catch (e) return err(LlmError.Json { error: e });
+    json.decode(&doc, out, alloc) catch (e) return err(LlmError.Json { error: e });
+    return ok(resp);
+}

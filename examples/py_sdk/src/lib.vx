@@ -1,0 +1,86 @@
+/// Example Python SDK written in Vex (`py module py_sdk;`).
+///
+/// Build with `vmm build`: Vex compiles `libpy_sdk.so` (or `.dylib` / `.dll`) and emits
+/// `py_sdk.py` next to it in `target/debug/` (or `target/release/`).
+py module py_sdk;
+
+import std.core.*;
+import std.math;
+import std.mem;
+import std.string.builder;
+import std.string.builder.StringBuilder;
+
+/// Distance metric used by `distance`.
+pub enum Metric {
+    Euclidean = 0,
+    Manhattan = 1,
+}
+
+/// A 2D point exported as a Python `@dataclass`.
+@py.doc("A 2D Cartesian point.")
+pub struct Point {
+    pub f64 x;
+    pub f64 y;
+}
+
+/// Computes the distance between two points under the selected `Metric`.
+pub f64 distance(Point a, Point b, Metric m) {
+    f64 dx = a.x - b.x;
+    f64 dy = a.y - b.y;
+    match (m) {
+        Metric.Euclidean => return math.sqrt_f64(dx * dx + dy * dy),
+        Metric.Manhattan => return math.abs_f64(dx) + math.abs_f64(dy),
+    }
+}
+
+/// Sums a slice of 64-bit floats passed from Python.
+pub f64 sum_f64(f64[] xs) {
+    mut f64 total = 0.0;
+    for (x in xs) total += x;
+    return total;
+}
+
+/// Returns a greeting or an error if `name` is empty.
+pub Result<string, string> greet(string name) {
+    if (name.len == 0) return err("name must not be empty");
+    mut StringBuilder sb = builder.create(ctx.allocator);
+    _ = sb.append("Hello from Vex, ");
+    _ = sb.append(name);
+    _ = sb.append("!");
+    string out = sb.finish();
+    return ok(out);
+}
+
+/// Integer division returning `none` when `b == 0`.
+pub Option<i64> checked_div(i64 a, i64 b) {
+    if (b == 0) return none();
+    return some(a / b);
+}
+
+/// Stateful accumulator exposed as an opaque Python handle class with context-manager support.
+pub struct Counter {
+    i64 value;
+}
+
+/// Allocates a new `Counter` initialized to `initial`.
+pub mut Counter* Counter.create(i64 initial) {
+    mut Counter* c = mem.create<Counter>(ctx.allocator).expect("oom");
+    c.value = initial;
+    return c;
+}
+
+/// Adds `delta` and returns the updated value.
+pub i64 add(mut Counter* self, i64 delta) {
+    self.value += delta;
+    return self.value;
+}
+
+/// Returns the current value.
+pub i64 get(Counter* self) {
+    return self.value;
+}
+
+/// Frees the `Counter`. Exposed as `Counter.close()` and `__exit__` / `__del__` in Python.
+pub void destroy(mut Counter* self) {
+    mem.destroy(ctx.allocator, self);
+}

@@ -346,6 +346,21 @@ impl Toolchain {
         }
     }
 
+    pub fn is_macos(&self) -> bool {
+        self.target_arch_os().1 == "macos"
+    }
+
+    /// Shared library file name for `name` on this target (`lib<name>.so`, `lib<name>.dylib`, `<name>.dll`).
+    pub fn shared_lib_name(&self, name: &str) -> String {
+        if self.is_windows() {
+            format!("{name}.dll")
+        } else if self.is_macos() {
+            format!("lib{name}.dylib")
+        } else {
+            format!("lib{name}.so")
+        }
+    }
+
     pub fn is_wasm(&self) -> bool {
         self.target.as_deref().is_some_and(|t| triple_parts(t).0 == "wasm32")
     }
@@ -696,6 +711,9 @@ impl Toolchain {
             g.set_note(format!("{profile}, {cc_label}"));
             let mut cmd = self.command();
             self.base_flags(&mut cmd, job.release, &job.include_dirs, &job.cflags);
+            if !self.is_windows() && !self.is_wasm() {
+                cmd.arg("-fPIC");
+            }
             cmd.arg("-c").arg("-MMD").arg("-MF").arg(dep_file(job.c_file)).arg(job.c_file).arg("-o").arg(&obj);
             job.progress.verbose_cmd(&cmd);
             match run_cc_command(&mut cmd, &job.progress) {
@@ -746,6 +764,122 @@ impl Toolchain {
             Ok(s) if s.success() => Ok(()),
             Ok(_) => Err(format!("could not create the static library `{}`", job.exe.display())),
             Err(e) => Err(format!("could not run the archiver: {e}")),
+        }
+    }
+
+    /// Compiles generated C23 (plus optional C++ shim and link libraries) into a platform shared library
+    /// (`lib<name>.so` on Linux/Unix, `lib<name>.dylib` on macOS, `<name>.dll` on Windows).
+    pub fn compile_shared_lib(&self, job: &CcJob) -> Result<(), String> {
+        let cc_label = self.short_name();
+        let profile = if job.release { "release" } else { "debug" };
+        let c_name = job.c_file.file_name().and_then(|n| n.to_str()).unwrap_or("lib.c");
+        let shared_flag = if self.is_macos() { "-dynamiclib" } else { "-shared" };
+        if let Some(shim) = &job.cpp_shim {
+            let c_obj = job.exe.with_extension("c.o");
+            let cpp_file = job.c_file.with_extension("cpp");
+            let cpp_obj = job.exe.with_extension("cpp.o");
+            {
+                let mut g = job.progress.timed_phase("Compiling", format!("{c_name} ({profile}, {cc_label})"), "cc compile");
+                g.set_note(format!("{profile}, {cc_label}"));
+                let mut cmd = self.command();
+                self.base_flags(&mut cmd, job.release, &job.include_dirs, &job.cflags);
+                if !self.is_windows() {
+                    cmd.arg("-fPIC");
+                }
+                cmd.arg("-c").arg("-MMD").arg("-MF").arg(dep_file(job.c_file)).arg(job.c_file).arg("-o").arg(&c_obj);
+                job.progress.verbose_cmd(&cmd);
+                match run_cc_command(&mut cmd, &job.progress) {
+                    Ok(s) if s.success() => {}
+                    Ok(_) => return Err(format!("C compiler failed to compile the generated C code ({})", job.c_file.display())),
+                    Err(e) => return Err(format!("could not run `{}`: {e}", self.program.display())),
+                }
+            }
+            {
+                let mut g = job.progress.timed_phase("Compiling", format!("C++ shim ({profile}, {cc_label})"), "c++ shim");
+                g.set_note(shim.std.to_string());
+                write_if_changed(&cpp_file, shim.code)?;
+                let mut all_inc = job.include_dirs.clone();
+                for d in shim.include_dirs {
+                    if !all_inc.contains(d) {
+                        all_inc.push(d.clone());
+                    }
+                }
+                let mut cxx_cmd = self.cxx_command()?;
+                self.base_cxx_flags(&mut cxx_cmd, job.release, shim.std, &all_inc, shim.cxxflags);
+                if !self.is_windows() {
+                    cxx_cmd.arg("-fPIC");
+                }
+                cxx_cmd.arg("-c").arg(&cpp_file).arg("-o").arg(&cpp_obj);
+                job.progress.verbose_cmd(&cxx_cmd);
+                match run_cc_command(&mut cxx_cmd, &job.progress) {
+                    Ok(s) if s.success() => {}
+                    Ok(_) => return Err(format!("C++ compiler failed to compile the generated C++ shim ({})", cpp_file.display())),
+                    Err(e) => return Err(format!("could not run C++ compiler: {e}")),
+                }
+            }
+            let lib_name = job.exe.file_name().and_then(|n| n.to_str()).unwrap_or("lib.so");
+            let _g = job.progress.timed_phase("Linking", lib_name, "link");
+            let mut link = self.cxx_command()?;
+            link.arg(shared_flag);
+            if !job.release && self.kind == CcKind::Zig {
+                link.arg("-fno-sanitize=undefined");
+            }
+            if self.needs_pthread_flag() {
+                link.arg("-pthread");
+            }
+            link.arg(&c_obj).arg(&cpp_obj).arg("-o").arg(job.exe);
+            for d in &job.lib_dirs {
+                link.arg("-L").arg(crate::driver::clean_path(d.clone()));
+            }
+            if !job.libs.is_empty()
+                && let Some(rpath) = self.origin_rpath_flag()
+            {
+                link.arg(rpath);
+            }
+            for l in &job.libs {
+                link_arg(&mut link, l);
+            }
+            for l in self.system_libs() {
+                link.arg(format!("-l{l}"));
+            }
+            job.progress.verbose_cmd(&link);
+            let res = match run_cc_command(&mut link, &job.progress) {
+                Ok(s) if s.success() => Ok(()),
+                Ok(_) => Err(format!("C++ linker failed to link shared library `{}`", job.exe.display())),
+                Err(e) => Err(format!("could not run C++ linker: {e}")),
+            };
+            let _ = std::fs::remove_file(&c_obj);
+            let _ = std::fs::remove_file(&cpp_obj);
+            return res;
+        }
+        let mut g = job.progress.timed_phase("Compiling", format!("{c_name} ({profile}, {cc_label})"), "cc compile shared");
+        g.set_note(format!("{profile}, {cc_label}"));
+        let mut cmd = self.command();
+        self.base_flags(&mut cmd, job.release, &job.include_dirs, &job.cflags);
+        if !self.is_windows() {
+            cmd.arg("-fPIC");
+        }
+        cmd.arg(shared_flag);
+        cmd.arg("-MMD").arg("-MF").arg(dep_file(job.c_file)).arg(job.c_file).arg("-o").arg(job.exe);
+        for d in &job.lib_dirs {
+            cmd.arg("-L").arg(crate::driver::clean_path(d.clone()));
+        }
+        if !job.libs.is_empty()
+            && let Some(rpath) = self.origin_rpath_flag()
+        {
+            cmd.arg(rpath);
+        }
+        for l in &job.libs {
+            link_arg(&mut cmd, l);
+        }
+        for l in self.system_libs() {
+            cmd.arg(format!("-l{l}"));
+        }
+        job.progress.verbose_cmd(&cmd);
+        match run_cc_command(&mut cmd, &job.progress) {
+            Ok(s) if s.success() => Ok(()),
+            Ok(_) => Err(format!("C compiler failed to build shared library `{}` ({})", job.exe.display(), job.c_file.display())),
+            Err(e) => Err(format!("could not run `{}`: {e}", self.program.display())),
         }
     }
 

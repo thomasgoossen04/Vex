@@ -1,0 +1,326 @@
+module llm_test;
+
+import llm;
+import llm.FinishReason;
+import llm.LlmError;
+import llm.Message;
+import llm.Request;
+import llm.Response;
+import llm.StreamEvent;
+import llm.StreamSink;
+import llm.ToolDef;
+import llm.cli;
+import llm.openai;
+import llm.schema;
+import std.core.*;
+import std.fmt;
+import std.io;
+import std.mem.arena_allocator.ArenaAllocator;
+import std.mem.heap_allocator.HeapAllocator;
+import std.net;
+import std.pack;
+import std.string;
+import std.string.builder;
+import std.string.builder.StringBuilder;
+import std.thread;
+
+// ----- Schema & structured output types -----
+
+enum Sentiment {
+    Positive,
+    Neutral,
+    Negative
+}
+
+struct Review {
+    @schema.Desc("Overall sentiment") Sentiment sentiment;
+    @schema.Desc("Score from 1 to 10") int score;
+    string summary;
+    Option<string> caveat;
+    @pack.Skip u64 internal_id;
+}
+
+struct SearchArgs {
+    @schema.Desc("Search query") string query;
+    int limit;
+}
+
+test "llm.schema generates Draft 2020-12 JSON schema and tool_def" {
+    mut HeapAllocator heap = HeapAllocator {};
+    mut ArenaAllocator arena = ArenaAllocator { child: &mut heap };
+    defer arena.destroy();
+
+    string js = schema.json_schema<Review>(&mut arena).unwrap();
+    assert(string.contains(js, "\"type\":\"object\""), "root must be object");
+    assert(string.contains(js, "\"sentiment\""), "sentiment field missing");
+    assert(string.contains(js, "\"Positive\""), "enum variant missing");
+    assert(string.contains(js, "\"Score from 1 to 10\""), "description missing");
+    assert(string.contains(js, "\"anyOf\""), "Option should emit anyOf");
+    assert(!string.contains(js, "internal_id"), "@pack.Skip field should be omitted");
+    assert(string.contains(js, "\"additionalProperties\":false"), "strict additionalProperties missing");
+
+    ToolDef td = schema.tool_def<SearchArgs>("search", "Search docs", &mut arena).unwrap();
+    assert_eq(td.name, "search");
+    assert_eq(td.description, "Search docs");
+    assert(string.contains(td.parameters_json, "\"query\""), "tool schema missing query");
+}
+
+// ----- Localhost mock HTTP server for OpenAiProvider tests -----
+
+struct MockServer {
+    net.TcpListener listener;
+    string http_response;
+    bool received_bearer;
+}
+
+void mock_server_main(mut void* arg) {
+    mut MockServer* srv = arg as mut MockServer*;
+    Result<net.TcpStream, io.IoError> accepted = srv.listener.accept();
+    if (accepted.is_err()) return;
+    mut net.TcpStream conn = accepted.unwrap();
+    defer conn.close();
+
+    mut u8[8192] req_buf;
+    Result<usize, io.IoError> rn = conn.read(&mut req_buf);
+    if (rn.is_ok()) {
+        string req_text = string.from_bytes(req_buf[0..rn.unwrap()]);
+        if (string.contains(req_text, "Bearer sk-test")) {
+            srv.received_bearer = true;
+        }
+    }
+    _ = io.write_all(&mut conn, string.as_bytes(srv.http_response));
+    _ = conn.flush();
+}
+
+struct CollectSink : StreamSink {
+    StringBuilder text;
+    usize delta_count;
+    bool got_done;
+    u64 done_tokens;
+}
+
+bool on_event(mut CollectSink* self, StreamEvent* ev) {
+    match (ev) {
+        StreamEvent.TextDelta { text } => {
+            _ = self.text.append(*text);
+            self.delta_count += 1;
+            return true;
+        },
+        StreamEvent.Done { finish_reason, usage } => {
+            _ = finish_reason;
+            self.got_done = true;
+            self.done_tokens = usage.total_tokens;
+            return true;
+        },
+        else => return true,
+    }
+}
+
+test "llm.openai complete, tool calls, structured output, streaming and API errors" {
+    mut HeapAllocator heap = HeapAllocator {};
+    mut ArenaAllocator arena = ArenaAllocator { child: &mut heap };
+    defer arena.destroy();
+
+    // 1. Non-streaming completion + tool_calls.
+    {
+        net.SocketAddr bind_addr = net.socket_addr(net.localhost_v4(), 0);
+        net.TcpListener ln = net.listen(bind_addr).unwrap();
+        u16 port = ln.local_addr().unwrap().port;
+
+        string body = "{\"model\":\"gpt-test\",\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"Calling tool\",\"tool_calls\":[{\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"search\",\"arguments\":\"{\\\"query\\\":\\\"vex\\\",\\\"limit\\\":5}\"}}]},\"finish_reason\":\"tool_calls\"}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":4,\"total_tokens\":14}}";
+        string http_resp = fmt.format(&mut arena, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", [fmt.u(body.len as u64), fmt.s(body)]).unwrap();
+
+        mut MockServer srv = MockServer { listener: ln, http_response: http_resp };
+        mut thread.Thread t = thread.spawn(&mut arena, mock_server_main, &mut srv).unwrap();
+
+        string base = fmt.format(&mut arena, "http://127.0.0.1:{}/v1", [fmt.u(port as u64)]).unwrap();
+        mut openai.OpenAiProvider p = openai.with_config(&mut arena, openai.Config {
+            base_url: base,
+            api_key: "sk-test",
+            default_model: "gpt-test",
+        });
+        defer p.destroy();
+
+        Message[1] msgs = [Message.user("find vex")];
+        Request req = Request { system: "Be concise", messages: msgs };
+        Response resp = p.complete(&req, &mut arena).unwrap();
+        t.join();
+        srv.listener.close();
+
+        assert(srv.received_bearer, "expected Bearer token header");
+        assert_eq(resp.text, "Calling tool");
+        assert_eq(resp.model, "gpt-test");
+        assert_eq(resp.usage.total_tokens, 14 as u64);
+        assert_eq(resp.tool_calls.len, 1 as usize);
+        assert_eq(resp.tool_calls[0].id, "call_1");
+        assert_eq(resp.tool_calls[0].name, "search");
+        assert(resp.finish_reason == FinishReason.ToolCalls, "expected ToolCalls finish reason");
+    }
+
+    // 2. Structured output round-trip (`complete_structured<Review>`).
+    {
+        net.SocketAddr bind_addr = net.socket_addr(net.localhost_v4(), 0);
+        net.TcpListener ln = net.listen(bind_addr).unwrap();
+        u16 port = ln.local_addr().unwrap().port;
+
+        string inner_json = "{\\\"sentiment\\\":\\\"Positive\\\",\\\"score\\\":9,\\\"summary\\\":\\\"Fast and clean\\\",\\\"caveat\\\":null}";
+        string body = fmt.format(&mut arena, "{{\"model\":\"gpt-test\",\"choices\":[{{\"message\":{{\"role\":\"assistant\",\"content\":\"{}\"}},\"finish_reason\":\"stop\"}}]}}", [fmt.s(inner_json)]).unwrap();
+        string http_resp = fmt.format(&mut arena, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", [fmt.u(body.len as u64), fmt.s(body)]).unwrap();
+
+        mut MockServer srv = MockServer { listener: ln, http_response: http_resp };
+        mut thread.Thread t = thread.spawn(&mut arena, mock_server_main, &mut srv).unwrap();
+
+        string base = fmt.format(&mut arena, "http://127.0.0.1:{}/v1", [fmt.u(port as u64)]).unwrap();
+        mut openai.OpenAiProvider p = openai.local_server(&mut arena, base, "gpt-test");
+        defer p.destroy();
+
+        Message[1] msgs = [Message.user("Review Vex")];
+        Request req = Request { messages: msgs };
+        mut Review rev = Review {};
+        _ = llm.complete_structured<Review>(&mut p, &req, &mut rev, &mut arena).unwrap();
+        t.join();
+        srv.listener.close();
+
+        assert(rev.sentiment == Sentiment.Positive, "expected Positive sentiment");
+        assert_eq(rev.score, 9);
+        assert_eq(rev.summary, "Fast and clean");
+        assert(rev.caveat.is_none(), "expected null caveat -> none");
+    }
+
+    // 3. SSE Streaming.
+    {
+        net.SocketAddr bind_addr = net.socket_addr(net.localhost_v4(), 0);
+        net.TcpListener ln = net.listen(bind_addr).unwrap();
+        u16 port = ln.local_addr().unwrap().port;
+
+        string sse = "data: {\"model\":\"gpt-s\",\"choices\":[{\"delta\":{\"content\":\"Hello \"},\"finish_reason\":null}]}\n\ndata: {\"model\":\"gpt-s\",\"choices\":[{\"delta\":{\"content\":\"world!\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":2,\"total_tokens\":5}}\n\ndata: [DONE]\n\n";
+        string http_resp = fmt.format(&mut arena, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", [fmt.u(sse.len as u64), fmt.s(sse)]).unwrap();
+
+        mut MockServer srv = MockServer { listener: ln, http_response: http_resp };
+        mut thread.Thread t = thread.spawn(&mut arena, mock_server_main, &mut srv).unwrap();
+
+        string base = fmt.format(&mut arena, "http://127.0.0.1:{}/v1", [fmt.u(port as u64)]).unwrap();
+        mut openai.OpenAiProvider p = openai.local_server(&mut arena, base, "gpt-s");
+        defer p.destroy();
+
+        Message[1] msgs = [Message.user("hi")];
+        Request req = Request { messages: msgs };
+        mut CollectSink sink = CollectSink { text: builder.create(&mut arena) };
+        Response resp = p.stream(&req, &mut sink, &mut arena).unwrap();
+        t.join();
+        srv.listener.close();
+
+        assert_eq(resp.text, "Hello world!");
+        assert_eq(sink.text.view(), "Hello world!");
+        assert_eq(sink.delta_count, 2 as usize);
+        assert(sink.got_done, "expected Done event");
+        assert_eq(sink.done_tokens, 5 as u64);
+    }
+
+    // 4. API error handling (HTTP 429).
+    {
+        net.SocketAddr bind_addr = net.socket_addr(net.localhost_v4(), 0);
+        net.TcpListener ln = net.listen(bind_addr).unwrap();
+        u16 port = ln.local_addr().unwrap().port;
+
+        string body = "{\"error\":{\"message\":\"rate limited\",\"type\":\"rate_limit_error\"}}";
+        string http_resp = fmt.format(&mut arena, "HTTP/1.1 429 Too Many Requests\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", [fmt.u(body.len as u64), fmt.s(body)]).unwrap();
+
+        mut MockServer srv = MockServer { listener: ln, http_response: http_resp };
+        mut thread.Thread t = thread.spawn(&mut arena, mock_server_main, &mut srv).unwrap();
+
+        string base = fmt.format(&mut arena, "http://127.0.0.1:{}/v1", [fmt.u(port as u64)]).unwrap();
+        mut openai.OpenAiProvider p = openai.local_server(&mut arena, base, "gpt-test");
+        defer p.destroy();
+
+        Message[1] msgs = [Message.user("hi")];
+        Request req = Request { messages: msgs };
+        Result<Response, LlmError> res = p.complete(&req, &mut arena);
+        t.join();
+        srv.listener.close();
+
+        assert(res.is_err(), "expected API error");
+        assert_eq(llm.error_name(res.unwrap_err()), "Api");
+    }
+}
+
+@if(target.os != "windows")
+test "llm.cli arg mode, stdin ClaudeJson, ClaudeStreamJson and process error" {
+    mut HeapAllocator heap = HeapAllocator {};
+    mut ArenaAllocator arena = ArenaAllocator { child: &mut heap };
+    defer arena.destroy();
+
+    // 1. PlainText arg mode (echoes prompt).
+    {
+        string[2] prefix = ["-c", "printf '%s' \"$1\""];
+        string[1] suffix = ["--"];
+        _ = suffix;
+        // `/bin/sh -c 'printf "%s" "$1"' _ <prompt>`
+        string[3] sh_prefix = ["-c", "printf 'echo:%s' \"$1\"", "_"];
+        mut cli.CliProvider p = cli.custom(cli.Config {
+            program: "/bin/sh",
+            args_prefix: sh_prefix,
+            prompt_mode: cli.PromptMode.Arg,
+            output_mode: cli.OutputMode.PlainText,
+            stream_output_mode: cli.OutputMode.PlainText,
+        });
+
+        string ans = llm.prompt(&mut p, "", "hello cli", &mut arena).unwrap();
+        assert_eq(ans, "echo:hello cli");
+    }
+
+    // 2. ClaudeJson via Stdin.
+    {
+        string[2] sh_prefix = ["-c", "cat >/dev/null; printf '{\"result\":\"from claude\",\"usage\":{\"input_tokens\":7,\"output_tokens\":3}}'"];
+        mut cli.CliProvider p = cli.custom(cli.Config {
+            program: "/bin/sh",
+            args_prefix: sh_prefix,
+            prompt_mode: cli.PromptMode.Stdin,
+            output_mode: cli.OutputMode.ClaudeJson,
+            stream_output_mode: cli.OutputMode.ClaudeStreamJson,
+        });
+
+        Message[1] msgs = [Message.user("test")];
+        Request req = Request { messages: msgs };
+        Response resp = p.complete(&req, &mut arena).unwrap();
+        assert_eq(resp.text, "from claude");
+        assert_eq(resp.usage.total_tokens, 10 as u64);
+    }
+
+    // 3. ClaudeStreamJson streaming.
+    {
+        string[2] sh_prefix = ["-c", "printf '{\"type\":\"content_block_delta\",\"delta\":{\"text\":\"Hi \"}}\n{\"type\":\"content_block_delta\",\"delta\":{\"text\":\"CLI!\"}}\n{\"type\":\"result\",\"usage\":{\"input_tokens\":2,\"output_tokens\":2}}\n'"];
+        mut cli.CliProvider p = cli.custom(cli.Config {
+            program: "/bin/sh",
+            args_prefix: sh_prefix,
+            prompt_mode: cli.PromptMode.Stdin,
+            output_mode: cli.OutputMode.ClaudeJson,
+            stream_output_mode: cli.OutputMode.ClaudeStreamJson,
+        });
+
+        Message[1] msgs = [Message.user("hi")];
+        Request req = Request { messages: msgs };
+        mut CollectSink sink = CollectSink { text: builder.create(&mut arena) };
+        Response resp = p.stream(&req, &mut sink, &mut arena).unwrap();
+        assert_eq(resp.text, "Hi CLI!");
+        assert_eq(sink.delta_count, 2 as usize);
+        assert_eq(sink.done_tokens, 4 as u64);
+    }
+
+    // 4. Non-zero exit code -> LlmError.Process.
+    {
+        string[2] sh_prefix = ["-c", "echo 'auth expired' >&2; exit 2"];
+        mut cli.CliProvider p = cli.custom(cli.Config {
+            program: "/bin/sh",
+            args_prefix: sh_prefix,
+            prompt_mode: cli.PromptMode.Stdin,
+            output_mode: cli.OutputMode.PlainText,
+        });
+
+        Message[1] msgs = [Message.user("hi")];
+        Request req = Request { messages: msgs };
+        Result<Response, LlmError> res = p.complete(&req, &mut arena);
+        assert(res.is_err(), "expected process error");
+        assert_eq(llm.error_name(res.unwrap_err()), "Process");
+    }
+}

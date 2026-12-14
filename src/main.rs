@@ -67,9 +67,12 @@ enum Cmd {
     /// Compile to a native executable
     Build {
         file: PathBuf,
-        /// Output executable path (defaults to the source file name without extension)
+        /// Output executable or shared library path (defaults to the source file name)
         #[arg(short, long)]
         output: Option<PathBuf>,
+        /// Compile into a shared library (`.so`/`.dylib`/`.dll`) instead of an executable
+        #[arg(long)]
+        shared: bool,
         #[command(flatten)]
         c: CArgs,
     },
@@ -341,9 +344,55 @@ impl BuildSummary {
     }
 }
 
-/// Selects the toolchain, runs the front end, writes <exe>.c and compiles it with Toolchain::compile.
-fn build(file: &Path, output: Option<PathBuf>, c: &CArgs, progress: &Progress) -> Option<BuildSummary> {
+/// Selects the toolchain, runs the front end, writes <exe>.c and compiles it with Toolchain::compile
+/// (or Toolchain::compile_shared_lib when `shared` is true).
+fn build(file: &Path, output: Option<PathBuf>, shared: bool, c: &CArgs, progress: &Progress) -> Option<BuildSummary> {
+    if shared {
+        return build_shared(file, output, c, progress);
+    }
     build_mode(file, output, c, false, false, progress)
+}
+
+fn build_shared(file: &Path, output: Option<PathBuf>, c: &CArgs, progress: &Progress) -> Option<BuildSummary> {
+    let tc = c.toolchain()?;
+    let stem = file.file_stem().and_then(|s| s.to_str()).unwrap_or("lib");
+    let lib_path = output.unwrap_or_else(|| PathBuf::from(tc.shared_lib_name(stem)));
+    let out = front_end_mode(file, c, &tc, false, EmbedPaths::Absolute, progress)?;
+    let code = out.c_code.clone().unwrap();
+    let c_file = lib_path.with_extension("c");
+    if let Err(e) = std::fs::write(&c_file, code) {
+        progress.clear();
+        eprintln!("error: could not write `{}`: {e}", c_file.display());
+        return None;
+    }
+    let mut include_dirs = vec![file.parent().unwrap_or(Path::new(".")).to_path_buf()];
+    include_dirs.extend(out.package_roots.iter().cloned());
+    include_dirs.extend(c.include.iter().cloned());
+    let cpp_shim = out.cpp_shim.as_deref().map(|code| vex::toolchain::CppShimJob {
+        code,
+        std: "c++20",
+        include_dirs: &[],
+        cxxflags: &[],
+    });
+    let job = CcJob {
+        c_file: &c_file,
+        exe: &lib_path,
+        release: c.release,
+        include_dirs,
+        lib_dirs: c.lib_dirs.clone(),
+        libs: c.libs.clone(),
+        cflags: c.cflags.clone(),
+        cpp_shim,
+        progress: progress.clone(),
+    };
+    match tc.compile_shared_lib(&job) {
+        Ok(()) => write_kind_files(&out, &lib_path).then_some(BuildSummary { exe: lib_path, cached: false, units: None }),
+        Err(e) => {
+            progress.clear();
+            eprintln!("error: {e}");
+            None
+        }
+    }
 }
 
 fn build_mode(file: &Path, output: Option<PathBuf>, c: &CArgs, test_mode: bool, must_run: bool, progress: &Progress) -> Option<BuildSummary> {
@@ -748,8 +797,8 @@ fn main() -> ExitCode {
             }
             progress.print_timings();
         }
-        Cmd::Build { file, output, c } => {
-            let Some(summary) = build(&file, output, &c, &progress) else {
+        Cmd::Build { file, output, shared, c } => {
+            let Some(summary) = build(&file, output, shared, &c, &progress) else {
                 return ExitCode::FAILURE;
             };
             progress.status("Finished", &summary.format_finished(c.release, &progress));
