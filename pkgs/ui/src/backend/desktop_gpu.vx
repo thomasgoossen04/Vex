@@ -39,9 +39,9 @@ import ui.geom.Rect;
 import ui.shader.UiShaderParams;
 
 /// Maximum number of vertices uploaded per frame in the 2D batch buffer.
-usize MAX_UI_VERTS = 65536;
+usize MAX_UI_VERTS = 196608;
 /// Maximum number of vector icon strokes uploaded per frame.
-usize MAX_ICON_STROKES = 4096;
+usize MAX_ICON_STROKES = 32768;
 
 /// Maximum cached custom `ui_shader` GPU pipelines.
 usize MAX_SHADER_PIPES = 16;
@@ -819,9 +819,14 @@ void push_icon_verts(
     f32 oy = math.floor(ic.bounds.y * scale + 0.5);
     f32 w_px = ic.bounds.width * scale;
     f32 h_px = ic.bounds.height * scale;
-    f32 sx = w_px / 24.0;
-    f32 sy = h_px / 24.0;
-    f32 half_sw = math.max_f(0.65, ic.stroke_width * 0.5 * math.min_f(sx, sy));
+    mut f32 sx = w_px / 24.0;
+    mut f32 sy = h_px / 24.0;
+    mut f32 half_sw = math.max_f(0.65, ic.stroke_width * 0.5 * math.min_f(sx, sy));
+    if (ic.pixels) {
+        sx = scale;
+        sy = scale;
+        half_sw = math.max_f(0.4, ic.stroke_width * 0.5 * scale);
+    }
     f32 pad = half_sw + 1.5;
     Vec4 col = vec4(ic.color.r, ic.color.g, ic.color.b, ic.color.a);
 
@@ -833,7 +838,13 @@ void push_icon_verts(
     u32 first_stroke = stroke_out.len() as u32;
     for (st in strokes) {
         mut Vec4 ab = vec4(0.0, 0.0, 0.0, 0.0);
-        if (st.kind == 0) {
+        mut f32 third_x = 0.0;
+        mut f32 third_y = 0.0;
+        if (st.kind == 3) {
+            third_x = ox + st.e * sx;
+            third_y = oy + st.f * sy;
+        }
+        if (st.kind == 0 || st.kind == 3) {
             ab = vec4(ox + st.a * sx, oy + st.b * sy, ox + st.c * sx, oy + st.d * sy);
         } else {
             f32 rp = st.c * math.min_f(sx, sy);
@@ -841,7 +852,7 @@ void push_icon_verts(
         }
         _ = stroke_out.push(shaders.GpuIconStroke {
             ab: ab,
-            meta: vec4(st.kind as f32, 0.0, 0.0, 0.0),
+            meta: vec4(st.kind as f32, third_x, third_y, 0.0),
         });
     }
 

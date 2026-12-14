@@ -7,6 +7,7 @@ module ui.layout;
 
 import std.core.*;
 import std.math;
+import std.string;
 import ui.element.Element;
 import ui.font;
 import ui.geom.Rect;
@@ -55,6 +56,35 @@ f32 clamp_len(f32 v, Length min_l, Length max_l, f32 available) {
     return out;
 }
 
+/// The width each growing child of a row will get once the others have taken theirs, so that
+/// wrapped text inside it is measured against its real width. -1 when there is nothing to share.
+f32 row_share(mut Element* el, bool is_row, f32 avail_w, f32 avail_h, ResolvedText text_cfg) {
+    if (!is_row || avail_w < 0.0) return -1.0;
+    mut f32 taken = 0.0;
+    mut f32 total_grow = 0.0;
+    mut usize count = 0;
+    mut Element? mut cur = el.first_child;
+    while (cur != null) {
+        if (mut Element* c = cur) {
+            if (c.style.position == Position.Relative) {
+                if (c.style.grow > 0.0 && is_auto(c.style.width)) {
+                    total_grow += c.style.grow;
+                } else {
+                    measure_node(c, avail_w, avail_h, text_cfg);
+                    taken += c.measured_size.width;
+                }
+                taken += c.style.margin.horizontal_sum();
+                count += 1;
+            }
+            cur = c.next_sibling;
+        }
+    }
+    if (total_grow == 0.0) return -1.0;
+    if (count > 1) taken += el.style.gap * ((count - 1) as f32);
+    // Several growing children split the rest; this uses the share of a single unit of `grow`.
+    return math.max_f(0.0, avail_w - taken) / math.max_f(1.0, total_grow);
+}
+
 /// Pass 1: measure intrinsic sizes bottom-up, storing `el.measured_size`.
 void measure_node(mut Element* el, f32 avail_w, f32 avail_h, ResolvedText parent_text) {
     ResolvedText text_cfg = el.text_style.resolve(parent_text);
@@ -84,6 +114,11 @@ void measure_node(mut Element* el, f32 avail_w, f32 avail_h, ResolvedText parent
             Size ts = font.measure_styled(el.text, text_cfg.size, text_cfg.face());
             mut f32 w = ts.width + pad_h;
             mut f32 h = ts.height + pad_v;
+            if (el.wraps && inner_avail_w > 0.0 && (ts.width > inner_avail_w || string.contains(el.text, "\n"))) {
+                usize lines = font.wrap_count(el.text, text_cfg.size, text_cfg.face(), inner_avail_w);
+                w = inner_avail_w + pad_h;
+                h = text_cfg.line_height * (lines as f32) + pad_v;
+            }
             if (el.text_style.truncate) {
                 w = 0.0;
             }
@@ -119,10 +154,13 @@ void measure_node(mut Element* el, f32 avail_w, f32 avail_h, ResolvedText parent
     mut f32 cross_max = 0.0;
     mut usize flow_count = 0;
 
+    f32 grow_w = row_share(el, is_row, inner_avail_w, inner_avail_h, text_cfg);
     mut Element? mut cur = el.first_child;
     while (cur != null) {
         if (mut Element* c = cur) {
-            measure_node(c, inner_avail_w, inner_avail_h, text_cfg);
+            mut f32 child_w = inner_avail_w;
+            if (grow_w >= 0.0 && c.style.grow > 0.0 && is_auto(c.style.width)) child_w = grow_w;
+            measure_node(c, child_w, inner_avail_h, text_cfg);
             if (c.style.position == Position.Relative) {
                 f32 cw = c.measured_size.width + c.style.margin.horizontal_sum();
                 f32 ch = c.measured_size.height + c.style.margin.vertical_sum();
@@ -250,6 +288,7 @@ void place_node(mut Element* el, Rect rect) {
     if (is_scroll_y) {
         f32 max_scroll = math.max_f(0.0, el.scroll_content_h - el.layout_rect.height);
         scroll_offset = math.clamp_f(el.scroll_offset_y, 0.0, max_scroll);
+        if (el.follows_end && el.scroll_offset_y < 0.0) scroll_offset = max_scroll;
         el.scroll_offset_y = scroll_offset;
     }
 

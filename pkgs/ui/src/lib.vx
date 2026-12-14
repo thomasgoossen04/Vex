@@ -13,6 +13,7 @@ import std.collections.list.List;
 import std.math.vec.Vec4;
 import std.mem;
 import std.string;
+import ui.draw.CanvasShape;
 import ui.backend.BackendError;
 import ui.backend.web;
 import ui.color.Color;
@@ -132,6 +133,9 @@ pub AppConfig AppConfig.default(string title) {
 /// Create an empty container element (`Column` by default).
 pub mut Element* div() { return cx.div(); }
 
+/// A surface that draws lines, circles and triangles (see `ui.draw.CanvasShape` and `ui.cx.canvas`).
+pub mut Element* canvas(CanvasShape[] shapes) { return cx.canvas(shapes); }
+
 /// Create a horizontal flex container (`Direction.Row`).
 pub mut Element* row() { return cx.row(); }
 
@@ -140,6 +144,9 @@ pub mut Element* column() { return cx.column(); }
 
 /// Create a vertically scrollable container (`Overflow.Scroll`) persisted by `id_name`.
 pub mut Element* scroll_y(string id_name) { return cx.scroll_y(id_name); }
+
+/// Keeps a `scroll_y` container showing its end while content is added (see `ui.cx.stick_to_bottom`).
+pub mut Element* stick_to_bottom(mut Element* el) { return cx.stick_to_bottom(el); }
 
 /// Create a text label element.
 pub mut Element* label(string text) { return cx.label(text); }

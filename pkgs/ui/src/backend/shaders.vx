@@ -120,6 +120,31 @@ pub Vec4 fs_ui(UiVaryings inp, UiUniforms* u) {
                 f32 dx = pax - bax * h;
                 f32 dy = pay - bay * h;
                 d = math.sqrt(dx * dx + dy * dy) - half_sw;
+            } else if (st.meta.x > 2.5) {
+                // Filled triangle: distance to the nearest edge, negative inside all three.
+                f32 turn = (st.ab.z - st.ab.x) * (st.meta.z - st.ab.y) - (st.ab.w - st.ab.y) * (st.meta.y - st.ab.x);
+                mut f32 orient = 1.0;
+                if (turn < 0.0) { orient = -1.0; }
+                mut f32 nearest = 1000000.0;
+                mut f32 inside = 1.0;
+                mut u32 k = 0;
+                while (k < 3) {
+                    mut f32 x0 = st.ab.x;
+                    mut f32 y0 = st.ab.y;
+                    mut f32 x1 = st.ab.z;
+                    mut f32 y1 = st.ab.w;
+                    if (k == 1) { x0 = st.ab.z; y0 = st.ab.w; x1 = st.meta.y; y1 = st.meta.z; }
+                    if (k == 2) { x0 = st.meta.y; y0 = st.meta.z; x1 = st.ab.x; y1 = st.ab.y; }
+                    f32 ex = x1 - x0;
+                    f32 ey = y1 - y0;
+                    f32 h = math.clamp_f(((inp.uv.x - x0) * ex + (inp.uv.y - y0) * ey) / math.max_f(ex * ex + ey * ey, 0.0001), 0.0, 1.0);
+                    f32 dx = inp.uv.x - x0 - ex * h;
+                    f32 dy = inp.uv.y - y0 - ey * h;
+                    nearest = math.min_f(nearest, dx * dx + dy * dy);
+                    if (orient * (ex * (inp.uv.y - y0) - ey * (inp.uv.x - x0)) < 0.0) { inside = -1.0; }
+                    k += 1;
+                }
+                d = math.sqrt(nearest) * -inside;
             } else {
                 f32 dx = inp.uv.x - st.ab.x;
                 f32 dy = inp.uv.y - st.ab.y;

@@ -19,11 +19,13 @@ import ui.color.Color;
 import ui.draw.DrawList;
 import ui.draw.IconCmd;
 import ui.draw.ImageCmd;
+import ui.draw.CanvasShape;
 import ui.draw.IconStroke;
 import ui.draw.QuadCmd;
 import ui.draw.ShaderCmd;
 import ui.draw.TextCmd;
 import ui.element.Element;
+import ui.element.FrameIds;
 import ui.event.Action;
 import ui.event.CursorIcon;
 import ui.event.ElementId;
@@ -132,6 +134,8 @@ pub struct Cx {
 
     // Pointer & interaction state
     pub Point mouse_pos;
+    /// Wheel movement this frame that no scroll container used (positive is away from the user).
+    pub f32 wheel_y;
     pub bool mouse_left_down;
     pub Modifiers mouse_mods;
     pub ElementId hovered_id;
@@ -181,7 +185,7 @@ pub struct Cx {
 /// Create a `Cx` with the given `Theme` and allocator.
 pub Cx Cx.create(mut Allocator alloc, Theme theme) {
     return Cx {
-        frame_arena: Arena.create(1024 * 1024),
+        frame_arena: Arena.create(32 * 1024 * 1024),
         theme: theme,
         scale_factor: 1.0,
         dt: 1.0 / 60.0,
@@ -292,13 +296,17 @@ pub mut Element* alloc_element(mut Cx* self, Element init) {
 
 /// Stamp interaction state onto `el` based on its `ElementId`.
 pub void apply_interaction(Cx* self, mut Element* el) {
-    u64 eid = el.id as u64;
-    if (eid == 0) { return; }
-    el.is_hovered = eid == (self.hovered_id as u64);
-    el.is_pressed = eid == (self.pressed_id as u64) && self.mouse_left_down;
-    el.was_clicked = eid == (self.clicked_id as u64);
-    el.was_right_clicked = eid == (self.right_clicked_id as u64);
-    el.is_focused = eid == (self.focused_id as u64);
+    mut u64 pressed = 0;
+    if (self.mouse_left_down) pressed = self.pressed_id as u64;
+    el.frame_ids = FrameIds {
+        stamped: true,
+        hovered: self.hovered_id as u64,
+        pressed: pressed,
+        clicked: self.clicked_id as u64,
+        right_clicked: self.right_clicked_id as u64,
+        focused: self.focused_id as u64,
+    };
+    el.refresh_interaction();
 }
 
 /// Find the previous frame's laid-out rectangle for `id`, if any.
@@ -593,6 +601,7 @@ void resolve_selection_span(Cx* self, mut isize* lo_ord, mut usize* lo_off, mut 
 /// Process a batch of platform `UiEvent`s against the previous frame's hit table.
 pub void process_events(mut Cx* self, UiEvent[] events) {
     self.just_pressed_id = 0 as ElementId;
+    self.wheel_y = 0.0;
     self.clicked_id = 0 as ElementId;
     self.right_clicked_id = 0 as ElementId;
     self.frame_keys.clear();
@@ -816,10 +825,15 @@ pub void process_events(mut Cx* self, UiEvent[] events) {
                         break;
                     }
                 }
+                if (!found_scroll) self.wheel_y += dy;
                 if (found_scroll) {
                     ElementId skey = scroll_id.child_index(997);
-                    f32 cur = self.get_state(skey, 0.0);
-                    f32 next = math.clamp_f(cur - dy * 40.0, 0.0, max_scroll);
+                    bool follows = self.get_state(scroll_id.child_index(996), 0.0) > 0.0;
+                    mut f32 cur = self.get_state(skey, 0.0);
+                    if (follows && cur < 0.0) cur = max_scroll;
+                    mut f32 next = math.clamp_f(cur - dy * 40.0, 0.0, max_scroll);
+                    // Back at the end: follow new content again.
+                    if (follows && next >= max_scroll) next = -1.0;
                     self.set_state(skey, next);
                     self.needs_redraw = true;
                 }
@@ -993,7 +1007,7 @@ void paint_node(
                     });
 
                     isize iord = ord as isize;
-                    if (self.paint_sel_lo_ord >= 0 && iord >= self.paint_sel_lo_ord && iord <= self.paint_sel_hi_ord) {
+                    if (!el.wraps && self.paint_sel_lo_ord >= 0 && iord >= self.paint_sel_lo_ord && iord <= self.paint_sel_hi_ord) {
                         mut usize lo = 0;
                         mut usize hi = el.text.len;
                         if (iord == self.paint_sel_lo_ord) { lo = self.paint_sel_lo_off; }
@@ -1015,16 +1029,29 @@ void paint_node(
                         }
                     }
                 }
-                out.push_text(TextCmd {
-                    face: text_cfg.face(),
-                    x: inner.x,
-                    y: inner.y,
-                    max_width: inner.width,
-                    size: text_cfg.size,
-                    color: text_cfg.color.with_alpha(text_cfg.color.a * alpha),
-                    text: el.text,
-                    truncate: text_cfg.truncate,
-                });
+                mut usize at = 0;
+                mut f32 line_y = inner.y;
+                while (true) {
+                    mut usize end = el.text.len;
+                    if (el.wraps && at < el.text.len) {
+                        end = at + font.wrap_end(string.slice(el.text, at, el.text.len), text_cfg.size, text_cfg.face(), inner.width + 0.5);
+                    }
+                    mut string line = string.slice(el.text, at, end);
+                    if (el.wraps) line = string.trim_end(line);
+                    out.push_text(TextCmd {
+                        face: text_cfg.face(),
+                        x: inner.x,
+                        y: line_y,
+                        max_width: inner.width,
+                        size: text_cfg.size,
+                        color: text_cfg.color.with_alpha(text_cfg.color.a * alpha),
+                        text: line,
+                        truncate: text_cfg.truncate,
+                    });
+                    at = end;
+                    line_y += text_cfg.line_height;
+                    if (at >= el.text.len) break;
+                }
             }
         },
         ElementKind.Shader => {
@@ -1058,6 +1085,9 @@ void paint_node(
             });
         },
         ElementKind.Icon => {
+            for (shape in el.shapes) {
+                push_shape(out, shape, el.layout_rect, alpha);
+            }
             Color ic_col = el.icon_color.with_alpha(el.icon_color.a * alpha);
             mut usize count = el.icon_stroke_count;
             if (el.icon_path_strokes.len > 0) { count = el.icon_path_strokes.len; }
@@ -1154,6 +1184,63 @@ pub mut Element* column() {
     return el;
 }
 
+/// Draws one canvas shape as a stroke command bounded by the shape itself.
+void push_shape(mut DrawList* out, CanvasShape shape, Rect area, f32 alpha) {
+    IconStroke g = shape.geometry;
+    mut f32 x0 = g.a;
+    mut f32 y0 = g.b;
+    mut f32 x1 = g.a;
+    mut f32 y1 = g.b;
+    if (g.kind == 0) {
+        x0 = math.min_f(g.a, g.c);
+        y0 = math.min_f(g.b, g.d);
+        x1 = math.max_f(g.a, g.c);
+        y1 = math.max_f(g.b, g.d);
+    } else if (g.kind == 3) {
+        x0 = math.min_f(g.a, math.min_f(g.c, g.e));
+        y0 = math.min_f(g.b, math.min_f(g.d, g.f));
+        x1 = math.max_f(g.a, math.max_f(g.c, g.e));
+        y1 = math.max_f(g.b, math.max_f(g.d, g.f));
+    } else {
+        x0 = g.a - g.c;
+        y0 = g.b - g.c;
+        x1 = g.a + g.c;
+        y1 = g.b + g.c;
+    }
+    mut IconStroke local = g;
+    local.a -= x0;
+    local.b -= y0;
+    if (g.kind == 0) {
+        local.c -= x0;
+        local.d -= y0;
+    } else if (g.kind == 3) {
+        local.c -= x0;
+        local.d -= y0;
+        local.e -= x0;
+        local.f -= y0;
+    }
+    mut IconCmd cmd = IconCmd {
+        bounds: Rect.new(area.x + x0, area.y + y0, math.max_f(x1 - x0, 0.01), math.max_f(y1 - y0, 0.01)),
+        color: shape.color.with_alpha(shape.color.a * alpha),
+        stroke_width: shape.width,
+        count: 1,
+        pixels: true,
+    };
+    cmd.strokes[0] = local;
+    out.push_icon(cmd);
+}
+
+/// A surface that draws `shapes` (copied for the frame). Give it a size.
+pub mut Element* canvas(CanvasShape[] shapes) {
+    mut Cx* c = current();
+    mut Element* el = c.alloc_element(Element.path_icon_node(0.0, Color.transparent(), 0.0, c.frame_arena.alloc_slice<IconStroke>(0), "", ""));
+    // Copied, so the caller's slice may be a local.
+    mut CanvasShape[] kept = c.frame_arena.alloc_slice<CanvasShape>(shapes.len);
+    for (i, shape in shapes) { kept[i] = shape; }
+    el.shapes = kept;
+    return el;
+}
+
 /// Create a vertically scrollable flex container (`Overflow.Scroll`) persisted by `id_name`.
 pub mut Element* scroll_y(string id_name) {
     mut Cx* c = current();
@@ -1161,6 +1248,16 @@ pub mut Element* scroll_y(string id_name) {
     mut Element* el = column().element_id(eid);
     el.style.overflow = Overflow.Scroll;
     el.scroll_offset_y = c.get_state(eid.child_index(997), 0.0);
+    return el;
+}
+
+/// Keeps a `scroll_y` container showing its end while content is added, as a chat or a log does.
+/// Scrolling up detaches it; scrolling back to the end attaches it again.
+pub mut Element* stick_to_bottom(mut Element* el) {
+    mut Cx* c = current();
+    c.set_state(el.id.child_index(996), 1.0);
+    el.follows_end = true;
+    el.scroll_offset_y = c.get_state(el.id.child_index(997), -1.0);
     return el;
 }
 

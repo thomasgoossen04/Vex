@@ -256,6 +256,16 @@ Result<string, LlmError> build_request_body(
         w.end_object();
     }
 
+    if (req.extra_json.len > 0) {
+        json.Value extra = json.parse(alloc, req.extra_json) catch (e) {
+            sb.destroy();
+            return err(LlmError.Json { error: e });
+        };
+        for (member in extra.members()) {
+            w.key(member.key); w.write_value(&member.value);
+        }
+    }
+
     w.end_object();
     w.status() catch {
         sb.destroy();

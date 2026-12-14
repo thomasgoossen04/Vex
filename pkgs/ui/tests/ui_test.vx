@@ -17,6 +17,7 @@ import ui.backend.software;
 import ui.backend.software.SoftwareSurface;
 import std.mem.heap_allocator.HeapAllocator;
 import ui;
+import ui.draw.CanvasShape;
 import ui.backend.BackendConfig;
 import ui.backend.NullBackend;
 import ui.backend.software.SoftwareBackend;
@@ -1005,4 +1006,183 @@ test "render texture carries a borrowed handle through layout without CPU pixels
     defer surface.destroy();
     surface.render(&dl);
     assert_eq(surface.pixel_at(32, 16)[0], 0);
+}
+
+test "wrapping breaks at spaces and splits words that are too long" {
+    f32 w = font.measure_styled("aaaa bbbb", 14.0, 0).width;
+    assert_eq(font.wrap_count("aaaa bbbb", 14.0, 0, w + 1.0), 1 as usize);
+    assert_eq(font.wrap_end("aaaa bbbb", 14.0, 0, w - 1.0), 5 as usize);
+    assert_eq(font.wrap_count("aaaa bbbb", 14.0, 0, w - 1.0), 2 as usize);
+    assert_eq(font.wrap_end("one\ntwo", 14.0, 0, 1000.0), 4 as usize);
+    usize cut = font.wrap_end("abcdefghijklmnop", 14.0, 0, 30.0);
+    assert(cut > 0 && cut < 16, "a long word is split");
+}
+
+struct RenamedButton : ui.View {
+    int presses;
+}
+
+mut Element* render(mut RenamedButton* self, mut Cx* cx) {
+    _ = cx;
+    mut Element* b = ui.button("Delete").id("delete-first");
+    if (b.clicked()) self.presses += 1;
+    return ui.column().child(b);
+}
+
+void on_action(mut RenamedButton* self, Action act, mut Cx* cx) {
+    _ = self;
+    _ = act;
+    _ = cx;
+}
+
+test "a button given its own id still reports clicks" {
+    mut RenamedButton view = RenamedButton {};
+    mut NullBackend be = NullBackend.create(ctx.allocator, 320, 200);
+    defer be.destroy();
+    mut Cx cx = Cx.create(ctx.allocator, Theme.dark());
+    defer cx.destroy();
+    mut DrawList dl = DrawList.create(ctx.allocator);
+    defer dl.destroy();
+
+    ui.step_frame(&mut view, &mut cx, &mut be, &mut dl).unwrap();
+    var r = cx.rect_of(ElementId.from_str("delete-first")).unwrap();
+    be.push_event(UiEvent.MouseDown { button: MouseButton.Left, x: (r.x + 4.0) as f32, y: (r.y + 4.0) as f32, mods: Modifiers {} });
+    ui.step_frame(&mut view, &mut cx, &mut be, &mut dl).unwrap();
+    be.push_event(UiEvent.MouseUp { button: MouseButton.Left, x: (r.x + 4.0) as f32, y: (r.y + 4.0) as f32, mods: Modifiers {} });
+    ui.step_frame(&mut view, &mut cx, &mut be, &mut dl).unwrap();
+    assert_eq(view.presses, 1);
+}
+
+struct CanvasView : ui.View {
+    CanvasShape[2] shapes;
+}
+
+mut Element* render(mut CanvasView* self, mut Cx* cx) {
+    _ = cx;
+    return ui.column().full_size().child(ui.canvas(self.shapes[0..2]).full_size());
+}
+
+void on_action(mut CanvasView* self, Action act, mut Cx* cx) {
+    _ = self;
+    _ = act;
+    _ = cx;
+}
+
+test "a canvas draws lines and triangles where it is told to" {
+    Color red = Color.hex(0xFF0000);
+    mut CanvasView view = CanvasView { shapes: [
+        CanvasShape.line(10.0, 10.0, 110.0, 10.0, red, 4.0),
+        CanvasShape.triangle(20.0, 30.0, 80.0, 30.0, 20.0, 90.0, red),
+    ] };
+    mut SoftwareBackend be = SoftwareBackend.open(ctx.allocator, BackendConfig {
+        title: "canvas", width: 120, height: 100, headless: true, ui_scale: 1.0,
+    }).unwrap();
+    defer be.destroy();
+    mut Cx cx = Cx.create(ctx.allocator, Theme.dark());
+    defer cx.destroy();
+    mut DrawList dl = DrawList.create(ctx.allocator);
+    defer dl.destroy();
+    ui.step_frame(&mut view, &mut cx, &mut be, &mut dl).unwrap();
+
+    assert_eq(be.surface.pixel_at(60, 10)[0], 0xFF as u8);
+    assert_eq(be.surface.pixel_at(30, 45)[0], 0xFF as u8);
+    // Outside both shapes, though inside the triangle's bounding box.
+    assert(be.surface.pixel_at(75, 85)[0] < 0x80, "outside the triangle stays background");
+}
+
+struct CaretView : ui.View {
+    TextField field;
+}
+
+mut Element* render(mut CaretView* self, mut Cx* cx) {
+    _ = cx;
+    return ui.column().child(ui.text_input(&mut self.field).height(60.0).width(400.0));
+}
+
+void on_action(mut CaretView* self, Action act, mut Cx* cx) {
+    _ = self;
+    _ = act;
+    _ = cx;
+}
+
+test "the cursor follows monospace text and the field's own height" {
+    mut CaretView view = CaretView { field: TextField.with_text(ctx.allocator, "caret", "iiiiiiiiii") };
+    view.field.mono = true;
+    defer view.field.destroy();
+    mut NullBackend be = NullBackend.create(ctx.allocator, 500, 200);
+    defer be.destroy();
+    mut Cx cx = Cx.create(ctx.allocator, Theme.dark());
+    defer cx.destroy();
+    mut DrawList dl = DrawList.create(ctx.allocator);
+    defer dl.destroy();
+    cx.focus(view.field.id);
+    ui.step_frame(&mut view, &mut cx, &mut be, &mut dl).unwrap();
+    ui.step_frame(&mut view, &mut cx, &mut be, &mut dl).unwrap();
+
+    var r = cx.rect_of(view.field.id).unwrap();
+    f32 end = font.measure_styled("iiiiiiiiii", cx.theme().text_size, font.FACE_MONO).width;
+    mut bool found = false;
+    for (i in 0..dl.len()) {
+        DrawCmd cmd = dl.at(i);
+        match (cmd) {
+            DrawCmd.Quad { quad } => {
+                if (quad.bounds.width > 1.0 && quad.bounds.width < 2.0) {
+                    f32 x = (quad.bounds.x - r.x - 10.0) as f32;
+                    f32 middle = (quad.bounds.y + quad.bounds.height / 2.0 - r.y - r.height / 2.0) as f32;
+                    assert(x > end - 1.5 && x < end + 1.5, "cursor sits at the end of the text");
+                    assert(middle > -1.5 && middle < 1.5, "cursor is centred in the field");
+                    found = true;
+                }
+            },
+            else => {},
+        }
+    }
+    assert(found, "a cursor was drawn");
+}
+
+test "a long line scrolls so the cursor stays inside the field" {
+    mut CaretView view = CaretView { field: TextField.with_text(ctx.allocator, "long",
+        "a line that is far too long to fit inside a field of four hundred pixels, by a wide margin indeed") };
+    defer view.field.destroy();
+    mut NullBackend be = NullBackend.create(ctx.allocator, 500, 200);
+    defer be.destroy();
+    mut Cx cx = Cx.create(ctx.allocator, Theme.dark());
+    defer cx.destroy();
+    mut DrawList dl = DrawList.create(ctx.allocator);
+    defer dl.destroy();
+    cx.focus(view.field.id);
+    ui.step_frame(&mut view, &mut cx, &mut be, &mut dl).unwrap();
+    ui.step_frame(&mut view, &mut cx, &mut be, &mut dl).unwrap();
+
+    var r = cx.rect_of(view.field.id).unwrap();
+    mut bool inside = false;
+    for (i in 0..dl.len()) {
+        DrawCmd cmd = dl.at(i);
+        match (cmd) {
+            DrawCmd.Quad { quad } => {
+                if (quad.bounds.width > 1.0 && quad.bounds.width < 2.0) {
+                    inside = quad.bounds.x > r.x + r.width - 20.0 && quad.bounds.x < r.x + r.width;
+                }
+            },
+            else => {},
+        }
+    }
+    assert(inside, "cursor is at the right edge, inside the field");
+
+    // Back at the start of the line, the view follows.
+    be.push_event(UiEvent.KeyDown { key: Key.Home, mods: Modifiers {}, repeat: false });
+    ui.step_frame(&mut view, &mut cx, &mut be, &mut dl).unwrap();
+    mut bool at_start = false;
+    for (i in 0..dl.len()) {
+        DrawCmd cmd = dl.at(i);
+        match (cmd) {
+            DrawCmd.Quad { quad } => {
+                if (quad.bounds.width > 1.0 && quad.bounds.width < 2.0) {
+                    at_start = quad.bounds.x > r.x + 8.0 && quad.bounds.x < r.x + 13.0;
+                }
+            },
+            else => {},
+        }
+    }
+    assert(at_start, "cursor is back at the left");
 }

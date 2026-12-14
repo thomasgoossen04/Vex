@@ -5,6 +5,7 @@
 module ui.font;
 
 @c_import("vx_font.h") as vf;
+import std.string;
 import std.core.*;
 import std.fs;
 import std.io.IoError;
@@ -173,6 +174,39 @@ pub Size measure_styled(string text, f32 size, u8 face) {
         i += step.len;
     }
     return Size.new(w, lh);
+}
+
+/// Where the first line of `text` ends when wrapped to `max_w`: at its newline, at the last space
+/// that fits, or inside a word that is wider than the line. Always past 0 for non-empty text.
+pub usize wrap_end(string text, f32 size, u8 face, f32 max_w) {
+    f32 s = math.max_f(size, 6.0);
+    mut f32 w = 0.0;
+    mut usize i = 0;
+    mut usize space = 0;
+    while (i < text.len) {
+        Utf8Step step = utf8_step(text, i);
+        if (step.cp == '\n' as u32) return i + 1;
+        w += glyph_metrics_styled(step.cp, s, face).xadvance * s;
+        if (w > max_w && i > 0 && step.cp != ' ' as u32) {
+            if (space > 0) return space;
+            return i;
+        }
+        i += step.len;
+        if (step.cp == ' ' as u32) space = i;
+    }
+    return text.len;
+}
+
+/// Number of lines `text` takes when wrapped to `max_w`.
+pub usize wrap_count(string text, f32 size, u8 face, f32 max_w) {
+    mut usize lines = 0;
+    mut usize at = 0;
+    while (at < text.len) {
+        at += wrap_end(string.slice(text, at, text.len), size, face, max_w);
+        lines += 1;
+    }
+    if (lines == 0) return 1;
+    return lines;
 }
 
 /// `measure_styled` for the upright face.

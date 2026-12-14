@@ -56,6 +56,37 @@ pub struct IconStroke {
     pub f32 b;
     pub f32 c;
     pub f32 d;
+    /// Third corner of a triangle (`kind` 3).
+    pub f32 e;
+    pub f32 f;
+}
+
+/// One shape on a canvas, in logical pixels from the canvas's top-left corner.
+pub struct CanvasShape {
+    pub IconStroke geometry;
+    pub Color color;
+    /// Line width. Ignored by discs and triangles.
+    pub f32 width;
+}
+
+/// A straight line of `width` pixels.
+pub CanvasShape CanvasShape.line(f32 x0, f32 y0, f32 x1, f32 y1, Color color, f32 width) {
+    return CanvasShape { geometry: IconStroke.line(x0, y0, x1, y1), color: color, width: width };
+}
+
+/// The outline of a circle.
+pub CanvasShape CanvasShape.ring(f32 cx, f32 cy, f32 r, Color color, f32 width) {
+    return CanvasShape { geometry: IconStroke.circle(cx, cy, r), color: color, width: width };
+}
+
+/// A filled circle.
+pub CanvasShape CanvasShape.disc(f32 cx, f32 cy, f32 r, Color color) {
+    return CanvasShape { geometry: IconStroke.filled_circle(cx, cy, r), color: color, width: 0.0 };
+}
+
+/// A filled triangle.
+pub CanvasShape CanvasShape.triangle(f32 ax, f32 ay, f32 bx, f32 by, f32 cx, f32 cy, Color color) {
+    return CanvasShape { geometry: IconStroke { kind: 3, a: ax, b: ay, c: bx, d: by, e: cx, f: cy }, color: color, width: 0.0 };
 }
 
 /// Helper to construct a line stroke `(x0, y0) -> (x1, y1)` in 24x24 icon coordinates.
@@ -82,6 +113,8 @@ pub struct IconCmd {
     pub usize count;
     /// Full path geometry in the frame arena when the command uses an SVG path.
     pub IconStroke[] path_strokes;
+    /// Canvas shapes: strokes and `stroke_width` are in logical pixels, not the 24x24 icon box.
+    pub bool pixels;
 }
 
 /// Borrow the strokes from either the inline icon or the frame's path geometry.

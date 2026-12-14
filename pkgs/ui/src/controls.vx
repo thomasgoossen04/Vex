@@ -18,6 +18,7 @@ import ui.event.CursorIcon;
 import ui.event.ElementId;
 import ui.event.Key;
 import ui.font;
+import ui.geom.Edges;
 import ui.geom.Rect;
 import ui.style.Align;
 import ui.style.Justify;
@@ -404,6 +405,10 @@ pub struct TextField {
     pub usize selection_anchor;
     pub bool allow_select;
     pub bool allow_copy;
+    /// Set the text in the monospace face.
+    pub bool mono;
+    /// How far the text is scrolled left to keep the cursor inside the field.
+    f32 scroll_x;
     StringBuilder buf;
 }
 
@@ -549,6 +554,9 @@ pub mut Element* text_input(mut TextField* field) {
     f32 font_size = t.text_size;
 
     clamp_field_cursors(field);
+    // Text is measured in the face it is drawn in, or the cursor drifts away from it.
+    mut u8 face = 0;
+    if (field.mono) face = font.FACE_MONO;
 
     mut Element* el = cx.row()
         .element_id(field.id)
@@ -562,6 +570,7 @@ pub mut Element* text_input(mut TextField* field) {
         .focusable()
         .clip()
         .focused_style(Visual.new().with_border(t.accent));
+    if (field.mono) _ = el.mono();
     c.apply_interaction(el);
 
     if (c.css_motion) {
@@ -589,8 +598,8 @@ pub mut Element* text_input(mut TextField* field) {
     if (just_pressed || el.is_pressed) {
         Option<Rect> prev = c.rect_of(field.id);
         if (prev.is_some()) {
-            f32 local_x = c.mouse_pos.x - (prev.unwrap().x + pad_x);
-            usize idx = font.hit_text_index(field.buf.view(), font_size, local_x);
+            f32 local_x = c.mouse_pos.x - (prev.unwrap().x + pad_x) + field.scroll_x;
+            usize idx = font.hit_text_index_styled(field.buf.view(), font_size, local_x, face);
             if (c.click_count >= 2 && field.allow_select) {
                 // Double click selects the word, triple click the whole (single-line) field; dragging keeps it.
                 if (just_pressed) {
@@ -722,7 +731,23 @@ pub mut Element* text_input(mut TextField* field) {
     clamp_field_cursors(field);
     string cur_text = field.buf.view();
     f32 text_h = font_size * 1.35;
-    f32 highlight_y = math.max_f(0.0, (t.control_height - text_h) * 0.5);
+    // The height it was last laid out at: callers may give the field one of their own.
+    mut f32 field_h = t.control_height;
+    Option<Rect> laid_out = c.rect_of(field.id);
+    if (laid_out.is_some()) field_h = laid_out.unwrap().height;
+    f32 highlight_y = math.max_f(0.0, (field_h - text_h) * 0.5);
+
+    // Scroll just far enough that the cursor stays visible; an unfocused field shows its start.
+    mut f32 shift = 0.0;
+    if (el.is_focused && laid_out.is_some()) {
+        f32 room = math.max_f(0.0, laid_out.unwrap().width - pad_x * 2.0 - 2.0);
+        f32 at = font.measure_styled(string.slice(cur_text, 0, field.cursor), font_size, face).width;
+        f32 whole = font.measure_styled(cur_text, font_size, face).width;
+        shift = field.scroll_x;
+        if (at - shift > room) shift = at - room;
+        if (at < shift) shift = at;
+        shift = math.clamp_f(shift, 0.0, math.max_f(0.0, whole - room));
+    }
 
     // Selection highlight behind text
     if (el.is_focused && field.allow_select && field.selection_anchor != field.cursor) {
@@ -733,12 +758,12 @@ pub mut Element* text_input(mut TextField* field) {
             sel_lo = sel_hi;
             sel_hi = tmp;
         }
-        f32 x0 = font.measure_text(string.slice(cur_text, 0, sel_lo), font_size).width;
-        f32 x1 = font.measure_text(string.slice(cur_text, 0, sel_hi), font_size).width;
+        f32 x0 = font.measure_styled(string.slice(cur_text, 0, sel_lo), font_size, face).width;
+        f32 x1 = font.measure_styled(string.slice(cur_text, 0, sel_hi), font_size, face).width;
         if (x1 > x0) {
             _ = el.child(
                 cx.div()
-                    .absolute(x0, highlight_y)
+                    .absolute(x0 - shift, highlight_y)
                     .size(x1 - x0, text_h)
                     .rounded(t.selection_radius)
                     .background(t.selection_background)
@@ -750,23 +775,27 @@ pub mut Element* text_input(mut TextField* field) {
     if (cur_text.len > 0) {
         mut u8[] arena_copy = c.frame_arena.alloc_slice<u8>(cur_text.len);
         for (i in 0..cur_text.len) { arena_copy[i] = cur_text[i]; }
-        _ = el.child(cx.label(string.from_bytes(arena_copy)).text_color(t.text));
+        _ = el.child(cx.label(string.from_bytes(arena_copy)).text_color(t.text).shrink(0.0)
+            .margin_edges(Edges { left: -shift }));
     } else if (field.placeholder_text.len > 0) {
         _ = el.child(cx.label(field.placeholder_text).text_color(t.text_muted));
     }
 
     // Visible caret bar when focused
     if (el.is_focused) {
-        f32 caret_x = font.measure_text(string.slice(cur_text, 0, field.cursor), font_size).width;
+        f32 caret_x = font.measure_styled(string.slice(cur_text, 0, field.cursor), font_size, face).width;
         f32 caret_h = font_size * 1.15;
-        f32 caret_y = math.max_f(0.0, (t.control_height - caret_h) * 0.5);
+        f32 caret_y = math.max_f(0.0, (field_h - caret_h) * 0.5);
         _ = el.child(
             cx.div()
-                .absolute(caret_x, caret_y)
+                .absolute(caret_x - shift, caret_y)
                 .size(1.5, caret_h)
                 .background(t.text)
         );
     }
+
+    // Stored last: `cur_text` borrows the field until here.
+    field.scroll_x = shift;
 
     return el;
 }

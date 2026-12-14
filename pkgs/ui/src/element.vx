@@ -5,6 +5,7 @@ import std.core.*;
 import std.math.vec.Vec4;
 import gpu.shader.TextureHandle;
 import ui.color.Color;
+import ui.draw.CanvasShape;
 import ui.draw.IconStroke;
 import ui.event.Action;
 import ui.event.CursorIcon;
@@ -38,12 +39,25 @@ pub enum ElementKind {
     Image
 }
 
+/// The ids the pointer and keyboard were on when an element was stamped, kept so that giving it
+/// another id afterwards re-evaluates its state.
+pub struct FrameIds {
+    pub bool stamped;
+    pub u64 hovered;
+    pub u64 pressed;
+    pub u64 clicked;
+    pub u64 right_clicked;
+    pub u64 focused;
+}
+
 /// One node in the per-frame UI tree, allocated in the frame `Arena`.
 pub struct Element {
     pub ElementKind kind;
     pub Style style;
     pub TextStyle text_style;
     pub string text;
+    /// Text elements only: break the text into lines that fit the available width.
+    pub bool wraps;
     /// Optional browser-native text input value (`<textarea>` or `<input type="text">`). Native backends paint the element as usual.
     pub Option<string> web_text;
     /// When `true` alongside `web_text`, web backends emit a single-line `<input type="text">` instead of `<textarea>`.
@@ -86,6 +100,9 @@ pub struct Element {
     pub string icon_svg_filled_path;
 
     pub ElementId id;
+    pub FrameIds frame_ids;
+    /// Shapes of a canvas element (an `ElementKind.Icon` without an icon).
+    pub CanvasShape[] shapes;
     pub Option<CursorIcon> cursor;
     pub bool interactive;
     pub bool focusable;
@@ -125,6 +142,8 @@ pub struct Element {
     pub Size measured_size;
     pub Rect layout_rect;
     pub f32 scroll_offset_y;
+    /// Scroll containers only: a negative offset means "at the end" (see `stick_to_bottom`).
+    pub bool follows_end;
     pub f32 scroll_content_h;
 }
 
@@ -411,6 +430,14 @@ pub mut Element* absolute(mut Element* self, f32 left, f32 top) {
     return self;
 }
 
+/// Wrap a text element's content onto as many lines as its width needs, instead of running past
+/// it. The text is wrapped to the width of its container, so give the container a width (stretch
+/// it in a column, or let it `grow` in a row). Selection highlighting is not drawn for wrapped text.
+pub mut Element* wrap(mut Element* self) {
+    self.wraps = true;
+    return self;
+}
+
 /// Clip child rendering to this element's bounds.
 pub mut Element* clip(mut Element* self) {
     self.style.overflow = Overflow.Clip;
@@ -516,14 +543,25 @@ pub mut Element* disabled_style(mut Element* self, Visual v) {
 
 /// Assign a stable string ID to this element.
 pub mut Element* id(mut Element* self, string name) {
-    self.id = ElementId.from_str(name);
-    return self;
+    return self.element_id(ElementId.from_str(name));
 }
 
 /// Assign a precomputed `ElementId`.
 pub mut Element* element_id(mut Element* self, ElementId eid) {
     self.id = eid;
+    self.refresh_interaction();
     return self;
+}
+
+/// Recompute hover, press, click and focus state from the element's current id.
+pub void refresh_interaction(mut Element* self) {
+    u64 eid = self.id as u64;
+    if (!self.frame_ids.stamped || eid == 0) return;
+    self.is_hovered = eid == self.frame_ids.hovered;
+    self.is_pressed = eid == self.frame_ids.pressed;
+    self.was_clicked = eid == self.frame_ids.clicked;
+    self.was_right_clicked = eid == self.frame_ids.right_clicked;
+    self.is_focused = eid == self.frame_ids.focused;
 }
 
 /// Set the cursor icon shown while hovering this element.

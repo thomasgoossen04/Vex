@@ -128,6 +128,9 @@ pub struct Request {
     pub Option<f64> temperature;
     pub Option<u32> max_tokens;
     pub string[] stop;
+    /// Extra top-level members of the request body, as one JSON object, for settings only some
+    /// servers know (for example `{"chat_template_kwargs": {"enable_thinking": true}}`).
+    pub string extra_json;
 }
 
 /// Token usage reported by the provider (zeros when not reported).
